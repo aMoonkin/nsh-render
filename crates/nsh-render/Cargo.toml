@@ -1,0 +1,10 @@
+[package]
+name = "nsh-render"
+description = "Backend-neutral scene updates and frames for native render views."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true

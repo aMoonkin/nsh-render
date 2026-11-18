@@ -1,0 +1,404 @@
+//! AppKit native-component registration and a readback presenter for nsh-render.
+//!
+//! The current presenter intentionally uses the portable RGBA readback path.
+//! It does not claim IOSurface zero-copy presentation.
+
+#![cfg(target_os = "macos")]
+
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+
+use dispatch2::DispatchQueue;
+pub use nsh_platform_macos::Components;
+use nsh_platform_macos::{
+    ComponentContext, NativeComponent,
+    objc2::{
+        DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+        rc::Retained,
+        runtime::{AnyObject, NSObject},
+    },
+    objc2_app_kit::{
+        NSBitmapImageFileType, NSBitmapImageRepPropertyKey, NSEvent, NSResponder, NSView,
+    },
+    objc2_foundation::{NSDictionary, NSObjectProtocol, NSSize},
+};
+use nsh_render::{PhysicalSize, PointerPhase, RenderFrame, RenderInput, RenderStats, SceneUpdate};
+use nsh_render_wgpu::{RenderEvent, WgpuHandle, WgpuOptions, WgpuScene};
+use objc2_core_foundation::CGRect;
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetBytesPerRow,
+    CGBitmapContextGetData, CGColorSpace, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
+    kCGColorSpaceSRGB,
+};
+use objc2_quartz_core::{CALayer, kCAGravityResize};
+use serde_json::{Value as JsonValue, json};
+
+/// Registers a wgpu scene as an NSH native component.
+pub fn register_wgpu<S, F>(
+    components: &Components,
+    name: &'static str,
+    options: WgpuOptions,
+    make_scene: F,
+) where
+    S: WgpuScene,
+    F: Fn() -> S + 'static,
+{
+    components.register(
+        name,
+        Rc::new(move |context| {
+            Box::new(NativeRenderComponent::new(
+                context,
+                options.clone(),
+                &make_scene,
+            ))
+        }),
+    );
+}
+
+struct NativeRenderComponent {
+    view: Retained<NativeRenderView>,
+    handle: WgpuHandle,
+    presenter: MainThreadView,
+}
+
+impl NativeRenderComponent {
+    fn new<S: WgpuScene>(
+        context: ComponentContext,
+        options: WgpuOptions,
+        make_scene: &dyn Fn() -> S,
+    ) -> Self {
+        let mtm = MainThreadMarker::new().expect("native components mount on the main thread");
+        // SAFETY: NSView's designated initializer.
+        let view: Retained<NativeRenderView> = unsafe {
+            msg_send![super(NativeRenderView::alloc(mtm).set_ivars(NativeRenderViewIvars::default())), initWithFrame: CGRect::ZERO]
+        };
+        view.setWantsLayer(true);
+        if let Some(layer) = view.layer() {
+            // SAFETY: an immutable Core Animation constant.
+            layer.setContentsGravity(unsafe { kCAGravityResize });
+        }
+
+        let presenter = MainThreadView::new(&view);
+        let frame_sink = Arc::new({
+            let presenter = presenter.clone();
+            move |frame: RenderFrame| {
+                let presenter = presenter.clone();
+                DispatchQueue::main().exec_async(move || presenter.present(frame));
+            }
+        });
+        let business_context = context.clone();
+        let error_context = context.clone();
+        let stats_context = context.clone();
+        let event_sink = Arc::new(move |event: RenderEvent| match event {
+            RenderEvent::Business { name, data } => business_context.emit(&name, data),
+            RenderEvent::Error(error) => error_context.emit(
+                "error",
+                json!({ "code": error.code, "message": error.message }),
+            ),
+            RenderEvent::Stats(stats) => stats_context.emit("frameStats", stats_json(stats)),
+            _ => {}
+        });
+        let handle = nsh_render_wgpu::spawn(make_scene(), options, frame_sink, event_sink);
+        view.ivars().handle.replace(Some(handle.clone()));
+        if let Some(path) = std::env::var_os("NSH_RENDER_CAPTURE") {
+            view.ivars().capture.replace(Some(path.into()));
+        }
+        resize(&view);
+        Self {
+            view,
+            handle,
+            presenter,
+        }
+    }
+}
+
+impl Drop for NativeRenderComponent {
+    fn drop(&mut self) {
+        self.presenter.alive.store(false, Ordering::Release);
+        self.handle.shutdown();
+    }
+}
+
+impl NativeComponent for NativeRenderComponent {
+    fn view(&self) -> Retained<NSView> {
+        Retained::into_super(self.view.clone())
+    }
+
+    fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
+        if name == "paused" {
+            self.handle
+                .set_continuous(!value.and_then(JsonValue::as_bool).unwrap_or(false));
+        }
+        self.handle.update(SceneUpdate::Prop {
+            name: name.into(),
+            value: value.cloned(),
+        });
+    }
+
+    fn command(&mut self, name: &str, args: &JsonValue) {
+        self.handle.update(SceneUpdate::Command {
+            name: name.into(),
+            args: args.clone(),
+        });
+    }
+
+    fn set_animated_number(&mut self, name: &str, value: f64) {
+        self.handle.update(SceneUpdate::AnimatedNumber {
+            name: name.into(),
+            value,
+        });
+    }
+
+    fn set_animated_color(&mut self, name: &str, value: u32) {
+        self.handle.update(SceneUpdate::AnimatedColor {
+            name: name.into(),
+            value,
+        });
+    }
+}
+
+fn stats_json(stats: RenderStats) -> JsonValue {
+    json!({
+        "submitted": stats.submitted,
+        "displayed": stats.displayed,
+        "coalesced": stats.coalesced,
+        "dropped": stats.dropped,
+    })
+}
+
+#[derive(Default)]
+struct NativeRenderViewIvars {
+    handle: RefCell<Option<WgpuHandle>>,
+    capture: RefCell<Option<std::path::PathBuf>>,
+}
+
+define_class!(
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = NativeRenderViewIvars]
+    #[name = "NshRenderNativeView"]
+    struct NativeRenderView;
+
+    unsafe impl NSObjectProtocol for NativeRenderView {}
+
+    impl NativeRenderView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            self.window().map(|window| window.makeFirstResponder(Some(self)));
+            self.send_pointer(PointerPhase::Down, event);
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            self.send_pointer(PointerPhase::Move, event);
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            self.send_pointer(PointerPhase::Up, event);
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            let position = self.position(event);
+            self.send(SceneUpdate::Input(RenderInput::Scroll {
+                position,
+                delta: [event.scrollingDeltaX() as f32, event.scrollingDeltaY() as f32],
+                precise: event.hasPreciseScrollingDeltas(),
+            }));
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, size: NSSize) {
+            // SAFETY: forwards AppKit's setter before publishing the new extent.
+            let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
+            resize(self);
+        }
+
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn view_did_move_to_window(&self) {
+            // SAFETY: forwards AppKit's window transition before reading scale.
+            let _: () = unsafe { msg_send![super(self), viewDidMoveToWindow] };
+            resize(self);
+        }
+    }
+);
+
+impl NativeRenderView {
+    fn send(&self, update: SceneUpdate) {
+        if let Some(handle) = self.ivars().handle.borrow().as_ref() {
+            handle.update(update);
+        }
+    }
+
+    fn position(&self, event: &NSEvent) -> [f32; 2] {
+        let point = self.convertPoint_fromView(event.locationInWindow(), None);
+        [point.x as f32, point.y as f32]
+    }
+
+    fn send_pointer(&self, phase: PointerPhase, event: &NSEvent) {
+        self.send(SceneUpdate::Input(RenderInput::Pointer {
+            phase,
+            position: self.position(event),
+            delta: [event.deltaX() as f32, event.deltaY() as f32],
+        }));
+    }
+}
+
+fn resize(view: &NativeRenderView) {
+    let scale = view
+        .window()
+        .map_or(1.0, |window| window.backingScaleFactor());
+    let bounds = view.bounds().size;
+    if let Some(handle) = view.ivars().handle.borrow().as_ref() {
+        handle.resize(PhysicalSize::new(
+            (bounds.width * scale).round().max(0.0) as u32,
+            (bounds.height * scale).round().max(0.0) as u32,
+        ));
+    }
+}
+
+#[derive(Clone)]
+struct MainThreadView {
+    address: usize,
+    alive: Arc<AtomicBool>,
+    presented: Arc<AtomicU64>,
+}
+
+impl MainThreadView {
+    fn new(view: &NativeRenderView) -> Self {
+        Self {
+            address: view as *const NativeRenderView as usize,
+            alive: Arc::new(AtomicBool::new(true)),
+            presented: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn present(self, frame: RenderFrame) {
+        if !self.alive.load(Ordering::Acquire)
+            || frame.serial < self.presented.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        self.presented.store(frame.serial, Ordering::Relaxed);
+        // SAFETY: this method only runs on the main queue. The component owns
+        // the view until its Drop sets `alive` false on that same thread, so a
+        // queued presentation can never dereference the view after teardown.
+        let view = unsafe { &*(self.address as *const NativeRenderView) };
+        present(view, frame);
+    }
+}
+
+// SAFETY: the address is only dereferenced by `present` on the main queue;
+// cross-thread access to this value is limited to cloning and the alive flag.
+unsafe impl Send for MainThreadView {}
+// SAFETY: the same main-queue-only dereference rule permits sharing the value.
+unsafe impl Sync for MainThreadView {}
+
+fn present(view: &NativeRenderView, frame: RenderFrame) {
+    let Some(image) = rgba_image(&frame) else {
+        return;
+    };
+    // SAFETY: a CGImage is a valid CALayer contents object, toll-free bridged
+    // to AnyObject and retained for the duration of this call.
+    let object =
+        unsafe { Retained::retain((&*image as *const CGImage).cast_mut().cast::<AnyObject>()) };
+    if let Some(layer) = view.layer() {
+        // SAFETY: `object` holds a valid CGImage.
+        unsafe { layer.setContents(object.as_deref()) };
+    }
+    if frame.serial >= 8 {
+        let path = view.ivars().capture.borrow_mut().take();
+        if let Some(path) = path {
+            capture_window(view, &path);
+        }
+    }
+}
+
+fn capture_window(view: &NativeRenderView, path: &std::path::Path) {
+    let Some(window) = view.window() else {
+        log::warn!("capture requested before the render view had a window");
+        return;
+    };
+    let Some(root) = window.contentView() else {
+        log::warn!("capture requested before the window had content");
+        return;
+    };
+    let bounds = root.bounds();
+    let Some(rep) = root.bitmapImageRepForCachingDisplayInRect(bounds) else {
+        log::warn!("cannot allocate the AppKit capture bitmap");
+        return;
+    };
+    root.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
+    let properties = NSDictionary::<NSBitmapImageRepPropertyKey, AnyObject>::new();
+    // SAFETY: an empty property dictionary is valid for PNG encoding.
+    let data =
+        unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &properties) };
+    match data {
+        Some(data) => match std::fs::write(path, data.to_vec()) {
+            Ok(()) => log::info!("wrote AppKit capture to {}", path.display()),
+            Err(error) => log::warn!("cannot write {}: {error}", path.display()),
+        },
+        None => log::warn!("cannot encode the AppKit capture as PNG"),
+    }
+}
+
+/// Copies one complete RGBA frame into an sRGB CGImage on the UI thread.
+fn rgba_image(frame: &RenderFrame) -> Option<objc2_core_foundation::CFRetained<CGImage>> {
+    let width = frame.size.width as usize;
+    let height = frame.size.height as usize;
+    if width == 0 || height == 0 || frame.pixels.len() != width * height * 4 {
+        return None;
+    }
+    // SAFETY: an immutable Core Graphics constant.
+    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
+    // SAFETY: Core Graphics allocates the destination pixels. Each source row
+    // is copied into its own stride while the bitmap context remains alive.
+    unsafe {
+        let context = CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            width,
+            height,
+            8,
+            width * 4,
+            Some(&space),
+            CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+        )?;
+        let data = CGBitmapContextGetData(Some(&context)).cast::<u8>();
+        if data.is_null() {
+            return None;
+        }
+        let stride = CGBitmapContextGetBytesPerRow(Some(&context));
+        let pixels = std::slice::from_raw_parts_mut(data, stride * height);
+        for (row, source) in frame.pixels.chunks_exact(width * 4).enumerate() {
+            pixels[row * stride..row * stride + width * 4].copy_from_slice(source);
+        }
+        CGBitmapContextCreateImage(Some(&context))
+    }
+}
+
+// Keep the presenter layer type in the public dependency graph: a later
+// IOSurface presenter uses the same layer without changing scene code.
+#[allow(dead_code)]
+fn layer_type(_: &CALayer) {}

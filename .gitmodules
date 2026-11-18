@@ -1,0 +1,3 @@
+[submodule "vendor/nsh"]
+	path = vendor/nsh
+	url = https://github.com/longbridge/nsh.git

@@ -217,7 +217,7 @@ fn App() -> impl IntoElement {
                 .border_t_1()
                 .border_color(rgb(0x273142))
                 .child(
-                    text("Scene 1  ·  Object 1  ·  RGBA8 readback presenter")
+                    text("Scene 1  ·  Object 1  ·  Native render presenter")
                         .text_size(px(11.0))
                         .text_color(rgb(0x64748b)),
                 ),

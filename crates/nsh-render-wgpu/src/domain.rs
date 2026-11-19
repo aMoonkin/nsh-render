@@ -112,6 +112,18 @@ impl WgpuDeviceDomain {
         &self.inner.options
     }
 
+    /// The final target format for this platform's preferred presentation.
+    pub fn target_format(&self) -> wgpu::TextureFormat {
+        #[cfg(target_vendor = "apple")]
+        {
+            wgpu::TextureFormat::Bgra8Unorm
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            wgpu::TextureFormat::Rgba8Unorm
+        }
+    }
+
     pub(crate) fn context(&self, event_sink: EventSink) -> Result<WgpuContext, RenderError> {
         let mut state = lock(&self.inner.state);
         loop {
@@ -188,6 +200,11 @@ impl WgpuContext {
     /// The shared domain identifier.
     pub fn domain_id(&self) -> u64 {
         self.domain.id()
+    }
+
+    /// The final target format for this platform's preferred presentation.
+    pub fn target_format(&self) -> wgpu::TextureFormat {
+        self.domain.target_format()
     }
 
     /// Emits an application event to the platform adapter.

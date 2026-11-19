@@ -1655,12 +1655,17 @@ dependencies = [
 name = "nsh-render-wgpu"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "crossbeam-channel",
  "log",
  "nsh-render",
+ "objc2-core-foundation",
+ "objc2-io-surface",
+ "objc2-metal",
  "pollster",
  "serde_json",
  "wgpu",
+ "wgpu-hal",
 ]
 
 [[package]]
@@ -1808,6 +1813,7 @@ dependencies = [
  "block2",
  "objc2",
  "objc2-foundation",
+ "objc2-io-surface",
 ]
 
 [[package]]

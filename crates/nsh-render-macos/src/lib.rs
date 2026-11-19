@@ -29,7 +29,9 @@ use nsh_platform_macos::{
     objc2_foundation::{NSDictionary, NSObjectProtocol, NSSize},
 };
 use nsh_render::{PhysicalSize, PointerPhase, RenderFrame, RenderInput, RenderStats, SceneUpdate};
-use nsh_render_wgpu::{RenderEvent, WgpuDeviceDomain, WgpuHandle, WgpuScene};
+use nsh_render_wgpu::{
+    RenderEvent, SharedIOSurface, WgpuDeviceDomain, WgpuFrame, WgpuHandle, WgpuScene,
+};
 use objc2_core_foundation::CGRect;
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetBytesPerRow,
@@ -87,9 +89,9 @@ impl NativeRenderComponent {
         let presenter = MainThreadView::new(&view);
         let frame_sink = Arc::new({
             let presenter = presenter.clone();
-            move |frame: RenderFrame| {
+            move |frame: WgpuFrame| {
                 let presenter = presenter.clone();
-                DispatchQueue::main().exec_async(move || presenter.present(frame));
+                DispatchQueue::main().exec_sync(move || presenter.present(frame));
             }
         });
         let business_context = context.clone();
@@ -295,13 +297,13 @@ impl MainThreadView {
         }
     }
 
-    fn present(self, frame: RenderFrame) {
+    fn present(self, frame: WgpuFrame) {
         if !self.alive.load(Ordering::Acquire)
-            || frame.serial < self.presented.load(Ordering::Relaxed)
+            || frame.serial() < self.presented.load(Ordering::Relaxed)
         {
             return;
         }
-        self.presented.store(frame.serial, Ordering::Relaxed);
+        self.presented.store(frame.serial(), Ordering::Relaxed);
         // SAFETY: this method only runs on the main queue. The component owns
         // the view until its Drop sets `alive` false on that same thread, so a
         // queued presentation can never dereference the view after teardown.
@@ -316,8 +318,38 @@ unsafe impl Send for MainThreadView {}
 // SAFETY: the same main-queue-only dereference rule permits sharing the value.
 unsafe impl Sync for MainThreadView {}
 
-fn present(view: &NativeRenderView, frame: RenderFrame) {
-    let Some(image) = rgba_image(&frame) else {
+fn present(view: &NativeRenderView, frame: WgpuFrame) {
+    let serial = frame.serial();
+    match frame {
+        WgpuFrame::Readback(frame) => present_readback(view, &frame),
+        WgpuFrame::Surface { surface, .. } => present_surface(view, &surface),
+    }
+    if serial >= 8 {
+        let path = view.ivars().capture.borrow_mut().take();
+        if let Some(path) = path {
+            capture_window(view, &path);
+        }
+    }
+}
+
+fn present_surface(view: &NativeRenderView, surface: &SharedIOSurface) {
+    // SAFETY: an IOSurface is a valid CALayer contents object and is retained
+    // for this call. No pixel mapping or CPU readback occurs on this path.
+    let object = unsafe {
+        Retained::retain(
+            (surface.as_ref() as *const nsh_render_wgpu::IOSurfaceRef)
+                .cast_mut()
+                .cast::<AnyObject>(),
+        )
+    };
+    if let Some(layer) = view.layer() {
+        // SAFETY: `object` holds a valid IOSurface.
+        unsafe { layer.setContents(object.as_deref()) };
+    }
+}
+
+fn present_readback(view: &NativeRenderView, frame: &RenderFrame) {
+    let Some(image) = rgba_image(frame) else {
         return;
     };
     // SAFETY: a CGImage is a valid CALayer contents object, toll-free bridged
@@ -327,12 +359,6 @@ fn present(view: &NativeRenderView, frame: RenderFrame) {
     if let Some(layer) = view.layer() {
         // SAFETY: `object` holds a valid CGImage.
         unsafe { layer.setContents(object.as_deref()) };
-    }
-    if frame.serial >= 8 {
-        let path = view.ivars().capture.borrow_mut().take();
-        if let Some(path) = path {
-            capture_window(view, &path);
-        }
     }
 }
 

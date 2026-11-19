@@ -14,15 +14,18 @@ component, render worker, target pool, input transport and presentation.
   targets, backpressure and frame statistics.
 - macOS `NativeComponent` registration with pointer, wheel, resize and DPI
   forwarding.
-- RGBA8 asynchronous readback into an sRGB `CGImage`. **This is not yet the
-  IOSurface zero-copy presenter.**
+- Metal targets render directly into retained, sRGB-tagged IOSurfaces shown as
+  `CALayer.contents`; that path performs no per-frame CPU readback or pixel
+  copy. Non-Metal/failed surface allocation falls back to asynchronous RGBA8
+  readback into an sRGB `CGImage`.
 - `examples/dcc-demo`: two viewports sharing one Metal device, pipeline and
   mesh buffers while keeping independent camera uniforms, depth and targets.
   The NSH panel provides orbit/zoom, selection, material/normal colors and a
   turntable.
 
-Windows, Linux, mobile, direct native backends and shared-texture presentation
-are subsequent work. The public API is not stable. The demo's click selection is
+Windows, Linux, mobile, direct native backends and their shared-texture
+presentation are subsequent work. Device-loss recovery and display-link pacing
+also remain follow-up work. The public API is not stable. The demo's click selection is
 intentionally simple; it does not implement ray picking yet.
 
 ## Run

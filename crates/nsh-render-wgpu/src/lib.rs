@@ -1,9 +1,9 @@
-//! A complete asynchronous wgpu scene worker for `nsh-render`.
+//! Asynchronous wgpu scene workers and native/readback frame delivery.
 //!
-//! Device creation, updates, command recording, submission and asynchronous
-//! readback all happen off the platform UI thread. The first presenter format
-//! is tightly packed RGBA8; native shared-texture presenters can build on the
-//! same scene trait without changing application code.
+//! Device creation, updates, command recording, submission and readback happen
+//! off the platform UI thread. On Apple platforms a Metal device renders into
+//! IOSurfaces; no pixels are read back on that path. Other devices use RGBA8
+//! readback frames.
 
 use std::{
     sync::Arc,
@@ -16,8 +16,66 @@ use nsh_render::{PhysicalSize, RenderError, RenderFrame, RenderStats, SceneUpdat
 use serde_json::Value as JsonValue;
 
 mod domain;
+#[cfg(target_vendor = "apple")]
+mod surface;
+
 pub use domain::{WgpuContext, WgpuDeviceDomain, WgpuOptions};
+#[cfg(target_vendor = "apple")]
+pub use objc2_io_surface::IOSurfaceRef;
 pub use wgpu;
+
+/// A retained IOSurface that can be handed to the main queue for display.
+///
+/// IOSurface is a thread-safe Core Foundation object. This wrapper moves only
+/// retained references; it never maps or mutates the surface's pixel storage.
+#[cfg(target_vendor = "apple")]
+#[derive(Clone)]
+pub struct SharedIOSurface(objc2_core_foundation::CFRetained<IOSurfaceRef>);
+
+#[cfg(target_vendor = "apple")]
+impl AsRef<IOSurfaceRef> for SharedIOSurface {
+    fn as_ref(&self) -> &IOSurfaceRef {
+        &self.0
+    }
+}
+
+// SAFETY: IOSurface supports cross-thread retain/release and Core Animation
+// accepts the same retained object on the main thread. Pixel access remains
+// synchronized by the render-worker slot state and `IOSurfaceIsInUse`.
+#[cfg(target_vendor = "apple")]
+unsafe impl Send for SharedIOSurface {}
+// SAFETY: shared references permit only borrowing the immutable CF reference.
+#[cfg(target_vendor = "apple")]
+unsafe impl Sync for SharedIOSurface {}
+
+/// A completed frame, either CPU pixels or an Apple shared surface.
+pub enum WgpuFrame {
+    /// A complete frame copied out of the GPU.
+    Readback(RenderFrame),
+    /// A Metal-rendered IOSurface, retained until presentation returns.
+    #[cfg(target_vendor = "apple")]
+    Surface {
+        /// The surface to set as the view layer's contents.
+        surface: SharedIOSurface,
+        /// The frame's physical size.
+        size: PhysicalSize,
+        /// The frame serial.
+        serial: u64,
+        /// The device generation.
+        generation: u64,
+    },
+}
+
+impl WgpuFrame {
+    /// The frame serial regardless of its presentation representation.
+    pub fn serial(&self) -> u64 {
+        match self {
+            Self::Readback(frame) => frame.serial,
+            #[cfg(target_vendor = "apple")]
+            Self::Surface { serial, .. } => *serial,
+        }
+    }
+}
 
 /// A message emitted by a scene or the render host.
 #[derive(Debug, Clone)]
@@ -37,7 +95,7 @@ pub enum RenderEvent {
 }
 
 /// A thread-safe destination for completed frames.
-pub type FrameSink = Arc<dyn Fn(RenderFrame) + Send + Sync + 'static>;
+pub type FrameSink = Arc<dyn Fn(WgpuFrame) + Send + Sync + 'static>;
 /// A thread-safe destination for render events.
 pub type EventSink = Arc<dyn Fn(RenderEvent) + Send + Sync + 'static>;
 
@@ -92,9 +150,7 @@ impl WgpuHandle {
         self.send(Message::Resize(size));
     }
 
-    /// Enables or disables display-clock-independent continuous rendering.
-    ///
-    /// Platform adapters can additionally gate this with native visibility.
+    /// Enables or disables continuous rendering.
     pub fn set_continuous(&self, continuous: bool) {
         self.send(Message::Continuous(continuous));
     }
@@ -114,7 +170,6 @@ impl WgpuHandle {
     }
 }
 
-/// Starts one scene on a worker thread.
 pub(crate) fn spawn<S: WgpuScene>(
     domain: WgpuDeviceDomain,
     scene: S,
@@ -138,20 +193,34 @@ enum Message {
     Shutdown,
 }
 
-struct TargetSlot {
-    _texture: wgpu::Texture,
-    view: wgpu::TextureView,
-    buffer: wgpu::Buffer,
-    padded_bytes_per_row: u32,
-    size: PhysicalSize,
-    in_flight: bool,
+enum TargetBacking {
+    Readback {
+        buffer: wgpu::Buffer,
+        padded_bytes_per_row: u32,
+    },
+    #[cfg(target_vendor = "apple")]
+    Surface {
+        surface: objc2_core_foundation::CFRetained<IOSurfaceRef>,
+    },
 }
 
-fn targets(device: &wgpu::Device, size: PhysicalSize) -> Vec<TargetSlot> {
+struct TargetSlot {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    size: PhysicalSize,
+    in_flight: bool,
+    backing: TargetBacking,
+}
+
+fn readback_targets(
+    device: &wgpu::Device,
+    size: PhysicalSize,
+    format: wgpu::TextureFormat,
+) -> Vec<TargetSlot> {
     (0..3)
-        .map(|index| {
+        .map(|_| {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("nsh-render target"),
+                label: Some("nsh-render readback target"),
                 size: wgpu::Extent3d {
                     width: size.width,
                     height: size.height,
@@ -160,7 +229,7 @@ fn targets(device: &wgpu::Device, size: PhysicalSize) -> Vec<TargetSlot> {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
@@ -173,17 +242,34 @@ fn targets(device: &wgpu::Device, size: PhysicalSize) -> Vec<TargetSlot> {
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
-            let _ = index;
             TargetSlot {
-                _texture: texture,
+                texture,
                 view,
-                buffer,
-                padded_bytes_per_row,
                 size,
                 in_flight: false,
+                backing: TargetBacking::Readback {
+                    buffer,
+                    padded_bytes_per_row,
+                },
             }
         })
         .collect()
+}
+
+fn targets(
+    device: &wgpu::Device,
+    size: PhysicalSize,
+    format: wgpu::TextureFormat,
+) -> Vec<TargetSlot> {
+    #[cfg(target_vendor = "apple")]
+    if format == wgpu::TextureFormat::Bgra8Unorm
+        && let Some(slots) = surface::slots(device, size)
+    {
+        log::info!("render target presentation: IOSurface (BGRA8Unorm)");
+        return slots;
+    }
+    log::info!("render target presentation: asynchronous CPU readback ({format:?})");
+    readback_targets(device, size, format)
 }
 
 fn run<S: WgpuScene>(
@@ -207,7 +293,8 @@ fn run<S: WgpuScene>(
     }
 
     let mut size = PhysicalSize::new(1, 1);
-    let mut slots = targets(&cx.device, size);
+    let mut slots = targets(&cx.device, size, cx.target_format());
+    let mut shown = None;
     let mut updates = UpdateQueue::new(options.update_capacity.max(1));
     let mut continuous = false;
     let mut dirty = true;
@@ -217,10 +304,11 @@ fn run<S: WgpuScene>(
     let mut running = true;
 
     while running {
-        collect_mapped(
+        collect_completed(
             &cx,
             &mapped_rx,
             &mut slots,
+            &mut shown,
             &frame_sink,
             &event_sink,
             &mut stats,
@@ -289,16 +377,26 @@ fn run<S: WgpuScene>(
             && slots.first().is_some_and(|slot| slot.size != size)
             && slots.iter().all(|slot| !slot.in_flight)
         {
-            slots = targets(&cx.device, size);
+            slots = targets(&cx.device, size, cx.target_format());
+            shown = None;
             dirty = true;
         }
 
         if (dirty || continuous) && !size.is_empty() {
-            if let Some((index, slot)) = slots
-                .iter_mut()
-                .enumerate()
-                .find(|(_, slot)| !slot.in_flight)
-            {
+            let free = slots.iter().enumerate().position(|(index, slot)| {
+                if slot.in_flight {
+                    return false;
+                }
+                match &slot.backing {
+                    TargetBacking::Readback { .. } => true,
+                    #[cfg(target_vendor = "apple")]
+                    TargetBacking::Surface { surface } => {
+                        shown != Some(index) && !surface.is_in_use()
+                    }
+                }
+            });
+            if let Some(index) = free {
+                let slot = &mut slots[index];
                 serial += 1;
                 let mut encoder =
                     cx.device
@@ -309,7 +407,7 @@ fn run<S: WgpuScene>(
                     view: &slot.view,
                     encoder: &mut encoder,
                     size,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    format: cx.target_format(),
                     serial,
                     now: Instant::now(),
                 };
@@ -318,38 +416,57 @@ fn run<S: WgpuScene>(
                     dirty = false;
                     continue;
                 }
-                encoder.copy_texture_to_buffer(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &slot._texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &slot.buffer,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(slot.padded_bytes_per_row),
-                            rows_per_image: Some(size.height),
+                if let TargetBacking::Readback {
+                    buffer,
+                    padded_bytes_per_row,
+                } = &slot.backing
+                {
+                    encoder.copy_texture_to_buffer(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &slot.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
                         },
-                    },
-                    wgpu::Extent3d {
-                        width: size.width,
-                        height: size.height,
-                        depth_or_array_layers: 1,
-                    },
-                );
+                        wgpu::TexelCopyBufferInfo {
+                            buffer,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(*padded_bytes_per_row),
+                                rows_per_image: Some(size.height),
+                            },
+                        },
+                        wgpu::Extent3d {
+                            width: size.width,
+                            height: size.height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
                 cx.queue.submit([encoder.finish()]);
                 slot.in_flight = true;
                 stats.submitted += 1;
                 dirty = false;
                 let mapped = mapped_tx.clone();
-                slot.buffer
-                    .slice(..)
-                    .map_async(wgpu::MapMode::Read, move |result| {
-                        let _ =
-                            mapped.send((index, serial, result.map_err(|error| error.to_string())));
-                    });
+                match &slot.backing {
+                    TargetBacking::Readback { buffer, .. } => {
+                        buffer
+                            .slice(..)
+                            .map_async(wgpu::MapMode::Read, move |result| {
+                                let _ = mapped.send((
+                                    index,
+                                    serial,
+                                    result.map_err(|error| error.to_string()),
+                                ));
+                            });
+                    }
+                    #[cfg(target_vendor = "apple")]
+                    TargetBacking::Surface { .. } => {
+                        cx.queue.on_submitted_work_done(move || {
+                            let _ = mapped.send((index, serial, Ok(())));
+                        });
+                    }
+                }
                 (event_sink)(RenderEvent::Stats(stats));
             } else {
                 stats.dropped += 1;
@@ -400,47 +517,91 @@ fn apply_message(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_mapped(
+fn collect_completed(
     cx: &WgpuContext,
-    mapped_rx: &Receiver<(usize, u64, Result<(), String>)>,
+    completed_rx: &Receiver<(usize, u64, Result<(), String>)>,
     slots: &mut [TargetSlot],
+    shown: &mut Option<usize>,
     frame_sink: &FrameSink,
     event_sink: &EventSink,
     stats: &mut RenderStats,
 ) {
-    while let Ok((index, serial, result)) = mapped_rx.try_recv() {
+    while let Ok((index, serial, result)) = completed_rx.try_recv() {
         let Some(slot) = slots.get_mut(index) else {
             continue;
         };
         slot.in_flight = false;
         match result {
-            Ok(()) => {
-                let mapped = slot.buffer.slice(..).get_mapped_range();
-                let frame_size = slot.size;
-                let mut pixels = vec![0_u8; (frame_size.width * frame_size.height * 4) as usize];
-                let tight = (frame_size.width * 4) as usize;
-                for (row, target) in pixels.chunks_exact_mut(tight).enumerate() {
-                    let start = row * slot.padded_bytes_per_row as usize;
-                    target.copy_from_slice(&mapped[start..start + tight]);
+            Ok(()) => match &slot.backing {
+                TargetBacking::Readback {
+                    buffer,
+                    padded_bytes_per_row,
+                } => {
+                    let mapped = buffer.slice(..).get_mapped_range();
+                    let frame_size = slot.size;
+                    let mut pixels =
+                        vec![0_u8; (frame_size.width * frame_size.height * 4) as usize];
+                    let tight = (frame_size.width * 4) as usize;
+                    for (row, target) in pixels.chunks_exact_mut(tight).enumerate() {
+                        let start = row * *padded_bytes_per_row as usize;
+                        target.copy_from_slice(&mapped[start..start + tight]);
+                    }
+                    drop(mapped);
+                    buffer.unmap();
+                    if cx.target_format() == wgpu::TextureFormat::Bgra8Unorm {
+                        for pixel in pixels.as_chunks_mut::<4>().0 {
+                            pixel.swap(0, 2);
+                        }
+                    }
+                    frame_sink(WgpuFrame::Readback(RenderFrame {
+                        pixels,
+                        size: frame_size,
+                        serial,
+                        generation: cx.generation,
+                    }));
+                    stats.displayed += 1;
+                    (event_sink)(RenderEvent::Stats(*stats));
                 }
-                drop(mapped);
-                slot.buffer.unmap();
-                frame_sink(RenderFrame {
-                    pixels,
-                    size: frame_size,
-                    serial,
-                    generation: cx.generation,
-                });
-                stats.displayed += 1;
-                (event_sink)(RenderEvent::Stats(*stats));
-            }
+                #[cfg(target_vendor = "apple")]
+                TargetBacking::Surface { surface } => {
+                    frame_sink(WgpuFrame::Surface {
+                        surface: SharedIOSurface(surface.clone()),
+                        size: slot.size,
+                        serial,
+                        generation: cx.generation,
+                    });
+                    *shown = Some(index);
+                    stats.displayed += 1;
+                    (event_sink)(RenderEvent::Stats(*stats));
+                }
+            },
             Err(error) => {
-                slot.buffer.unmap();
+                if let TargetBacking::Readback { buffer, .. } = &slot.backing {
+                    buffer.unmap();
+                }
                 (event_sink)(RenderEvent::Error(RenderError::new(
                     "ERR_NSH_RENDER_DEVICE_LOST",
-                    format!("readback failed: {error}"),
+                    format!("frame completion failed: {error}"),
                 )));
             }
         }
+    }
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metal_targets_use_iosurfaces_without_readback_buffers() {
+        let domain = WgpuDeviceDomain::new(WgpuOptions::default());
+        let events: EventSink = Arc::new(|_| {});
+        let cx = domain.context(events).expect("Metal test device");
+        assert_eq!(cx.target_format(), wgpu::TextureFormat::Bgra8Unorm);
+        let slots = targets(&cx.device, PhysicalSize::new(64, 32), cx.target_format());
+        assert_eq!(slots.len(), 3);
+        assert!(slots.iter().all(|slot| {
+            matches!(slot.backing, TargetBacking::Surface { .. }) && !slot.in_flight
+        }));
     }
 }

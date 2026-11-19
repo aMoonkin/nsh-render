@@ -1,21 +1,18 @@
 [package]
-name = "nsh-dcc-demo"
-description = "A small DCC viewport built with nsh-render."
+name = "nsh-dcc-demo-native"
+description = "The native wgpu scene for the TSX nsh-render DCC example."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[[bin]]
-name = "dcc-demo"
-path = "src/main.rs"
+[lib]
+path = "src/lib.rs"
 
 [dependencies]
 bytemuck.workspace = true
-env_logger.workspace = true
 glam.workspace = true
 log.workspace = true
-nsh-base.workspace = true
 nsh-core.workspace = true
 nsh-render.workspace = true
 nsh-render-macos.workspace = true

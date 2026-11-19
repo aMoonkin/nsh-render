@@ -1,12 +1,20 @@
 import {
+  type Accessor,
+  Image,
   type NativeComponentRef,
+  cleanup,
+  effect,
   mount,
   nativeComponent,
+  PanResponder,
+  pixelRatio,
+  platform,
   signal,
   Text,
   View,
 } from "nsh";
 import { Button as BaseButton } from "nsh/base";
+import { WebViewport, type WebFrame } from "dcc-demo/native";
 
 type ViewportProps = {
   turntable?: boolean;
@@ -32,6 +40,140 @@ const Viewport = nativeComponent<ViewportProps, ViewportEvents>("dcc.viewport", 
   props: ["turntable", "paused", "shading"],
   events: ["deviceReady", "selectionChange", "cameraChange", "frameStats", "error"],
 });
+
+/** The web runtime has no native components: the same scene renders in
+ * native/src/web.rs and presents through an <Image>. */
+const web = platform.os === "web";
+
+type WebViewportApi = { resetCamera: () => void };
+
+type WebViewportViewProps = {
+  turntable: Accessor<boolean>;
+  shading: Accessor<"material" | "normals">;
+  interactive?: boolean;
+  api?: (api: WebViewportApi) => void;
+  onFrame?: (frame: WebFrame) => void;
+  onError?: (message: string) => void;
+};
+
+/** A viewport presented through `<Image>`: the Rust `WebViewport` class
+ * renders one offscreen WebGPU frame per animation frame and answers it as
+ * a PNG the image view shows. The view's `<img>` keeps displaying the last
+ * decoded frame until the next one has decoded, so presentation never
+ * blanks between frames. Frames render on demand: every animation frame
+ * while the turntable runs, else when input, layout or prop changes make
+ * the scene dirty. */
+function WebViewportView(props: WebViewportViewProps) {
+  const viewport = new WebViewport();
+  const frame = signal("");
+  const size = signal({ width: 0, height: 0 });
+  let dirty = true;
+  let drag: [number, number] | undefined;
+  let pinch = 0;
+
+  props.api?.({
+    resetCamera: () => {
+      viewport.resetCamera();
+      dirty = true;
+    },
+  });
+
+  effect(() => {
+    viewport.setTurntable(props.turntable());
+    dirty = true;
+  });
+  effect(() => {
+    viewport.setShading(props.shading());
+    dirty = true;
+  });
+
+  const pan = PanResponder.create({
+    onStartShouldSetPanResponder: () => props.interactive === true,
+    onPanResponderGrant: () => {
+      drag = undefined;
+      pinch = 0;
+      viewport.pointer("down", 0, 0);
+      dirty = true;
+    },
+    onPanResponderMove: (e, g) => {
+      if (e.touches.length >= 2) {
+        const a = e.touches[0];
+        const b = e.touches[1];
+        const d = Math.hypot(a.pageX - b.pageX, a.pageY - b.pageY);
+        if (pinch > 0 && d > 0) {
+          viewport.scroll(Math.log(d / pinch) / 0.012);
+          dirty = true;
+        }
+        pinch = d;
+        drag = undefined;
+        return;
+      }
+      pinch = 0;
+      const move: [number, number] = [g.dx, g.dy];
+      if (drag) {
+        viewport.pointer("move", move[0] - drag[0], move[1] - drag[1]);
+        dirty = true;
+      }
+      drag = move;
+    },
+    onPanResponderRelease: () => viewport.pointer("up", 0, 0),
+    onPanResponderTerminate: () => viewport.pointer("up", 0, 0),
+  });
+
+  let alive = true;
+  let busy = false;
+  const tick = (time: number) => {
+    if (!alive) return;
+    requestAnimationFrame(tick);
+    const { width, height } = size();
+    if (busy || width < 2 || height < 2 || (!dirty && !props.turntable())) return;
+    dirty = false;
+    busy = true;
+    const scale = Math.min(pixelRatio(), 1.5, 1280 / Math.max(width, height));
+    viewport
+      .render(Math.round(width * scale), Math.round(height * scale), time)
+      .then((rendered) => {
+        busy = false;
+        if (!alive) return;
+        frame.set(rendered.png);
+        props.onFrame?.(rendered);
+      })
+      .catch((error: unknown) => {
+        busy = false;
+        if (alive) props.onError?.(error instanceof Error ? error.message : String(error));
+      });
+  };
+  requestAnimationFrame(tick);
+  cleanup(() => {
+    alive = false;
+    viewport.dispose();
+  });
+
+  return (
+    <Image
+      {...pan.panHandlers}
+      onWheel={(e) => {
+        if (props.interactive !== true) return;
+        // As the platform's own wheel zoom scales deltas: a line is about
+        // 33 points, precise deltas are points already.
+        viewport.scroll(e.delta.y * (e.deltaMode === "lines" ? 33 : 1));
+        dirty = true;
+      }}
+      onLayout={(e) => {
+        size.set(e.bounds.size);
+        dirty = true;
+      }}
+      src={frame()}
+      style={{
+        flex: 1,
+        backgroundColor: "#05070b",
+        // The frame's pixels have the box's aspect: covering fills the box
+        // without cropping.
+        objectFit: "cover",
+      }}
+    />
+  );
+}
 
 function Button(props: { title: string; onPress: () => void }) {
   return (
@@ -64,10 +206,36 @@ function SectionTitle(props: { children: string }) {
 function App() {
   const turntable = signal(true);
   const normals = signal(false);
-  const camera = signal("Orbit: drag · Zoom: wheel");
+  const camera = signal(web ? "Orbit: drag · Zoom: wheel / pinch" : "Orbit: drag · Zoom: wheel");
   const selection = signal("Nothing selected");
-  const frames = signal("GPU starting…");
+  const frames = signal(web ? "WebGPU starting…" : "GPU starting…");
   let viewport: NativeComponentRef | undefined;
+  let webViewport: WebViewportApi | undefined;
+  let frameCount = 0;
+  let fpsWindowStart = 0;
+  let fps = 0;
+
+  const onWebFrame = (rendered: WebFrame) => {
+    camera.set(
+      `Camera · yaw ${rendered.yaw.toFixed(2)} · pitch ${rendered.pitch.toFixed(2)} · d ${rendered.distance.toFixed(1)}`,
+    );
+    selection.set(rendered.selected ? "Selected · cube" : "Nothing selected");
+    if (rendered.serial === 1) {
+      console.log(`web viewport rendering on ${rendered.backend}`);
+    }
+    const now = performance.now();
+    frameCount += 1;
+    if (fpsWindowStart === 0) fpsWindowStart = now;
+    const elapsed = now - fpsWindowStart;
+    if (elapsed >= 1000) {
+      fps = (frameCount * 1000) / elapsed;
+      frameCount = 0;
+      fpsWindowStart = now;
+    }
+    frames.set(
+      `Web · ${rendered.serial} frames · ${rendered.width}×${rendered.height} · ${fps.toFixed(0)} fps`,
+    );
+  };
 
   return (
     <View style={{ flex: 1, flexDirection: "column", backgroundColor: "#11151d" }}>
@@ -86,42 +254,59 @@ function App() {
           <Text style={{ color: "#f39a54", fontSize: 20, fontWeight: "bold" }}>NSH</Text>
           <Text style={{ color: "#94a3b8", fontSize: 12 }}>DCC VIEWPORT</Text>
         </View>
-        <Text style={{ color: "#64748b", fontSize: 12 }}>TSX UI · Rust wgpu · Metal</Text>
+        <Text style={{ color: "#64748b", fontSize: 12 }}>
+          {web ? "TSX UI · Rust wgpu · WebGPU" : "TSX UI · Rust wgpu · Metal"}
+        </Text>
       </View>
 
       <View style={{ flex: 1, flexDirection: "row" }}>
         <View style={{ flex: 1, flexDirection: "column" }}>
-          <Viewport
-            ref={(node) => (viewport = node)}
-            turntable={turntable()}
-            paused={!turntable()}
-            shading={normals() ? "normals" : "material"}
-            onDeviceReady={({ domainId, backend }) => {
-              console.log(`viewport attached to shared device domain ${domainId} (${backend})`);
-            }}
-            onSelectionChange={({ ids }) => {
-              selection.set(`Selected · ${ids.join(", ")}`);
-            }}
-            onCameraChange={({ yaw, pitch, distance }) => {
-              camera.set(
-                `Camera · yaw ${yaw.toFixed(2)} · pitch ${pitch.toFixed(2)} · d ${distance.toFixed(1)}`,
-              );
-            }}
-            onFrameStats={({ submitted, displayed }) => {
-              frames.set(`GPU · ${displayed} presented / ${submitted} submitted`);
-            }}
-            onError={({ message }) => frames.set(`Render error · ${message}`)}
-            style={{ flex: 1 }}
-          />
-          <Viewport
-            turntable={false}
-            paused
-            shading="normals"
-            onDeviceReady={({ domainId, backend }) => {
-              console.log(`second viewport attached to shared device domain ${domainId} (${backend})`);
-            }}
-            style={{ flex: 1 }}
-          />
+          {web ? (
+            <WebViewportView
+              turntable={turntable}
+              shading={() => (normals() ? "normals" : "material")}
+              interactive
+              api={(api) => (webViewport = api)}
+              onFrame={onWebFrame}
+              onError={(message) => frames.set(`Render error · ${message}`)}
+            />
+          ) : (
+            <Viewport
+              ref={(node) => (viewport = node)}
+              turntable={turntable()}
+              paused={!turntable()}
+              shading={normals() ? "normals" : "material"}
+              onDeviceReady={({ domainId, backend }) => {
+                console.log(`viewport attached to shared device domain ${domainId} (${backend})`);
+              }}
+              onSelectionChange={({ ids }) => {
+                selection.set(`Selected · ${ids.join(", ")}`);
+              }}
+              onCameraChange={({ yaw, pitch, distance }) => {
+                camera.set(
+                  `Camera · yaw ${yaw.toFixed(2)} · pitch ${pitch.toFixed(2)} · d ${distance.toFixed(1)}`,
+                );
+              }}
+              onFrameStats={({ submitted, displayed }) => {
+                frames.set(`GPU · ${displayed} presented / ${submitted} submitted`);
+              }}
+              onError={({ message }) => frames.set(`Render error · ${message}`)}
+              style={{ flex: 1 }}
+            />
+          )}
+          {web ? (
+            <WebViewportView turntable={() => false} shading={() => "normals"} interactive />
+          ) : (
+            <Viewport
+              turntable={false}
+              paused
+              shading="normals"
+              onDeviceReady={({ domainId, backend }) => {
+                console.log(`second viewport attached to shared device domain ${domainId} (${backend})`);
+              }}
+              style={{ flex: 1 }}
+            />
+          )}
         </View>
 
         <View
@@ -143,7 +328,16 @@ function App() {
 
           <View style={{ gap: 8 }}>
             <SectionTitle>DISPLAY</SectionTitle>
-            <Button title="Reset camera" onPress={() => viewport?.command("resetCamera", {})} />
+            <Button
+              title="Reset camera"
+              onPress={() => {
+                if (web) {
+                  webViewport?.resetCamera();
+                } else {
+                  viewport?.command("resetCamera", {});
+                }
+              }}
+            />
             <Button
               title={turntable() ? "Pause turntable" : "Resume turntable"}
               onPress={() => turntable.set(!turntable())}
@@ -173,7 +367,9 @@ function App() {
         }}
       >
         <Text style={{ color: "#64748b", fontSize: 11 }}>
-          App.tsx · native/DccScene.rs · Shared device domain · IOSurface
+          {web
+            ? "App.tsx · native/web.rs · WebGPU · PNG · Image"
+            : "App.tsx · native/DccScene.rs · Shared device domain · IOSurface"}
         </Text>
       </View>
     </View>

@@ -37,12 +37,14 @@ status bar — and declares the viewport with
 `nativeComponent<Props, Events>("dcc.viewport", ...)`.
 `examples/dcc-demo/native/` is the app's Rust crate. Its root
 `native/src/lib.rs` declares `#[native_module("dcc-demo/native")]`, the
-app's UI set, which is empty because every view is native, and
-`#[native_components(macos)]`, which creates one `WgpuDeviceDomain` and
-calls `nsh_render_macos::register_wgpu(components, "dcc.viewport", domain,
-DccScene::default)`. `native/src/DccScene.rs` holds the scene, the shared
-pipeline and mesh resources, the camera, input handling and the render
-pass; it contains no layout code.
+app's UI set, which registers the `WebViewport` class the web build presents
+through (see below), and `#[native_components(macos)]`, which creates one
+`WgpuDeviceDomain` and calls `nsh_render_macos::register_wgpu(components,
+"dcc.viewport", domain, DccScene::default)`. `native/src/scene.rs` holds the
+scene both presentation paths share: the WGSL shader, the mesh and ground
+grid, the orbit camera, input handling and the render pass.
+`native/src/DccScene.rs` drives it on the macOS wgpu worker; it contains no
+layout code.
 
 The two halves speak the native-component protocol. The `turntable`,
 `paused` and `shading` props arrive as `SceneUpdate::Prop`; `paused` also
@@ -55,6 +57,82 @@ frames its updates cause. `ref.command("resetCamera")` arrives as
 JavaScript; the presenter shows them. In the demo log both viewports report
 the same device domain id and the Metal backend, and both log "render
 target presentation: IOSurface (BGRA8Unorm)".
+
+## Web MVP: WebGPU in WebAssembly
+
+NSH's web runtime has no native components, so
+`nativeComponent("dcc.viewport")` stays an empty box there. The web MVP
+presents the same scene through NSH's `<Image>` instead. `native/src/web.rs`
+registers a `WebViewport` class in the app's UI set; the class renders one
+offscreen frame per call with wgpu's WebGPU backend (`crates/nsh-render-web`),
+reads it back into RGBA8 pixels and answers a `data:image/png;base64,` URL.
+`App.tsx` keeps one instance per viewport and, once per animation frame while
+the turntable runs (or when input, layout or prop changes make the scene
+dirty), awaits `render(width, height, time)` and sets the answer as the
+image's `src`. The image view keeps showing the last decoded frame until the
+next one has decoded, so the presentation does not blank between frames. The
+scene is the shared `native/src/scene.rs` the macOS path
+compiles too, so shader, geometry, camera and shading modes match.
+
+This is the WebGPU-in-WebAssembly variant; the CPU rasterizer fallback was
+not needed. Headless Chrome on the development machine provides a real
+Metal-backed WebGPU adapter.
+
+```sh
+AR_wasm32_unknown_unknown="$HOME/.rustup/toolchains/1.98.1-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-ar" \
+CC_wasm32_unknown_unknown=clang \
+  nsh run --target web examples/dcc-demo
+```
+
+Prerequisites: the `wasm32-unknown-unknown` rust target, the `llvm-tools`
+rustup component (it provides the `llvm-ar` above; recent Apple clang already
+compiles C to wasm32) and `wasm-bindgen-cli` matching the runtime's recorded
+version (`cargo install wasm-bindgen-cli --version 0.2.130` today). The AR/CC
+overrides point the CLI at that archiver and a wasm-capable clang. The
+command builds the web runtime (wasm-bindgen included), serves the app and
+prints its address; open it in a browser with WebGPU.
+
+What is real: WebGPU rendering of the same cube and grid, material and
+normal color modes, orbit by drag, wheel zoom and two-finger pinch zoom
+(the viewport's `onWheel` zooms on a mouse wheel or touchpad scroll; browsers
+other than Safari report a touchpad pinch as Ctrl + wheel, which arrives
+with `modifiers.control` set and zooms the same way), the panel buttons
+(reset camera, pause/resume turntable, color mode), click selection and the
+live status line (camera, frame count, render size, measured frame rate).
+
+What is limited: each viewport owns its WebGPU device (no shared device
+domain); every frame crosses as a PNG data URL, so the frame rate is lower
+than the IOSurface path — about 53 fps per viewport at 924×313 on the
+development machine; and WebGPU is required — without it the class rejects
+with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` and the status line shows the
+error.
+
+### Opening the demo from another machine
+
+WebGPU requires a secure context, and browsers do not treat
+`http://<the-machine's-LAN-IP>:8791/` as one, unlike the loopback
+`http://127.0.0.1:8791/`. Opened at the LAN address the page loads, but
+the viewports stay empty and the status line reports
+`Render error · ERR_FEATURE_UNAVAILABLE_ON_PLATFORM: no WebGPU adapter: …
+webgpu found no adapters`. Browsers without WebGPU, or a platform with no
+GPU adapter at all, show the same error.
+
+Two ways to reach the demo from another machine:
+
+- Put an HTTPS endpoint in front of the dev server. A self-signed
+  certificate is enough: the browser warns once, and after the warning is
+  accepted WebGPU works. The reverse proxy can be any implementation; it
+  must forward to `http://127.0.0.1:<the dev server's port>` and pass the
+  WebSocket upgrade the development session uses, otherwise the page never
+  connects.
+- Tunnel to the dev server's loopback port over SSH:
+
+  ```sh
+  ssh -N -L 18791:127.0.0.1:8791 user@host
+  ```
+
+  then open `http://127.0.0.1:18791/`. Loopback is a secure context, so no
+  certificate is involved.
 
 ## Run
 

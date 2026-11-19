@@ -7,17 +7,20 @@ component, render worker, target pool, input transport and presentation.
 ## Current vertical slice
 
 - Backend-neutral `SceneUpdate`, native input, bounded update queue and frames.
-- A wgpu worker with asynchronous device creation, ordered scene updates,
-  three render/readback targets, backpressure and frame statistics.
+- An AppView-scoped `WgpuDeviceDomain`: lazy initialization on a scene worker,
+  shared Device/Queue and a type-checked resource cache for pipelines, buffers
+  and other application resources.
+- A wgpu worker per view with ordered scene updates, three render/readback
+  targets, backpressure and frame statistics.
 - macOS `NativeComponent` registration with pointer, wheel, resize and DPI
   forwarding.
 - RGBA8 asynchronous readback into an sRGB `CGImage`. **This is not yet the
   IOSurface zero-copy presenter.**
-- `examples/dcc-demo`: an NSH properties panel around a depth-tested, lit 3D
-  cube and grid, with orbit/zoom, selection, material/normal colors and a
+- `examples/dcc-demo`: two viewports sharing one Metal device, pipeline and
+  mesh buffers while keeping independent camera uniforms, depth and targets.
+  The NSH panel provides orbit/zoom, selection, material/normal colors and a
   turntable.
 
-Each mounted view currently opens its own device/worker. A shared device domain,
 Windows, Linux, mobile, direct native backends and shared-texture presentation
 are subsequent work. The public API is not stable. The demo's click selection is
 intentionally simple; it does not implement ray picking yet.

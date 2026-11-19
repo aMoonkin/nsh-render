@@ -3,7 +3,7 @@
 mod scene;
 
 use nsh_core::prelude::*;
-use nsh_render_wgpu::WgpuOptions;
+use nsh_render_wgpu::{WgpuDeviceDomain, WgpuOptions};
 use scene::DccScene;
 use serde_json::json;
 
@@ -57,40 +57,67 @@ fn App() -> impl IntoElement {
                 .flex_1()
                 .flex_row()
                 .child(
-                    native("dcc.viewport")
-                        .element_ref(&viewport)
-                        .prop("turntable", move || json!(turntable.get()))
-                        .prop("paused", move || json!(!turntable.get()))
-                        .prop("shading", move || {
-                            json!(if normals.get() { "normals" } else { "material" })
-                        })
-                        .on_native_event(move |event: &NativeEvent| match &*event.name {
-                            "cameraChange" => {
-                                let yaw = event.data["yaw"].as_f64().unwrap_or_default();
-                                let pitch = event.data["pitch"].as_f64().unwrap_or_default();
-                                let distance = event.data["distance"].as_f64().unwrap_or_default();
-                                camera.set(format!(
+                    view()
+                        .flex_1()
+                        .flex_col()
+                        .child(
+                            native("dcc.viewport")
+                                .element_ref(&viewport)
+                                .prop("turntable", move || json!(turntable.get()))
+                                .prop("paused", move || json!(!turntable.get()))
+                                .prop("shading", move || {
+                                    json!(if normals.get() { "normals" } else { "material" })
+                                })
+                                .on_native_event(move |event: &NativeEvent| match &*event.name {
+                                    "cameraChange" => {
+                                        let yaw = event.data["yaw"].as_f64().unwrap_or_default();
+                                        let pitch =
+                                            event.data["pitch"].as_f64().unwrap_or_default();
+                                        let distance =
+                                            event.data["distance"].as_f64().unwrap_or_default();
+                                        camera.set(format!(
                                     "Camera · yaw {yaw:.2} · pitch {pitch:.2} · d {distance:.1}"
                                 ));
-                            }
-                            "selectionChange" => {
-                                selection.set(format!("Selected · {}", event.data["ids"]));
-                            }
-                            "frameStats" => {
-                                let submitted =
-                                    event.data["submitted"].as_u64().unwrap_or_default();
-                                let displayed =
-                                    event.data["displayed"].as_u64().unwrap_or_default();
-                                frames.set(format!(
-                                    "GPU · {displayed} presented / {submitted} submitted"
-                                ));
-                            }
-                            "error" => {
-                                frames.set(format!("Render error · {}", event.data["message"]))
-                            }
-                            _ => {}
-                        })
-                        .flex_1(),
+                                    }
+                                    "selectionChange" => {
+                                        selection.set(format!("Selected · {}", event.data["ids"]));
+                                    }
+                                    "deviceReady" => {
+                                        log::info!(
+                                            "viewport attached to shared device domain {}",
+                                            event.data["domainId"]
+                                        );
+                                    }
+                                    "frameStats" => {
+                                        let submitted =
+                                            event.data["submitted"].as_u64().unwrap_or_default();
+                                        let displayed =
+                                            event.data["displayed"].as_u64().unwrap_or_default();
+                                        frames.set(format!(
+                                            "GPU · {displayed} presented / {submitted} submitted"
+                                        ));
+                                    }
+                                    "error" => frames
+                                        .set(format!("Render error · {}", event.data["message"])),
+                                    _ => {}
+                                })
+                                .flex_1(),
+                        )
+                        .child(
+                            native("dcc.viewport")
+                                .prop("turntable", json!(false))
+                                .prop("paused", json!(true))
+                                .prop("shading", json!("normals"))
+                                .on_native_event(|event: &NativeEvent| {
+                                    if &*event.name == "deviceReady" {
+                                        log::info!(
+                                            "second viewport attached to shared device domain {}",
+                                            event.data["domainId"]
+                                        );
+                                    }
+                                })
+                                .flex_1(),
+                        ),
                 )
                 .child(
                     view()
@@ -217,10 +244,11 @@ fn action_button(
 fn main() -> std::process::ExitCode {
     env_logger::init();
     let components = nsh_render_macos::Components::default();
+    let device_domain = WgpuDeviceDomain::new(WgpuOptions::default());
     nsh_render_macos::register_wgpu(
         &components,
         "dcc.viewport",
-        WgpuOptions::default(),
+        device_domain,
         DccScene::default,
     );
     nsh_platform_macos::run_app(

@@ -15,6 +15,8 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
 use nsh_render::{PhysicalSize, RenderError, RenderFrame, RenderStats, SceneUpdate, UpdateQueue};
 use serde_json::Value as JsonValue;
 
+mod domain;
+pub use domain::{WgpuContext, WgpuDeviceDomain, WgpuOptions};
 pub use wgpu;
 
 /// A message emitted by a scene or the render host.
@@ -38,58 +40,6 @@ pub enum RenderEvent {
 pub type FrameSink = Arc<dyn Fn(RenderFrame) + Send + Sync + 'static>;
 /// A thread-safe destination for render events.
 pub type EventSink = Arc<dyn Fn(RenderEvent) + Send + Sync + 'static>;
-
-/// Configuration shared by a registered scene factory.
-#[derive(Debug, Clone)]
-pub struct WgpuOptions {
-    /// Requested adapter power preference.
-    pub power_preference: wgpu::PowerPreference,
-    /// Required wgpu features.
-    pub required_features: wgpu::Features,
-    /// Required wgpu limits.
-    pub required_limits: wgpu::Limits,
-    /// Allow a CPU adapter.
-    pub allow_software_adapter: bool,
-    /// Maximum target allocation dimension. This is a quota, not a shader cap.
-    pub max_side: u32,
-    /// Maximum ordered updates waiting in the worker channel.
-    pub update_capacity: usize,
-}
-
-impl Default for WgpuOptions {
-    fn default() -> Self {
-        Self {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            allow_software_adapter: false,
-            max_side: 8192,
-            update_capacity: 4096,
-        }
-    }
-}
-
-/// The shared wgpu context supplied to a scene.
-#[derive(Clone)]
-pub struct WgpuContext {
-    /// The device shared by compatible render views.
-    pub device: Arc<wgpu::Device>,
-    /// Its queue.
-    pub queue: Arc<wgpu::Queue>,
-    /// The current context generation.
-    pub generation: u64,
-    event_sink: EventSink,
-}
-
-impl WgpuContext {
-    /// Emits an application event to the platform adapter.
-    pub fn emit(&self, name: impl Into<Arc<str>>, data: JsonValue) {
-        (self.event_sink)(RenderEvent::Business {
-            name: name.into(),
-            data,
-        });
-    }
-}
 
 /// A host-owned final color target and its one submission encoder.
 pub struct WgpuTarget<'a> {
@@ -165,17 +115,17 @@ impl WgpuHandle {
 }
 
 /// Starts one scene on a worker thread.
-pub fn spawn<S: WgpuScene>(
+pub(crate) fn spawn<S: WgpuScene>(
+    domain: WgpuDeviceDomain,
     scene: S,
-    options: WgpuOptions,
     frame_sink: FrameSink,
     event_sink: EventSink,
 ) -> WgpuHandle {
-    let (tx, rx) = crossbeam_channel::bounded(options.update_capacity.max(1));
+    let (tx, rx) = crossbeam_channel::bounded(domain.options().update_capacity.max(1));
     let worker_events = event_sink.clone();
     thread::Builder::new()
-        .name("nsh-render-wgpu".to_owned())
-        .spawn(move || run(scene, options, rx, frame_sink, worker_events))
+        .name(format!("nsh-render-wgpu-{}", domain.id()))
+        .spawn(move || run(scene, domain, rx, frame_sink, worker_events))
         .expect("create the wgpu render worker");
     WgpuHandle { tx, event_sink }
 }
@@ -238,58 +188,18 @@ fn targets(device: &wgpu::Device, size: PhysicalSize) -> Vec<TargetSlot> {
 
 fn run<S: WgpuScene>(
     mut scene: S,
-    options: WgpuOptions,
+    domain: WgpuDeviceDomain,
     rx: Receiver<Message>,
     frame_sink: FrameSink,
     event_sink: EventSink,
 ) {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::PRIMARY,
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
-    let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: options.power_preference,
-        ..Default::default()
-    })) {
-        Ok(adapter) => adapter,
+    let options = domain.options().clone();
+    let cx = match domain.context(event_sink.clone()) {
+        Ok(cx) => cx,
         Err(error) => {
-            (event_sink)(RenderEvent::Error(RenderError::unavailable(format!(
-                "no wgpu adapter: {error}"
-            ))));
+            (event_sink)(RenderEvent::Error(error));
             return;
         }
-    };
-    if !options.allow_software_adapter && adapter.get_info().device_type == wgpu::DeviceType::Cpu {
-        (event_sink)(RenderEvent::Error(RenderError::unavailable(
-            "only a software wgpu adapter is available",
-        )));
-        return;
-    }
-    let required_limits = options
-        .required_limits
-        .clone()
-        .using_resolution(adapter.limits());
-    let (device, queue) =
-        match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("nsh-render"),
-            required_features: options.required_features,
-            required_limits,
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
-            ..Default::default()
-        })) {
-            Ok(device) => device,
-            Err(error) => {
-                (event_sink)(RenderEvent::Error(RenderError::unavailable(format!(
-                    "cannot create a wgpu device: {error}"
-                ))));
-                return;
-            }
-        };
-    let cx = WgpuContext {
-        device: Arc::new(device),
-        queue: Arc::new(queue),
-        generation: 1,
-        event_sink: event_sink.clone(),
     };
     if let Err(error) = scene.setup(&cx) {
         (event_sink)(RenderEvent::Error(error));

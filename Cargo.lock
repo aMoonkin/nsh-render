@@ -1536,6 +1536,7 @@ dependencies = [
  "bytemuck",
  "env_logger",
  "glam",
+ "log",
  "nsh-base",
  "nsh-core",
  "nsh-platform-macos",

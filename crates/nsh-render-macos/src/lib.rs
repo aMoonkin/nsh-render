@@ -29,7 +29,7 @@ use nsh_platform_macos::{
     objc2_foundation::{NSDictionary, NSObjectProtocol, NSSize},
 };
 use nsh_render::{PhysicalSize, PointerPhase, RenderFrame, RenderInput, RenderStats, SceneUpdate};
-use nsh_render_wgpu::{RenderEvent, WgpuHandle, WgpuOptions, WgpuScene};
+use nsh_render_wgpu::{RenderEvent, WgpuDeviceDomain, WgpuHandle, WgpuScene};
 use objc2_core_foundation::CGRect;
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetBytesPerRow,
@@ -43,7 +43,7 @@ use serde_json::{Value as JsonValue, json};
 pub fn register_wgpu<S, F>(
     components: &Components,
     name: &'static str,
-    options: WgpuOptions,
+    domain: WgpuDeviceDomain,
     make_scene: F,
 ) where
     S: WgpuScene,
@@ -54,7 +54,7 @@ pub fn register_wgpu<S, F>(
         Rc::new(move |context| {
             Box::new(NativeRenderComponent::new(
                 context,
-                options.clone(),
+                domain.clone(),
                 &make_scene,
             ))
         }),
@@ -70,7 +70,7 @@ struct NativeRenderComponent {
 impl NativeRenderComponent {
     fn new<S: WgpuScene>(
         context: ComponentContext,
-        options: WgpuOptions,
+        domain: WgpuDeviceDomain,
         make_scene: &dyn Fn() -> S,
     ) -> Self {
         let mtm = MainThreadMarker::new().expect("native components mount on the main thread");
@@ -104,7 +104,7 @@ impl NativeRenderComponent {
             RenderEvent::Stats(stats) => stats_context.emit("frameStats", stats_json(stats)),
             _ => {}
         });
-        let handle = nsh_render_wgpu::spawn(make_scene(), options, frame_sink, event_sink);
+        let handle = domain.spawn(make_scene(), frame_sink, event_sink);
         view.ivars().handle.replace(Some(handle.clone()));
         if let Some(path) = std::env::var_os("NSH_RENDER_CAPTURE") {
             view.ivars().capture.replace(Some(path.into()));

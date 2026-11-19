@@ -1,4 +1,4 @@
-use std::{f32::consts::PI, time::Instant};
+use std::{f32::consts::PI, sync::Arc, time::Instant};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -119,52 +119,22 @@ fn camera_eye(yaw: f32, pitch: f32, distance: f32) -> Vec3 {
     )
 }
 
-pub struct DccScene {
-    camera: Camera,
-    normal_colors: bool,
-    turntable: bool,
-    last_frame: Option<Instant>,
-    vertex_buffer: Option<wgpu::Buffer>,
-    index_buffer: Option<wgpu::Buffer>,
+struct SharedDccResources {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
     index_count: u32,
-    pipeline: Option<wgpu::RenderPipeline>,
-    bind_group: Option<wgpu::BindGroup>,
-    uniform: Option<wgpu::Buffer>,
-    depth: Option<(wgpu::Texture, wgpu::TextureView, (u32, u32))>,
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
 }
 
-impl Default for DccScene {
-    fn default() -> Self {
-        Self {
-            camera: Camera::default(),
-            normal_colors: false,
-            turntable: true,
-            last_frame: None,
-            vertex_buffer: None,
-            index_buffer: None,
-            index_count: 0,
-            pipeline: None,
-            bind_group: None,
-            uniform: None,
-            depth: None,
-        }
-    }
-}
-
-impl WgpuScene for DccScene {
-    fn setup(&mut self, cx: &WgpuContext) -> Result<(), RenderError> {
+impl SharedDccResources {
+    fn new(cx: &WgpuContext) -> Result<Self, RenderError> {
         let device = &cx.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("DCC viewport shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("DCC camera uniform"),
-            size: size_of::<CameraUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("DCC camera layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -177,17 +147,9 @@ impl WgpuScene for DccScene {
                 count: None,
             }],
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("DCC camera bind group"),
-            layout: &bind_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform.as_entire_binding(),
-            }],
-        });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("DCC pipeline layout"),
-            bind_group_layouts: &[Some(&bind_layout)],
+            bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -235,21 +197,79 @@ impl WgpuScene for DccScene {
         });
         let (vertices, indices) = scene_geometry();
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("DCC vertices"),
+            label: Some("DCC shared vertices"),
             contents: bytemuck::cast_slice(&vertices),
             usage: wgpu::BufferUsages::VERTEX,
         });
         let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("DCC indices"),
+            label: Some("DCC shared indices"),
             contents: bytemuck::cast_slice(&indices),
             usage: wgpu::BufferUsages::INDEX,
         });
-        self.index_count = indices.len() as u32;
-        self.vertex_buffer = Some(vertex_buffer);
-        self.index_buffer = Some(index_buffer);
+        Ok(Self {
+            vertex_buffer,
+            index_buffer,
+            index_count: indices.len() as u32,
+            pipeline,
+            bind_group_layout,
+        })
+    }
+}
+
+pub struct DccScene {
+    camera: Camera,
+    normal_colors: bool,
+    turntable: bool,
+    last_frame: Option<Instant>,
+    shared: Option<Arc<SharedDccResources>>,
+    bind_group: Option<wgpu::BindGroup>,
+    uniform: Option<wgpu::Buffer>,
+    depth: Option<(wgpu::Texture, wgpu::TextureView, (u32, u32))>,
+}
+
+impl Default for DccScene {
+    fn default() -> Self {
+        Self {
+            camera: Camera::default(),
+            normal_colors: false,
+            turntable: true,
+            last_frame: None,
+            shared: None,
+            bind_group: None,
+            uniform: None,
+            depth: None,
+        }
+    }
+}
+
+impl WgpuScene for DccScene {
+    fn setup(&mut self, cx: &WgpuContext) -> Result<(), RenderError> {
+        let shared =
+            cx.shared_resource("dcc-demo/mesh-pipeline-v1", || SharedDccResources::new(cx))?;
+        let uniform = cx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("DCC viewport camera uniform"),
+            size: size_of::<CameraUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = cx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("DCC viewport camera bind group"),
+            layout: &shared.bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            }],
+        });
+        self.shared = Some(shared);
         self.uniform = Some(uniform);
         self.bind_group = Some(bind_group);
-        self.pipeline = Some(pipeline);
+        cx.emit(
+            "deviceReady",
+            json!({
+                "domainId": cx.domain_id(),
+                "backend": format!("{:?}", cx.adapter.backend),
+            }),
+        );
         Ok(())
     }
 
@@ -321,6 +341,7 @@ impl WgpuScene for DccScene {
             0,
             bytemuck::bytes_of(&uniform),
         );
+        let shared = self.shared.as_ref().unwrap();
         let (_, depth, _) = self.depth.as_ref().unwrap();
         let mut pass = target
             .encoder
@@ -352,22 +373,17 @@ impl WgpuScene for DccScene {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-        pass.set_pipeline(self.pipeline.as_ref().unwrap());
+        pass.set_pipeline(&shared.pipeline);
         pass.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[]);
-        pass.set_vertex_buffer(0, self.vertex_buffer.as_ref().unwrap().slice(..));
-        pass.set_index_buffer(
-            self.index_buffer.as_ref().unwrap().slice(..),
-            wgpu::IndexFormat::Uint32,
-        );
-        pass.draw_indexed(0..self.index_count, 0, 0..1);
+        pass.set_vertex_buffer(0, shared.vertex_buffer.slice(..));
+        pass.set_index_buffer(shared.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..shared.index_count, 0, 0..1);
         drop(pass);
         Ok(())
     }
 
     fn teardown(&mut self) {
-        self.vertex_buffer = None;
-        self.index_buffer = None;
-        self.pipeline = None;
+        self.shared = None;
         self.bind_group = None;
         self.uniform = None;
         self.depth = None;

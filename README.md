@@ -14,6 +14,13 @@ component, render worker, target pool, input transport and presentation.
   targets, backpressure and frame statistics.
 - macOS `NativeComponent` registration with pointer, wheel, resize and DPI
   forwarding.
+- Bounded device recovery: a lost device, a failed frame completion or a
+  failing `setup`/`render` restarts the worker's device generation
+  (`teardown` → backoff → fresh adapter/device → `setup` → rebuilt target
+  pool) with exponential backoff and a terminal error after the attempts run
+  out. The scene's CPU state survives, frames of a superseded generation are
+  dropped at the presenter, and the app sees the cause as `error`, then
+  `deviceReady` again and `deviceRecovered`.
 - Metal targets render directly into retained, sRGB-tagged IOSurfaces shown as
   `CALayer.contents`; that path performs no per-frame CPU readback or pixel
   copy. Non-Metal/failed surface allocation falls back to asynchronous RGBA8
@@ -24,9 +31,12 @@ component, render worker, target pool, input transport and presentation.
   uniforms, depth and targets.
 
 Windows, Linux, mobile, direct native backends and their shared-texture
-presentation are subsequent work. Device-loss recovery and display-link pacing
-also remain follow-up work. The public API is not stable. The demo's click selection is
+presentation are subsequent work. Display-link pacing also remains follow-up
+work. The public API is not stable. The demo's click selection is
 intentionally simple; it does not implement ray picking yet.
+
+The engineering roadmap from this slice to a reliable render component is
+in [docs/roadmap.md](docs/roadmap.md).
 
 ## DCC example
 
@@ -52,11 +62,12 @@ stops the view's continuous redraw, so a paused viewport presents only the
 frames its updates cause. `ref.command("resetCamera")` arrives as
 `SceneUpdate::Command`. Pointer and wheel input arrive as
 `SceneUpdate::Input` without a JavaScript round trip. Results go back with
-`cx.emit`: `deviceReady` (domain id and backend), `selectionChange`,
-`cameraChange`, `frameStats` and `error`. Pixels never pass through
-JavaScript; the presenter shows them. In the demo log both viewports report
-the same device domain id and the Metal backend, and both log "render
-target presentation: IOSurface (BGRA8Unorm)".
+`cx.emit`: `deviceReady` (domain id, backend and device generation),
+`deviceRecovered` (generation, attempts and cause, after a restart),
+`selectionChange`, `cameraChange`, `frameStats` and `error`. Pixels never
+pass through JavaScript; the presenter shows them. In the demo log both
+viewports report the same device domain id and the Metal backend, and both
+log "render target presentation: IOSurface (BGRA8Unorm)".
 
 ## Web MVP: WebGPU in WebAssembly
 
@@ -170,3 +181,16 @@ NSH_RENDER_CAPTURE="$PWD/target/dcc-demo.png" cargo run --manifest-path vendor/n
 
 The capture is written after several presented frames. It exercises the real
 wgpu/Metal pipeline and AppKit composition, unlike a headless screenshot.
+
+Two diagnostic switches exercise device recovery in a real run (both are off
+by default; the worker reads them once at spawn):
+
+```sh
+# Destroy the device right after frame 30 is submitted; the log then shows
+# the ERR_NSH_RENDER_DEVICE_LOST error, a second deviceReady with the new
+# generation, and deviceRecovered — and the viewport keeps drawing.
+NSH_RENDER_FORCE_DEVICE_LOST=30 nsh run -v examples/dcc-demo
+
+# Fail the worker's second setup call (the first recovery retry) once.
+NSH_RENDER_FORCE_SETUP_FAILURE=2 nsh run -v examples/dcc-demo
+```

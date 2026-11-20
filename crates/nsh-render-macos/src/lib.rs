@@ -1,7 +1,10 @@
-//! AppKit native-component registration and a readback presenter for nsh-render.
+//! AppKit native-component registration and the macOS presenter for
+//! nsh-render.
 //!
-//! The current presenter intentionally uses the portable RGBA readback path.
-//! It does not claim IOSurface zero-copy presentation.
+//! A Metal device renders into retained, sRGB-tagged IOSurfaces that the
+//! layer shows as its contents: that path copies no pixels through the CPU.
+//! A surface that cannot be allocated falls back to the portable RGBA
+//! readback path, which makes one `sRGB` `CGImage` per frame.
 
 #![cfg(target_os = "macos")]
 
@@ -9,8 +12,8 @@ use std::{
     cell::RefCell,
     rc::Rc,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -28,7 +31,9 @@ use nsh_platform_macos::{
     },
     objc2_foundation::{NSDictionary, NSObjectProtocol, NSSize},
 };
-use nsh_render::{PhysicalSize, PointerPhase, RenderFrame, RenderInput, RenderStats, SceneUpdate};
+use nsh_render::{
+    FrameGate, PhysicalSize, PointerPhase, RenderFrame, RenderInput, RenderStats, SceneUpdate,
+};
 use nsh_render_wgpu::{
     RenderEvent, SharedIOSurface, WgpuDeviceDomain, WgpuFrame, WgpuHandle, WgpuScene,
 };
@@ -285,7 +290,7 @@ fn resize(view: &NativeRenderView) {
 struct MainThreadView {
     address: usize,
     alive: Arc<AtomicBool>,
-    presented: Arc<AtomicU64>,
+    gate: Arc<Mutex<FrameGate>>,
 }
 
 impl MainThreadView {
@@ -293,17 +298,27 @@ impl MainThreadView {
         Self {
             address: view as *const NativeRenderView as usize,
             alive: Arc::new(AtomicBool::new(true)),
-            presented: Arc::new(AtomicU64::new(0)),
+            gate: Arc::new(Mutex::new(FrameGate::default())),
         }
     }
 
     fn present(self, frame: WgpuFrame) {
-        if !self.alive.load(Ordering::Acquire)
-            || frame.serial() < self.presented.load(Ordering::Relaxed)
-        {
+        if !self.alive.load(Ordering::Acquire) {
             return;
         }
-        self.presented.store(frame.serial(), Ordering::Relaxed);
+        // A frame from a superseded device generation must never reach the
+        // layer: drop it here, at the presenter. This is the last line of
+        // defense — the worker already abandons a dead generation's frames
+        // with its completion channel, but a queued presentation can still
+        // outlive the generation that produced it.
+        let current = self
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .accept(frame.serial(), frame.generation());
+        if !current {
+            return;
+        }
         // SAFETY: this method only runs on the main queue. The component owns
         // the view until its Drop sets `alive` false on that same thread, so a
         // queued presentation can never dereference the view after teardown.

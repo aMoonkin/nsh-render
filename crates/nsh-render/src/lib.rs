@@ -126,6 +126,33 @@ pub struct RenderStats {
     pub dropped: u64,
 }
 
+/// Presenter-side staleness check for `(serial, generation)` frames.
+///
+/// Device recovery bumps the generation while the worker keeps serials
+/// increasing, so a frame is current only when it belongs to the newest
+/// generation seen and does not go backwards within it. A frame from an
+/// older generation must never reach the presenter: `accept` drops it here.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FrameGate {
+    generation: u64,
+    serial: u64,
+}
+
+impl FrameGate {
+    /// Accepts a frame iff it is not stale: a newer generation always wins;
+    /// within one generation the serial must not go backwards. The latest
+    /// accepted `(generation, serial)` is remembered.
+    pub fn accept(&mut self, serial: u64, generation: u64) -> bool {
+        let current = generation > self.generation
+            || (generation == self.generation && serial >= self.serial);
+        if current {
+            self.generation = generation;
+            self.serial = serial;
+        }
+        current
+    }
+}
+
 /// A render error with a stable machine-readable code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderError {
@@ -288,5 +315,20 @@ mod tests {
         let error = queue.push(pointer(PointerPhase::Up, 1.0, 1.0)).unwrap_err();
         assert_eq!(error.code, "ERR_NSH_QUOTA_EXCEEDED");
         assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn frame_gate_drops_stale_serials_and_generations() {
+        let mut gate = FrameGate::default();
+        assert!(gate.accept(1, 1));
+        assert!(gate.accept(2, 1));
+        // An older serial of the same generation is out of order.
+        assert!(!gate.accept(1, 1));
+        // A restart bumps the generation; its frames win whatever the serial.
+        assert!(gate.accept(3, 2));
+        // A late frame from the superseded generation never reaches the
+        // presenter, even with a serial higher than anything shown so far.
+        assert!(!gate.accept(99, 1));
+        assert!(gate.accept(4, 2));
     }
 }

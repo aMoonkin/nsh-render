@@ -23,7 +23,8 @@ type ViewportProps = {
 };
 
 type ViewportEvents = {
-  deviceReady: { domainId: number; backend: string };
+  deviceReady: { domainId: number; backend: string; generation: number };
+  deviceRecovered: { generation: number; attempts: number; cause: string };
   selectionChange: { ids: string[] };
   cameraChange: { yaw: number; pitch: number; distance: number };
   frameStats: {
@@ -38,7 +39,14 @@ type ViewportEvents = {
 /** The wgpu scene implemented in native/src/DccScene.rs. */
 const Viewport = nativeComponent<ViewportProps, ViewportEvents>("dcc.viewport", {
   props: ["turntable", "paused", "shading"],
-  events: ["deviceReady", "selectionChange", "cameraChange", "frameStats", "error"],
+  events: [
+    "deviceReady",
+    "deviceRecovered",
+    "selectionChange",
+    "cameraChange",
+    "frameStats",
+    "error",
+  ],
 });
 
 /** The web runtime has no native components: the same scene renders in
@@ -276,8 +284,15 @@ function App() {
               turntable={turntable()}
               paused={!turntable()}
               shading={normals() ? "normals" : "material"}
-              onDeviceReady={({ domainId, backend }) => {
-                console.log(`viewport attached to shared device domain ${domainId} (${backend})`);
+              onDeviceReady={({ domainId, backend, generation }) => {
+                console.log(
+                  `viewport attached to shared device domain ${domainId} (${backend}, generation ${generation})`,
+                );
+              }}
+              onDeviceRecovered={({ generation, attempts, cause }) => {
+                console.log(
+                  `viewport recovered on device generation ${generation} after ${attempts} attempt(s), cause ${cause}`,
+                );
               }}
               onSelectionChange={({ ids }) => {
                 selection.set(`Selected · ${ids.join(", ")}`);
@@ -301,8 +316,15 @@ function App() {
               turntable={false}
               paused
               shading="normals"
-              onDeviceReady={({ domainId, backend }) => {
-                console.log(`second viewport attached to shared device domain ${domainId} (${backend})`);
+              onDeviceReady={({ domainId, backend, generation }) => {
+                console.log(
+                  `second viewport attached to shared device domain ${domainId} (${backend}, generation ${generation})`,
+                );
+              }}
+              onDeviceRecovered={({ generation, attempts, cause }) => {
+                console.log(
+                  `second viewport recovered on device generation ${generation} after ${attempts} attempt(s), cause ${cause}`,
+                );
               }}
               style={{ flex: 1 }}
             />

@@ -116,31 +116,57 @@ the last valid frame stays on screen because the layer retains it.
 real run. Window moves, DPI changes and reparenting still only rebuild the
 target pool at the new size — no restart.
 
-**Remaining.** Backgrounding and occlusion handling belongs to item 4 (an
-idle on-demand worker notices a loss on its next frame). The web runtime
-has no recovery: `WebRenderHost` renders one frame per call and the browser
-owns the WebGPU device-lost promise. Nothing re-uploads a restored frame
-into the new generation; presentation relies on the layer keeping the last
-one.
+**Remaining.** The web runtime has no recovery: `WebRenderHost` renders
+one frame per call and the browser owns the WebGPU device-lost promise.
+Nothing re-uploads a restored frame into the new generation; presentation
+relies on the layer keeping the last one.
 
-### 4. A native frame clock and visibility scheduling — partial
+### 4. A native frame clock and visibility scheduling — done
 
 **Goal.** A display link drives presentation; invisible, minimized,
 occluded or zero-sized views do not render; on-demand by default with
 continuous as an option; a frame-rate cap; several viewports sharing one
 clock; pointer-driven interaction answered within the frame being shown.
 
-**Today.** Rendering is on-demand by default (a `dirty` flag) with
-continuous mode behind `set_continuous`, exposed to apps as the `paused`
-prop (`crates/nsh-render-wgpu/src/lib.rs`,
-`crates/nsh-render-macos/src/lib.rs`). Zero-sized views render nothing
-(`PhysicalSize::is_empty` in `crates/nsh-render/src/lib.rs`), and queued
-input is applied before the frame it affects.
+**Today.** Each visible native view arms one `NSView.displayLink`
+(macOS 14+) in `crates/nsh-render-macos/src/clock.rs`, and the device
+domain is the single logical clock: `WgpuDeviceDomain::tick`
+(`crates/nsh-render-wgpu/src/domain.rs`, platform-neutral) de-duplicates
+the callbacks of one vsync — every view on a display fires its own link —
+and fans one `Tick` (one timestamp, one interval) out to every visible
+worker. The worker (`crates/nsh-render-wgpu/src/lib.rs`) blocks on its
+channel between ticks instead of polling: on-demand (the default) renders
+at most one frame per tick and only when dirty, continuous mode renders
+every tick, and a tick is skipped and counted while the viewport is
+invisible or zero-sized (`skipped_invisible`), ahead of its frame-rate cap
+(`skipped_capped`) or still presenting the previous frame
+(`skipped_busy`). A dirty worker whose clock stalls — no tick for about
+50 ms — renders anyway and logs the stall once, so a display link that
+never fires cannot wedge the viewport. A pointer update marks the worker
+dirty and the following tick draws it: input lands on screen within one
+vsync.
 
-**Remaining.** No display link drives the render worker — continuous mode
-polls its channel on a 16 ms timeout — and there is no occlusion,
-minimization or hidden-view detection, no frame-rate cap and no clock
-shared between viewports.
+Visibility follows AppKit's own conditions for firing a view's link, read
+ahead of it — the window ordered in, the app not hidden, the window not
+minimized, some of it on a screen and not occluded (NSH's `Sight`), plus
+the view not hidden and not zero-sized: an invisible viewport's link is
+invalidated and the domain sends it no ticks, so it costs no wakeups, no
+rendering and no GPU work, and the first tick after it shows renders. The
+frame-rate cap is two-level: `WgpuOptions::frame_rate` is the domain-level
+fallback and the per-viewport `frameRate` prop overrides it; the domain
+asks the platform for the highest rate among its visible viewports and
+each worker also skips a tick sooner than its own cap. A lost or replaced
+device reaches even a hidden worker through `Wake`, so item 3 keeps
+working while hidden. `frameStats` carries the tick/frame counters, the
+tick interval and the measured rate; the demo's status line shows it.
+`NSH_RENDER_FORCE_HIDDEN=<ticks>[,destroy]` makes a viewport report itself
+hidden every `<ticks>` ticks (and destroys the device at the first hide)
+so a real run can show rendering stop, recovery while hidden and resume.
+
+**Remaining.** A visible but idle viewport's link still fires at the
+screen's rate — its clean ticks render nothing, but pause-when-clean
+clocking is follow-up work. The web runtime keeps its own
+`requestAnimationFrame` loop.
 
 ### 5. Backpressure and overload recovery — partial
 
@@ -155,7 +181,7 @@ nor silently corrupts scene state.
 coalesces only adjacent pointer moves and reports overflow as
 `ERR_NSH_QUOTA_EXCEEDED` instead of silently dropping updates; the worker
 channel is bounded with the same error (`crates/nsh-render-wgpu/src/lib.rs`).
-A slow GPU loses intermediate frames (`stats.dropped`) while the last
+A slow GPU loses intermediate frames (`stats.skipped_busy`) while the last
 displayed frame stays on screen, and `stats.coalesced` counts superseded
 redraws.
 
@@ -270,8 +296,8 @@ environment-variable capture.
 
 **Remaining.** The shared TSX viewport wrapper (the demo declares
 `nativeComponent` inline in `examples/dcc-demo/App.tsx`), the
-`renderScale`/`frameRate` props, generated TypeScript declarations, a real
-capture API and a reset/recovery API.
+`renderScale` prop, generated TypeScript declarations, a real capture API
+and a reset/recovery API.
 
 ### 12. Resource loading and hot update — partial
 
@@ -299,11 +325,12 @@ size. The presenter mode must be visible — IOSurface, shared texture,
 DMA-BUF or CPU readback — so a readback path is never mistaken for
 zero-copy.
 
-**Today.** `RenderStats` counts submitted, displayed, coalesced and dropped
-frames and reaches the app as `frameStats` (`crates/nsh-render/src/lib.rs`).
-`deviceReady` reports the domain id and backend, and the chosen
-presentation path is logged (`render target presentation: IOSurface
-(BGRA8Unorm)` in `crates/nsh-render-wgpu/src/lib.rs`).
+**Today.** `RenderStats` counts submitted, displayed, coalesced, rendered
+and tick-skipped frames and reports the tick interval and the measured
+frame rate; it reaches the app as `frameStats`
+(`crates/nsh-render/src/lib.rs`). `deviceReady` reports the domain id and
+backend, and the chosen presentation path is logged (`render target
+presentation: IOSurface (BGRA8Unorm)` in `crates/nsh-render-wgpu/src/lib.rs`).
 
 **Remaining.** All timings and byte counts, present latency, pool
 occupancy, adapter information, render scale and physical size — and the
@@ -323,10 +350,15 @@ GPU, CPU/GPU/memory and frame-pool high-water marks).
 
 **Today.** Unit tests cover queue coalescing, overflow and ordering
 (`crates/nsh-render/src/lib.rs`), concurrent device and resource sharing
-(`crates/nsh-render-wgpu/src/domain.rs`) and IOSurface target allocation
-(`crates/nsh-render-wgpu/src/lib.rs`). The `NSH_RENDER_CAPTURE` path
-exercises the real wgpu/Metal pipeline and AppKit composition for manual
-verification (see the README).
+(`crates/nsh-render-wgpu/src/domain.rs`), IOSurface target allocation and
+device-loss recovery, and — with an injected clock
+(`crates/nsh-render-wgpu/src/lib.rs`) — the frame clock: same-vsync
+de-duplication, one-timestamp fan-out to two viewports, on-demand and
+continuous rendering, the domain and per-viewport frame-rate caps,
+invisible and zero-sized viewports, the stall valve, and `Wake` reaching
+a hidden worker. The `NSH_RENDER_CAPTURE` path exercises the real
+wgpu/Metal pipeline and AppKit composition for manual verification (see
+the README).
 
 **Remaining.** Golden-image rendering tests; the multi-viewport, DPI,
 resize-storm, device-loss and long-run scenarios; and all performance

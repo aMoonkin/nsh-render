@@ -12,6 +12,17 @@ component, render worker, target pool, input transport and presentation.
   and other application resources.
 - A wgpu worker per view with ordered scene updates, three render/readback
   targets, backpressure and frame statistics.
+- A vsync-driven frame clock: each visible view arms an
+  `NSView.displayLink` (macOS 14+), the device domain de-duplicates the
+  callbacks of one vsync and fans one tick out to every visible worker.
+  On-demand (the default) renders at most one frame per tick and only when
+  dirty; continuous mode renders every tick. An invisible (hidden,
+  minimized, occluded, off screen, zero-sized) viewport receives no ticks
+  and does no work; a pointer update lands on screen within one vsync. A
+  frame-rate cap is set per domain (`WgpuOptions::frame_rate`) and per
+  viewport (the `frameRate` prop overrides it). If the clock ever stalls,
+  a dirty worker renders anyway after about 50 ms, so a dead display link
+  cannot wedge the viewport.
 - macOS `NativeComponent` registration with pointer, wheel, resize and DPI
   forwarding.
 - Bounded device recovery: a lost device, a failed frame completion or a
@@ -31,9 +42,9 @@ component, render worker, target pool, input transport and presentation.
   uniforms, depth and targets.
 
 Windows, Linux, mobile, direct native backends and their shared-texture
-presentation are subsequent work. Display-link pacing also remains follow-up
-work. The public API is not stable. The demo's click selection is
-intentionally simple; it does not implement ray picking yet.
+presentation are subsequent work. The public API is not stable. The demo's
+click selection is intentionally simple; it does not implement ray picking
+yet.
 
 The engineering roadmap from this slice to a reliable render component is
 in [docs/roadmap.md](docs/roadmap.md).
@@ -57,17 +68,48 @@ grid, the orbit camera, input handling and the render pass.
 layout code.
 
 The two halves speak the native-component protocol. The `turntable`,
-`paused` and `shading` props arrive as `SceneUpdate::Prop`; `paused` also
-stops the view's continuous redraw, so a paused viewport presents only the
-frames its updates cause. `ref.command("resetCamera")` arrives as
-`SceneUpdate::Command`. Pointer and wheel input arrive as
-`SceneUpdate::Input` without a JavaScript round trip. Results go back with
-`cx.emit`: `deviceReady` (domain id, backend and device generation),
-`deviceRecovered` (generation, attempts and cause, after a restart),
-`selectionChange`, `cameraChange`, `frameStats` and `error`. Pixels never
+`paused`, `frameRate` and `shading` props arrive as `SceneUpdate::Prop`;
+`paused` also stops the view's continuous redraw, so a paused viewport
+presents only the frames its updates cause, and `frameRate` caps this
+viewport's frame rate (overriding the domain's `WgpuOptions::frame_rate`
+fallback). `ref.command("resetCamera")` arrives as `SceneUpdate::Command`.
+Pointer and wheel input arrive as `SceneUpdate::Input` without a JavaScript
+round trip. Results go back with `cx.emit`: `deviceReady` (domain id,
+backend and device generation), `deviceRecovered` (generation, attempts
+and cause, after a restart), `selectionChange`, `cameraChange`,
+`frameStats` (submitted/displayed/coalesced/rendered frames, received
+ticks and the per-skip-reason counters, the tick interval and the measured
+effective rate — the status line shows the rate) and `error`. Pixels never
 pass through JavaScript; the presenter shows them. In the demo log both
 viewports report the same device domain id and the Metal backend, and both
 log "render target presentation: IOSurface (BGRA8Unorm)".
+
+## Frame clock and visibility (macOS)
+
+Each visible viewport arms one `NSView.displayLink` (macOS 14 or later is
+required) and the shared device domain is the single logical clock: the
+domain de-duplicates the link callbacks that belong to the same vsync —
+every view on a display fires its own — and fans one tick, with one
+timestamp, out to every visible worker. Between ticks a worker blocks on
+its channel instead of polling, so an idle on-demand viewport costs no
+wakeups and an invisible one (hidden, minimized, fully occluded, off
+screen, in a hidden app, or zero-sized) receives no ticks and does no
+rendering or GPU work at all; the first tick after it shows renders again.
+On-demand (the default) renders at most one frame per tick and only when
+dirty; `paused: false` runs continuous mode, which renders every tick.
+Pointer input marks the worker dirty and the following tick draws it, so
+input is answered within one vsync — not within the frame already being
+shown.
+
+Two levels of frame-rate cap exist: `WgpuOptions::frame_rate` is the
+domain-level fallback, and a viewport's `frameRate` prop overrides it. The
+domain asks AppKit for the highest rate among the visible viewports, and a
+worker also skips a tick that arrives sooner than its own cap. Skips are
+counted in `frameStats` (`skippedInvisible`, `skippedCapped`,
+`skippedBusy`, alongside `ticks`, `rendered`, the tick interval and the
+measured `effectiveRate`). A lost or replaced device reaches even a hidden
+worker at once through a wake message, so device recovery keeps working
+while hidden.
 
 ## Web MVP: WebGPU in WebAssembly
 
@@ -179,8 +221,11 @@ mkdir -p "$PWD/target"
 NSH_RENDER_CAPTURE="$PWD/target/dcc-demo.png" cargo run --manifest-path vendor/nsh/Cargo.toml -p nsh-cli -- run "$PWD/examples/dcc-demo"
 ```
 
-The capture is written after several presented frames. It exercises the real
-wgpu/Metal pipeline and AppKit composition, unlike a headless screenshot.
+The capture is written after the 8th presented frame
+(`NSH_RENDER_CAPTURE_AFTER=<serial>` delays it, so a run can capture a
+settled or recovered viewport instead of the startup frames). It exercises
+the real wgpu/Metal pipeline and AppKit composition, unlike a headless
+screenshot.
 
 Two diagnostic switches exercise device recovery in a real run (both are off
 by default; the worker reads them once at spawn):
@@ -193,4 +238,19 @@ NSH_RENDER_FORCE_DEVICE_LOST=30 nsh run -v examples/dcc-demo
 
 # Fail the worker's second setup call (the first recovery retry) once.
 NSH_RENDER_FORCE_SETUP_FAILURE=2 nsh run -v examples/dcc-demo
+```
+
+A third switch (macOS only, off by default) exercises visibility
+scheduling:
+
+```sh
+# Every 180 ticks the viewport reports itself hidden for 180 ticks and
+# visible again: the log shows the flips, the frame counters freeze while
+# hidden (so does the CPU), and rendering resumes on its own. With the
+# `,destroy` suffix the device is also destroyed at the first hide, and
+# the hidden worker still recovers — the log shows deviceRecovered while
+# no frames are drawn. The count advances with fired link ticks, so the
+# window must be showing (a minimized, covered or locked screen fires
+# none).
+NSH_RENDER_FORCE_HIDDEN=180,destroy nsh run -v examples/dcc-demo
 ```

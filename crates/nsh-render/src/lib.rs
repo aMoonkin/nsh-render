@@ -113,8 +113,16 @@ pub struct RenderFrame {
     pub generation: u64,
 }
 
-/// Basic frame counters reported by the default wgpu worker.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// Frame and tick counters reported by the default wgpu worker.
+///
+/// The tick counters describe the worker's frame clock: `ticks` counts the
+/// vsync ticks the worker received, `rendered` the frames those ticks
+/// produced, and the `skipped_*` counters the ticks that produced none, by
+/// reason. `tick_timestamp` and `tick_interval` are the clock time (in the
+/// platform clock's seconds) and period of the last tick; `effective_rate`
+/// is the measured render rate in frames per second over the trailing
+/// second of ticks.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct RenderStats {
     /// Frames submitted to wgpu.
     pub submitted: u64,
@@ -122,8 +130,23 @@ pub struct RenderStats {
     pub displayed: u64,
     /// Drawing requests coalesced because a newer one superseded them.
     pub coalesced: u64,
-    /// Drawing requests skipped while all target slots were in flight.
-    pub dropped: u64,
+    /// Vsync ticks received from the domain's clock.
+    pub ticks: u64,
+    /// Frames rendered in response to ticks.
+    pub rendered: u64,
+    /// Ticks skipped because the viewport was invisible or zero-sized.
+    pub skipped_invisible: u64,
+    /// Ticks skipped because the frame-rate cap held back a render.
+    pub skipped_capped: u64,
+    /// Ticks skipped because every target slot was still in flight.
+    pub skipped_busy: u64,
+    /// The last tick's platform clock timestamp, in seconds.
+    pub tick_timestamp: f64,
+    /// The last tick's period, in seconds.
+    pub tick_interval: f64,
+    /// The measured render rate over the trailing second, in frames per
+    /// second.
+    pub effective_rate: f32,
 }
 
 /// Presenter-side staleness check for `(serial, generation)` frames.

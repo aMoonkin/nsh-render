@@ -46,6 +46,8 @@ use objc2_core_graphics::{
 use objc2_quartz_core::{CALayer, kCAGravityResize};
 use serde_json::{Value as JsonValue, json};
 
+mod clock;
+
 /// Registers a wgpu scene as an NSH native component.
 pub fn register_wgpu<S, F>(
     components: &Components,
@@ -113,8 +115,21 @@ impl NativeRenderComponent {
         });
         let handle = domain.spawn(make_scene(), frame_sink, event_sink);
         view.ivars().handle.replace(Some(handle.clone()));
+        // The view's display link drives the domain's clock while the
+        // viewport shows; dropped before the worker shuts down.
+        view.ivars()
+            .clock
+            .replace(Some(clock::Clock::new(&view, domain, handle.clone())));
         if let Some(path) = std::env::var_os("NSH_RENDER_CAPTURE") {
-            view.ivars().capture.replace(Some(path.into()));
+            // `NSH_RENDER_CAPTURE_AFTER=<serial>` delays the capture past
+            // the first frames (default 8), so a run can capture a settled
+            // or a recovered viewport instead of the startup one.
+            let after = std::env::var_os("NSH_RENDER_CAPTURE_AFTER")
+                .and_then(|after| after.to_str().map(str::to_owned))
+                .and_then(|after| after.parse::<u64>().ok())
+                .filter(|after| *after >= 1)
+                .unwrap_or(8);
+            view.ivars().capture.replace(Some((path.into(), after)));
         }
         resize(&view);
         Self {
@@ -128,6 +143,9 @@ impl NativeRenderComponent {
 impl Drop for NativeRenderComponent {
     fn drop(&mut self) {
         self.presenter.alive.store(false, Ordering::Release);
+        // The clock goes first: no link fires and no notification reaches
+        // the view after this.
+        self.view.ivars().clock.replace(None);
         self.handle.shutdown();
     }
 }
@@ -141,6 +159,14 @@ impl NativeComponent for NativeRenderComponent {
         if name == "paused" {
             self.handle
                 .set_continuous(!value.and_then(JsonValue::as_bool).unwrap_or(false));
+        } else if name == "frameRate" {
+            // The viewport's frame-rate cap (`None`: the domain-level
+            // `WgpuOptions::frame_rate` fallback).
+            let rate = value
+                .and_then(JsonValue::as_f64)
+                .map(|rate| rate.round() as u32)
+                .filter(|rate| *rate >= 1);
+            self.handle.set_frame_rate(rate);
         }
         self.handle.update(SceneUpdate::Prop {
             name: name.into(),
@@ -175,14 +201,23 @@ fn stats_json(stats: RenderStats) -> JsonValue {
         "submitted": stats.submitted,
         "displayed": stats.displayed,
         "coalesced": stats.coalesced,
-        "dropped": stats.dropped,
+        "ticks": stats.ticks,
+        "rendered": stats.rendered,
+        "skippedInvisible": stats.skipped_invisible,
+        "skippedCapped": stats.skipped_capped,
+        "skippedBusy": stats.skipped_busy,
+        "tickTimestamp": stats.tick_timestamp,
+        "tickInterval": stats.tick_interval,
+        "effectiveRate": stats.effective_rate,
     })
 }
 
 #[derive(Default)]
 struct NativeRenderViewIvars {
     handle: RefCell<Option<WgpuHandle>>,
-    capture: RefCell<Option<std::path::PathBuf>>,
+    clock: RefCell<Option<clock::Clock>>,
+    /// The capture path and the frame serial to capture from.
+    capture: RefCell<Option<(std::path::PathBuf, u64)>>,
 }
 
 define_class!(
@@ -241,6 +276,11 @@ define_class!(
             // SAFETY: forwards AppKit's setter before publishing the new extent.
             let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
             resize(self);
+            // A zero-sized viewport is an invisible one; an extent again is
+            // visible.
+            if let Some(clock) = self.ivars().clock.borrow().as_ref() {
+                clock.update_visibility();
+            }
         }
 
         #[unsafe(method(viewDidMoveToWindow))]
@@ -248,6 +288,27 @@ define_class!(
             // SAFETY: forwards AppKit's window transition before reading scale.
             let _: () = unsafe { msg_send![super(self), viewDidMoveToWindow] };
             resize(self);
+            if let Some(clock) = self.ivars().clock.borrow().as_ref() {
+                clock.retarget();
+            }
+        }
+
+        #[unsafe(method(viewDidMoveToSuperview))]
+        fn view_did_move_to_superview(&self) {
+            // SAFETY: forwards AppKit's superview transition.
+            let _: () = unsafe { msg_send![super(self), viewDidMoveToSuperview] };
+            if let Some(clock) = self.ivars().clock.borrow().as_ref() {
+                clock.retarget();
+            }
+        }
+
+        #[unsafe(method(setHidden:))]
+        fn set_hidden(&self, hidden: bool) {
+            // SAFETY: forwards AppKit's setter before reading the new state.
+            let _: () = unsafe { msg_send![super(self), setHidden: hidden] };
+            if let Some(clock) = self.ivars().clock.borrow().as_ref() {
+                clock.update_visibility();
+            }
         }
     }
 );
@@ -339,11 +400,13 @@ fn present(view: &NativeRenderView, frame: WgpuFrame) {
         WgpuFrame::Readback(frame) => present_readback(view, &frame),
         WgpuFrame::Surface { surface, .. } => present_surface(view, &surface),
     }
-    if serial >= 8 {
-        let path = view.ivars().capture.borrow_mut().take();
-        if let Some(path) = path {
-            capture_window(view, &path);
-        }
+    let capture = view
+        .ivars()
+        .capture
+        .borrow_mut()
+        .take_if(|(_, after)| serial >= *after);
+    if let Some((path, _)) = capture {
+        capture_window(view, &path);
     }
 }
 

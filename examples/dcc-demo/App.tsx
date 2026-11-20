@@ -20,6 +20,8 @@ type ViewportProps = {
   turntable?: boolean;
   paused?: boolean;
   shading?: "material" | "normals";
+  /** This viewport's frame-rate cap; without it the domain's fallback applies. */
+  frameRate?: number;
 };
 
 type ViewportEvents = {
@@ -31,14 +33,21 @@ type ViewportEvents = {
     submitted: number;
     displayed: number;
     coalesced: number;
-    dropped: number;
+    ticks: number;
+    rendered: number;
+    skippedInvisible: number;
+    skippedCapped: number;
+    skippedBusy: number;
+    tickTimestamp: number;
+    tickInterval: number;
+    effectiveRate: number;
   };
   error: { code: string; message: string };
 };
 
 /** The wgpu scene implemented in native/src/DccScene.rs. */
 const Viewport = nativeComponent<ViewportProps, ViewportEvents>("dcc.viewport", {
-  props: ["turntable", "paused", "shading"],
+  props: ["turntable", "paused", "shading", "frameRate"],
   events: [
     "deviceReady",
     "deviceRecovered",
@@ -302,8 +311,10 @@ function App() {
                   `Camera · yaw ${yaw.toFixed(2)} · pitch ${pitch.toFixed(2)} · d ${distance.toFixed(1)}`,
                 );
               }}
-              onFrameStats={({ submitted, displayed }) => {
-                frames.set(`GPU · ${displayed} presented / ${submitted} submitted`);
+              onFrameStats={({ submitted, displayed, effectiveRate, tickInterval }) => {
+                frames.set(
+                  `GPU · ${displayed} presented / ${submitted} submitted · ${effectiveRate.toFixed(1)} fps · tick ${(tickInterval * 1000).toFixed(2)} ms`,
+                );
               }}
               onError={({ message }) => frames.set(`Render error · ${message}`)}
               style={{ flex: 1 }}
@@ -316,6 +327,7 @@ function App() {
               turntable={false}
               paused
               shading="normals"
+              frameRate={30}
               onDeviceReady={({ domainId, backend, generation }) => {
                 console.log(
                   `second viewport attached to shared device domain ${domainId} (${backend}, generation ${generation})`,

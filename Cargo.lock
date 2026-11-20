@@ -1497,6 +1497,7 @@ dependencies = [
 name = "nsh-render-macos"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "dispatch2",
  "log",
  "nsh-platform-macos",

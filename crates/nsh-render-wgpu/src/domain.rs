@@ -8,10 +8,11 @@ use std::{
     time::Duration,
 };
 
+use crossbeam_channel::{Sender, TrySendError};
 use nsh_render::RenderError;
 use serde_json::Value as JsonValue;
 
-use crate::{EventSink, FrameSink, RenderEvent, WgpuHandle, WgpuScene, wgpu};
+use crate::{EventSink, FrameSink, Message, RenderEvent, WgpuHandle, WgpuScene, wgpu};
 
 /// Configuration shared by all scenes in one device domain.
 #[derive(Debug, Clone)]
@@ -30,6 +31,12 @@ pub struct WgpuOptions {
     pub update_capacity: usize,
     /// Bounds and pacing for device recovery after a failure.
     pub recovery: RecoveryOptions,
+    /// The domain-level frame-rate cap in frames per second, applied to
+    /// every viewport without its own `frameRate` prop (`None`: every
+    /// vsync). The domain asks the platform's clock for the highest rate
+    /// among its visible viewports, and each worker also skips a tick that
+    /// arrives sooner than its own cap.
+    pub frame_rate: Option<u32>,
 }
 
 impl Default for WgpuOptions {
@@ -42,6 +49,7 @@ impl Default for WgpuOptions {
             max_side: 8192,
             update_capacity: 4096,
             recovery: RecoveryOptions::default(),
+            frame_rate: None,
         }
     }
 }
@@ -112,6 +120,8 @@ type SharedResource = Arc<dyn Any + Send + Sync>;
 /// Resources are tagged with the device generation that created them: any
 /// entry from an older generation is stale and rebuilt on next access.
 type ResourceCache = HashMap<ResourceKey, (u64, SharedResource)>;
+/// Called after the highest frame-rate cap among visible viewports changes.
+type FrameRateListener = Arc<dyn Fn() + Send + Sync>;
 
 struct DomainInner {
     id: u64,
@@ -124,6 +134,56 @@ struct DomainInner {
     /// The highest generation whose device reported itself lost (0: none).
     lost_generation: AtomicU64,
     lost_details: Mutex<Option<LostNotice>>,
+    /// The domain's logical frame clock: the platform's display links drive
+    /// it, and it fans one tick out to every visible worker.
+    clock: Mutex<DomainClock>,
+    /// Called after the highest frame-rate cap among visible viewports
+    /// changes, so the platform's clocks can re-arm their display links.
+    rate_listeners: Mutex<Vec<(u64, FrameRateListener)>>,
+}
+
+/// A worker subscribed to the domain's clock.
+struct ClockSubscriber {
+    token: u64,
+    sender: Sender<Message>,
+    /// Whether the worker's viewport is visible: an invisible one receives
+    /// no ticks, so a hidden viewport costs no wakeups.
+    visible: bool,
+    /// The worker's effective frame-rate cap (`None`: every vsync).
+    frame_rate: Option<u32>,
+}
+
+/// The clock state shared by every worker of the domain.
+#[derive(Default)]
+struct DomainClock {
+    subscribers: Vec<ClockSubscriber>,
+    /// The last fanned-out tick's timestamp: a callback at or before it
+    /// belongs to an already-seen vsync (several display links fire per
+    /// display refresh, all with the same timestamp) and is dropped.
+    last_tick: Option<f64>,
+    /// The aggregate last pushed to the rate listeners.
+    rate: Option<u32>,
+    next_token: u64,
+}
+
+impl DomainClock {
+    /// The highest frame-rate cap among the visible viewports (`None`: at
+    /// least one is uncapped, so the display link runs at the screen's
+    /// rate). No visible viewport: no link runs, the value is moot.
+    fn max_frame_rate(&self) -> Option<u32> {
+        let mut max = None;
+        for subscriber in self.subscribers.iter().filter(|s| s.visible) {
+            let rate = subscriber.frame_rate?;
+            max = Some(max.map_or(rate, |m: u32| m.max(rate)));
+        }
+        max
+    }
+
+    /// Recomputes the aggregate cap; whether it changed.
+    fn rate_changed(&mut self) -> bool {
+        let rate = self.max_frame_rate();
+        std::mem::replace(&mut self.rate, rate) != rate
+    }
 }
 
 /// One device-loss report, stored by the lost callback for the workers.
@@ -166,6 +226,8 @@ impl WgpuDeviceDomain {
                 generation: AtomicU64::new(0),
                 lost_generation: AtomicU64::new(0),
                 lost_details: Mutex::new(None),
+                clock: Mutex::new(DomainClock::default()),
+                rate_listeners: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -183,6 +245,183 @@ impl WgpuDeviceDomain {
         event_sink: EventSink,
     ) -> WgpuHandle {
         crate::spawn(self.clone(), scene, frame_sink, event_sink)
+    }
+
+    /// One display callback from the platform's clock, in seconds on the
+    /// platform's monotonic clock (on macOS, the `CADisplayLink`
+    /// timestamp), with this vsync's period in seconds.
+    ///
+    /// The domain is the single logical clock: a callback at or before the
+    /// last fanned-out timestamp belongs to an already-seen vsync (several
+    /// display links fire per display refresh) and is dropped; every other
+    /// is fanned out as one `Tick` — same timestamp, same interval — to
+    /// every visible worker subscribed to the domain. An invisible
+    /// viewport receives no ticks, so a hidden one costs no wakeups.
+    pub fn tick(&self, now: f64, interval: f64) {
+        let mut dead = Vec::new();
+        let changed = {
+            let mut clock = lock(&self.inner.clock);
+            if clock.last_tick.is_some_and(|last| now <= last) {
+                return;
+            }
+            clock.last_tick = Some(now);
+            for subscriber in &clock.subscribers {
+                if !subscriber.visible {
+                    continue;
+                }
+                match subscriber.sender.try_send(Message::Tick { now, interval }) {
+                    // A full channel already holds a newer tick's work; the
+                    // worker collapses queued ticks into one frame.
+                    Ok(()) | Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Disconnected(_)) => dead.push(subscriber.token),
+                }
+            }
+            if dead.is_empty() {
+                false
+            } else {
+                clock
+                    .subscribers
+                    .retain(|subscriber| !dead.contains(&subscriber.token));
+                clock.rate_changed()
+            }
+        };
+        if changed {
+            self.notify_rate_changed();
+        }
+    }
+
+    /// The highest frame-rate cap among the domain's visible viewports
+    /// (`None`: one is uncapped, so the platform's clock runs at the
+    /// display's rate). The platform asks for this rate on every display
+    /// link it arms; workers still skip ticks sooner than their own cap.
+    pub fn max_frame_rate(&self) -> Option<u32> {
+        lock(&self.inner.clock).max_frame_rate()
+    }
+
+    /// Registers `listener` for changes to [`Self::max_frame_rate`];
+    /// returns its id for [`Self::remove_frame_rate_listener`]. The
+    /// listener runs on the thread the change was made on, after the
+    /// change, and must not call back into the domain synchronously.
+    pub fn add_frame_rate_listener(&self, listener: Arc<dyn Fn() + Send + Sync>) -> u64 {
+        static NEXT_LISTENER: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_LISTENER.fetch_add(1, Ordering::Relaxed);
+        lock(&self.inner.rate_listeners).push((id, listener));
+        id
+    }
+
+    /// Removes the frame-rate listener with `id`.
+    pub fn remove_frame_rate_listener(&self, id: u64) {
+        lock(&self.inner.rate_listeners).retain(|(listener, _)| *listener != id);
+    }
+
+    /// Runs the registered frame-rate listeners.
+    fn notify_rate_changed(&self) {
+        let listeners = lock(&self.inner.rate_listeners).clone();
+        for (_, listener) in listeners {
+            listener();
+        }
+    }
+
+    /// Subscribes a worker's channel to the clock; returns its token. The
+    /// subscription starts visible with the domain-level cap.
+    pub(crate) fn clock_subscribe(&self, sender: Sender<Message>) -> u64 {
+        let (token, changed) = {
+            let mut clock = lock(&self.inner.clock);
+            clock.next_token += 1;
+            let token = clock.next_token;
+            clock.subscribers.push(ClockSubscriber {
+                token,
+                sender,
+                visible: true,
+                frame_rate: self.inner.options.frame_rate,
+            });
+            (token, clock.rate_changed())
+        };
+        if changed {
+            self.notify_rate_changed();
+        }
+        token
+    }
+
+    /// Gates a worker's ticks: while `visible` is false the worker receives
+    /// none. Sent along with the `Visible` message the worker gets itself.
+    pub(crate) fn clock_set_visible(&self, token: u64, visible: bool) {
+        let changed = {
+            let mut clock = lock(&self.inner.clock);
+            let Some(subscriber) = clock.subscribers.iter_mut().find(|s| s.token == token) else {
+                return;
+            };
+            if subscriber.visible == visible {
+                return;
+            }
+            subscriber.visible = visible;
+            clock.rate_changed()
+        };
+        if changed {
+            self.notify_rate_changed();
+        }
+    }
+
+    /// Records a worker's effective frame-rate cap for the aggregate the
+    /// platform asks for.
+    pub(crate) fn clock_set_frame_rate(&self, token: u64, frame_rate: Option<u32>) {
+        let changed = {
+            let mut clock = lock(&self.inner.clock);
+            let Some(subscriber) = clock.subscribers.iter_mut().find(|s| s.token == token) else {
+                return;
+            };
+            if subscriber.frame_rate == frame_rate {
+                return;
+            }
+            subscriber.frame_rate = frame_rate;
+            clock.rate_changed()
+        };
+        if changed {
+            self.notify_rate_changed();
+        }
+    }
+
+    /// Sends `Wake` to every worker, including invisible ones (which
+    /// receive no ticks): a lost or replaced device is noticed by a blocked
+    /// worker at once instead of on its next tick.
+    fn wake_workers(&self) {
+        let clock = lock(&self.inner.clock);
+        for subscriber in &clock.subscribers {
+            if let Err(error) = subscriber.sender.try_send(Message::Wake) {
+                log::debug!(
+                    "render device domain {} cannot wake a worker: {error}",
+                    self.inner.id
+                );
+            }
+        }
+    }
+
+    /// Diagnostics: destroys the domain's current device, as a real device
+    /// loss would. Returns false when no device exists yet. Workers notice
+    /// through the same lost notice and `Wake` as a real loss.
+    #[doc(hidden)]
+    pub fn force_device_lost(&self) -> bool {
+        let shared = {
+            let state = lock(&self.inner.state);
+            match &*state {
+                DomainState::Ready(shared) => shared.clone(),
+                _ => return false,
+            }
+        };
+        shared.device.destroy();
+        // `Device::poll` would deliver the lost callback, but a hidden
+        // worker blocks and never polls: record the notice and wake every
+        // worker directly, so a hidden viewport recovers too.
+        *lock(&self.inner.lost_details) = Some(LostNotice {
+            generation: shared.generation,
+            reason: wgpu::DeviceLostReason::Destroyed,
+            message: "the device was destroyed through the domain's diagnostic".to_owned(),
+        });
+        self.inner
+            .lost_generation
+            .fetch_max(shared.generation, Ordering::Release);
+        self.wake_workers();
+        true
     }
 
     pub(crate) fn options(&self) -> &WgpuOptions {
@@ -277,7 +516,9 @@ impl WgpuDeviceDomain {
                 shared.generation = generation;
                 // wgpu fires this callback from `Device::poll` once the
                 // device is lost; the workers poll it every frame and pick
-                // the notice up, so detection never blocks a worker.
+                // the notice up, so detection never blocks a worker. A
+                // hidden worker blocks and never polls, so the callback
+                // also wakes every worker directly.
                 let inner = Arc::downgrade(&self.inner);
                 shared
                     .device
@@ -291,12 +532,20 @@ impl WgpuDeviceDomain {
                             inner
                                 .lost_generation
                                 .fetch_max(generation, Ordering::Release);
+                            WgpuDeviceDomain {
+                                inner: inner.clone(),
+                            }
+                            .wake_workers();
                         }
                     });
                 // Entries from older generations belong to dead devices.
                 lock(&self.inner.resources).retain(|_, (cached, _)| *cached == generation);
                 *state = DomainState::Ready(shared.clone());
                 self.inner.ready.notify_all();
+                // A new generation exists: hidden workers holding an older
+                // one wake and adopt it instead of waiting for their next
+                // tick.
+                self.wake_workers();
                 log::info!(
                     "render device domain {} generation {generation}: backend={:?} adapter={}",
                     self.inner.id,

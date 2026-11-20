@@ -13,11 +13,21 @@
 //! [`Message::Tick`] out to every visible worker. A worker blocks on its
 //! channel between ticks: an invisible viewport receives no ticks and costs
 //! no wakeups. On-demand (the default) renders at most one frame per tick and
-//! only when dirty; continuous mode renders every tick. A dirty worker whose
+//! only when dirty; continuous mode renders every tick. A tick that finds
+//! every target slot busy owes its frame: it is retried on the completion
+//! poll's cadence (a few milliseconds) instead of waiting out the vsync, so
+//! a slot freed mid-frame is picked up at once. A dirty worker whose
 //! clock stalls — no tick for about 50 ms — renders anyway once, so a display
 //! link that never fires cannot wedge the viewport. A pointer update marks
 //! the worker dirty and the following tick draws it: input lands on screen
 //! within one vsync of the tick that follows it.
+//!
+//! Once a second each active worker logs a `pacing` line at `info` level:
+//! the counters' deltas, which slot state blocked the busy ticks, and the
+//! average and worst-case time of each phase between a tick being queued
+//! and its slot being reusable (completion, collection, the presentation
+//! hand-off and the display side's surface retention). Nothing else reads
+//! it; a run without `-v` never pays for more than the counters.
 //!
 //! # Recovery
 //!
@@ -38,7 +48,10 @@
 //! the domain's device-lost callback and every new generation send.
 
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -253,9 +266,10 @@ pub(crate) fn spawn<S: WgpuScene>(
     let (tx, rx) = crossbeam_channel::bounded(domain.options().update_capacity.max(1));
     let clock = (domain.clone(), domain.clock_subscribe(tx.clone()));
     let worker_events = event_sink.clone();
+    let id = NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed);
     thread::Builder::new()
         .name(format!("nsh-render-wgpu-{}", domain.id()))
-        .spawn(move || Worker::new(scene, domain, rx, frame_sink, worker_events).run())
+        .spawn(move || Worker::new(id, scene, domain, rx, frame_sink, worker_events).run())
         .expect("create the wgpu render worker");
     WgpuHandle {
         tx,
@@ -263,6 +277,10 @@ pub(crate) fn spawn<S: WgpuScene>(
         clock,
     }
 }
+
+/// The next worker id: several workers share a domain, so the domain id
+/// alone does not say which viewport a pacing line is from.
+static NEXT_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// What a worker's channel carries. `Tick`, `Visible` and `Wake` are the
 /// clock's; the rest are the application's.
@@ -272,10 +290,12 @@ pub(crate) enum Message {
     Resize(PhysicalSize),
     Continuous(bool),
     /// One vsync of the domain's logical clock: the platform clock's
-    /// timestamp and the vsync's period, both in seconds.
+    /// timestamp and the vsync's period, both in seconds, and when the
+    /// domain queued the tick (the pacing log's latency base).
     Tick {
         now: f64,
         interval: f64,
+        queued_at: Instant,
     },
     /// The platform showed or hid the viewport.
     Visible(bool),
@@ -324,6 +344,68 @@ fn env_serial(name: &str) -> Option<u64> {
     }
 }
 
+/// One pacing phase's running average and worst case within a diagnostic
+/// second.
+#[derive(Default)]
+struct Phase {
+    count: u64,
+    total: Duration,
+    max: Duration,
+}
+
+impl Phase {
+    fn record(&mut self, elapsed: Duration) {
+        self.count += 1;
+        self.total += elapsed;
+        self.max = self.max.max(elapsed);
+    }
+
+    /// The average and the worst case, in milliseconds.
+    fn read(&self) -> (f64, f64) {
+        let average = if self.count == 0 {
+            0.0
+        } else {
+            self.total.as_secs_f64() * 1000.0 / self.count as f64
+        };
+        (average, self.max.as_secs_f64() * 1000.0)
+    }
+}
+
+/// The per-second diagnostic window behind the pacing log line: the frame
+/// counters' deltas, what blocked the busy ticks, and where the time goes
+/// from a tick being queued to its slot being reusable. Reset per line.
+#[derive(Default)]
+struct Pacing {
+    started: Option<Instant>,
+    ticks: u64,
+    rendered: u64,
+    displayed: u64,
+    skipped_invisible: u64,
+    skipped_capped: u64,
+    skipped_busy: u64,
+    /// Slot visits at busy ticks: still in flight.
+    busy_in_flight: u64,
+    /// Slot visits at busy ticks: excluded as the one on screen.
+    busy_shown: u64,
+    /// Slot visits at busy ticks: the display side reports it in use.
+    busy_in_use: u64,
+    /// Tick queued → its render started.
+    tick_to_render: Phase,
+    /// Submit → the GPU completion callback.
+    submit_to_callback: Phase,
+    /// Callback → the worker collecting it (the completion poll's quantum).
+    callback_to_collect: Phase,
+    /// Collect → presentation returned (the main-queue hop).
+    collect_to_present: Phase,
+    /// Present → the slot picked again for a new frame: the display-side
+    /// retention (including the frame's tenure on screen) plus any idle
+    /// time the pool did not wait on the slot. This is what throttles the
+    /// pool when every slot is busy.
+    present_to_free: Phase,
+    /// Submit → the slot picked again (the whole slot cycle).
+    cycle: Phase,
+}
+
 enum TargetBacking {
     Readback {
         buffer: wgpu::Buffer,
@@ -341,11 +423,16 @@ struct TargetSlot {
     size: PhysicalSize,
     in_flight: bool,
     backing: TargetBacking,
+    /// When the occupying frame was submitted (the pacing log's base).
+    submitted_at: Option<Instant>,
+    /// When the occupying frame was handed to the presenter; read at the
+    /// slot's next reuse for the retention phase timing.
+    presented_at: Option<Instant>,
 }
 
-/// One frame completion of the current generation: slot index, frame serial
-/// and the map/submission result.
-type Completion = (usize, u64, Result<(), String>);
+/// One frame completion of the current generation: slot index, frame serial,
+/// when the completion callback fired, and the map/submission result.
+type Completion = (usize, u64, Instant, Result<(), String>);
 
 /// Everything derived from one device generation: the context, the target
 /// pool, the presentation state and the completion channel. A restart drops
@@ -399,6 +486,8 @@ fn readback_targets(
                     buffer,
                     padded_bytes_per_row,
                 },
+                submitted_at: None,
+                presented_at: None,
             }
         })
         .collect()
@@ -423,6 +512,8 @@ fn targets(
 /// One scene's render worker: owns the scene, the pending updates and the
 /// current device generation, and drives recovery after a failure.
 struct Worker<S> {
+    /// The worker's id, for the pacing log.
+    id: u64,
     scene: S,
     domain: WgpuDeviceDomain,
     rx: Receiver<Message>,
@@ -447,8 +538,9 @@ struct Worker<S> {
     /// The viewport's frame-rate cap from its `frameRate` prop (`None`: the
     /// domain-level `WgpuOptions::frame_rate` fallback).
     frame_rate: Option<u32>,
-    /// The latest tick's timestamp, waiting to render on this turn.
-    pending_tick: Option<f64>,
+    /// The latest tick's timestamp, waiting to render on this turn, with
+    /// the time the domain queued it.
+    pending_tick: Option<(f64, Instant)>,
     /// When the last tick was received (the stall valve's clock).
     last_tick_at: Instant,
     /// The last tick's platform timestamp (the valve's synthetic `now`
@@ -462,7 +554,29 @@ struct Worker<S> {
     rate_frames: u32,
     /// The stall valve fired and logged; reset by the next real tick.
     stalled: bool,
+    /// A tick's render was owed but every target slot was busy: the tick
+    /// stays pending and is retried on the completion poll's cadence, so a
+    /// slot freed mid-vsync is picked up at once instead of at the next
+    /// tick. Cleared by the render that lands, by a hide, and on restart.
+    busy_deferred: bool,
+    /// The per-second pacing diagnostics window.
+    pacing: Pacing,
     running: bool,
+}
+
+/// Why the worker wakes without a message: to collect a frame completion
+/// (and sample slot releases), or to open the stall valve.
+enum Wake {
+    Completion(Instant),
+    Stall(Instant),
+}
+
+impl Wake {
+    fn deadline(&self) -> Instant {
+        match self {
+            Self::Completion(deadline) | Self::Stall(deadline) => *deadline,
+        }
+    }
 }
 
 /// A dirty worker whose clock stalls still renders: without this valve a
@@ -476,6 +590,7 @@ const COMPLETION_POLL: Duration = Duration::from_millis(4);
 
 impl<S: WgpuScene> Worker<S> {
     fn new(
+        id: u64,
         scene: S,
         domain: WgpuDeviceDomain,
         rx: Receiver<Message>,
@@ -485,6 +600,7 @@ impl<S: WgpuScene> Worker<S> {
         let options = domain.options().clone();
         let updates = UpdateQueue::new(options.update_capacity.max(1));
         Self {
+            id,
             scene,
             domain,
             rx,
@@ -510,6 +626,8 @@ impl<S: WgpuScene> Worker<S> {
             rate_start: None,
             rate_frames: 0,
             stalled: false,
+            busy_deferred: false,
+            pacing: Pacing::default(),
             running: true,
         }
     }
@@ -563,6 +681,8 @@ impl<S: WgpuScene> Worker<S> {
             completed,
         });
         self.dirty = true;
+        // The fresh generation's slots are all free: no deferred retry.
+        self.busy_deferred = false;
         // The fresh generation's first render is due at once, whatever the
         // cap bookkeeping said for the old one.
         self.last_render_now = None;
@@ -581,10 +701,11 @@ impl<S: WgpuScene> Worker<S> {
             self.restart(cause);
             return;
         }
-        let message = match self.wake_at() {
-            Some(deadline) => self
+        let wake = self.wake_at();
+        let message = match wake.as_ref() {
+            Some(wake) => self
                 .rx
-                .recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                .recv_timeout(wake.deadline().saturating_duration_since(Instant::now())),
             None => self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         match message {
@@ -593,7 +714,7 @@ impl<S: WgpuScene> Worker<S> {
             // completion poll expiring means the frame is not done yet;
             // the top of the next turn collects it.
             Err(RecvTimeoutError::Timeout) => {
-                if !self.frame_in_flight() {
+                if matches!(wake, Some(Wake::Stall(_))) {
                     self.stalled_tick();
                 }
             }
@@ -615,17 +736,24 @@ impl<S: WgpuScene> Worker<S> {
                 }
             }
         }
-        if let Some(now) = self.pending_tick.take()
-            && let Some(cause) = self.render_on_tick(now)
-        {
-            self.restart(cause);
-            return;
+        if let Some((now, queued_at)) = self.pending_tick.take() {
+            if let Some(cause) = self.render_on_tick(now, queued_at) {
+                self.restart(cause);
+                return;
+            }
+            if self.busy_deferred {
+                // The tick's frame is owed but every slot was busy: keep
+                // the tick pending; the completion poll retries it as soon
+                // as a slot frees.
+                self.pending_tick = Some((now, queued_at));
+            }
         }
         // wgpu fires the device-lost callback from `poll`; polling every turn
         // keeps loss detection off the blocking path.
         if let Some(generation) = self.generation.as_ref() {
             let _ = generation.cx.device.poll(wgpu::PollType::Poll);
         }
+        self.log_pacing();
     }
 
     /// Whether a frame's completion is still outstanding.
@@ -635,14 +763,15 @@ impl<S: WgpuScene> Worker<S> {
             .is_some_and(|generation| generation.slots.iter().any(|slot| slot.in_flight))
     }
 
-    /// When the worker next wakes without a message: while a frame is in
-    /// flight, soon, to collect its completion; while a render is due
+    /// When the worker next wakes without a message, and why: while a
+    /// frame is in flight or a busy-skipped tick's render is still owed,
+    /// soon, on the completion poll's cadence; while a render is due
     /// (dirty or continuous, visible, with an extent) but the clock
     /// stalled, at the stall deadline. `None`: block until a message
     /// arrives — an idle or invisible viewport sleeps.
-    fn wake_at(&self) -> Option<Instant> {
-        if self.frame_in_flight() {
-            return Some(Instant::now() + COMPLETION_POLL);
+    fn wake_at(&self) -> Option<Wake> {
+        if self.frame_in_flight() || self.retry_due() {
+            return Some(Wake::Completion(Instant::now() + COMPLETION_POLL));
         }
         if self.generation.is_none()
             || !(self.dirty || self.continuous)
@@ -651,7 +780,64 @@ impl<S: WgpuScene> Worker<S> {
         {
             return None;
         }
-        Some(self.last_tick_at + self.stall_after())
+        Some(Wake::Stall(self.last_tick_at + self.stall_after()))
+    }
+
+    /// Whether a busy-skipped tick's render is still owed: retried on the
+    /// completion poll's cadence, but only while the viewport can show it
+    /// — a hidden or zero-sized viewport sleeps instead of polling.
+    fn retry_due(&self) -> bool {
+        self.busy_deferred && self.visible && !self.size.is_empty()
+    }
+
+    /// Logs the last diagnostic second's pacing counters and phase timings
+    /// and opens a fresh window; silent while nothing ticked or rendered.
+    /// One `info` line per worker per second, so it shows at `-v` and is
+    /// otherwise free.
+    fn log_pacing(&mut self) {
+        let now = Instant::now();
+        let Some(started) = self.pacing.started else {
+            self.pacing.started = Some(now);
+            return;
+        };
+        if now.duration_since(started) < Duration::from_secs(1) {
+            return;
+        }
+        let pacing = std::mem::take(&mut self.pacing);
+        if pacing.ticks == 0 && pacing.rendered == 0 && pacing.displayed == 0 {
+            return;
+        }
+        let (tick_to_render, tick_to_render_max) = pacing.tick_to_render.read();
+        let (submit_to_callback, submit_to_callback_max) = pacing.submit_to_callback.read();
+        let (callback_to_collect, callback_to_collect_max) = pacing.callback_to_collect.read();
+        let (collect_to_present, collect_to_present_max) = pacing.collect_to_present.read();
+        let (present_to_free, present_to_free_max) = pacing.present_to_free.read();
+        let (cycle, cycle_max) = pacing.cycle.read();
+        log::info!(
+            "render worker {} of domain {} pacing: {}x{}, {} ticks, {} rendered, {} displayed; \
+            skips {} invisible, {} capped, {} busy (slots: {} in flight, {} shown, {} in use); \
+            ms avg (max, n): tick→render {tick_to_render:.2} ({tick_to_render_max:.2}), \
+            submit→done {submit_to_callback:.2} ({submit_to_callback_max:.2}), \
+            done→collect {callback_to_collect:.2} ({callback_to_collect_max:.2}), \
+            collect→present {collect_to_present:.2} ({collect_to_present_max:.2}), \
+            present→free {present_to_free:.2} ({present_to_free_max:.2}, {}), \
+            submit→free {cycle:.2} ({cycle_max:.2}, {})",
+            self.id,
+            self.domain.id(),
+            self.size.width,
+            self.size.height,
+            pacing.ticks,
+            pacing.rendered,
+            pacing.displayed,
+            pacing.skipped_invisible,
+            pacing.skipped_capped,
+            pacing.skipped_busy,
+            pacing.busy_in_flight,
+            pacing.busy_shown,
+            pacing.busy_in_use,
+            pacing.present_to_free.count,
+            pacing.cycle.count,
+        );
     }
 
     /// How long a due render waits for a tick before the stall valve
@@ -681,7 +867,7 @@ impl<S: WgpuScene> Worker<S> {
         }
         let now = self.clock_now();
         self.last_tick_at = Instant::now();
-        self.pending_tick = Some(now);
+        self.pending_tick = Some((now, Instant::now()));
     }
 
     /// The clock's time now: the last tick's timestamp advanced by the
@@ -849,17 +1035,22 @@ impl<S: WgpuScene> Worker<S> {
                 self.continuous = next;
                 self.dirty = true;
             }
-            Message::Tick { now, interval } => {
+            Message::Tick {
+                now,
+                interval,
+                queued_at,
+            } => {
                 self.stalled = false;
                 self.last_tick_at = Instant::now();
                 self.last_tick_now = now;
                 self.stats.ticks += 1;
                 self.stats.tick_timestamp = now;
                 self.stats.tick_interval = interval;
+                self.pacing.ticks += 1;
                 // A tick queued behind an unrendered one is folded into it:
                 // the turn renders at most one frame, at the latest tick's
                 // time.
-                self.pending_tick = Some(now);
+                self.pending_tick = Some((now, queued_at));
                 // A second of ticks closes the rate window, also for an
                 // idle viewport, whose rate decays to zero.
                 if let Some(start) = self.rate_start
@@ -878,6 +1069,9 @@ impl<S: WgpuScene> Worker<S> {
                         // The first tick after the viewport shows renders.
                         self.dirty = true;
                         self.last_tick_at = Instant::now();
+                    } else {
+                        // A hidden viewport owes no retries and never polls.
+                        self.busy_deferred = false;
                     }
                 }
             }
@@ -897,11 +1091,20 @@ impl<S: WgpuScene> Worker<S> {
     fn collect_completed(&mut self) -> Option<RenderError> {
         let generation = self.generation.as_mut()?;
         let mut cause = None;
-        while let Ok((index, serial, result)) = generation.completed.try_recv() {
+        while let Ok((index, serial, callback_at, result)) = generation.completed.try_recv() {
+            let collected_at = Instant::now();
             let Some(slot) = generation.slots.get_mut(index) else {
                 continue;
             };
             slot.in_flight = false;
+            if let Some(submitted_at) = slot.submitted_at {
+                self.pacing
+                    .submit_to_callback
+                    .record(callback_at.saturating_duration_since(submitted_at));
+                self.pacing
+                    .callback_to_collect
+                    .record(collected_at.saturating_duration_since(callback_at));
+            }
             match result {
                 Ok(()) => match &slot.backing {
                     TargetBacking::Readback {
@@ -930,7 +1133,11 @@ impl<S: WgpuScene> Worker<S> {
                             serial,
                             generation: generation.cx.generation,
                         }));
+                        self.pacing
+                            .collect_to_present
+                            .record(collected_at.elapsed());
                         self.stats.displayed += 1;
+                        self.pacing.displayed += 1;
                         (self.event_sink)(RenderEvent::Stats(self.stats));
                     }
                     #[cfg(target_vendor = "apple")]
@@ -941,8 +1148,14 @@ impl<S: WgpuScene> Worker<S> {
                             serial,
                             generation: generation.cx.generation,
                         });
+                        let presented_at = Instant::now();
+                        self.pacing
+                            .collect_to_present
+                            .record(presented_at.saturating_duration_since(collected_at));
+                        slot.presented_at = Some(presented_at);
                         generation.shown = Some(index);
                         self.stats.displayed += 1;
+                        self.pacing.displayed += 1;
                         (self.event_sink)(RenderEvent::Stats(self.stats));
                     }
                 },
@@ -966,17 +1179,19 @@ impl<S: WgpuScene> Worker<S> {
         cause
     }
 
-    /// Renders and submits one frame for the tick at `now`, and returns
-    /// the restart cause when the scene's `render` failed. A tick produces
+    /// Renders and submits one frame for the tick at `now` (queued at
+    /// `queued_at`), and returns the restart cause when the scene's `render`
+    /// failed. A tick produces
     /// nothing — counted in the statistics — while the viewport is
     /// invisible or zero-sized (`skipped_invisible`), while the frame-rate
     /// cap holds a render back (`skipped_capped`), and while every target
     /// slot is still in flight (`skipped_busy`). A tick with nothing to
     /// draw (on-demand and clean) passes quietly.
-    fn render_on_tick(&mut self, now: f64) -> Option<RenderError> {
+    fn render_on_tick(&mut self, now: f64, queued_at: Instant) -> Option<RenderError> {
         let generation = self.generation.as_mut()?;
         if !self.visible || self.size.is_empty() {
             self.stats.skipped_invisible += 1;
+            self.pacing.skipped_invisible += 1;
             return None;
         }
         if self.size.width > self.options.max_side || self.size.height > self.options.max_side {
@@ -1018,9 +1233,11 @@ impl<S: WgpuScene> Worker<S> {
                 .is_none_or(|last| now + 0.0001 >= last + 1.0 / f64::from(cap));
             if !due {
                 self.stats.skipped_capped += 1;
+                self.pacing.skipped_capped += 1;
                 return None;
             }
         }
+        self.pacing.tick_to_render.record(queued_at.elapsed());
         let free = generation
             .slots
             .iter()
@@ -1039,10 +1256,34 @@ impl<S: WgpuScene> Worker<S> {
             });
         let Some(index) = free else {
             self.stats.skipped_busy += 1;
+            self.pacing.skipped_busy += 1;
+            for (index, slot) in generation.slots.iter().enumerate() {
+                if slot.in_flight {
+                    self.pacing.busy_in_flight += 1;
+                } else if generation.shown == Some(index) {
+                    self.pacing.busy_shown += 1;
+                } else {
+                    self.pacing.busy_in_use += 1;
+                }
+            }
+            // The tick's frame is owed: retry on the completion poll's
+            // cadence, so a slot freed mid-vsync is picked up at once
+            // instead of idling until the next tick.
+            self.busy_deferred = true;
             self.dirty = true;
             return None;
         };
         let slot = &mut generation.slots[index];
+        // The slot's previous frame left the pool: how long the display
+        // side held it (present → reusable) is the retention the pool
+        // actually waits on, and completing the slot's cycle
+        // (submit → reusable) is what throttles it.
+        if let Some(presented_at) = slot.presented_at {
+            self.pacing.present_to_free.record(presented_at.elapsed());
+        }
+        if let Some(submitted_at) = slot.submitted_at {
+            self.pacing.cycle.record(submitted_at.elapsed());
+        }
         self.serial += 1;
         let serial = self.serial;
         let mut encoder =
@@ -1092,8 +1333,12 @@ impl<S: WgpuScene> Worker<S> {
         }
         generation.cx.queue.submit([encoder.finish()]);
         slot.in_flight = true;
+        slot.submitted_at = Some(Instant::now());
+        slot.presented_at = None;
         self.stats.submitted += 1;
         self.stats.rendered += 1;
+        self.pacing.rendered += 1;
+        self.busy_deferred = false;
         self.last_render_now = Some(now);
         self.rate_frames += 1;
         if self.rate_start.is_none() {
@@ -1113,14 +1358,18 @@ impl<S: WgpuScene> Worker<S> {
                 buffer
                     .slice(..)
                     .map_async(wgpu::MapMode::Read, move |result| {
-                        let _ =
-                            mapped.send((index, serial, result.map_err(|error| error.to_string())));
+                        let _ = mapped.send((
+                            index,
+                            serial,
+                            Instant::now(),
+                            result.map_err(|error| error.to_string()),
+                        ));
                     });
             }
             #[cfg(target_vendor = "apple")]
             TargetBacking::Surface { .. } => {
                 generation.cx.queue.on_submitted_work_done(move || {
-                    let _ = mapped.send((index, serial, Ok(())));
+                    let _ = mapped.send((index, serial, Instant::now(), Ok(())));
                 });
             }
         }

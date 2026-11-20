@@ -72,8 +72,9 @@ contents and drops stale frames by serial, so the IOSurface path performs
 no per-frame CPU readback or pixel copy.
 
 **Remaining.** The main-queue hand-off is a synchronous dispatch
-(`DispatchQueue::main().exec_sync`), so a busy UI can still stall the
-render worker; delivery should become a coalescing, non-blocking hand-off.
+(`DispatchQueue::main().exec_sync`): with an idle UI it measures ~0.06 ms
+per frame, but a busy UI can still stall the render worker; delivery
+should become a coalescing, non-blocking hand-off.
 
 ### 3. Lifecycle recovery for device and presentation — done
 
@@ -139,8 +140,16 @@ channel between ticks instead of polling: on-demand (the default) renders
 at most one frame per tick and only when dirty, continuous mode renders
 every tick, and a tick is skipped and counted while the viewport is
 invisible or zero-sized (`skipped_invisible`), ahead of its frame-rate cap
-(`skipped_capped`) or still presenting the previous frame
-(`skipped_busy`). A dirty worker whose clock stalls — no tick for about
+(`skipped_capped`) or finding every frame slot still held by the display
+side (`skipped_busy`). A busy tick owes its frame: the render stays
+pending and is retried on the 4 ms completion poll, so a slot freed
+mid-vsync is picked up within the same tick interval and only a newer
+tick supersedes it. (Measured: under a compositor that holds an
+IOSurface for two to three vsyncs after present, retrying only on the
+next tick loses a third of the rate; the completion-poll retry does not,
+at the same three slots.) Once a second each active worker logs a
+`pacing` line at `info` level with the counters' deltas, the busy-slot
+breakdown and the per-phase timings from tick to reusable slot. A dirty worker whose clock stalls — no tick for about
 50 ms — renders anyway and logs the stall once, so a display link that
 never fires cannot wedge the viewport. A pointer update marks the worker
 dirty and the following tick draws it: input lands on screen within one
@@ -181,9 +190,9 @@ nor silently corrupts scene state.
 coalesces only adjacent pointer moves and reports overflow as
 `ERR_NSH_QUOTA_EXCEEDED` instead of silently dropping updates; the worker
 channel is bounded with the same error (`crates/nsh-render-wgpu/src/lib.rs`).
-A slow GPU loses intermediate frames (`stats.skipped_busy`) while the last
-displayed frame stays on screen, and `stats.coalesced` counts superseded
-redraws.
+A slow GPU or a slow display side loses intermediate frames — a busy tick
+defers and is superseded by a newer one (`stats.skipped_busy`,
+`stats.coalesced`) — while the last displayed frame stays on screen.
 
 **Remaining.** A declared per-prop coalescing policy, prop
 resynchronisation after overload, a reset path, and collapsing a burst of

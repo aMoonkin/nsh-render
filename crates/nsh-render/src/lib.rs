@@ -138,7 +138,9 @@ pub struct RenderStats {
     pub skipped_invisible: u64,
     /// Ticks skipped because the frame-rate cap held back a render.
     pub skipped_capped: u64,
-    /// Ticks skipped because every target slot was still in flight.
+    /// Ticks that found every target slot busy: the frame is owed and
+    /// retried on the completion poll's cadence, so a slow display side
+    /// defers frames instead of dropping them.
     pub skipped_busy: u64,
     /// The last tick's platform clock timestamp, in seconds.
     pub tick_timestamp: f64,

@@ -87,6 +87,8 @@ fn slot(device: &wgpu::Device, size: PhysicalSize) -> Option<TargetSlot> {
         size,
         in_flight: false,
         backing: TargetBacking::Surface { surface },
+        submitted_at: None,
+        presented_at: None,
     })
 }
 

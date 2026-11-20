@@ -99,7 +99,13 @@ On-demand (the default) renders at most one frame per tick and only when
 dirty; `paused: false` runs continuous mode, which renders every tick.
 Pointer input marks the worker dirty and the following tick draws it, so
 input is answered within one vsync — not within the frame already being
-shown.
+shown. A tick whose frame finds every target slot still held by the
+display side is not dropped: the render stays pending and is retried on
+the completion poll's cadence (4 ms), so a slot freed mid-vsync is used
+at once and only a newer tick supersedes it. Once a second, each active
+worker logs a `pacing` line at `-v`: the counters' deltas, which slot
+state blocked the busy ticks and the average and worst-case time of each
+phase from tick to reusable slot.
 
 Two levels of frame-rate cap exist: `WgpuOptions::frame_rate` is the
 domain-level fallback, and a viewport's `frameRate` prop overrides it. The

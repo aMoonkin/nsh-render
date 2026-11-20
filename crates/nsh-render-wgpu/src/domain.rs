@@ -5,7 +5,7 @@ use std::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crossbeam_channel::{Sender, TrySendError};
@@ -259,6 +259,7 @@ impl WgpuDeviceDomain {
     /// viewport receives no ticks, so a hidden one costs no wakeups.
     pub fn tick(&self, now: f64, interval: f64) {
         let mut dead = Vec::new();
+        let queued_at = Instant::now();
         let changed = {
             let mut clock = lock(&self.inner.clock);
             if clock.last_tick.is_some_and(|last| now <= last) {
@@ -269,7 +270,11 @@ impl WgpuDeviceDomain {
                 if !subscriber.visible {
                     continue;
                 }
-                match subscriber.sender.try_send(Message::Tick { now, interval }) {
+                match subscriber.sender.try_send(Message::Tick {
+                    now,
+                    interval,
+                    queued_at,
+                }) {
                     // A full channel already holds a newer tick's work; the
                     // worker collapses queued ticks into one frame.
                     Ok(()) | Err(TrySendError::Full(_)) => {}

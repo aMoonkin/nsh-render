@@ -1,3 +1,5 @@
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 # nsh-render
 
 A work-in-progress native rendering extension for [Native Shell](vendor/nsh). It

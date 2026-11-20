@@ -1,0 +1,199 @@
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+# nsh-render
+
+一个进行中的原生渲染扩展，为 [Native Shell](vendor/nsh) 提供原生渲染能力。它让应用实现
+自己的 Rust `WgpuScene`，而原生组件、渲染 worker、目标池、输入传输和呈现都由 NSH 负责。
+
+## 当前垂直切片
+
+- 与后端无关的 `SceneUpdate`、原生输入、有界更新队列与帧。
+- 以 AppView 为作用域的 `WgpuDeviceDomain`：在场景 worker 上懒初始化，共享 Device/Queue，
+  并提供带类型检查的资源缓存，用于 pipeline、buffer 及其他应用资源。
+- 每个视图一个 wgpu worker：有序的场景更新、三个渲染/回读目标、背压与帧统计。
+- 由 vsync 驱动的帧时钟：每个可见视图挂一颗 `NSView.displayLink`（macOS 14+），device
+  domain 对同一 vsync 内的回调去重，再把一个 tick 扇出给所有可见 worker。On-demand（默认）
+  每个 tick 最多渲染一帧，且只在 dirty 时；continuous 模式每个 tick 都渲染。不可见的视口
+  （隐藏、最小化、被遮挡、不在任何屏幕上、零尺寸）收不到 tick，也不做任何工作；指针更新会在
+  一个 vsync 内上屏。帧率上限可以在域级（`WgpuOptions::frame_rate`）和视口级（`frameRate`
+  prop 覆盖之）设置。若时钟停摆，dirty 的 worker 会在约 50 ms 后照常渲染，所以死掉的
+  display link 不会卡死视口。
+- macOS `NativeComponent` 注册，转发指针、滚轮、resize 与 DPI。
+- 有界的设备恢复：设备丢失、帧完成失败、或 `setup`/`render` 失败都会重启 worker 的设备代际
+  （`teardown` → 退避 → 新建 adapter/device → `setup` → 重建目标池），采用指数退避，重试
+  次数耗尽后给出终止性错误。场景的 CPU 状态保留，被取代代际的帧在 presenter 处丢弃，应用先
+  收到 `error`，随后再收到 `deviceReady` 与 `deviceRecovered`。
+- Metal 目标直接渲染进保留的、带 sRGB 标记的 IOSurface，作为 `CALayer.contents` 显示；这条
+  路径没有逐帧的 CPU 回读或像素拷贝。非 Metal 或 surface 分配失败时，回退到异步 RGBA8
+  回读，生成 sRGB `CGImage`。
+- `examples/dcc-demo` 采用标准 NSH 结构（TSX 应用加 `native/` Rust crate，详见下文）：两个
+  视口共享一个 Metal device、pipeline 与 mesh buffer，同时各自保留独立的相机 uniform、深度
+  和渲染目标。
+
+Windows、Linux、移动端、直接原生后端及其共享纹理呈现是后续工作。公共 API 尚不稳定。示例的
+点击选中是有意简化的；它还没有实现 ray picking。
+
+从当前切片到可靠渲染组件的工程路线图记录在 [docs/roadmap.md](docs/roadmap.md)。
+
+## DCC 示例
+
+示例遵循标准 NSH 应用结构。`examples/dcc-demo/App.tsx` 构建工作区——顶栏、上下两个视口、
+右侧带按钮的属性与显示面板，以及状态栏——并用
+`nativeComponent<Props, Events>("dcc.viewport", ...)` 声明视口。
+`examples/dcc-demo/native/` 是应用的 Rust crate。它的根 `native/src/lib.rs` 声明
+`#[native_module("dcc-demo/native")]`，即应用的 UI set（其中注册了 web 构建用来呈现的
+`WebViewport` class，见下文），以及 `#[native_components(macos)]`，后者创建一个
+`WgpuDeviceDomain` 并调用 `nsh_render_macos::register_wgpu(components, "dcc.viewport",
+domain, DccScene::default)`。`native/src/scene.rs` 存放两条呈现路径共用的场景：WGSL
+shader、mesh 与地面网格、orbit 相机、输入处理和 render pass。`native/src/DccScene.rs` 在
+macOS 的 wgpu worker 上驱动它；其中没有布局代码。
+
+两半之间使用原生组件协议。`turntable`、`paused`、`frameRate` 和 `shading` 这些 prop 以
+`SceneUpdate::Prop` 到达；`paused` 同时停止视图的连续重绘，因此暂停的视口只呈现其更新导致的
+帧，而 `frameRate` 为本视口的帧率设上限（覆盖域级的 `WgpuOptions::frame_rate` 兜底）。
+`ref.command("resetCamera")` 以 `SceneUpdate::Command` 到达。指针与滚轮输入以
+`SceneUpdate::Input` 到达，不经过 JavaScript 往返。结果通过 `cx.emit` 回传：`deviceReady`
+（domain id、backend 和设备代际）、`deviceRecovered`（重启后的代际、尝试次数和原因）、
+`selectionChange`、`cameraChange`、`frameStats`（submitted/displayed/coalesced/rendered
+的帧数、收到的 tick 与各跳过原因的计数、tick 间隔和实测有效帧率——状态栏显示该帧率）以及
+`error`。像素从不经过 JavaScript；由 presenter 呈现。在示例日志中，两个视口报告相同的
+device domain id 和 Metal backend，并且都打出 "render target presentation: IOSurface
+(BGRA8Unorm)"。
+
+## 帧时钟与可见性（macOS）
+
+每个可见视口挂一颗 `NSView.displayLink`（要求 macOS 14 或更高），共享的 device domain 是
+唯一的逻辑时钟：它把属于同一 vsync 的 link 回调去重——显示器上的每个视图都会各自触发——再把
+一个带时间戳的 tick 扇出给所有可见 worker。tick 之间，worker 阻塞在自己的 channel 上而不是
+轮询，因此空闲的 on-demand 视口没有唤醒成本，不可见的视口（隐藏、最小化、被完全遮挡、不在任何
+屏幕上、app 被隐藏、或零尺寸）收不到 tick，也完全不渲染、不占 GPU；重新显示后的第一个 tick
+就会再画。On-demand（默认）每个 tick 最多渲染一帧且只在 dirty 时；`paused: false` 运行
+continuous 模式，每个 tick 都渲染。指针输入把 worker 标记为 dirty，下一个 tick 画出它，所以
+输入在一个 vsync 内得到响应——而不是在已经在显示的那一帧内。若某个 tick 发现所有目标槽位仍被
+显示侧占着，这一帧不会丢：渲染保持挂起，并按完成轮询的节奏（4 ms）重试，于是 vsync 中途释放
+的槽位会被立即使用，只有更新的 tick 才会取代它。每个活跃 worker 每秒在 `-v` 下打一行
+`pacing`：各计数的增量、busy tick 被哪种槽位状态挡住，以及从 tick 到槽位可复用的各阶段平均与
+最坏耗时。
+
+帧率上限分两级：`WgpuOptions::frame_rate` 是域级兜底，视口的 `frameRate` prop 覆盖它。域会
+向 AppKit 请求可见视口中最高的那个帧率，worker 也会跳过比自身上限更早到达的 tick。跳过会统计
+在 `frameStats` 中（`skippedInvisible`、`skippedCapped`、`skippedBusy`，与 `ticks`、
+`rendered`、tick 间隔和实测 `effectiveRate` 并列）。丢失或被替换的设备会通过一条 wake 消息
+立即通知到哪怕隐藏中的 worker，因此设备恢复在隐藏时也仍然有效。
+
+## Web MVP：WebAssembly 中的 WebGPU
+
+NSH 的 web 运行时没有原生组件，所以 `nativeComponent("dcc.viewport")` 在那里只是一个空盒子。
+Web MVP 改为通过 NSH 的 `<Image>` 呈现同一场景。`native/src/web.rs` 在应用的 UI set 中注册
+一个 `WebViewport` class；该 class 每次调用用 wgpu 的 WebGPU 后端
+（`crates/nsh-render-web`）离屏渲染一帧，回读成 RGBA8 像素并返回
+`data:image/png;base64,` URL。`App.tsx` 每个视口保留一个实例，在 turntable 运行时（或输入、
+布局、prop 变化使场景 dirty 时）每个动画帧 await 一次 `render(width, height, time)`，把结果
+设为 image 的 `src`。image 视图会一直显示最后解码完成的帧，直到下一帧解码完成，因此呈现不会
+在帧之间变黑。场景就是 macOS 路径也编译的共享 `native/src/scene.rs`，所以 shader、几何、
+相机和着色模式都一致。
+
+这是 WebGPU-in-WebAssembly 变体；CPU 光栅化回退没有用上。开发机器上的 headless Chrome 提供了
+真实的、由 Metal 支撑的 WebGPU adapter。
+
+```sh
+AR_wasm32_unknown_unknown="$HOME/.rustup/toolchains/1.98.1-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-ar" \
+CC_wasm32_unknown_unknown=clang \
+  nsh run --target web examples/dcc-demo
+```
+
+前置条件：`wasm32-unknown-unknown` rust target、`llvm-tools` rustup component（提供上面用到的
+`llvm-ar`；较新的 Apple clang 已能把 C 编译到 wasm32），以及与运行时记录的版本匹配的
+`wasm-bindgen-cli`（当前是 `cargo install wasm-bindgen-cli --version 0.2.130`）。AR/CC
+覆盖项把 CLI 指向该归档器和支持 wasm 的 clang。该命令构建 web 运行时（含 wasm-bindgen）、
+启动开发服务器并打印应用地址；用支持 WebGPU 的浏览器打开它。
+
+真实可用的部分：同一个 cube 与网格的 WebGPU 渲染、material 与 normal 两种着色模式、拖拽
+orbit、滚轮缩放与双指 pinch 缩放（视口的 `onWheel` 在鼠标滚轮或触控板滚动时缩放；Safari 之外
+的浏览器把触控板 pinch 报告为 Ctrl + wheel，带 `modifiers.control` 到达并同样缩放）、面板
+按钮（reset camera、暂停/恢复 turntable、颜色模式）、点击选中，以及实时状态行（相机、帧数、
+渲染尺寸、实测帧率）。
+
+受限的部分：每个视口各持有一个 WebGPU device（没有共享 device domain）；每一帧都以 PNG
+data URL 跨过去，所以帧率低于 IOSurface 路径——在开发机器上 924×313 时每视口约 53 fps；并且
+必须支持 WebGPU——否则该 class 会以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝，状态行显示
+该错误。
+
+### 从另一台机器打开示例
+
+WebGPU 需要安全上下文（secure context），浏览器不会把
+`http://<the-machine's-LAN-IP>:8791/` 当作安全上下文，而回环地址
+`http://127.0.0.1:8791/` 是。用 LAN 地址打开时页面能加载，但视口保持空白，状态行报告
+`Render error · ERR_FEATURE_UNAVAILABLE_ON_PLATFORM: no WebGPU adapter: … webgpu found no
+adapters`。没有 WebGPU 的浏览器、或完全没有 GPU adapter 的平台，会显示同样的错误。
+
+从另一台机器访问示例有两种方式：
+
+- 在 dev server 前面放一个 HTTPS 端点。自签证书就够：浏览器警告一次，接受警告后 WebGPU 即可
+  用。反向代理的实现不限；它必须转发到 `http://127.0.0.1:<the dev server's port>`，并透传
+  开发会话使用的 WebSocket upgrade，否则页面永远连不上。
+- 用 SSH 隧道转发到 dev server 的回环端口：
+
+  ```sh
+  ssh -N -L 18791:127.0.0.1:8791 user@host
+  ```
+
+  然后打开 `http://127.0.0.1:18791/`。回环地址本身就是安全上下文，不涉及证书。
+
+## 运行
+
+工作区使用 `vendor/nsh` submodule 及其固定的 Rust 1.98.1 toolchain。若 `nsh` CLI 在 PATH
+上：
+
+```sh
+nsh run examples/dcc-demo
+```
+
+或直接通过 vendor 里的 CLI：
+
+```sh
+cargo run --manifest-path vendor/nsh/Cargo.toml -p nsh-cli -- run "$PWD/examples/dcc-demo"
+```
+
+在视口里拖拽即可 orbit，滚轮缩放，点击 cube 选中它，并用 NSH 面板重置相机、暂停 turntable
+或切换 material/normal 颜色。
+
+## 测试
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets
+```
+
+要通过与 NSH 原生测试相同的 `cacheDisplayInRect:` 机制运行真实的 AppKit 渲染器并抓取窗口：
+
+```sh
+mkdir -p "$PWD/target"
+NSH_RENDER_CAPTURE="$PWD/target/dcc-demo.png" cargo run --manifest-path vendor/nsh/Cargo.toml -p nsh-cli -- run "$PWD/examples/dcc-demo"
+```
+
+截图会在第 8 个已呈现帧之后写出（`NSH_RENDER_CAPTURE_AFTER=<serial>` 可以推迟它，因此一次
+运行可以截取已稳定或已恢复的视口，而不是启动阶段的帧）。它走真实的 wgpu/Metal 管线和 AppKit
+合成，不同于 headless 截图。
+
+两个诊断开关可以在真实运行中验证设备恢复（默认都关闭；worker 在 spawn 时读取一次）：
+
+```sh
+# 在第 30 帧提交后立刻销毁设备；日志随后会出现 ERR_NSH_RENDER_DEVICE_LOST
+# 错误、带新代际的第二次 deviceReady，以及 deviceRecovered——视口继续绘制。
+NSH_RENDER_FORCE_DEVICE_LOST=30 nsh run -v examples/dcc-demo
+
+# 让 worker 的第二次 setup 调用（第一次恢复重试）失败一次。
+NSH_RENDER_FORCE_SETUP_FAILURE=2 nsh run -v examples/dcc-demo
+```
+
+第三个开关（仅 macOS，默认关闭）用于验证可见性调度：
+
+```sh
+# 每隔 180 个 tick，视口报告自己隐藏 180 个 tick 再恢复可见：日志显示这些
+# 翻转，隐藏期间帧计数冻结（CPU 也是），并自行恢复渲染。带 `,destroy` 后缀
+# 时还会在第一次隐藏时销毁设备，隐藏中的 worker 依然能恢复——日志会在没有
+# 绘制任何帧的情况下出现 deviceRecovered。计数随 link 触发的 tick 推进，
+# 所以窗口必须处于显示状态（最小化、被遮挡或锁屏时不会触发）。
+NSH_RENDER_FORCE_HIDDEN=180,destroy nsh run -v examples/dcc-demo
+```

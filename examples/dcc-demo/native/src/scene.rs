@@ -1,14 +1,18 @@
-use std::{f32::consts::PI, sync::Arc, time::Instant};
+//! The DCC viewport scene shared by every presentation path: the WGSL
+//! shader, the mesh and ground-grid geometry, the orbit camera and the
+//! render pass. `DccScene.rs` drives it on the macOS wgpu worker;
+//! `web.rs` drives it from the WebAssembly WebGPU path.
+
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
-use nsh_render::{PointerPhase, RenderError, SceneUpdate};
-use nsh_render_wgpu::{WgpuContext, WgpuScene, WgpuTarget, wgpu};
+use nsh_render::{PhysicalSize, PointerPhase, RenderError, SceneUpdate};
 use serde_json::{Value as JsonValue, json};
 use wgpu::util::DeviceExt;
 
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
-const SHADER: &str = r#"
+pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
+pub(crate) const SHADER: &str = r#"
 struct Camera {
     view_proj: mat4x4f,
     eye: vec4f,
@@ -119,7 +123,8 @@ fn camera_eye(yaw: f32, pitch: f32, distance: f32) -> Vec3 {
     )
 }
 
-struct SharedDccResources {
+/// The pipeline and mesh buffers every view of the scene shares.
+pub(crate) struct SharedDccResources {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
@@ -127,132 +132,132 @@ struct SharedDccResources {
     bind_group_layout: wgpu::BindGroupLayout,
 }
 
-impl SharedDccResources {
-    fn new(cx: &WgpuContext) -> Result<Self, RenderError> {
-        let device = &cx.device;
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("DCC viewport shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("DCC camera layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
+/// Creates the shared pipeline and mesh buffers for `target_format`.
+pub(crate) fn shared_resources(
+    device: &wgpu::Device,
+    target_format: wgpu::TextureFormat,
+) -> Result<SharedDccResources, RenderError> {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("DCC viewport shader"),
+        source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+    });
+    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("DCC camera layout"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("DCC pipeline layout"),
+        bind_group_layouts: &[Some(&bind_group_layout)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("DCC mesh pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vertex"),
+            compilation_options: Default::default(),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: size_of::<Vertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![
+                    0 => Float32x3,
+                    1 => Float32x3,
+                    2 => Float32x4
+                ],
             }],
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("DCC pipeline layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("DCC mesh pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vertex"),
-                compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x3,
-                        1 => Float32x3,
-                        2 => Float32x4
-                    ],
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fragment"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: cx.target_format(),
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let (vertices, indices) = scene_geometry();
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("DCC shared vertices"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("DCC shared indices"),
-            contents: bytemuck::cast_slice(&indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-        Ok(Self {
-            vertex_buffer,
-            index_buffer,
-            index_count: indices.len() as u32,
-            pipeline,
-            bind_group_layout,
-        })
-    }
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fragment"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: Some(wgpu::Face::Back),
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let (vertices, indices) = scene_geometry();
+    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("DCC shared vertices"),
+        contents: bytemuck::cast_slice(&vertices),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("DCC shared indices"),
+        contents: bytemuck::cast_slice(&indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    Ok(SharedDccResources {
+        vertex_buffer,
+        index_buffer,
+        index_count: indices.len() as u32,
+        pipeline,
+        bind_group_layout,
+    })
 }
 
-pub struct DccScene {
+/// The scene's state and per-view GPU resources. The presentation paths own
+/// device creation, targets and readback; events they should forward come
+/// back through the `emit` callbacks.
+pub(crate) struct DccSceneCore {
     camera: Camera,
     normal_colors: bool,
     turntable: bool,
-    last_frame: Option<Instant>,
     shared: Option<Arc<SharedDccResources>>,
     bind_group: Option<wgpu::BindGroup>,
     uniform: Option<wgpu::Buffer>,
     depth: Option<(wgpu::Texture, wgpu::TextureView, (u32, u32))>,
 }
 
-impl Default for DccScene {
-    fn default() -> Self {
+impl DccSceneCore {
+    pub(crate) fn new() -> Self {
         Self {
             camera: Camera::default(),
             normal_colors: false,
             turntable: true,
-            last_frame: None,
             shared: None,
             bind_group: None,
             uniform: None,
             depth: None,
         }
     }
-}
 
-impl WgpuScene for DccScene {
-    fn setup(&mut self, cx: &WgpuContext) -> Result<(), RenderError> {
-        let shared =
-            cx.shared_resource("dcc-demo/mesh-pipeline-v1", || SharedDccResources::new(cx))?;
-        let uniform = cx.device.create_buffer(&wgpu::BufferDescriptor {
+    /// Creates the view's camera uniform and bind group on the shared
+    /// resources.
+    pub(crate) fn attach(&mut self, device: &wgpu::Device, shared: Arc<SharedDccResources>) {
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("DCC viewport camera uniform"),
             size: size_of::<CameraUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind_group = cx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("DCC viewport camera bind group"),
             layout: &shared.bind_group_layout,
             entries: &[wgpu::BindGroupEntry {
@@ -263,19 +268,31 @@ impl WgpuScene for DccScene {
         self.shared = Some(shared);
         self.uniform = Some(uniform);
         self.bind_group = Some(bind_group);
-        cx.emit(
-            "deviceReady",
-            json!({
-                "domainId": cx.domain_id(),
-                "backend": format!("{:?}", cx.adapter.backend),
-            }),
-        );
-        Ok(())
     }
 
-    fn update(&mut self, cx: &WgpuContext, update: SceneUpdate) -> Result<(), RenderError> {
+    /// Releases the view's GPU resources.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn detach(&mut self) {
+        self.shared = None;
+        self.bind_group = None;
+        self.uniform = None;
+        self.depth = None;
+    }
+
+    /// The camera's yaw, pitch and distance for status displays.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn camera(&self) -> (f32, f32, f32) {
+        (self.camera.yaw, self.camera.pitch, self.camera.distance)
+    }
+
+    /// Applies one ordered update, forwarding the events it causes.
+    pub(crate) fn apply(
+        &mut self,
+        update: &SceneUpdate,
+        emit: &mut dyn FnMut(&'static str, JsonValue),
+    ) {
         match update {
-            SceneUpdate::Prop { name, value } => match &*name {
+            SceneUpdate::Prop { name, value } => match &**name {
                 "turntable" => {
                     self.turntable = value.as_ref().and_then(JsonValue::as_bool).unwrap_or(true)
                 }
@@ -285,21 +302,21 @@ impl WgpuScene for DccScene {
                 }
                 _ => {}
             },
-            SceneUpdate::Command { name, .. } if &*name == "resetCamera" => {
+            SceneUpdate::Command { name, .. } if &**name == "resetCamera" => {
                 self.camera.reset();
-                cx.emit("cameraChange", self.camera.event());
+                emit("cameraChange", self.camera.event());
             }
             SceneUpdate::Input(nsh_render::RenderInput::Pointer { phase, delta, .. }) => {
                 match phase {
                     PointerPhase::Down => {
                         self.camera.dragging = true;
-                        cx.emit("selectionChange", json!({ "ids": ["cube"] }));
+                        emit("selectionChange", json!({ "ids": ["cube"] }));
                     }
                     PointerPhase::Move if self.camera.dragging => {
                         self.camera.yaw -= delta[0] * 0.008;
                         self.camera.pitch += delta[1] * 0.008;
                         self.camera.update();
-                        cx.emit("cameraChange", self.camera.event());
+                        emit("cameraChange", self.camera.event());
                     }
                     PointerPhase::Up => self.camera.dragging = false,
                     _ => {}
@@ -308,71 +325,79 @@ impl WgpuScene for DccScene {
             SceneUpdate::Input(nsh_render::RenderInput::Scroll { delta, .. }) => {
                 self.camera.distance *= (-delta[1] * 0.012).exp();
                 self.camera.update();
-                cx.emit("cameraChange", self.camera.event());
+                emit("cameraChange", self.camera.event());
             }
             _ => {}
         }
-        Ok(())
     }
 
-    fn render(&mut self, cx: &WgpuContext, target: &mut WgpuTarget<'_>) -> Result<(), RenderError> {
-        let dt = self.last_frame.replace(target.now).map_or(0.0, |previous| {
-            target.now.duration_since(previous).as_secs_f32().min(0.1)
-        });
+    /// Advances the turntable by `dt` seconds, unless a drag holds the camera.
+    pub(crate) fn advance(&mut self, dt: f32) {
         if self.turntable && !self.camera.dragging {
+            use std::f32::consts::PI;
             self.camera.yaw = (self.camera.yaw + dt * 0.32).rem_euclid(2.0 * PI);
             self.camera.update();
         }
-        self.ensure_depth(cx, target.size);
+    }
+
+    /// Records the scene's render pass into `encoder` for a color target of
+    /// `size`, recreating the depth buffer when the size changed.
+    pub(crate) fn record(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view: &wgpu::TextureView,
+        size: PhysicalSize,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<(), RenderError> {
+        self.ensure_depth(device, size);
         let projection = Mat4::perspective_rh(
             45.0_f32.to_radians(),
-            target.size.width as f32 / target.size.height.max(1) as f32,
+            size.width as f32 / size.height.max(1) as f32,
             0.1,
             100.0,
         );
-        let view = Mat4::look_at_rh(self.camera.eye, Vec3::new(0.0, 0.25, 0.0), Vec3::Y);
+        let view_matrix = Mat4::look_at_rh(self.camera.eye, Vec3::new(0.0, 0.25, 0.0), Vec3::Y);
         let uniform = CameraUniform {
-            view_proj: (projection * view).to_cols_array_2d(),
+            view_proj: (projection * view_matrix).to_cols_array_2d(),
             eye: self.camera.eye.extend(1.0).into(),
             params: [self.normal_colors as u32 as f32, 0.0, 0.0, 0.0],
         };
-        cx.queue.write_buffer(
+        queue.write_buffer(
             self.uniform.as_ref().unwrap(),
             0,
             bytemuck::bytes_of(&uniform),
         );
         let shared = self.shared.as_ref().unwrap();
         let (_, depth, _) = self.depth.as_ref().unwrap();
-        let mut pass = target
-            .encoder
-            .begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("DCC main pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target.view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.018,
-                            g: 0.023,
-                            b: 0.035,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("DCC main pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.018,
+                        g: 0.023,
+                        b: 0.035,
+                        a: 1.0,
                     }),
-                    stencil_ops: None,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
                 }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
         pass.set_pipeline(&shared.pipeline);
         pass.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[]);
         pass.set_vertex_buffer(0, shared.vertex_buffer.slice(..));
@@ -382,16 +407,7 @@ impl WgpuScene for DccScene {
         Ok(())
     }
 
-    fn teardown(&mut self) {
-        self.shared = None;
-        self.bind_group = None;
-        self.uniform = None;
-        self.depth = None;
-    }
-}
-
-impl DccScene {
-    fn ensure_depth(&mut self, cx: &WgpuContext, size: nsh_render::PhysicalSize) {
+    fn ensure_depth(&mut self, device: &wgpu::Device, size: PhysicalSize) {
         let extent = (size.width, size.height);
         if self
             .depth
@@ -400,7 +416,7 @@ impl DccScene {
         {
             return;
         }
-        let texture = cx.device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("DCC depth"),
             size: wgpu::Extent3d {
                 width: size.width,

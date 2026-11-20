@@ -1,0 +1,5 @@
+{
+  "name": "NSH Render DCC Demo",
+  "id": "dev.nsh.render.dccdemo",
+  "rust": "native"
+}

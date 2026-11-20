@@ -1,13 +1,18 @@
 use std::{
     any::Any,
     collections::HashMap,
-    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
+use crossbeam_channel::{Sender, TrySendError};
 use nsh_render::RenderError;
 use serde_json::Value as JsonValue;
 
-use crate::{EventSink, FrameSink, RenderEvent, WgpuHandle, WgpuScene, wgpu};
+use crate::{EventSink, FrameSink, Message, RenderEvent, WgpuHandle, WgpuScene, wgpu};
 
 /// Configuration shared by all scenes in one device domain.
 #[derive(Debug, Clone)]
@@ -24,6 +29,14 @@ pub struct WgpuOptions {
     pub max_side: u32,
     /// Maximum ordered updates waiting in each worker channel.
     pub update_capacity: usize,
+    /// Bounds and pacing for device recovery after a failure.
+    pub recovery: RecoveryOptions,
+    /// The domain-level frame-rate cap in frames per second, applied to
+    /// every viewport without its own `frameRate` prop (`None`: every
+    /// vsync). The domain asks the platform's clock for the highest rate
+    /// among its visible viewports, and each worker also skips a tick that
+    /// arrives sooner than its own cap.
+    pub frame_rate: Option<u32>,
 }
 
 impl Default for WgpuOptions {
@@ -35,15 +48,68 @@ impl Default for WgpuOptions {
             allow_software_adapter: false,
             max_side: 8192,
             update_capacity: 4096,
+            recovery: RecoveryOptions::default(),
+            frame_rate: None,
         }
+    }
+}
+
+/// Bounds and pacing for one worker's device recovery.
+///
+/// A failure (a lost device, a failing `setup`, a failed frame completion)
+/// restarts the worker's device generation: `teardown`, a fresh adapter and
+/// device, then `setup` again. Attempts within one restart are bounded by
+/// `max_attempts` and spaced by an exponential backoff; a restart whose
+/// generation died before `stable_for` counts against the same budget, so a
+/// device that dies immediately after every recovery stops the worker with
+/// one terminal error instead of spinning.
+#[derive(Debug, Clone, Copy)]
+pub struct RecoveryOptions {
+    /// Maximum acquire/setup attempts per restart, and maximum restarts
+    /// without a stable generation in between.
+    pub max_attempts: u32,
+    /// The wait before the second attempt, doubling between attempts.
+    pub initial_backoff: Duration,
+    /// The cap on the exponential backoff.
+    pub max_backoff: Duration,
+}
+
+impl Default for RecoveryOptions {
+    fn default() -> Self {
+        Self {
+            max_attempts: 4,
+            initial_backoff: Duration::from_millis(80),
+            max_backoff: Duration::from_millis(1280),
+        }
+    }
+}
+
+impl RecoveryOptions {
+    /// The wait before attempt `attempt` (1-based); the first attempt is
+    /// immediate, then the backoff doubles up to `max_backoff`.
+    pub(crate) fn backoff(&self, attempt: u32) -> Duration {
+        if attempt <= 1 {
+            return Duration::ZERO;
+        }
+        let shift = (attempt - 2).min(20);
+        self.initial_backoff
+            .saturating_mul(1 << shift)
+            .min(self.max_backoff)
+    }
+
+    /// A generation alive at least this long proves the restart stable and
+    /// resets the restart budget.
+    pub(crate) fn stable_for(&self) -> Duration {
+        self.max_backoff.saturating_mul(8)
     }
 }
 
 /// One AppView's shared adapter, device, queue and typed resource cache.
 ///
-/// Creation is lazy and runs on the first scene worker. Other scene workers
+/// Creation is lazy and runs on a scene worker. Other scene workers
 /// may wait for initialization; the platform UI thread never touches this
-/// blocking path.
+/// blocking path. A recovery replaces the device and bumps the generation;
+/// the domain itself — and its identity — survives.
 #[derive(Clone)]
 pub struct WgpuDeviceDomain {
     inner: Arc<DomainInner>,
@@ -51,7 +117,11 @@ pub struct WgpuDeviceDomain {
 
 type ResourceKey = Arc<str>;
 type SharedResource = Arc<dyn Any + Send + Sync>;
-type ResourceCache = HashMap<ResourceKey, SharedResource>;
+/// Resources are tagged with the device generation that created them: any
+/// entry from an older generation is stale and rebuilt on next access.
+type ResourceCache = HashMap<ResourceKey, (u64, SharedResource)>;
+/// Called after the highest frame-rate cap among visible viewports changes.
+type FrameRateListener = Arc<dyn Fn() + Send + Sync>;
 
 struct DomainInner {
     id: u64,
@@ -59,6 +129,69 @@ struct DomainInner {
     state: Mutex<DomainState>,
     ready: Condvar,
     resources: Mutex<ResourceCache>,
+    /// Bumped on every successful device creation; the first device is 1.
+    generation: AtomicU64,
+    /// The highest generation whose device reported itself lost (0: none).
+    lost_generation: AtomicU64,
+    lost_details: Mutex<Option<LostNotice>>,
+    /// The domain's logical frame clock: the platform's display links drive
+    /// it, and it fans one tick out to every visible worker.
+    clock: Mutex<DomainClock>,
+    /// Called after the highest frame-rate cap among visible viewports
+    /// changes, so the platform's clocks can re-arm their display links.
+    rate_listeners: Mutex<Vec<(u64, FrameRateListener)>>,
+}
+
+/// A worker subscribed to the domain's clock.
+struct ClockSubscriber {
+    token: u64,
+    sender: Sender<Message>,
+    /// Whether the worker's viewport is visible: an invisible one receives
+    /// no ticks, so a hidden viewport costs no wakeups.
+    visible: bool,
+    /// The worker's effective frame-rate cap (`None`: every vsync).
+    frame_rate: Option<u32>,
+}
+
+/// The clock state shared by every worker of the domain.
+#[derive(Default)]
+struct DomainClock {
+    subscribers: Vec<ClockSubscriber>,
+    /// The last fanned-out tick's timestamp: a callback at or before it
+    /// belongs to an already-seen vsync (several display links fire per
+    /// display refresh, all with the same timestamp) and is dropped.
+    last_tick: Option<f64>,
+    /// The aggregate last pushed to the rate listeners.
+    rate: Option<u32>,
+    next_token: u64,
+}
+
+impl DomainClock {
+    /// The highest frame-rate cap among the visible viewports (`None`: at
+    /// least one is uncapped, so the display link runs at the screen's
+    /// rate). No visible viewport: no link runs, the value is moot.
+    fn max_frame_rate(&self) -> Option<u32> {
+        let mut max = None;
+        for subscriber in self.subscribers.iter().filter(|s| s.visible) {
+            let rate = subscriber.frame_rate?;
+            max = Some(max.map_or(rate, |m: u32| m.max(rate)));
+        }
+        max
+    }
+
+    /// Recomputes the aggregate cap; whether it changed.
+    fn rate_changed(&mut self) -> bool {
+        let rate = self.max_frame_rate();
+        std::mem::replace(&mut self.rate, rate) != rate
+    }
+}
+
+/// One device-loss report, stored by the lost callback for the workers.
+#[derive(Debug, Clone)]
+pub(crate) struct LostNotice {
+    pub(crate) generation: u64,
+    pub(crate) reason: wgpu::DeviceLostReason,
+    pub(crate) message: String,
 }
 
 enum DomainState {
@@ -73,6 +206,7 @@ struct SharedDevice {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     adapter: wgpu::AdapterInfo,
+    generation: u64,
 }
 
 impl WgpuDeviceDomain {
@@ -89,6 +223,11 @@ impl WgpuDeviceDomain {
                 state: Mutex::new(DomainState::Empty),
                 ready: Condvar::new(),
                 resources: Mutex::new(HashMap::new()),
+                generation: AtomicU64::new(0),
+                lost_generation: AtomicU64::new(0),
+                lost_details: Mutex::new(None),
+                clock: Mutex::new(DomainClock::default()),
+                rate_listeners: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -108,8 +247,208 @@ impl WgpuDeviceDomain {
         crate::spawn(self.clone(), scene, frame_sink, event_sink)
     }
 
+    /// One display callback from the platform's clock, in seconds on the
+    /// platform's monotonic clock (on macOS, the `CADisplayLink`
+    /// timestamp), with this vsync's period in seconds.
+    ///
+    /// The domain is the single logical clock: a callback at or before the
+    /// last fanned-out timestamp belongs to an already-seen vsync (several
+    /// display links fire per display refresh) and is dropped; every other
+    /// is fanned out as one `Tick` — same timestamp, same interval — to
+    /// every visible worker subscribed to the domain. An invisible
+    /// viewport receives no ticks, so a hidden one costs no wakeups.
+    pub fn tick(&self, now: f64, interval: f64) {
+        let mut dead = Vec::new();
+        let queued_at = Instant::now();
+        let changed = {
+            let mut clock = lock(&self.inner.clock);
+            if clock.last_tick.is_some_and(|last| now <= last) {
+                return;
+            }
+            clock.last_tick = Some(now);
+            for subscriber in &clock.subscribers {
+                if !subscriber.visible {
+                    continue;
+                }
+                match subscriber.sender.try_send(Message::Tick {
+                    now,
+                    interval,
+                    queued_at,
+                }) {
+                    // A full channel already holds a newer tick's work; the
+                    // worker collapses queued ticks into one frame.
+                    Ok(()) | Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Disconnected(_)) => dead.push(subscriber.token),
+                }
+            }
+            if dead.is_empty() {
+                false
+            } else {
+                clock
+                    .subscribers
+                    .retain(|subscriber| !dead.contains(&subscriber.token));
+                clock.rate_changed()
+            }
+        };
+        if changed {
+            self.notify_rate_changed();
+        }
+    }
+
+    /// The highest frame-rate cap among the domain's visible viewports
+    /// (`None`: one is uncapped, so the platform's clock runs at the
+    /// display's rate). The platform asks for this rate on every display
+    /// link it arms; workers still skip ticks sooner than their own cap.
+    pub fn max_frame_rate(&self) -> Option<u32> {
+        lock(&self.inner.clock).max_frame_rate()
+    }
+
+    /// Registers `listener` for changes to [`Self::max_frame_rate`];
+    /// returns its id for [`Self::remove_frame_rate_listener`]. The
+    /// listener runs on the thread the change was made on, after the
+    /// change, and must not call back into the domain synchronously.
+    pub fn add_frame_rate_listener(&self, listener: Arc<dyn Fn() + Send + Sync>) -> u64 {
+        static NEXT_LISTENER: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_LISTENER.fetch_add(1, Ordering::Relaxed);
+        lock(&self.inner.rate_listeners).push((id, listener));
+        id
+    }
+
+    /// Removes the frame-rate listener with `id`.
+    pub fn remove_frame_rate_listener(&self, id: u64) {
+        lock(&self.inner.rate_listeners).retain(|(listener, _)| *listener != id);
+    }
+
+    /// Runs the registered frame-rate listeners.
+    fn notify_rate_changed(&self) {
+        let listeners = lock(&self.inner.rate_listeners).clone();
+        for (_, listener) in listeners {
+            listener();
+        }
+    }
+
+    /// Subscribes a worker's channel to the clock; returns its token. The
+    /// subscription starts visible with the domain-level cap.
+    pub(crate) fn clock_subscribe(&self, sender: Sender<Message>) -> u64 {
+        let (token, changed) = {
+            let mut clock = lock(&self.inner.clock);
+            clock.next_token += 1;
+            let token = clock.next_token;
+            clock.subscribers.push(ClockSubscriber {
+                token,
+                sender,
+                visible: true,
+                frame_rate: self.inner.options.frame_rate,
+            });
+            (token, clock.rate_changed())
+        };
+        if changed {
+            self.notify_rate_changed();
+        }
+        token
+    }
+
+    /// Gates a worker's ticks: while `visible` is false the worker receives
+    /// none. Sent along with the `Visible` message the worker gets itself.
+    pub(crate) fn clock_set_visible(&self, token: u64, visible: bool) {
+        let changed = {
+            let mut clock = lock(&self.inner.clock);
+            let Some(subscriber) = clock.subscribers.iter_mut().find(|s| s.token == token) else {
+                return;
+            };
+            if subscriber.visible == visible {
+                return;
+            }
+            subscriber.visible = visible;
+            clock.rate_changed()
+        };
+        if changed {
+            self.notify_rate_changed();
+        }
+    }
+
+    /// Records a worker's effective frame-rate cap for the aggregate the
+    /// platform asks for.
+    pub(crate) fn clock_set_frame_rate(&self, token: u64, frame_rate: Option<u32>) {
+        let changed = {
+            let mut clock = lock(&self.inner.clock);
+            let Some(subscriber) = clock.subscribers.iter_mut().find(|s| s.token == token) else {
+                return;
+            };
+            if subscriber.frame_rate == frame_rate {
+                return;
+            }
+            subscriber.frame_rate = frame_rate;
+            clock.rate_changed()
+        };
+        if changed {
+            self.notify_rate_changed();
+        }
+    }
+
+    /// Sends `Wake` to every worker, including invisible ones (which
+    /// receive no ticks): a lost or replaced device is noticed by a blocked
+    /// worker at once instead of on its next tick.
+    fn wake_workers(&self) {
+        let clock = lock(&self.inner.clock);
+        for subscriber in &clock.subscribers {
+            if let Err(error) = subscriber.sender.try_send(Message::Wake) {
+                log::debug!(
+                    "render device domain {} cannot wake a worker: {error}",
+                    self.inner.id
+                );
+            }
+        }
+    }
+
+    /// Diagnostics: destroys the domain's current device, as a real device
+    /// loss would. Returns false when no device exists yet. Workers notice
+    /// through the same lost notice and `Wake` as a real loss.
+    #[doc(hidden)]
+    pub fn force_device_lost(&self) -> bool {
+        let shared = {
+            let state = lock(&self.inner.state);
+            match &*state {
+                DomainState::Ready(shared) => shared.clone(),
+                _ => return false,
+            }
+        };
+        shared.device.destroy();
+        // `Device::poll` would deliver the lost callback, but a hidden
+        // worker blocks and never polls: record the notice and wake every
+        // worker directly, so a hidden viewport recovers too.
+        *lock(&self.inner.lost_details) = Some(LostNotice {
+            generation: shared.generation,
+            reason: wgpu::DeviceLostReason::Destroyed,
+            message: "the device was destroyed through the domain's diagnostic".to_owned(),
+        });
+        self.inner
+            .lost_generation
+            .fetch_max(shared.generation, Ordering::Release);
+        self.wake_workers();
+        true
+    }
+
     pub(crate) fn options(&self) -> &WgpuOptions {
         &self.inner.options
+    }
+
+    /// The generation of the domain's current device (0 before the first).
+    pub(crate) fn current_generation(&self) -> u64 {
+        self.inner.generation.load(Ordering::Acquire)
+    }
+
+    /// Whether the device of `generation` reported itself lost.
+    pub(crate) fn device_lost_since(&self, generation: u64) -> bool {
+        self.inner.lost_generation.load(Ordering::Acquire) >= generation
+    }
+
+    /// The stored loss report for `generation`, if that is the one recorded.
+    pub(crate) fn lost_details(&self, generation: u64) -> Option<LostNotice> {
+        let details = lock(&self.inner.lost_details);
+        details
+            .clone()
+            .filter(|notice| notice.generation == generation)
     }
 
     /// The final target format for this platform's preferred presentation.
@@ -124,31 +463,51 @@ impl WgpuDeviceDomain {
         }
     }
 
-    pub(crate) fn context(&self, event_sink: EventSink) -> Result<WgpuContext, RenderError> {
+    /// Returns a context for the domain's current device, replacing the
+    /// device when it is the one the caller is restarting from.
+    ///
+    /// `previous_generation` is the caller's current device generation, or 0
+    /// for a first acquisition. A domain already past it hands out a context
+    /// for the existing newer device, unless that device was reported lost; a
+    /// domain still on the caller's generation transitions to `Creating` and
+    /// this call builds the next generation. Concurrent callers wait: exactly
+    /// one of them creates the new device.
+    pub(crate) fn acquire(
+        &self,
+        previous_generation: u64,
+        event_sink: EventSink,
+    ) -> Result<WgpuContext, RenderError> {
         let mut state = lock(&self.inner.state);
         loop {
             match &*state {
                 DomainState::Ready(shared) => {
-                    return Ok(WgpuContext {
-                        device: shared.device.clone(),
-                        queue: shared.queue.clone(),
-                        adapter: shared.adapter.clone(),
-                        generation: 1,
-                        domain: self.clone(),
-                        event_sink,
-                    });
+                    // Never hand out a device known to be lost.
+                    if shared.generation > previous_generation
+                        && !self.device_lost_since(shared.generation)
+                    {
+                        return Ok(self.context_for(shared, event_sink));
+                    }
+                    *state = DomainState::Creating;
+                    break;
                 }
-                DomainState::Failed(error) => return Err(error.clone()),
+                DomainState::Failed(error) => {
+                    log::info!(
+                        "render device domain {} retrying after: {error}",
+                        self.inner.id
+                    );
+                    *state = DomainState::Creating;
+                    break;
+                }
+                DomainState::Empty => {
+                    *state = DomainState::Creating;
+                    break;
+                }
                 DomainState::Creating => {
                     state = self
                         .inner
                         .ready
                         .wait(state)
                         .unwrap_or_else(|e| e.into_inner());
-                }
-                DomainState::Empty => {
-                    *state = DomainState::Creating;
-                    break;
                 }
             }
         }
@@ -157,26 +516,65 @@ impl WgpuDeviceDomain {
         let created = create_device(self.options());
         let mut state = lock(&self.inner.state);
         match created {
-            Ok(shared) => {
-                *state = DomainState::Ready(shared);
+            Ok(mut shared) => {
+                let generation = self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                shared.generation = generation;
+                // wgpu fires this callback from `Device::poll` once the
+                // device is lost; the workers poll it every frame and pick
+                // the notice up, so detection never blocks a worker. A
+                // hidden worker blocks and never polls, so the callback
+                // also wakes every worker directly.
+                let inner = Arc::downgrade(&self.inner);
+                shared
+                    .device
+                    .set_device_lost_callback(move |reason, message| {
+                        if let Some(inner) = inner.upgrade() {
+                            *lock(&inner.lost_details) = Some(LostNotice {
+                                generation,
+                                reason,
+                                message,
+                            });
+                            inner
+                                .lost_generation
+                                .fetch_max(generation, Ordering::Release);
+                            WgpuDeviceDomain {
+                                inner: inner.clone(),
+                            }
+                            .wake_workers();
+                        }
+                    });
+                // Entries from older generations belong to dead devices.
+                lock(&self.inner.resources).retain(|_, (cached, _)| *cached == generation);
+                *state = DomainState::Ready(shared.clone());
                 self.inner.ready.notify_all();
-                let DomainState::Ready(shared) = &*state else {
-                    unreachable!()
-                };
-                Ok(WgpuContext {
-                    device: shared.device.clone(),
-                    queue: shared.queue.clone(),
-                    adapter: shared.adapter.clone(),
-                    generation: 1,
-                    domain: self.clone(),
-                    event_sink,
-                })
+                // A new generation exists: hidden workers holding an older
+                // one wake and adopt it instead of waiting for their next
+                // tick.
+                self.wake_workers();
+                log::info!(
+                    "render device domain {} generation {generation}: backend={:?} adapter={}",
+                    self.inner.id,
+                    shared.adapter.backend,
+                    shared.adapter.name,
+                );
+                Ok(self.context_for(&shared, event_sink))
             }
             Err(error) => {
                 *state = DomainState::Failed(error.clone());
                 self.inner.ready.notify_all();
                 Err(error)
             }
+        }
+    }
+
+    fn context_for(&self, shared: &SharedDevice, event_sink: EventSink) -> WgpuContext {
+        WgpuContext {
+            device: shared.device.clone(),
+            queue: shared.queue.clone(),
+            adapter: shared.adapter.clone(),
+            generation: shared.generation,
+            domain: self.clone(),
+            event_sink,
         }
     }
 }
@@ -190,7 +588,9 @@ pub struct WgpuContext {
     pub queue: Arc<wgpu::Queue>,
     /// The selected adapter.
     pub adapter: wgpu::AdapterInfo,
-    /// The current context generation.
+    /// The device generation this context belongs to. It starts at 1 and is
+    /// bumped on every device restart; contexts, target pools and frames of
+    /// an older generation are stale and must be rebuilt or dropped.
     pub generation: u64,
     domain: WgpuDeviceDomain,
     event_sink: EventSink,
@@ -217,8 +617,11 @@ impl WgpuContext {
 
     /// Returns a domain-wide typed resource, creating it once on a scene worker.
     ///
-    /// A key is the cache identity. Reusing it with a different Rust type is
-    /// an error rather than a failed downcast or silent resource replacement.
+    /// A key is the cache identity, valid for the context's device generation:
+    /// after a device restart the next call rebuilds the resource on the new
+    /// device instead of handing back one of the dead device. Reusing a key
+    /// with a different Rust type is an error rather than a failed downcast
+    /// or silent resource replacement.
     pub fn shared_resource<T: Any + Send + Sync>(
         &self,
         key: &'static str,
@@ -226,15 +629,24 @@ impl WgpuContext {
     ) -> Result<Arc<T>, RenderError> {
         let cache_key = Arc::<str>::from(key);
         let mut resources = lock(&self.domain.inner.resources);
-        if let Some(resource) = resources.get(&cache_key) {
-            return resource.clone().downcast::<T>().map_err(|_| {
-                RenderError::invalid(format!("shared resource `{key}` changed type"))
-            });
+        if let Some((generation, resource)) = resources.get(&cache_key) {
+            if *generation == self.generation {
+                return resource.clone().downcast::<T>().map_err(|_| {
+                    RenderError::invalid(format!("shared resource `{key}` changed type"))
+                });
+            }
+            if *generation > self.generation {
+                // A newer generation already rebuilt this key. This context is
+                // stale and its worker is restarting; build an uncached
+                // resource rather than evicting the newer generation's entry.
+                return Ok(Arc::new(create()?));
+            }
+            // Stale entry from a superseded device: rebuild it below.
         }
         // Scene workers may wait here while another scene creates a pipeline;
         // no platform UI thread holds or waits for this lock.
         let resource = Arc::new(create()?);
-        resources.insert(cache_key, resource.clone());
+        resources.insert(cache_key, (self.generation, resource.clone()));
         Ok(resource)
     }
 }
@@ -270,16 +682,12 @@ fn create_device(options: &WgpuOptions) -> Result<SharedDevice, RenderError> {
         ..Default::default()
     }))
     .map_err(|error| RenderError::unavailable(format!("cannot create a wgpu device: {error}")))?;
-    log::info!(
-        "render device domain: backend={:?} adapter={} ({})",
-        adapter.get_info().backend,
-        adapter.get_info().name,
-        adapter.get_info().device
-    );
     Ok(SharedDevice {
         device: Arc::new(device),
         queue: Arc::new(queue),
         adapter: adapter.get_info(),
+        // Assigned by `acquire`, which owns generation accounting.
+        generation: 0,
     })
 }
 
@@ -291,17 +699,21 @@ mod tests {
         Arc::new(|_| {})
     }
 
-    #[test]
-    fn concurrent_scenes_share_device_queue_and_typed_resources() {
-        let domain = WgpuDeviceDomain::new(WgpuOptions {
+    fn software_domain() -> WgpuDeviceDomain {
+        WgpuDeviceDomain::new(WgpuOptions {
             allow_software_adapter: true,
             ..Default::default()
-        });
+        })
+    }
+
+    #[test]
+    fn concurrent_scenes_share_device_queue_and_typed_resources() {
+        let domain = software_domain();
         let mut workers = Vec::new();
         for _ in 0..4 {
             let domain = domain.clone();
             workers.push(std::thread::spawn(move || {
-                let cx = domain.context(sink()).expect("a real test adapter");
+                let cx = domain.acquire(0, sink()).expect("a real test adapter");
                 let resource = cx
                     .shared_resource("test-resource", || Ok::<_, RenderError>(42_u32))
                     .unwrap();
@@ -332,6 +744,100 @@ mod tests {
         assert_ne!(
             first.id(),
             WgpuDeviceDomain::new(WgpuOptions::default()).id()
+        );
+    }
+
+    #[test]
+    fn restarts_bump_the_generation_monotonically() {
+        let domain = software_domain();
+        let first = domain.acquire(0, sink()).expect("a real test adapter");
+        assert_eq!(first.generation, 1);
+        // A fresh caller adopts the current device instead of recreating it.
+        let adopted = domain.acquire(0, sink()).unwrap();
+        assert_eq!(adopted.generation, 1);
+        assert!(Arc::ptr_eq(&first.device, &adopted.device));
+        // Restarting from the current generation replaces the device.
+        let second = domain.acquire(first.generation, sink()).unwrap();
+        assert_eq!(second.generation, 2);
+        assert!(!Arc::ptr_eq(&first.device, &second.device));
+        // A worker still on generation 1 adopts generation 2; the domain's
+        // device is not created twice.
+        let late = domain.acquire(first.generation, sink()).unwrap();
+        assert_eq!(late.generation, 2);
+        assert!(Arc::ptr_eq(&second.device, &late.device));
+        let third = domain.acquire(second.generation, sink()).unwrap();
+        assert_eq!(third.generation, 3);
+        assert_eq!(domain.current_generation(), 3);
+    }
+
+    #[test]
+    fn resources_are_rebuilt_for_a_new_generation() {
+        let domain = software_domain();
+        let first = domain.acquire(0, sink()).expect("a real test adapter");
+        let built = AtomicU64::new(0);
+        let one = first
+            .shared_resource("test-resource", || {
+                Ok::<_, RenderError>(built.fetch_add(1, Ordering::Relaxed))
+            })
+            .unwrap();
+        assert_eq!(*one, 0);
+        // Same generation: the cached resource is shared.
+        let again = first
+            .shared_resource("test-resource", || {
+                Ok::<_, RenderError>(built.fetch_add(1, Ordering::Relaxed))
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&one, &again));
+        // A new device generation invalidates the cache: the resource is
+        // rebuilt instead of handing back one of the superseded device.
+        let second = domain.acquire(first.generation, sink()).unwrap();
+        let two = second
+            .shared_resource("test-resource", || {
+                Ok::<_, RenderError>(built.fetch_add(1, Ordering::Relaxed))
+            })
+            .unwrap();
+        assert_eq!(*two, 1);
+        assert!(!Arc::ptr_eq(&one, &two));
+        assert_eq!(built.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn destroying_the_device_posts_a_loss_notice() {
+        let domain = software_domain();
+        let cx = domain.acquire(0, sink()).expect("a real test adapter");
+        assert!(!domain.device_lost_since(cx.generation));
+        cx.device.destroy();
+        // The lost callback fires from `Device::poll`.
+        for _ in 0..500 {
+            let _ = cx.device.poll(wgpu::PollType::Poll);
+            if domain.device_lost_since(cx.generation) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(domain.device_lost_since(cx.generation));
+        let notice = domain.lost_details(cx.generation).expect("loss details");
+        assert_eq!(notice.reason, wgpu::DeviceLostReason::Destroyed);
+    }
+
+    #[test]
+    fn recovery_backoff_doubles_up_to_its_cap() {
+        let recovery = RecoveryOptions {
+            max_attempts: 6,
+            initial_backoff: Duration::from_millis(80),
+            max_backoff: Duration::from_millis(300),
+        };
+        let delays: Vec<_> = (1..=6).map(|attempt| recovery.backoff(attempt)).collect();
+        assert_eq!(
+            delays,
+            [
+                Duration::ZERO,
+                Duration::from_millis(80),
+                Duration::from_millis(160),
+                Duration::from_millis(300),
+                Duration::from_millis(300),
+                Duration::from_millis(300),
+            ]
         );
     }
 }

@@ -3,7 +3,8 @@ members = [
     "crates/nsh-render",
     "crates/nsh-render-wgpu",
     "crates/nsh-render-macos",
-    "examples/dcc-demo",
+    "crates/nsh-render-web",
+    "examples/dcc-demo/native",
 ]
 resolver = "2"
 exclude = ["vendor/nsh"]
@@ -20,6 +21,7 @@ crossbeam-channel = "0.5"
 env_logger = "0.11"
 glam = "0.30"
 log = "0.4"
+png = "0.18"
 pollster = "0.4"
 serde_json = "1"
 wgpu = { version = "29.0.4", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12", "metal", "vulkan", "gles"] }
@@ -30,6 +32,7 @@ nsh-platform-macos = { path = "vendor/nsh/crates/nsh-platform-macos", default-fe
 nsh-render = { path = "crates/nsh-render" }
 nsh-render-wgpu = { path = "crates/nsh-render-wgpu" }
 nsh-render-macos = { path = "crates/nsh-render-macos" }
+nsh-render-web = { path = "crates/nsh-render-web" }
 
 [profile.dev]
 opt-level = 1

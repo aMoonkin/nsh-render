@@ -31,7 +31,8 @@ pub struct WebFrame {
     pub pitch: f64,
     /// The camera's distance from the cube.
     pub distance: f64,
-    /// Whether the cube is selected (a pointer down selects it, as on macOS).
+    /// Whether the cube is selected (a pointer down selects it through the
+    /// scene's placeholder pick on this host).
     pub selected: bool,
     /// The rendering backend, once the device answered (`"BrowserWebGpu"`).
     pub backend: String,
@@ -47,6 +48,9 @@ pub struct WebViewport {
     core: DccSceneCore,
     #[cfg(target_arch = "wasm32")]
     host: Option<nsh_render_web::WebRenderHost>,
+    /// Whether the cube is selected. Picking stays off on this host — the
+    /// web host has no readback service yet (a known follow-up) — so a
+    /// pointer down keeps the placeholder selection.
     selected: bool,
     serial: u32,
     last_frame: Option<f64>,

@@ -31,7 +31,8 @@
   和渲染目标。
 
 Windows、Linux、移动端、直接原生后端及其共享纹理呈现是后续工作。公共 API 尚不稳定。示例的
-点击选中是有意简化的；它还没有实现 ray picking。
+点击选中会渲染一个 id pass，并异步读回光标下的 texel——这是真实的 GPU 拾取，但仍然没有
+ray casting 或 BVH。
 
 从当前切片到可靠渲染组件的工程路线图记录在 [docs/roadmap.md](docs/roadmap.md)。
 
@@ -196,4 +197,13 @@ NSH_RENDER_FORCE_SETUP_FAILURE=2 nsh run -v examples/dcc-demo
 # 绘制任何帧的情况下出现 deviceRecovered。计数随 link 触发的 tick 推进，
 # 所以窗口必须处于显示状态（最小化、被遮挡或锁屏时不会触发）。
 NSH_RENDER_FORCE_HIDDEN=180,destroy nsh run -v examples/dcc-demo
+```
+
+第四个开关用于无人值守地验证点击拾取（不需要真的点击）：
+
+```sh
+# 在记录的第一帧对归一化位置 (0.5, 0.45) 请求一次拾取，并打出读回的
+# id（形如 `NSH_RENDER_PICK_AT picked id 1 at [x, y] ...`，1 是 cube，
+# 0 是空白）。
+NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo
 ```

@@ -251,8 +251,10 @@ the `TargetCapabilities` it actually grants — queryable as
 `WgpuDeviceDomain::capabilities` and `WgpuContext::capabilities`, with
 `target_format()` reading the granted format as the single source of
 truth. The granted format is always the platform's presentation format
-and `copy_source` is always true (picking and capture rely on reading
-the final target back). The target pool, its resize rebuild and the
+and `copy_source` is always true because the CPU-readback presenter
+copies every frame from it (the IOSurface presenter hands the surface to
+Core Animation instead; picking reads the scene's own id texture, and
+capture snapshots the window). The target pool, its resize rebuild and the
 maximum-side quota read the granted capabilities. A preference the
 platform cannot grant is downgraded with a spelled-out reason in a
 stable order and reported once per worker as a `targetChanged` event

@@ -503,7 +503,7 @@ struct Generation {
 fn readback_targets(
     device: &wgpu::Device,
     size: PhysicalSize,
-    format: wgpu::TextureFormat,
+    capabilities: &TargetCapabilities,
 ) -> Vec<TargetSlot> {
     (0..3)
         .map(|_| {
@@ -515,9 +515,9 @@ fn readback_targets(
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
-                sample_count: 1,
+                sample_count: capabilities.sample_count,
                 dimension: wgpu::TextureDimension::D2,
-                format,
+                format: capabilities.format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
@@ -549,17 +549,20 @@ fn readback_targets(
 fn targets(
     device: &wgpu::Device,
     size: PhysicalSize,
-    format: wgpu::TextureFormat,
+    capabilities: &TargetCapabilities,
 ) -> Vec<TargetSlot> {
     #[cfg(target_vendor = "apple")]
-    if format == wgpu::TextureFormat::Bgra8Unorm
-        && let Some(slots) = surface::slots(device, size)
+    if capabilities.format == wgpu::TextureFormat::Bgra8Unorm
+        && let Some(slots) = surface::slots(device, size, capabilities.sample_count)
     {
         log::info!("render target presentation: IOSurface (BGRA8Unorm)");
         return slots;
     }
-    log::info!("render target presentation: asynchronous CPU readback ({format:?})");
-    readback_targets(device, size, format)
+    log::info!(
+        "render target presentation: asynchronous CPU readback ({:?})",
+        capabilities.format
+    );
+    readback_targets(device, size, capabilities)
 }
 
 /// One scene's render worker: owns the scene, the pending updates and the
@@ -579,6 +582,11 @@ struct Worker<S> {
     readback: ReadbackService,
     /// The generation of the last acquired device (0 before the first).
     previous_generation: u64,
+    /// Whether the granted-target report (`targetChanged`) was emitted: it
+    /// goes out once per worker, after the first successful establish —
+    /// a restart grants the same capabilities, so re-reporting would be
+    /// noise.
+    target_reported: bool,
     /// The viewport's scale factor, re-applied to each generation's context.
     scale_factor: f32,
     /// Restarts since the last generation that reached `stable_for`.
@@ -668,6 +676,7 @@ impl<S: WgpuScene> Worker<S> {
             generation: None,
             readback: ReadbackService::new(),
             previous_generation: 0,
+            target_reported: false,
             scale_factor: 1.0,
             restart_streak: 0,
             updates,
@@ -725,14 +734,29 @@ impl<S: WgpuScene> Worker<S> {
         }
         self.scene.setup(&cx)?;
         self.previous_generation = cx.generation;
+        let capabilities = cx.capabilities();
         // A zero-sized viewport gets no targets until it has an extent.
         let pool_size = if self.size.is_empty() {
             PhysicalSize::new(1, 1)
         } else {
             self.size
         };
-        let slots = targets(&cx.device, pool_size, cx.target_format());
+        let slots = targets(&cx.device, pool_size, &capabilities);
         let (completed_tx, completed) = crossbeam_channel::unbounded();
+        if !self.target_reported {
+            self.target_reported = true;
+            let downgrades = self.domain.target_downgrades();
+            if !downgrades.is_empty() {
+                cx.emit(
+                    "targetChanged",
+                    json!({
+                        "requested": self.options.target.json(),
+                        "granted": capabilities.json(),
+                        "reasons": downgrades,
+                    }),
+                );
+            }
+        }
         self.generation = Some(Generation {
             cx,
             slots,
@@ -1274,7 +1298,8 @@ impl<S: WgpuScene> Worker<S> {
             self.pacing.skipped_invisible += 1;
             return None;
         }
-        if self.size.width > self.options.max_side || self.size.height > self.options.max_side {
+        let max_size = generation.cx.capabilities().max_size;
+        if self.size.width > max_size || self.size.height > max_size {
             (self.event_sink)(RenderEvent::Error(RenderError::new(
                 "ERR_NSH_QUOTA_EXCEEDED",
                 format!(
@@ -1292,11 +1317,8 @@ impl<S: WgpuScene> Worker<S> {
                 .is_some_and(|slot| slot.size != self.size)
             && generation.slots.iter().all(|slot| !slot.in_flight)
         {
-            generation.slots = targets(
-                &generation.cx.device,
-                self.size,
-                generation.cx.target_format(),
-            );
+            let capabilities = generation.cx.capabilities();
+            generation.slots = targets(&generation.cx.device, self.size, &capabilities);
             generation.shown = None;
             self.dirty = true;
         }
@@ -1475,7 +1497,7 @@ mod tests {
         let events: EventSink = Arc::new(|_| {});
         let cx = domain.acquire(0, events).expect("Metal test device");
         assert_eq!(cx.target_format(), wgpu::TextureFormat::Bgra8Unorm);
-        let slots = targets(&cx.device, PhysicalSize::new(64, 32), cx.target_format());
+        let slots = targets(&cx.device, PhysicalSize::new(64, 32), &cx.capabilities());
         assert_eq!(slots.len(), 3);
         assert!(slots.iter().all(|slot| {
             matches!(slot.backing, TargetBacking::Surface { .. }) && !slot.in_flight
@@ -2689,6 +2711,185 @@ mod readback_tests {
                 .any(|error| error.code == "ERR_NSH_RENDER_DEVICE_LOST"),
             "the restart was exercised: {:?}",
             rig.errors()
+        );
+        rig.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use std::{
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use super::*;
+
+    /// A scene that renders nothing; the worker's `targetChanged` report is
+    /// observed through the business events, frames through the frame sink.
+    struct TestScene {
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl WgpuScene for TestScene {
+        fn setup(&mut self, _cx: &WgpuContext) -> Result<(), RenderError> {
+            Ok(())
+        }
+
+        fn render(
+            &mut self,
+            _cx: &WgpuContext,
+            _target: &mut WgpuTarget<'_>,
+        ) -> Result<(), RenderError> {
+            Ok(())
+        }
+    }
+
+    impl Drop for TestScene {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// What the worker emitted, split by kind for assertions.
+    #[derive(Default)]
+    struct Observed {
+        business: Mutex<Vec<(String, JsonValue)>>,
+        frames: AtomicU64,
+    }
+
+    struct Rig {
+        observed: Arc<Observed>,
+        dropped: Arc<AtomicBool>,
+        handle: WgpuHandle,
+    }
+
+    impl Rig {
+        fn target_changed(&self) -> Vec<JsonValue> {
+            self.observed
+                .business
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|(name, _)| name == "targetChanged")
+                .map(|(_, data)| data.clone())
+                .collect()
+        }
+
+        fn frames(&self) -> u64 {
+            self.observed.frames.load(Ordering::SeqCst)
+        }
+
+        fn shutdown(&self) {
+            self.handle.shutdown();
+            wait_for("worker shutdown", || self.dropped.load(Ordering::SeqCst));
+        }
+    }
+
+    fn spawn_rig(preference: TargetPreference) -> Rig {
+        let observed = Arc::new(Observed::default());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let domain = WgpuDeviceDomain::new(WgpuOptions {
+            allow_software_adapter: true,
+            target: preference,
+            recovery: RecoveryOptions {
+                max_attempts: 3,
+                initial_backoff: Duration::from_millis(20),
+                max_backoff: Duration::from_millis(40),
+            },
+            ..Default::default()
+        });
+        let frame_sink: FrameSink = {
+            let observed = observed.clone();
+            Arc::new(move |_| {
+                observed.frames.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let event_sink: EventSink = {
+            let observed = observed.clone();
+            Arc::new(move |event| {
+                if let RenderEvent::Business { name, data } = event {
+                    observed
+                        .business
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((name.to_string(), data));
+                }
+            })
+        };
+        let scene = TestScene {
+            dropped: dropped.clone(),
+        };
+        let handle = domain.spawn(scene, frame_sink, event_sink);
+        handle.resize(PhysicalSize::new(64, 64));
+        handle.set_continuous(true);
+        Rig {
+            observed,
+            dropped,
+            handle,
+        }
+    }
+
+    fn wait_for(what: &str, condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if condition() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(condition(), "timed out waiting for {what}");
+    }
+
+    #[test]
+    fn target_downgrades_are_reported_once_as_target_changed() {
+        let rig = spawn_rig(TargetPreference {
+            sample_count: 4,
+            ..Default::default()
+        });
+        wait_for("the targetChanged report", || {
+            !rig.target_changed().is_empty()
+        });
+        let events = rig.target_changed();
+        assert_eq!(events.len(), 1, "{events:?}");
+        let event = &events[0];
+        assert_eq!(event["requested"]["sampleCount"], 4);
+        assert_eq!(event["requested"]["colorSpace"], "srgb");
+        assert_eq!(event["requested"]["alpha"], "opaque");
+        assert_eq!(event["granted"]["sampleCount"], 1);
+        assert_eq!(event["granted"]["colorSpace"], "srgb");
+        assert_eq!(event["granted"]["alpha"], "opaque");
+        assert_eq!(event["granted"]["copySource"], true);
+        assert_eq!(
+            event["granted"]["format"],
+            JsonValue::from(format!("{:?}", target::platform_format()))
+        );
+        assert_eq!(event["reasons"], json!(["msaa-not-implemented"]));
+        // Frames keep flowing; the report is not repeated.
+        let frames = rig.frames();
+        wait_for("more frames", || rig.frames() >= frames + 3);
+        assert_eq!(
+            rig.target_changed().len(),
+            1,
+            "still exactly one report: {:?}",
+            rig.target_changed()
+        );
+        rig.shutdown();
+    }
+
+    #[test]
+    fn a_fully_granted_preference_reports_no_target_changed() {
+        let rig = spawn_rig(TargetPreference::default());
+        // Render a few frames: no downgrade exists, so nothing is reported.
+        wait_for("the first frames", || rig.frames() >= 3);
+        assert!(
+            rig.target_changed().is_empty(),
+            "{:?}",
+            rig.target_changed()
         );
         rig.shutdown();
     }

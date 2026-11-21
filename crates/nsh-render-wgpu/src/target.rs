@@ -75,6 +75,17 @@ impl Default for TargetPreference {
     }
 }
 
+impl TargetPreference {
+    /// The `requested` half of a `targetChanged` event, as camelCase JSON.
+    pub(crate) fn json(&self) -> JsonValue {
+        json!({
+            "colorSpace": self.color_space.label(),
+            "alpha": self.alpha.label(),
+            "sampleCount": self.sample_count,
+        })
+    }
+}
+
 /// What the platform actually grants for the final render target.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TargetCapabilities {

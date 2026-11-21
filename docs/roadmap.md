@@ -297,17 +297,32 @@ and tilt, multi-finger gestures, points-to-physical-pixels conversion, and
 input tagged with the camera generation. Middle-drag pan, alt-orbit, box
 select and gizmo dragging all depend on these.
 
-**Today.** `RenderInput` (`crates/nsh-render/src/lib.rs`) carries pointer
-down/move/up with position and delta, and scroll with a precision flag.
-`crates/nsh-render-macos/src/lib.rs` forwards AppKit mouse and wheel events
-and converts logical points to physical pixels through the window's backing
-scale factor. The web viewport maps two-finger gestures and Ctrl+wheel
-pinch onto the same scroll input (`examples/dcc-demo/App.tsx`).
+**Today.** `RenderInput` (`crates/nsh-render/src/lib.rs`) carries full
+pointer transitions (phase, logical position and delta, the button a
+transition belongs to and the held-button mask, modifiers, pointer id and
+device, pressure and tilt), scroll with modifiers, a pinch gesture, key
+transitions on a portable keymap, and focus and capture notifications;
+positions are logical points and convert to physical pixels through
+`WgpuContext::scale_factor`. `UpdateQueue` coalesces only adjacent moves
+of one pointer with identical buttons, modifiers and device. The macOS
+host (`crates/nsh-render-macos/src/lib.rs`) forwards AppKit left, right,
+middle and numbered button events with capture on down and release on up,
+tracking-area enter/leave and moves, `flagsChanged` modifier transitions,
+`keyDown`/`keyUp` mapped from the ANSI virtual key codes (text input and
+IME deliberately excluded), the magnify gesture as pinch with its phases,
+and pressure and tilt. It cancels every held button and the capture when
+the window resigns key, the view is hidden or leaves its window, and
+reports focus on the window's key-status changes. The demo orbits on
+Alt+left drag (a plain left drag past the click threshold orbits too),
+pans on middle drag, zooms on wheel and pinch, and selects on click. The
+web viewport maps two-finger gestures and Ctrl+wheel pinch onto the same
+scroll input (`examples/dcc-demo/App.tsx`).
 
-**Remaining.** Middle and right buttons and their state, modifiers,
-keyboard focus and keymap, native pinch (no magnification forwarding),
-touch, pen pressure and tilt, multi-finger gestures and camera-generation
-tagging.
+**Remaining.** Text input and IME; touch and pen pointers and multi-finger
+gestures (the pinch is forwarded, the rotation gesture is not); a portable
+keymap beyond the ANSI codes and the other platforms' key mappings;
+camera-generation tagging; and the interactions this model enables — box
+select, hover pick and gizmo dragging.
 
 ## P2 — Developer experience and scale
 

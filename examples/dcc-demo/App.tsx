@@ -223,7 +223,11 @@ function SectionTitle(props: { children: string }) {
 function App() {
   const turntable = signal(true);
   const normals = signal(false);
-  const camera = signal(web ? "Orbit: drag · Zoom: wheel / pinch" : "Orbit: drag · Zoom: wheel");
+  const camera = signal(
+    web
+      ? "Orbit: drag · Zoom: wheel / pinch"
+      : "Orbit: Alt+drag · Pan: middle drag · Zoom: wheel / pinch",
+  );
   const selection = signal("Nothing selected");
   const frames = signal(web ? "WebGPU starting…" : "GPU starting…");
   let viewport: NativeComponentRef | undefined;

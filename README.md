@@ -25,8 +25,11 @@ component, render worker, target pool, input transport and presentation.
   viewport (the `frameRate` prop overrides it). If the clock ever stalls,
   a dirty worker renders anyway after about 50 ms, so a dead display link
   cannot wedge the viewport.
-- macOS `NativeComponent` registration with pointer, wheel, resize and DPI
-  forwarding.
+- macOS `NativeComponent` registration with full input forwarding: left,
+  right, middle and numbered mouse buttons with their held state,
+  modifiers, keyboard on the ANSI keymap (no text input), the trackpad
+  pinch gesture, pointer enter/leave, capture, and a cancellation of every
+  held button when the window loses key status — plus resize and DPI.
 - Bounded device recovery: a lost device, a failed frame completion or a
   failing `setup`/`render` restarts the worker's device generation
   (`teardown` → backoff → fresh adapter/device → `setup` → rebuilt target
@@ -210,8 +213,9 @@ or through the vendored CLI directly:
 cargo run --manifest-path vendor/nsh/Cargo.toml -p nsh-cli -- run "$PWD/examples/dcc-demo"
 ```
 
-Drag in the viewport to orbit, use the wheel to zoom, click the cube to select
-it, and use the NSH panel to reset the camera, pause the turntable or switch
+Alt+drag (or plain-drag) in the viewport to orbit, middle-drag to pan, use
+the wheel or a trackpad pinch to zoom, click the cube to select it, and use
+the NSH panel to reset the camera, pause the turntable or switch
 material/normal colors.
 
 ## Test

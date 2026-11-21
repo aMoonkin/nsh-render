@@ -12,7 +12,11 @@ use crossbeam_channel::{Sender, TrySendError};
 use nsh_render::RenderError;
 use serde_json::Value as JsonValue;
 
-use crate::{EventSink, FrameSink, Message, RenderEvent, WgpuHandle, WgpuScene, wgpu};
+use crate::{
+    EventSink, FrameSink, Message, RenderEvent, WgpuHandle, WgpuScene,
+    target::{self, TargetCapabilities, TargetPreference},
+    wgpu,
+};
 
 /// Configuration shared by all scenes in one device domain.
 #[derive(Debug, Clone)]
@@ -31,6 +35,12 @@ pub struct WgpuOptions {
     pub update_capacity: usize,
     /// Bounds and pacing for device recovery after a failure.
     pub recovery: RecoveryOptions,
+    /// The application's preference for the final render target. The domain
+    /// resolves it once at creation into the capabilities it actually
+    /// grants (`WgpuDeviceDomain::capabilities`); a preference it cannot
+    /// grant is downgraded and reported with a reason, never silently
+    /// substituted.
+    pub target: TargetPreference,
     /// The domain-level frame-rate cap in frames per second, applied to
     /// every viewport without its own `frameRate` prop (`None`: every
     /// vsync). The domain asks the platform's clock for the highest rate
@@ -49,6 +59,7 @@ impl Default for WgpuOptions {
             max_side: 8192,
             update_capacity: 4096,
             recovery: RecoveryOptions::default(),
+            target: TargetPreference::default(),
             frame_rate: None,
         }
     }
@@ -126,6 +137,12 @@ type FrameRateListener = Arc<dyn Fn() + Send + Sync>;
 struct DomainInner {
     id: u64,
     options: WgpuOptions,
+    /// The final-target capabilities granted for `options.target`, resolved
+    /// once at creation.
+    capabilities: TargetCapabilities,
+    /// Why each requested target capability was downgraded, in the stable
+    /// order `target::resolve` reports them.
+    downgrades: Vec<&'static str>,
     state: Mutex<DomainState>,
     ready: Condvar,
     resources: Mutex<ResourceCache>,
@@ -216,10 +233,14 @@ impl WgpuDeviceDomain {
         let id = NEXT_ID
             .get_or_init(|| std::sync::atomic::AtomicU64::new(1))
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (capabilities, downgrades) =
+            target::resolve(options.target, options.max_side, target::platform_format());
         Self {
             inner: Arc::new(DomainInner {
                 id,
                 options,
+                capabilities,
+                downgrades,
                 state: Mutex::new(DomainState::Empty),
                 ready: Condvar::new(),
                 resources: Mutex::new(HashMap::new()),
@@ -451,16 +472,23 @@ impl WgpuDeviceDomain {
             .filter(|notice| notice.generation == generation)
     }
 
-    /// The final target format for this platform's preferred presentation.
+    /// The final-target capabilities this domain grants, resolved once from
+    /// `WgpuOptions::target` at creation.
+    pub fn capabilities(&self) -> TargetCapabilities {
+        self.inner.capabilities
+    }
+
+    /// Why each requested target capability was downgraded (empty: the
+    /// preference was granted in full), in the stable order
+    /// `target::resolve` reports them.
+    pub fn target_downgrades(&self) -> &[&'static str] {
+        &self.inner.downgrades
+    }
+
+    /// The final target format: the granted capabilities' format, which is
+    /// the platform's presentation format.
     pub fn target_format(&self) -> wgpu::TextureFormat {
-        #[cfg(target_vendor = "apple")]
-        {
-            wgpu::TextureFormat::Bgra8Unorm
-        }
-        #[cfg(not(target_vendor = "apple"))]
-        {
-            wgpu::TextureFormat::Rgba8Unorm
-        }
+        self.inner.capabilities.format
     }
 
     /// Returns a context for the domain's current device, replacing the
@@ -605,7 +633,14 @@ impl WgpuContext {
         self.domain.id()
     }
 
-    /// The final target format for this platform's preferred presentation.
+    /// The final-target capabilities the domain grants
+    /// (`WgpuDeviceDomain::capabilities`).
+    pub fn capabilities(&self) -> TargetCapabilities {
+        self.domain.capabilities()
+    }
+
+    /// The final target format: the granted capabilities' format
+    /// (`WgpuDeviceDomain::target_format`).
     pub fn target_format(&self) -> wgpu::TextureFormat {
         self.domain.target_format()
     }
@@ -751,6 +786,24 @@ mod tests {
             assert!(Arc::ptr_eq(&contexts[0].1, resource));
             assert_eq!(contexts[0].0.domain_id(), cx.domain_id());
         }
+    }
+
+    #[test]
+    fn capabilities_track_the_domain_options() {
+        let domain = WgpuDeviceDomain::new(WgpuOptions {
+            max_side: 1024,
+            target: TargetPreference {
+                sample_count: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(domain.capabilities().max_size, 1024);
+        assert_eq!(domain.capabilities().format, domain.target_format());
+        assert_eq!(domain.target_downgrades(), ["msaa-not-implemented"]);
+        let domain = WgpuDeviceDomain::new(WgpuOptions::default());
+        assert_eq!(domain.capabilities().max_size, domain.options().max_side);
+        assert!(domain.target_downgrades().is_empty());
     }
 
     #[test]

@@ -67,11 +67,13 @@ mod domain;
 mod readback;
 #[cfg(target_vendor = "apple")]
 mod surface;
+mod target;
 
 pub use domain::{RecoveryOptions, WgpuContext, WgpuDeviceDomain, WgpuOptions};
 #[cfg(target_vendor = "apple")]
 pub use objc2_io_surface::IOSurfaceRef;
 use readback::ReadbackService;
+pub use target::{AlphaMode, ColorSpace, TargetCapabilities, TargetPreference};
 pub use wgpu;
 
 /// A retained IOSurface that can be handed to the main queue for display.

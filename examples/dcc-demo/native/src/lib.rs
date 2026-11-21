@@ -9,7 +9,7 @@ mod web;
 
 use nsh_core::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
-use nsh_render_wgpu::{WgpuDeviceDomain, WgpuOptions};
+use nsh_render_wgpu::{TargetPreference, WgpuDeviceDomain, WgpuOptions};
 
 /// The crate's UI set, which `App.tsx` imports as `dcc-demo/native`. On
 /// macOS it registers nothing to render: the viewport is declared with
@@ -25,7 +25,16 @@ fn native(registry: &mut Registry) {
 /// elements share this domain's Device/Queue and typed GPU resource cache.
 #[native_components(macos)]
 fn components(components: &nsh_platform_macos::Components) {
-    let domain = WgpuDeviceDomain::new(WgpuOptions::default());
+    // Requesting 4x MSAA exercises the negotiation path in a real app: MSAA
+    // is not implemented yet, so the domain grants 1x and each viewport
+    // reports the downgrade once as `targetChanged` (shown in STATUS).
+    let domain = WgpuDeviceDomain::new(WgpuOptions {
+        target: TargetPreference {
+            sample_count: 4,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
     nsh_render_macos::register_wgpu(
         components,
         "dcc.viewport",

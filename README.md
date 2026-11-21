@@ -41,6 +41,13 @@ component, render worker, target pool, input transport and presentation.
   `CALayer.contents`; that path performs no per-frame CPU readback or pixel
   copy. Non-Metal/failed surface allocation falls back to asynchronous RGBA8
   readback into an sRGB `CGImage`.
+- The final target's capabilities are negotiable and queryable: the app
+  states a `TargetPreference`, the domain resolves it once into the
+  `TargetCapabilities` it grants (`WgpuContext::capabilities`), and any gap
+  is reported once per viewport as a `targetChanged` event with the
+  requested values, the granted capabilities and the reasons — never a
+  silent substitution. The demo requests 4× MSAA, which is not implemented,
+  and its status line shows the granted 1×.
 - `examples/dcc-demo` in the standard NSH layout (a TSX app plus a
   `native/` Rust crate, detailed below): two viewports sharing one Metal
   device, pipeline and mesh buffers while keeping independent camera

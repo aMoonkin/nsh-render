@@ -252,36 +252,55 @@ pub trait WgpuScene: Send + 'static {
 /// overflow points — the handle's full worker channel and the worker's
 /// full update queue — are one pipeline to the application, so they share
 /// one latch: the first drop reports a single error, later drops of the
-/// same episode only count, and the first successful delivery after the
-/// burst ends the episode and reports its total as `overloadRecovered`.
+/// same episode only count, and a sustained run of successful deliveries
+/// after the burst ends the episode and reports its total as
+/// `overloadRecovered`. It is a diagnostic counter, not a correctness
+/// mechanism: every drop is counted exactly once and every episode reports
+/// at most one error and one recovery.
 #[derive(Default)]
 struct OverloadLatch {
     overloaded: AtomicBool,
     dropped: AtomicU64,
+    /// Successful deliveries since the last drop: the recovery threshold.
+    deliveries: AtomicU64,
 }
+
+/// How many consecutive deliveries end an overload episode. A channel that
+/// flaps at its bound — one message in, the next one out — must not report
+/// a new episode per gap; only a sustained recovery reports the one event.
+const RECOVERY_DELIVERIES: u64 = 32;
 
 impl OverloadLatch {
     /// Records one dropped update and returns the drop count of the
     /// current episode: 1 marks the episode's first drop — the moment to
     /// report the one error.
     fn note_drop(&self) -> u64 {
+        self.deliveries.store(0, Ordering::Relaxed);
         let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
         self.overloaded.store(true, Ordering::Relaxed);
         dropped
     }
 
-    /// Records one successful delivery: while overloaded this ends the
-    /// episode and returns its drop total; otherwise nothing happened.
+    /// Records one successful delivery: after [`RECOVERY_DELIVERIES`] in a
+    /// row it ends the episode and returns the drop total; otherwise
+    /// nothing happened. The common case is one relaxed load, not a write.
     fn note_delivery(&self) -> Option<u64> {
-        self.overloaded
-            .swap(false, Ordering::Relaxed)
-            .then(|| self.dropped.swap(0, Ordering::Relaxed))
+        if !self.overloaded.load(Ordering::Relaxed) {
+            return None;
+        }
+        if self.deliveries.fetch_add(1, Ordering::Relaxed) + 1 < RECOVERY_DELIVERIES {
+            return None;
+        }
+        self.overloaded.store(false, Ordering::Relaxed);
+        self.deliveries.store(0, Ordering::Relaxed);
+        Some(self.dropped.swap(0, Ordering::Relaxed))
     }
 
     /// Forgets the current episode without reporting it (a reset resends
     /// everything anyway).
     fn clear(&self) {
         self.overloaded.store(false, Ordering::Relaxed);
+        self.deliveries.store(0, Ordering::Relaxed);
         self.dropped.store(0, Ordering::Relaxed);
     }
 }
@@ -3548,7 +3567,12 @@ mod backpressure_tests {
         let latch = OverloadLatch::default();
         assert_eq!(latch.note_drop(), 1, "the first drop is reported");
         assert_eq!(latch.note_drop(), 2, "later drops only count");
-        assert_eq!(latch.note_delivery(), Some(2));
+        // A single delivery is not a recovery: a channel that flaps at its
+        // bound would otherwise report an episode per gap.
+        for delivered in 1..RECOVERY_DELIVERIES {
+            assert_eq!(latch.note_delivery(), None, "delivery {delivered}");
+        }
+        assert_eq!(latch.note_delivery(), Some(2), "the sustained recovery");
         assert_eq!(latch.note_delivery(), None, "the episode ended");
         // A drop after the recovery is a new episode: reported again.
         assert_eq!(latch.note_drop(), 1);

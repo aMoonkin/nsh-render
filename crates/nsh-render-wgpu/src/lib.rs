@@ -546,8 +546,7 @@ impl Generation {
             target_bytes: self.target_bytes,
             pool_slots: self.slots.len() as u32,
             pool_in_flight: self.slots.iter().filter(|slot| slot.in_flight).count() as u32,
-            readback_bytes: first
-                .map_or(0, |slot| readback_bytes(&slot.backing, slot.size.height)),
+            readback_bytes: first.map_or(0, |slot| readback_bytes(&slot.backing, slot.size.height)),
         }
     }
 }
@@ -2345,9 +2344,7 @@ mod clock_tests {
             rig.tick(now.get());
             now.set(now.get() + 1.0 / 120.0);
             rig.stats().is_some_and(|stats| {
-                stats.encode_ms > 0.0
-                    && stats.present_ms > 0.0
-                    && stats.slot_cycle_ms > 0.0
+                stats.encode_ms > 0.0 && stats.present_ms > 0.0 && stats.slot_cycle_ms > 0.0
             })
         });
         // The window that applies an update reports its drain time once it

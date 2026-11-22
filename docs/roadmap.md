@@ -394,16 +394,23 @@ size. The presenter mode must be visible — IOSurface, shared texture,
 DMA-BUF or CPU readback — so a readback path is never mistaken for
 zero-copy.
 
-**Today.** `RenderStats` counts submitted, displayed, coalesced, rendered
-and tick-skipped frames and reports the tick interval and the measured
-frame rate; it reaches the app as `frameStats`
-(`crates/nsh-render/src/lib.rs`). `deviceReady` reports the domain id and
-backend, and the chosen presentation path is logged (`render target
-presentation: IOSurface (BGRA8Unorm)` in `crates/nsh-render-wgpu/src/lib.rs`).
+**Today.** `RenderStats` reports the frame counters (submitted, displayed,
+coalesced, rendered and tick-skipped frames), the tick interval and the
+measured frame rate, plus the facts that decide what those numbers mean:
+the presenter mode (`presentMode`: IOSurface, shared texture, DMA-BUF or
+CPU readback), the device generation, the target's physical size and
+bytes, the target pool's slot count and in-flight slots, the bytes copied
+to the CPU per frame (`readbackBytes`, 0 on the zero-copy path), and the
+per-second update/encode/present/slot-cycle timings with their maxima. It
+reaches the app as `frameStats` (`crates/nsh-render/src/lib.rs`,
+`crates/nsh-render-wgpu/src/lib.rs`), and the same window is logged by the
+worker's pacing line. `deviceReady` reports the domain id, backend, adapter
+name and generation.
 
-**Remaining.** All timings and byte counts, present latency, pool
-occupancy, adapter information, render scale and physical size — and the
-presenter mode must move from the log into the reported statistics.
+**Remaining.** GPU time (timestamp queries), percentile and histogram
+distributions, render scale (not implemented yet), per-pass or per-scene
+breakdowns, and readback bytes for scene-side queries — only the
+presenter's copy is counted today.
 
 ### 14. Automated verification — partial
 

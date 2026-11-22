@@ -48,6 +48,11 @@ component, render worker, target pool, input transport and presentation.
   requested values, the granted capabilities and the reasons — never a
   silent substitution. The demo requests 4× MSAA, which is not implemented,
   and its status line shows the granted 1×.
+- `frameStats` carries the runtime facts: which presenter is live
+  (`iosurface`, `sharedTexture`, `dmaBuf` or `readback`), the target's size
+  and bytes, the target pool's occupancy, and per-second update, encode and
+  present timings — so a fallback to CPU readback can never be mistaken for
+  the zero-copy path.
 - `examples/dcc-demo` in the standard NSH layout (a TSX app plus a
   `native/` Rust crate, detailed below): two viewports sharing one Metal
   device, pipeline and mesh buffers while keeping independent camera

@@ -250,7 +250,7 @@ its depth buffer (`examples/dcc-demo/native/src/scene.rs`).
 render scale, transparent background and readback support are hardcoded
 today, not queried or agreed.
 
-### 9. Picking and asynchronous queries — not started
+### 9. Picking and asynchronous queries — partial
 
 **Goal.** An object id buffer plus normal/depth/UV buffers, asynchronous
 readback, request ids matched to results with the camera and viewport
@@ -259,12 +259,35 @@ picking. Calls must not block the UI or the render thread: a
 `pick(request_id, x, y)` that answers later as an event with the request id
 and the generation.
 
-**Today.** Nothing. The demo's click selection is a placeholder that emits
-a hardcoded id on pointer down (`examples/dcc-demo/native/src/scene.rs`);
-there is no id buffer and no query protocol.
+**Today.** The asynchronous readback service exists
+(`crates/nsh-render-wgpu/src/readback.rs`): `WgpuTarget::readback` records
+a rectangle copy into the frame's own submission (so the bytes are exactly
+what that frame contained), the pooled staging buffers are mapped after
+the submit, and the tightly packed result is delivered to
+`WgpuScene::readback` from the worker's per-turn device poll, one to three
+frames later, tagged with the requesting frame's `(generation, serial)`
+(`ReadbackRequest`/`ReadbackResult`/`MAX_READBACK_BYTES` in
+`crates/nsh-render/src/lib.rs`). An invalid request is one error event,
+never a device restart; a restart drops every pending request and the
+whole buffer pool, so a stale result is never delivered. The demo renders
+an id pass (an `R32Uint` texture cleared to 0, one document id per
+fragment, the same depth test as the color pass) after its color pass in
+the same encoder; a pointer down records a 1×1 request at the physical
+texel under the cursor (logical points convert through
+`WgpuContext::scale_factor`), keeps only the latest request and emits
+`selectionChange` from the delivered id — clicking empty space clears the
+selection. `NSH_RENDER_PICK_AT=x,y` picks one normalized position on the
+first frame and logs it, for unattended verification. The web host has no
+readback service yet and keeps the placeholder selection.
 
-**Remaining.** The whole picking pipeline and its asynchronous result
-protocol.
+**Remaining.** Hover pick, box select, the normal/depth/UV buffers and
+their asynchronous queries, and selection arbitration across several
+viewports. The id pass renders every frame; it should render only while a
+pick is pending — in a real scene it is a full second pass over the
+geometry. A delivered readback result and an applied business update each
+mark the worker dirty, so both already draw a frame on their own; if a
+scene ever needs to repaint without one — a persistent hover highlight,
+say — an explicit repaint request can be introduced then.
 
 ### 10. A complete input model — partial
 

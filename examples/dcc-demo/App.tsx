@@ -304,7 +304,9 @@ function App() {
                 );
               }}
               onSelectionChange={({ ids }) => {
-                selection.set(`Selected · ${ids.join(", ")}`);
+                selection.set(
+                  ids.length ? `Selected · ${ids.join(", ")}` : "Nothing selected",
+                );
               }}
               onCameraChange={({ yaw, pitch, distance }) => {
                 camera.set(

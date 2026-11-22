@@ -7,11 +7,15 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
-use nsh_render::{PhysicalSize, PointerPhase, RenderError, SceneUpdate};
+use nsh_render::{
+    PhysicalSize, PointerPhase, ReadbackRequest, ReadbackResult, RenderError, SceneUpdate,
+};
 use serde_json::{Value as JsonValue, json};
 use wgpu::util::DeviceExt;
 
 pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
+/// The picking id texture's format: one document id per texel, 0 for none.
+pub(crate) const ID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 pub(crate) const SHADER: &str = r#"
 struct Camera {
     view_proj: mat4x4f,
@@ -53,6 +57,14 @@ fn fragment(input: VertexOutput) -> @location(0) vec4f {
     let normal_color = normalize(input.normal) * 0.5 + vec3f(0.5);
     let shaded = mix(lit, normal_color, camera.params.x);
     return vec4f(shaded, input.color.a);
+}
+
+@fragment
+fn fragment_id(input: VertexOutput) -> @location(0) u32 {
+    // The document id of the demo's one selectable object, the cube. When a
+    // second Piece arrives, replace this constant with a per-object id
+    // lookup from a Piece table.
+    return 1u;
 }
 "#;
 
@@ -129,6 +141,8 @@ pub(crate) struct SharedDccResources {
     index_buffer: wgpu::Buffer,
     index_count: u32,
     pipeline: wgpu::RenderPipeline,
+    /// The picking pipeline: same geometry, one document id per fragment.
+    id_pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
 }
 
@@ -202,6 +216,52 @@ pub(crate) fn shared_resources(
         multiview_mask: None,
         cache: None,
     });
+    // The picking pass renders the same geometry into the id texture:
+    // integer output, no blending, the same depth test so the frontmost
+    // fragment wins exactly as in the color pass.
+    let id_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("DCC id pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vertex"),
+            compilation_options: Default::default(),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: size_of::<Vertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![
+                    0 => Float32x3,
+                    1 => Float32x3,
+                    2 => Float32x4
+                ],
+            }],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fragment_id"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: ID_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: Some(wgpu::Face::Back),
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
     let (vertices, indices) = scene_geometry();
     let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("DCC shared vertices"),
@@ -218,6 +278,7 @@ pub(crate) fn shared_resources(
         index_buffer,
         index_count: indices.len() as u32,
         pipeline,
+        id_pipeline,
         bind_group_layout,
     })
 }
@@ -233,6 +294,22 @@ pub(crate) struct DccSceneCore {
     bind_group: Option<wgpu::BindGroup>,
     uniform: Option<wgpu::Buffer>,
     depth: Option<(wgpu::Texture, wgpu::TextureView, (u32, u32))>,
+    /// The picking id texture and its view, recreated on a size or device
+    /// generation change.
+    id: Option<(wgpu::Texture, wgpu::TextureView, (u32, u32))>,
+    /// Whether the id pass renders and clicks pick (the macOS host; the
+    /// web host has no readback service yet).
+    picking: bool,
+    /// The latest pointer-down position in logical points, awaiting its
+    /// readback request on the next recorded frame.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pending_pick: Option<[f32; 2]>,
+    /// The next pick request id.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pick_serial: u64,
+    /// The only request whose result is still accepted.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    latest_pick: Option<u64>,
 }
 
 impl DccSceneCore {
@@ -245,6 +322,11 @@ impl DccSceneCore {
             bind_group: None,
             uniform: None,
             depth: None,
+            id: None,
+            picking: false,
+            pending_pick: None,
+            pick_serial: 0,
+            latest_pick: None,
         }
     }
 
@@ -277,6 +359,7 @@ impl DccSceneCore {
         self.bind_group = None;
         self.uniform = None;
         self.depth = None;
+        self.id = None;
     }
 
     /// The camera's yaw, pitch and distance for status displays.
@@ -306,11 +389,24 @@ impl DccSceneCore {
                 self.camera.reset();
                 emit("cameraChange", self.camera.event());
             }
-            SceneUpdate::Input(nsh_render::RenderInput::Pointer { phase, delta, .. }) => {
+            SceneUpdate::Input(nsh_render::RenderInput::Pointer {
+                phase,
+                position,
+                delta,
+            }) => {
                 match phase {
                     PointerPhase::Down => {
                         self.camera.dragging = true;
-                        emit("selectionChange", json!({ "ids": ["cube"] }));
+                        if self.picking {
+                            // The real pick is read back from the id
+                            // texture on the next recorded frame; only the
+                            // latest click is kept.
+                            self.pending_pick = Some(*position);
+                        } else {
+                            // The web host has no readback service yet:
+                            // keep the placeholder selection.
+                            emit("selectionChange", json!({ "ids": ["cube"] }));
+                        }
                     }
                     PointerPhase::Move if self.camera.dragging => {
                         self.camera.yaw -= delta[0] * 0.008;
@@ -351,6 +447,9 @@ impl DccSceneCore {
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<(), RenderError> {
         self.ensure_depth(device, size);
+        if self.picking {
+            self.ensure_id(device, size);
+        }
         let projection = Mat4::perspective_rh(
             45.0_f32.to_radians(),
             size.width as f32 / size.height.max(1) as f32,
@@ -404,6 +503,41 @@ impl DccSceneCore {
         pass.set_index_buffer(shared.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..shared.index_count, 0, 0..1);
         drop(pass);
+        if self.picking {
+            let (_, id_view, _) = self.id.as_ref().unwrap();
+            // The id pass renders the same geometry with the same depth
+            // test right after the color pass, into the id texture cleared
+            // to 0, so a picked texel is the frontmost fragment of exactly
+            // this frame.
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("DCC id pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: id_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&shared.id_pipeline);
+            pass.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[]);
+            pass.set_vertex_buffer(0, shared.vertex_buffer.slice(..));
+            pass.set_index_buffer(shared.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..shared.index_count, 0, 0..1);
+        }
         Ok(())
     }
 
@@ -432,6 +566,109 @@ impl DccSceneCore {
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.depth = Some((texture, view, extent));
+    }
+
+    fn ensure_id(&mut self, device: &wgpu::Device, size: PhysicalSize) {
+        let extent = (size.width, size.height);
+        if self.id.as_ref().is_some_and(|(_, _, old)| *old == extent) {
+            return;
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("DCC picking ids"),
+            size: wgpu::Extent3d {
+                width: size.width,
+                height: size.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: ID_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.id = Some((texture, view, extent));
+    }
+}
+
+/// GPU picking: the id pass, the click's readback request and the
+/// selection. Only the latest request's result is accepted; everything
+/// older — a superseded click or a dead device generation — is dropped.
+/// The web host has no readback service yet, so these are used only by the
+/// macOS scene.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+impl DccSceneCore {
+    /// Turns GPU picking on or off.
+    pub(crate) fn set_picking(&mut self, picking: bool) {
+        self.picking = picking;
+        if !picking {
+            self.pending_pick = None;
+            self.latest_pick = None;
+        }
+    }
+
+    /// The picking id texture of the current size and generation, once a
+    /// frame recorded it.
+    pub(crate) fn id_texture(&self) -> Option<&wgpu::Texture> {
+        self.id.as_ref().map(|(texture, _, _)| texture)
+    }
+
+    /// Takes the pending click, if any, as a 1×1 readback request: the
+    /// logical position scaled to physical texels, rounded and clamped
+    /// into the target.
+    pub(crate) fn take_pick(
+        &mut self,
+        scale_factor: f32,
+        size: PhysicalSize,
+    ) -> Option<ReadbackRequest> {
+        let position = self.pending_pick.take()?;
+        if !self.picking || size.is_empty() {
+            return None;
+        }
+        let origin = [
+            (position[0] * scale_factor)
+                .round()
+                .clamp(0.0, size.width.saturating_sub(1) as f32) as u32,
+            (position[1] * scale_factor)
+                .round()
+                .clamp(0.0, size.height.saturating_sub(1) as f32) as u32,
+        ];
+        Some(self.request_pick(origin))
+    }
+
+    /// Registers the next pick request at a physical texel; only the
+    /// latest request's result is accepted.
+    pub(crate) fn request_pick(&mut self, origin: [u32; 2]) -> ReadbackRequest {
+        self.pick_serial += 1;
+        let request = self.pick_serial;
+        self.latest_pick = Some(request);
+        ReadbackRequest {
+            request,
+            origin,
+            size: PhysicalSize::new(1, 1),
+        }
+    }
+
+    /// Resolves one delivered pick result. The id is one little-endian u32:
+    /// 1 is the cube (the id fragment's document id); 0 clicked empty
+    /// space and clears the selection.
+    pub(crate) fn resolve_pick(
+        &mut self,
+        result: &ReadbackResult,
+        generation: u64,
+        emit: &mut dyn FnMut(&'static str, JsonValue),
+    ) {
+        if result.generation != generation || self.latest_pick != Some(result.request) {
+            return;
+        }
+        self.latest_pick = None;
+        let id = result
+            .bytes
+            .first_chunk::<4>()
+            .map_or(0, |bytes| u32::from_le_bytes(*bytes));
+        let ids: &[&str] = if id == 1 { &["cube"] } else { &[] };
+        emit("selectionChange", json!({ "ids": ids }));
     }
 }
 

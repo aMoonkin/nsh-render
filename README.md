@@ -45,8 +45,8 @@ component, render worker, target pool, input transport and presentation.
 
 Windows, Linux, mobile, direct native backends and their shared-texture
 presentation are subsequent work. The public API is not stable. The demo's
-click selection is intentionally simple; it does not implement ray picking
-yet.
+click selection renders an id pass and reads the texel under the cursor
+back asynchronously — a real GPU pick, still without ray casting or a BVH.
 
 The engineering roadmap from this slice to a reliable render component is
 in [docs/roadmap.md](docs/roadmap.md).
@@ -261,4 +261,14 @@ scheduling:
 # window must be showing (a minimized, covered or locked screen fires
 # none).
 NSH_RENDER_FORCE_HIDDEN=180,destroy nsh run -v examples/dcc-demo
+```
+
+A fourth switch exercises click picking without an actual click, for
+unattended verification:
+
+```sh
+# Requests one pick at the normalized position (0.5, 0.45) on the first
+# recorded frame and logs the delivered id (`NSH_RENDER_PICK_AT picked id
+# 1 at [x, y] ...` — 1 is the cube, 0 empty space).
+NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo
 ```

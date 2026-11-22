@@ -3,7 +3,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -575,6 +575,7 @@ impl WgpuDeviceDomain {
             generation: shared.generation,
             domain: self.clone(),
             event_sink,
+            scale_factor: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
         }
     }
 }
@@ -594,6 +595,8 @@ pub struct WgpuContext {
     pub generation: u64,
     domain: WgpuDeviceDomain,
     event_sink: EventSink,
+    /// The viewport's logical-to-physical scale, as `f32` bits.
+    scale_factor: Arc<AtomicU32>,
 }
 
 impl WgpuContext {
@@ -613,6 +616,20 @@ impl WgpuContext {
             name: name.into(),
             data,
         });
+    }
+
+    /// The viewport's scale factor: how many physical texels one logical
+    /// input point covers (1.0 until the host reports otherwise). Multiply
+    /// a logical pointer position by it to get physical texel coordinates.
+    pub fn scale_factor(&self) -> f32 {
+        f32::from_bits(self.scale_factor.load(Ordering::Relaxed))
+    }
+
+    /// Sets the viewport's scale factor; called by the worker, which
+    /// re-applies the host-reported value to every generation's context.
+    pub(crate) fn set_scale_factor(&self, scale_factor: f32) {
+        self.scale_factor
+            .store(scale_factor.to_bits(), Ordering::Relaxed);
     }
 
     /// Returns a domain-wide typed resource, creating it once on a scene worker.

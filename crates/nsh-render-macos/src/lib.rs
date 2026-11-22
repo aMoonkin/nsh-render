@@ -340,6 +340,7 @@ fn resize(view: &NativeRenderView) {
         .map_or(1.0, |window| window.backingScaleFactor());
     let bounds = view.bounds().size;
     if let Some(handle) = view.ivars().handle.borrow().as_ref() {
+        handle.set_scale_factor(scale as f32);
         handle.resize(PhysicalSize::new(
             (bounds.width * scale).round().max(0.0) as u32,
             (bounds.height * scale).round().max(0.0) as u32,

@@ -459,6 +459,21 @@ pub struct RenderFrame {
     pub generation: u64,
 }
 
+/// How the finished frame reaches the screen.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PresentMode {
+    /// Metal renders into an IOSurface that Core Animation composites.
+    #[default]
+    IoSurface,
+    /// A shared texture handed to the compositor (Windows, later).
+    SharedTexture,
+    /// A DMA-BUF handed to the compositor (Linux, later).
+    DmaBuf,
+    /// A full-frame copy to the CPU, then a CGImage/bitmap.
+    Readback,
+}
+
 /// Frame and tick counters reported by the default wgpu worker.
 ///
 /// The tick counters describe the worker's frame clock: `ticks` counts the
@@ -468,6 +483,18 @@ pub struct RenderFrame {
 /// platform clock's seconds) and period of the last tick; `effective_rate`
 /// is the measured render rate in frames per second over the trailing
 /// second of ticks.
+///
+/// The presenter fields describe the current target pool: which path a
+/// frame takes to the screen (`present_mode` — a CPU readback is never
+/// reported as zero-copy), the device generation producing the frames, the
+/// pool's target extent and byte size, and its occupancy.
+///
+/// The `*_ms` timings are in **milliseconds** (unlike `tick_interval`,
+/// which is in seconds). They are the average and the worst case over the
+/// worker's last completed one-second diagnostic window — the same window
+/// `effective_rate` and the pacing log line describe — not per-frame
+/// values: a snapshot emitted mid-window carries the previous full window's
+/// numbers, and a window without renders reads as zero.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct RenderStats {
     /// Frames submitted to wgpu.
@@ -495,6 +522,44 @@ pub struct RenderStats {
     /// The measured render rate over the trailing second, in frames per
     /// second.
     pub effective_rate: f32,
+    /// How finished frames currently reach the screen.
+    pub present_mode: PresentMode,
+    /// The device generation producing the frames (0 before the first).
+    pub generation: u64,
+    /// The target pool's physical extent.
+    pub target: PhysicalSize,
+    /// The byte count of one pooled target: width × height × the format's
+    /// texel size.
+    pub target_bytes: u64,
+    /// The number of slots in the target pool.
+    pub pool_slots: u32,
+    /// The slots currently submitted and not yet collected.
+    pub pool_in_flight: u32,
+    /// Bytes this frame's presentation copies from the GPU to the CPU, in
+    /// bytes. Always 0 on the IOSurface path; the whole padded target on
+    /// the readback path.
+    pub readback_bytes: u64,
+    /// Average time to drain the update queue through `scene.update`, in
+    /// milliseconds, over the last completed diagnostic second.
+    pub update_ms: f64,
+    /// The worst `update_ms` sample of that window, in milliseconds.
+    pub update_ms_max: f64,
+    /// Average CPU time from `scene.render` to `encoder.finish()`, in
+    /// milliseconds, over the last completed diagnostic second.
+    pub encode_ms: f64,
+    /// The worst `encode_ms` sample of that window, in milliseconds.
+    pub encode_ms_max: f64,
+    /// Average time from submit until the presenter returned, in
+    /// milliseconds, over the last completed diagnostic second.
+    pub present_ms: f64,
+    /// The worst `present_ms` sample of that window, in milliseconds.
+    pub present_ms_max: f64,
+    /// Average time from submit until the slot was picked again for a new
+    /// frame (the whole slot cycle), in milliseconds, over the last
+    /// completed diagnostic second.
+    pub slot_cycle_ms: f64,
+    /// The worst `slot_cycle_ms` sample of that window, in milliseconds.
+    pub slot_cycle_ms_max: f64,
 }
 
 /// The largest payload one readback request may ask for, in bytes
@@ -930,5 +995,48 @@ mod tests {
         // presenter, even with a serial higher than anything shown so far.
         assert!(!gate.accept(99, 1));
         assert!(gate.accept(4, 2));
+    }
+
+    #[test]
+    fn render_stats_defaults_to_an_empty_iosurface_pool() {
+        let stats = RenderStats::default();
+        assert_eq!(stats.present_mode, PresentMode::IoSurface);
+        assert_eq!(stats.generation, 0);
+        assert_eq!(stats.target, PhysicalSize::default());
+        assert_eq!(stats.target_bytes, 0);
+        assert_eq!(stats.pool_slots, 0);
+        assert_eq!(stats.pool_in_flight, 0);
+        assert_eq!(stats.readback_bytes, 0);
+        for timing in [
+            stats.update_ms,
+            stats.update_ms_max,
+            stats.encode_ms,
+            stats.encode_ms_max,
+            stats.present_ms,
+            stats.present_ms_max,
+            stats.slot_cycle_ms,
+            stats.slot_cycle_ms_max,
+        ] {
+            assert_eq!(timing, 0.0);
+        }
+    }
+
+    #[test]
+    fn render_stats_stays_a_plain_copy_value() {
+        let stats = RenderStats {
+            present_mode: PresentMode::Readback,
+            generation: 2,
+            target: PhysicalSize::new(64, 64),
+            target_bytes: 64 * 64 * 4,
+            pool_slots: 3,
+            pool_in_flight: 2,
+            readback_bytes: 64 * 64 * 4,
+            present_ms: 1.5,
+            ..RenderStats::default()
+        };
+        let copied = stats;
+        assert_eq!(copied, stats);
+        assert_eq!(copied.present_mode, PresentMode::Readback);
+        assert_eq!(copied.target, PhysicalSize::new(64, 64));
     }
 }

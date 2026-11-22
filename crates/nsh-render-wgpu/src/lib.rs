@@ -23,11 +23,15 @@
 //! within one vsync of the tick that follows it.
 //!
 //! Once a second each active worker logs a `pacing` line at `info` level:
-//! the counters' deltas, which slot state blocked the busy ticks, and the
-//! average and worst-case time of each phase between a tick being queued
-//! and its slot being reusable (completion, collection, the presentation
-//! hand-off and the display side's surface retention). Nothing else reads
-//! it; a run without `-v` never pays for more than the counters.
+//! the counters' deltas, which slot state blocked the busy ticks, the
+//! presenter mode and pool occupancy, and the average and worst-case time
+//! of each phase between a tick being queued and its slot being reusable
+//! (the update drain, the CPU encode, completion, collection, the
+//! presentation hand-off and the display side's surface retention). The
+//! emitted stats carry the same second's timings as their `*_ms` fields,
+//! taken from the consumed window, so the log and the stats always
+//! describe the same window. Nothing else reads the log; a run without
+//! `-v` never pays for more than the counters.
 //!
 //! # Recovery
 //!
@@ -58,8 +62,8 @@ use std::{
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
 use nsh_render::{
-    PhysicalSize, ReadbackRequest, ReadbackResult, RenderError, RenderFrame, RenderStats,
-    SceneUpdate, UpdateQueue,
+    PhysicalSize, PresentMode, ReadbackRequest, ReadbackResult, RenderError, RenderFrame,
+    RenderStats, SceneUpdate, UpdateQueue,
 };
 use serde_json::{Value as JsonValue, json};
 
@@ -151,7 +155,8 @@ pub enum RenderEvent {
     },
     /// A host or scene error.
     Error(RenderError),
-    /// Counters after a submitted or displayed frame.
+    /// Counters, presenter facts and the last completed diagnostic
+    /// second's timings, after a submitted or displayed frame.
     Stats(RenderStats),
 }
 
@@ -442,6 +447,10 @@ struct Pacing {
     busy_shown: u64,
     /// Slot visits at busy ticks: the display side reports it in use.
     busy_in_use: u64,
+    /// Draining the update queue through `scene.update`.
+    update: Phase,
+    /// `scene.render` to `encoder.finish()` (the CPU encode).
+    encode: Phase,
     /// Tick queued → its render started.
     tick_to_render: Phase,
     /// Submit → the GPU completion callback.
@@ -450,6 +459,10 @@ struct Pacing {
     callback_to_collect: Phase,
     /// Collect → presentation returned (the main-queue hop).
     collect_to_present: Phase,
+    /// Submit → presentation returned: the whole presentation span,
+    /// measured directly so its worst case is real, not a sum of the
+    /// segments' averages.
+    present: Phase,
     /// Present → the slot picked again for a new frame: the display-side
     /// retention (including the frame's tenure on screen) plus any idle
     /// time the pool did not wait on the slot. This is what throttles the
@@ -457,6 +470,23 @@ struct Pacing {
     present_to_free: Phase,
     /// Submit → the slot picked again (the whole slot cycle).
     cycle: Phase,
+}
+
+/// The last completed diagnostic second's phase timings as (average, max)
+/// pairs in milliseconds. The per-frame stats carry this snapshot, so they
+/// describe the same window the pacing log reports: a frame emitted
+/// mid-window reports the previous full second, and a window without
+/// renders reads as zero (as the measured rate decays to zero).
+#[derive(Default, Clone, Copy)]
+struct Timings {
+    /// Draining the update queue through `scene.update`.
+    update: (f64, f64),
+    /// `scene.render` to `encoder.finish()`.
+    encode: (f64, f64),
+    /// Submit → the presenter returned.
+    present: (f64, f64),
+    /// Submit → the slot picked again (the whole slot cycle).
+    cycle: (f64, f64),
 }
 
 enum TargetBacking {
@@ -494,10 +524,100 @@ type Completion = (usize, u64, Instant, Result<(), String>);
 struct Generation {
     cx: WgpuContext,
     slots: Vec<TargetSlot>,
+    /// The byte count of one pooled target (width × height × the format's
+    /// texel size), computed once when the pool is built, for the stats.
+    target_bytes: u64,
     shown: Option<usize>,
     established: Instant,
     completed_tx: Sender<Completion>,
     completed: Receiver<Completion>,
+}
+
+impl Generation {
+    /// The presenter and pool facts a stats snapshot reports: the
+    /// machine-readable answer to how frames reach the screen right now.
+    /// Three slots, so cheap enough to compute per emitted snapshot.
+    fn facts(&self) -> GenerationFacts {
+        let first = self.slots.first();
+        GenerationFacts {
+            generation: self.cx.generation,
+            present_mode: first.map_or(PresentMode::default(), |slot| present_mode(&slot.backing)),
+            target: first.map_or(PhysicalSize::default(), |slot| slot.size),
+            target_bytes: self.target_bytes,
+            pool_slots: self.slots.len() as u32,
+            pool_in_flight: self.slots.iter().filter(|slot| slot.in_flight).count() as u32,
+            readback_bytes: first
+                .map_or(0, |slot| readback_bytes(&slot.backing, slot.size.height)),
+        }
+    }
+}
+
+/// The presenter and target-pool facts one stats snapshot reports.
+#[derive(Clone, Copy)]
+struct GenerationFacts {
+    generation: u64,
+    present_mode: PresentMode,
+    target: PhysicalSize,
+    target_bytes: u64,
+    pool_slots: u32,
+    pool_in_flight: u32,
+    readback_bytes: u64,
+}
+
+/// Builds the stats snapshot to emit: the counters, the last completed
+/// diagnostic second's timings and the live pool's presenter facts. The
+/// presenter fields stay at their defaults before the first generation.
+fn stats_snapshot(
+    base: RenderStats,
+    timings: Timings,
+    facts: Option<GenerationFacts>,
+) -> RenderStats {
+    let mut stats = base;
+    (stats.update_ms, stats.update_ms_max) = timings.update;
+    (stats.encode_ms, stats.encode_ms_max) = timings.encode;
+    (stats.present_ms, stats.present_ms_max) = timings.present;
+    (stats.slot_cycle_ms, stats.slot_cycle_ms_max) = timings.cycle;
+    if let Some(facts) = facts {
+        stats.present_mode = facts.present_mode;
+        stats.generation = facts.generation;
+        stats.target = facts.target;
+        stats.target_bytes = facts.target_bytes;
+        stats.pool_slots = facts.pool_slots;
+        stats.pool_in_flight = facts.pool_in_flight;
+        stats.readback_bytes = facts.readback_bytes;
+    }
+    stats
+}
+
+/// The presenter mode a target backing implies: an IOSurface goes to Core
+/// Animation; anything else is a full-frame CPU readback.
+fn present_mode(backing: &TargetBacking) -> PresentMode {
+    match backing {
+        TargetBacking::Readback { .. } => PresentMode::Readback,
+        #[cfg(target_vendor = "apple")]
+        TargetBacking::Surface { .. } => PresentMode::IoSurface,
+    }
+}
+
+/// The bytes one presented frame copies from the GPU to the CPU on this
+/// backing: the whole padded target on the readback path, nothing on a
+/// shared surface.
+fn readback_bytes(backing: &TargetBacking, height: u32) -> u64 {
+    match backing {
+        TargetBacking::Readback {
+            padded_bytes_per_row,
+            ..
+        } => u64::from(*padded_bytes_per_row) * u64::from(height),
+        #[cfg(target_vendor = "apple")]
+        TargetBacking::Surface { .. } => 0,
+    }
+}
+
+/// The byte count of one render target: width × height × the format's
+/// texel size (0 for a format without a fixed block size; none today).
+fn target_bytes(size: PhysicalSize, format: wgpu::TextureFormat) -> u64 {
+    let texel = u64::from(format.block_copy_size(None).unwrap_or(0));
+    u64::from(size.width) * u64::from(size.height) * texel
 }
 
 fn readback_targets(
@@ -626,6 +746,10 @@ struct Worker<S> {
     busy_deferred: bool,
     /// The per-second pacing diagnostics window.
     pacing: Pacing,
+    /// The last completed diagnostic second's timings: the stats carry
+    /// this snapshot, so a mid-window frame reports the previous full
+    /// second, never a partially accumulated one.
+    timings: Timings,
     running: bool,
 }
 
@@ -696,6 +820,7 @@ impl<S: WgpuScene> Worker<S> {
             stalled: false,
             busy_deferred: false,
             pacing: Pacing::default(),
+            timings: Timings::default(),
             running: true,
         }
     }
@@ -760,6 +885,7 @@ impl<S: WgpuScene> Worker<S> {
         self.generation = Some(Generation {
             cx,
             slots,
+            target_bytes: target_bytes(pool_size, capabilities.format),
             shown: None,
             established: Instant::now(),
             completed_tx,
@@ -815,10 +941,15 @@ impl<S: WgpuScene> Worker<S> {
             }
         }
         if let Some(generation) = self.generation.as_ref() {
-            for update in self.updates.drain() {
-                if let Err(error) = self.scene.update(&generation.cx, update) {
-                    (self.event_sink)(RenderEvent::Error(error));
+            let updates = self.updates.drain();
+            if !updates.is_empty() {
+                let updated_at = Instant::now();
+                for update in updates {
+                    if let Err(error) = self.scene.update(&generation.cx, update) {
+                        (self.event_sink)(RenderEvent::Error(error));
+                    }
                 }
+                self.pacing.update.record(updated_at.elapsed());
             }
         }
         if let Some((now, queued_at)) = self.pending_tick.take() {
@@ -886,7 +1017,9 @@ impl<S: WgpuScene> Worker<S> {
     /// Logs the last diagnostic second's pacing counters and phase timings
     /// and opens a fresh window; silent while nothing ticked or rendered.
     /// One `info` line per worker per second, so it shows at `-v` and is
-    /// otherwise free.
+    /// otherwise free. The timings snapshot the stats carry is taken here,
+    /// from the same consumed window, so the log and the stats always
+    /// describe the same second.
     fn log_pacing(&mut self) {
         let now = Instant::now();
         let Some(started) = self.pacing.started else {
@@ -897,22 +1030,39 @@ impl<S: WgpuScene> Worker<S> {
             return;
         }
         let pacing = std::mem::take(&mut self.pacing);
+        // A consumed window replaces the snapshot even when it was idle:
+        // a second without renders zeroes the timings, as the measured
+        // rate decays to zero.
+        self.timings = Timings {
+            update: pacing.update.read(),
+            encode: pacing.encode.read(),
+            present: pacing.present.read(),
+            cycle: pacing.cycle.read(),
+        };
         if pacing.ticks == 0 && pacing.rendered == 0 && pacing.displayed == 0 {
             return;
         }
+        let facts = self.generation.as_ref().map(Generation::facts);
+        let (update, update_max) = (self.timings.update.0, self.timings.update.1);
+        let (encode, encode_max) = (self.timings.encode.0, self.timings.encode.1);
+        let (present, present_max) = (self.timings.present.0, self.timings.present.1);
         let (tick_to_render, tick_to_render_max) = pacing.tick_to_render.read();
         let (submit_to_callback, submit_to_callback_max) = pacing.submit_to_callback.read();
         let (callback_to_collect, callback_to_collect_max) = pacing.callback_to_collect.read();
         let (collect_to_present, collect_to_present_max) = pacing.collect_to_present.read();
         let (present_to_free, present_to_free_max) = pacing.present_to_free.read();
-        let (cycle, cycle_max) = pacing.cycle.read();
+        let (cycle, cycle_max) = (self.timings.cycle.0, self.timings.cycle.1);
         log::info!(
             "render worker {} of domain {} pacing: {}x{}, {} ticks, {} rendered, {} displayed; \
+            presenter {:?}, pool {} slots, {} in flight; \
             skips {} invisible, {} capped, {} busy (slots: {} in flight, {} shown, {} in use); \
-            ms avg (max, n): tick→render {tick_to_render:.2} ({tick_to_render_max:.2}), \
+            ms avg (max, n): update {update:.2} ({update_max:.2}), \
+            encode {encode:.2} ({encode_max:.2}), \
+            tick→render {tick_to_render:.2} ({tick_to_render_max:.2}), \
             submit→done {submit_to_callback:.2} ({submit_to_callback_max:.2}), \
             done→collect {callback_to_collect:.2} ({callback_to_collect_max:.2}), \
             collect→present {collect_to_present:.2} ({collect_to_present_max:.2}), \
+            present {present:.2} ({present_max:.2}), \
             present→free {present_to_free:.2} ({present_to_free_max:.2}, {}), \
             submit→free {cycle:.2} ({cycle_max:.2}, {})",
             self.id,
@@ -922,6 +1072,9 @@ impl<S: WgpuScene> Worker<S> {
             pacing.ticks,
             pacing.rendered,
             pacing.displayed,
+            facts.map_or(PresentMode::default(), |facts| facts.present_mode),
+            facts.map_or(0, |facts| facts.pool_slots),
+            facts.map_or(0, |facts| facts.pool_in_flight),
             pacing.skipped_invisible,
             pacing.skipped_capped,
             pacing.skipped_busy,
@@ -975,8 +1128,15 @@ impl<S: WgpuScene> Worker<S> {
         self.frame_rate.or(self.options.frame_rate)
     }
 
+    /// Emits a stats snapshot: the counters, the last completed diagnostic
+    /// second's timings and the live pool's presenter facts.
     fn emit_stats(&self) {
-        (self.event_sink)(RenderEvent::Stats(self.stats));
+        let stats = stats_snapshot(
+            self.stats,
+            self.timings,
+            self.generation.as_ref().map(Generation::facts),
+        );
+        (self.event_sink)(RenderEvent::Stats(stats));
     }
 
     /// A lost device, a domain device replaced by another scene, or `None`
@@ -1197,11 +1357,16 @@ impl<S: WgpuScene> Worker<S> {
         let mut cause = None;
         while let Ok((index, serial, callback_at, result)) = generation.completed.try_recv() {
             let collected_at = Instant::now();
+            // The stats facts for this completion: computed with its slot
+            // still counted in flight, corrected below once it is freed.
+            let mut facts = generation.facts();
             let Some(slot) = generation.slots.get_mut(index) else {
                 continue;
             };
             slot.in_flight = false;
-            if let Some(submitted_at) = slot.submitted_at {
+            facts.pool_in_flight = facts.pool_in_flight.saturating_sub(1);
+            let submitted_at = slot.submitted_at;
+            if let Some(submitted_at) = submitted_at {
                 self.pacing
                     .submit_to_callback
                     .record(callback_at.saturating_duration_since(submitted_at));
@@ -1237,12 +1402,19 @@ impl<S: WgpuScene> Worker<S> {
                             serial,
                             generation: generation.cx.generation,
                         }));
+                        if let Some(submitted_at) = submitted_at {
+                            self.pacing.present.record(submitted_at.elapsed());
+                        }
                         self.pacing
                             .collect_to_present
                             .record(collected_at.elapsed());
                         self.stats.displayed += 1;
                         self.pacing.displayed += 1;
-                        (self.event_sink)(RenderEvent::Stats(self.stats));
+                        (self.event_sink)(RenderEvent::Stats(stats_snapshot(
+                            self.stats,
+                            self.timings,
+                            Some(facts),
+                        )));
                     }
                     #[cfg(target_vendor = "apple")]
                     TargetBacking::Surface { surface } => {
@@ -1253,6 +1425,11 @@ impl<S: WgpuScene> Worker<S> {
                             generation: generation.cx.generation,
                         });
                         let presented_at = Instant::now();
+                        if let Some(submitted_at) = submitted_at {
+                            self.pacing
+                                .present
+                                .record(presented_at.saturating_duration_since(submitted_at));
+                        }
                         self.pacing
                             .collect_to_present
                             .record(presented_at.saturating_duration_since(collected_at));
@@ -1260,7 +1437,11 @@ impl<S: WgpuScene> Worker<S> {
                         generation.shown = Some(index);
                         self.stats.displayed += 1;
                         self.pacing.displayed += 1;
-                        (self.event_sink)(RenderEvent::Stats(self.stats));
+                        (self.event_sink)(RenderEvent::Stats(stats_snapshot(
+                            self.stats,
+                            self.timings,
+                            Some(facts),
+                        )));
                     }
                 },
                 Err(error) => {
@@ -1319,6 +1500,7 @@ impl<S: WgpuScene> Worker<S> {
         {
             let capabilities = generation.cx.capabilities();
             generation.slots = targets(&generation.cx.device, self.size, &capabilities);
+            generation.target_bytes = target_bytes(self.size, capabilities.format);
             generation.shown = None;
             self.dirty = true;
         }
@@ -1406,6 +1588,7 @@ impl<S: WgpuScene> Worker<S> {
             generation: generation.cx.generation,
             events: &self.event_sink,
         };
+        let encode_at = Instant::now();
         if let Err(error) = self.scene.render(&generation.cx, &mut target) {
             return Some(error);
         }
@@ -1436,7 +1619,9 @@ impl<S: WgpuScene> Worker<S> {
                 },
             );
         }
-        generation.cx.queue.submit([encoder.finish()]);
+        let finished = encoder.finish();
+        self.pacing.encode.record(encode_at.elapsed());
+        generation.cx.queue.submit([finished]);
         // The frame is on the queue: the readback copies it carries can be
         // mapped now (wgpu refuses to submit a command buffer that uses a
         // buffer with a pending map).
@@ -1502,6 +1687,103 @@ mod tests {
         assert!(slots.iter().all(|slot| {
             matches!(slot.backing, TargetBacking::Surface { .. }) && !slot.in_flight
         }));
+    }
+
+    #[test]
+    fn present_mode_maps_both_backings() {
+        let domain = WgpuDeviceDomain::new(WgpuOptions::default());
+        let events: EventSink = Arc::new(|_| {});
+        let cx = domain.acquire(0, events).expect("Metal test device");
+        // The readback backing: a staging buffer and its padded row.
+        let buffer = cx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test readback"),
+            size: 256 * 64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let readback = TargetBacking::Readback {
+            buffer,
+            padded_bytes_per_row: 256,
+        };
+        assert_eq!(present_mode(&readback), PresentMode::Readback);
+        assert_eq!(readback_bytes(&readback, 64), 256 * 64);
+        let slots =
+            surface::slots(&cx.device, PhysicalSize::new(64, 64), 1).expect("IOSurface slots");
+        assert!(slots.iter().all(|slot| {
+            present_mode(&slot.backing) == PresentMode::IoSurface
+                && readback_bytes(&slot.backing, slot.size.height) == 0
+        }));
+    }
+
+    #[test]
+    fn readback_facts_report_the_copied_bytes() {
+        // The readback presenter cannot be forced on the test device (its
+        // IOSurface allocation does not fail), so the facts of a hand-built
+        // readback pool stand in for the live fallback: a frame on that
+        // path copies the whole padded target, never zero bytes.
+        let domain = WgpuDeviceDomain::new(WgpuOptions::default());
+        let events: EventSink = Arc::new(|_| {});
+        let cx = domain.acquire(0, events).expect("Metal test device");
+        let capabilities = cx.capabilities();
+        let size = PhysicalSize::new(64, 64);
+        let (completed_tx, completed) = crossbeam_channel::unbounded();
+        let generation = Generation {
+            target_bytes: target_bytes(size, capabilities.format),
+            slots: readback_targets(&cx.device, size, &capabilities),
+            cx,
+            shown: None,
+            established: Instant::now(),
+            completed_tx,
+            completed,
+        };
+        let facts = generation.facts();
+        assert_eq!(facts.present_mode, PresentMode::Readback);
+        assert_eq!(facts.target, size);
+        assert_eq!(facts.target_bytes, 64 * 64 * 4);
+        assert_eq!(facts.pool_slots, 3);
+        assert_eq!(facts.pool_in_flight, 0);
+        // 64 texels × 4 bytes is already row-aligned: no padding.
+        assert_eq!(facts.readback_bytes, 64 * 64 * 4);
+    }
+
+    #[test]
+    fn stats_snapshot_combines_counters_timings_and_facts() {
+        let base = RenderStats {
+            submitted: 7,
+            ..RenderStats::default()
+        };
+        let timings = Timings {
+            update: (1.0, 2.0),
+            encode: (3.0, 4.0),
+            present: (5.0, 6.0),
+            cycle: (7.0, 8.0),
+        };
+        let facts = GenerationFacts {
+            generation: 2,
+            present_mode: PresentMode::Readback,
+            target: PhysicalSize::new(32, 16),
+            target_bytes: 32 * 16 * 4,
+            pool_slots: 3,
+            pool_in_flight: 1,
+            readback_bytes: 32 * 16 * 4,
+        };
+        let stats = stats_snapshot(base, timings, Some(facts));
+        assert_eq!(stats.submitted, 7);
+        assert_eq!((stats.update_ms, stats.update_ms_max), (1.0, 2.0));
+        assert_eq!((stats.encode_ms, stats.encode_ms_max), (3.0, 4.0));
+        assert_eq!((stats.present_ms, stats.present_ms_max), (5.0, 6.0));
+        assert_eq!((stats.slot_cycle_ms, stats.slot_cycle_ms_max), (7.0, 8.0));
+        assert_eq!(stats.present_mode, PresentMode::Readback);
+        assert_eq!(stats.generation, 2);
+        assert_eq!(stats.target, PhysicalSize::new(32, 16));
+        assert_eq!(stats.target_bytes, 32 * 16 * 4);
+        assert_eq!(stats.pool_slots, 3);
+        assert_eq!(stats.pool_in_flight, 1);
+        assert_eq!(stats.readback_bytes, 32 * 16 * 4);
+        // Without a generation the counters and timings still apply.
+        let stats = stats_snapshot(base, timings, None);
+        assert_eq!(stats.generation, 0);
+        assert_eq!(stats.update_ms, 1.0);
     }
 }
 
@@ -2010,6 +2292,76 @@ mod clock_tests {
     fn settled(rig: &Rig) -> RenderStats {
         wait_for("the first frame", || !rig.frames().is_empty());
         rig.stats().expect("a frame emits stats")
+    }
+
+    #[test]
+    fn stats_report_the_presenter_and_the_pool() {
+        let rig = spawn_rig(WgpuOptions::default());
+        settled(&rig);
+        // The first frame's submit-time snapshot counts its own slot in
+        // flight; the later display-time one already freed it.
+        let stats = rig
+            .observed
+            .stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .find(|stats| stats.pool_in_flight > 0)
+            .expect("the submit-time snapshot reports its slot in flight");
+        // On Apple the Metal device presents IOSurfaces; anything else is
+        // the CPU readback — never mistaken for zero-copy either way.
+        #[cfg(target_vendor = "apple")]
+        assert_eq!(stats.present_mode, PresentMode::IoSurface);
+        #[cfg(not(target_vendor = "apple"))]
+        assert_eq!(stats.present_mode, PresentMode::Readback);
+        assert_eq!(stats.generation, 1);
+        assert_eq!(stats.pool_slots, 3);
+        assert!(stats.pool_in_flight > 0 && stats.pool_in_flight <= 3);
+        rig.shutdown();
+    }
+
+    #[test]
+    fn stats_carry_the_target_size_and_bytes() {
+        let rig = spawn_rig(WgpuOptions::default());
+        let stats = settled(&rig);
+        assert_eq!(stats.target, PhysicalSize::new(64, 64));
+        // BGRA8/RGBA8: four bytes per texel.
+        assert_eq!(stats.target_bytes, 64 * 64 * 4);
+        rig.shutdown();
+    }
+
+    #[test]
+    fn stats_measure_update_encode_and_present() {
+        use std::cell::Cell;
+
+        let rig = spawn_rig(WgpuOptions::default());
+        rig.handle.set_continuous(true);
+        settled(&rig);
+        // Drive the clock past one full diagnostic second: snapshots then
+        // carry that window's timings, same semantics as `effective_rate`.
+        let now = Cell::new(10.0);
+        wait_for("a full diagnostic window of frames", || {
+            rig.tick(now.get());
+            now.set(now.get() + 1.0 / 120.0);
+            rig.stats().is_some_and(|stats| {
+                stats.encode_ms > 0.0
+                    && stats.present_ms > 0.0
+                    && stats.slot_cycle_ms > 0.0
+            })
+        });
+        // The window that applies an update reports its drain time once it
+        // closes; keep ticking until that second elapses.
+        rig.handle.update(SceneUpdate::Command {
+            name: "touch".into(),
+            args: JsonValue::Null,
+        });
+        wait_for("the update's window to close", || {
+            rig.tick(now.get());
+            now.set(now.get() + 1.0 / 120.0);
+            rig.stats().is_some_and(|stats| stats.update_ms > 0.0)
+        });
+        rig.shutdown();
     }
 
     #[test]

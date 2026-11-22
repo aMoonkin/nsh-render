@@ -140,11 +140,13 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use nsh_render::{PhysicalSize, PointerPhase, RenderInput, SceneUpdate};
+    use nsh_render::{
+        PhysicalSize, PointerButton, PointerInput, PointerPhase, RenderInput, SceneUpdate,
+    };
     use nsh_render_wgpu::{
         EventSink, FrameSink, RenderEvent, WgpuDeviceDomain, WgpuHandle, WgpuOptions,
     };
-    use serde_json::Value as JsonValue;
+    use serde_json::{Value as JsonValue, json};
 
     use super::DccScene;
 
@@ -197,26 +199,54 @@ mod tests {
                 .map(|(_, data)| data["ids"].clone())
         }
 
-        /// Clicks at a logical position and ticks the worker until a
-        /// `selectionChange` arrives (the click's update marks the worker
-        /// dirty, so the frames follow without `set_continuous`).
-        fn click(&self, position: [f32; 2]) -> JsonValue {
-            self.handle.update(SceneUpdate::Input(RenderInput::Pointer {
-                phase: PointerPhase::Down,
-                position,
-                delta: [0.0, 0.0],
-            }));
+        /// The latest `cameraChange`, if one arrived.
+        fn camera(&self) -> Option<JsonValue> {
+            self.events
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+                .rev()
+                .find(|(name, _)| name == "cameraChange")
+                .map(|(_, data)| data.clone())
+        }
+
+        /// Sends one input and ticks the worker until `expect` holds for
+        /// the events it causes (the update marks the worker dirty, so
+        /// the frames follow without `set_continuous`).
+        fn until(&self, updates: &[SceneUpdate], expect: impl Fn(&Rig) -> bool, what: &str) {
+            for update in updates {
+                self.handle.update(update.clone());
+            }
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut now = 0.0_f64;
             while Instant::now() < deadline {
                 now += 1.0 / 60.0;
                 self.domain.tick(now, 1.0 / 60.0);
                 thread::sleep(Duration::from_millis(8));
-                if let Some(ids) = self.selection() {
-                    return ids;
+                if expect(self) {
+                    return;
                 }
             }
-            panic!("no selectionChange within 5 s for a click at {position:?}");
+            panic!("no {what} within 5 s");
+        }
+
+        /// Clicks at a logical position and waits for its
+        /// `selectionChange`.
+        fn click(&self, position: [f32; 2]) -> JsonValue {
+            let mut down = PointerInput::new(PointerPhase::Down, position);
+            down.button = Some(PointerButton::Left);
+            down.buttons.insert(PointerButton::Left);
+            let mut up = PointerInput::new(PointerPhase::Up, position);
+            up.button = Some(PointerButton::Left);
+            self.until(
+                &[
+                    SceneUpdate::Input(RenderInput::Pointer(down)),
+                    SceneUpdate::Input(RenderInput::Pointer(up)),
+                ],
+                |rig| rig.selection().is_some(),
+                &format!("selectionChange for a click at {position:?}"),
+            );
+            self.selection().unwrap()
         }
     }
 
@@ -245,6 +275,31 @@ mod tests {
             ids,
             JsonValue::from(Vec::<String>::new()),
             "the corner is background"
+        );
+    }
+
+    #[test]
+    fn middle_drag_pans_the_camera() {
+        let rig = Rig::spawn();
+        let mut down = PointerInput::new(PointerPhase::Down, [160.0, 120.0]);
+        down.button = Some(PointerButton::Middle);
+        down.buttons.insert(PointerButton::Middle);
+        let mut drag = PointerInput::new(PointerPhase::Move, [200.0, 120.0]);
+        drag.delta = [40.0, 0.0];
+        drag.buttons.insert(PointerButton::Middle);
+        rig.until(
+            &[
+                SceneUpdate::Input(RenderInput::Pointer(down)),
+                SceneUpdate::Input(RenderInput::Pointer(drag)),
+            ],
+            |rig| rig.camera().is_some(),
+            "cameraChange for a middle drag",
+        );
+        let target = rig.camera().unwrap()["target"].clone();
+        assert_ne!(
+            target,
+            json!([0.0, 0.25, 0.0]),
+            "a middle drag must move the camera target off its default"
         );
     }
 }

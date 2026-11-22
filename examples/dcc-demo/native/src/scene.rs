@@ -8,7 +8,8 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use nsh_render::{
-    PhysicalSize, PointerPhase, ReadbackRequest, ReadbackResult, RenderError, SceneUpdate,
+    PhysicalSize, PointerButton, PointerPhase, ReadbackRequest, ReadbackResult, RenderError,
+    SceneUpdate,
 };
 use serde_json::{Value as JsonValue, json};
 use wgpu::util::DeviceExt;
@@ -84,11 +85,31 @@ struct CameraUniform {
     params: [f32; 4],
 }
 
+/// The camera manipulation in progress: an orbit or a pan drag.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gesture {
+    Orbit,
+    Pan,
+}
+
+/// A plain left press that is not yet resolved: released in place it is
+/// a click (a pick); dragged past a few logical points it becomes an
+/// orbit. The web host, whose synthesized events carry no modifiers,
+/// depends on this promotion for its drag orbit.
+struct ClickCandidate {
+    /// The press position, where the pick lands on a click.
+    position: [f32; 2],
+    /// The distance dragged since the press, in logical points.
+    moved: f32,
+}
+
 struct Camera {
     yaw: f32,
     pitch: f32,
     distance: f32,
-    dragging: bool,
+    target: Vec3,
+    gesture: Option<Gesture>,
+    click: Option<ClickCandidate>,
     eye: Vec3,
 }
 
@@ -97,12 +118,15 @@ impl Default for Camera {
         let yaw = -0.72;
         let pitch = 0.48;
         let distance = 6.2;
+        let target = Vec3::new(0.0, 0.25, 0.0);
         Self {
             yaw,
             pitch,
             distance,
-            dragging: false,
-            eye: camera_eye(yaw, pitch, distance),
+            target,
+            gesture: None,
+            click: None,
+            eye: target + camera_offset(yaw, pitch, distance),
         }
     }
 }
@@ -112,10 +136,26 @@ impl Camera {
         *self = Self::default();
     }
 
+    /// Whether a press or drag holds the camera (the turntable pauses).
+    fn dragging(&self) -> bool {
+        self.gesture.is_some() || self.click.is_some()
+    }
+
     fn update(&mut self) {
         self.pitch = self.pitch.clamp(-1.35, 1.35);
         self.distance = self.distance.clamp(2.4, 18.0);
-        self.eye = camera_eye(self.yaw, self.pitch, self.distance);
+        self.eye = self.target + camera_offset(self.yaw, self.pitch, self.distance);
+    }
+
+    /// Pans the target by a view-proportional amount: one logical point
+    /// of drag moves the target by a fixed fraction of the distance, so
+    /// the pan speed scales with the zoom.
+    fn pan(&mut self, delta: [f32; 2]) {
+        let scale = self.distance * 0.0015;
+        let forward = -camera_offset(self.yaw, self.pitch, 1.0);
+        let right = forward.cross(Vec3::Y).normalize();
+        let up = right.cross(forward);
+        self.target += right * (delta[0] * scale) + up * (-delta[1] * scale);
     }
 
     fn event(&self) -> JsonValue {
@@ -123,11 +163,13 @@ impl Camera {
             "yaw": self.yaw,
             "pitch": self.pitch,
             "distance": self.distance,
+            "target": [self.target.x, self.target.y, self.target.z],
         })
     }
 }
 
-fn camera_eye(yaw: f32, pitch: f32, distance: f32) -> Vec3 {
+/// The camera's offset from its target for a yaw, pitch and distance.
+fn camera_offset(yaw: f32, pitch: f32, distance: f32) -> Vec3 {
     Vec3::new(
         distance * pitch.cos() * yaw.cos(),
         distance * pitch.sin(),
@@ -389,32 +431,69 @@ impl DccSceneCore {
                 self.camera.reset();
                 emit("cameraChange", self.camera.event());
             }
-            SceneUpdate::Input(nsh_render::RenderInput::Pointer {
-                phase,
-                position,
-                delta,
-            }) => {
-                match phase {
+            SceneUpdate::Input(nsh_render::RenderInput::Pointer(pointer)) => {
+                match pointer.phase {
                     PointerPhase::Down => {
-                        self.camera.dragging = true;
-                        if self.picking {
-                            // The real pick is read back from the id
-                            // texture on the next recorded frame; only the
-                            // latest click is kept.
-                            self.pending_pick = Some(*position);
-                        } else {
-                            // The web host has no readback service yet:
-                            // keep the placeholder selection.
-                            emit("selectionChange", json!({ "ids": ["cube"] }));
+                        match pointer.button {
+                            Some(PointerButton::Left) if pointer.modifiers.alt => {
+                                // Alt + left starts an orbit immediately.
+                                self.camera.click = None;
+                                self.camera.gesture = Some(Gesture::Orbit);
+                            }
+                            Some(PointerButton::Left) => {
+                                // A plain left press is a click
+                                // candidate: released in place it picks;
+                                // dragged past the threshold it orbits.
+                                self.camera.gesture = None;
+                                self.camera.click = Some(ClickCandidate {
+                                    position: pointer.position,
+                                    moved: 0.0,
+                                });
+                            }
+                            Some(PointerButton::Middle) => {
+                                self.camera.click = None;
+                                self.camera.gesture = Some(Gesture::Pan);
+                            }
+                            // The right button starts nothing yet; context
+                            // actions are follow-up work.
+                            _ => {}
                         }
                     }
-                    PointerPhase::Move if self.camera.dragging => {
-                        self.camera.yaw -= delta[0] * 0.008;
-                        self.camera.pitch += delta[1] * 0.008;
-                        self.camera.update();
-                        emit("cameraChange", self.camera.event());
+                    PointerPhase::Move => {
+                        if let Some(click) = &mut self.camera.click {
+                            click.moved += pointer.delta[0].hypot(pointer.delta[1]);
+                            if click.moved > 4.0 {
+                                self.camera.click = None;
+                                self.camera.gesture = Some(Gesture::Orbit);
+                            }
+                        }
+                        match self.camera.gesture {
+                            Some(Gesture::Orbit) => {
+                                self.camera.yaw -= pointer.delta[0] * 0.008;
+                                self.camera.pitch += pointer.delta[1] * 0.008;
+                                self.camera.update();
+                                emit("cameraChange", self.camera.event());
+                            }
+                            Some(Gesture::Pan) => {
+                                self.camera.pan(pointer.delta);
+                                self.camera.update();
+                                emit("cameraChange", self.camera.event());
+                            }
+                            None => {}
+                        }
                     }
-                    PointerPhase::Up => self.camera.dragging = false,
+                    PointerPhase::Up => {
+                        if let Some(click) = self.camera.click.take() {
+                            self.pick(click.position, emit);
+                        }
+                        self.camera.gesture = None;
+                    }
+                    // A cancellation must end the gesture: nothing may be
+                    // stuck in a drag when the window loses focus.
+                    PointerPhase::Cancel => {
+                        self.camera.click = None;
+                        self.camera.gesture = None;
+                    }
                     _ => {}
                 }
             }
@@ -423,13 +502,34 @@ impl DccSceneCore {
                 self.camera.update();
                 emit("cameraChange", self.camera.event());
             }
+            SceneUpdate::Input(nsh_render::RenderInput::Pinch { magnification, .. }) => {
+                // A pinch zooms like a precise scroll: the magnification
+                // ratio maps to an exponential distance change.
+                self.camera.distance *= (-magnification * 4.0).exp();
+                self.camera.update();
+                emit("cameraChange", self.camera.event());
+            }
             _ => {}
+        }
+    }
+
+    /// Fires the pick of a resolved click at a logical position: the real
+    /// readback where picking is on, the placeholder selection elsewhere.
+    fn pick(&mut self, position: [f32; 2], emit: &mut dyn FnMut(&'static str, JsonValue)) {
+        if self.picking {
+            // The real pick is read back from the id texture on the next
+            // recorded frame; only the latest click is kept.
+            self.pending_pick = Some(position);
+        } else {
+            // The web host has no readback service yet: keep the
+            // placeholder selection.
+            emit("selectionChange", json!({ "ids": ["cube"] }));
         }
     }
 
     /// Advances the turntable by `dt` seconds, unless a drag holds the camera.
     pub(crate) fn advance(&mut self, dt: f32) {
-        if self.turntable && !self.camera.dragging {
+        if self.turntable && !self.camera.dragging() {
             use std::f32::consts::PI;
             self.camera.yaw = (self.camera.yaw + dt * 0.32).rem_euclid(2.0 * PI);
             self.camera.update();
@@ -456,7 +556,7 @@ impl DccSceneCore {
             0.1,
             100.0,
         );
-        let view_matrix = Mat4::look_at_rh(self.camera.eye, Vec3::new(0.0, 0.25, 0.0), Vec3::Y);
+        let view_matrix = Mat4::look_at_rh(self.camera.eye, self.camera.target, Vec3::Y);
         let uniform = CameraUniform {
             view_proj: (projection * view_matrix).to_cols_array_2d(),
             eye: self.camera.eye.extend(1.0).into(),

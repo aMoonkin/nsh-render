@@ -10,7 +10,7 @@ use std::sync::Arc;
 use nsh_core::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use nsh_render::PhysicalSize;
-use nsh_render::{PointerPhase, RenderInput, SceneUpdate};
+use nsh_render::{Modifiers, PointerButton, PointerInput, PointerPhase, RenderInput, SceneUpdate};
 use serde_json::{Value as JsonValue, json};
 
 use crate::scene::DccSceneCore;
@@ -97,18 +97,29 @@ impl WebViewport {
     }
 
     /// Orbit input: `"down"`, `"move"` (with the drag's delta in points) or
-    /// `"up"`, as the macOS path receives pointer transitions.
+    /// `"up"`, as the macOS path receives pointer transitions. The web host
+    /// has no native event forwarding: every transition is synthesized
+    /// here, as a plain left-button mouse (the defaults of
+    /// `PointerInput::new`: no modifiers, the mouse pointer and device,
+    /// no pressure or tilt). A drag therefore promotes to an orbit and a
+    /// click keeps the placeholder selection, exactly what the macOS
+    /// host's plain left button produces.
     pub fn pointer(&mut self, phase: String, dx: f64, dy: f64) {
         let phase = match phase.as_str() {
             "down" => PointerPhase::Down,
             "move" => PointerPhase::Move,
             _ => PointerPhase::Up,
         };
-        self.apply_update(SceneUpdate::Input(RenderInput::Pointer {
-            phase,
-            position: [0.0, 0.0],
-            delta: [dx as f32, dy as f32],
-        }));
+        let mut input = PointerInput::new(phase, [0.0, 0.0]);
+        input.delta = [dx as f32, dy as f32];
+        input.button = match phase {
+            PointerPhase::Down | PointerPhase::Up => Some(PointerButton::Left),
+            _ => None,
+        };
+        if phase == PointerPhase::Down {
+            input.buttons.insert(PointerButton::Left);
+        }
+        self.apply_update(SceneUpdate::Input(RenderInput::Pointer(input)));
     }
 
     /// Zoom input, in wheel points, as the macOS path receives scrolls (a
@@ -118,6 +129,7 @@ impl WebViewport {
             position: [0.0, 0.0],
             delta: [0.0, dy as f32],
             precise: true,
+            modifiers: Modifiers::default(),
         }));
     }
 

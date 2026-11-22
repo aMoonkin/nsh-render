@@ -18,7 +18,9 @@
   一个 vsync 内上屏。帧率上限可以在域级（`WgpuOptions::frame_rate`）和视口级（`frameRate`
   prop 覆盖之）设置。若时钟停摆，dirty 的 worker 会在约 50 ms 后照常渲染，所以死掉的
   display link 不会卡死视口。
-- macOS `NativeComponent` 注册，转发指针、滚轮、resize 与 DPI。
+- macOS `NativeComponent` 注册，转发完整输入：左、右、中及编号鼠标键及其按住状态、修饰键、
+  ANSI 键位键盘（不含文字输入）、触控板 pinch 手势、指针 enter/leave、捕获，以及窗口失去
+  key 状态时取消所有按住键——外加 resize 与 DPI。
 - 有界的设备恢复：设备丢失、帧完成失败、或 `setup`/`render` 失败都会重启 worker 的设备代际
   （`teardown` → 退避 → 新建 adapter/device → `setup` → 重建目标池），采用指数退避，重试
   次数耗尽后给出终止性错误。场景的 CPU 状态保留，被取代代际的帧在 presenter 处丢弃，应用先
@@ -156,8 +158,8 @@ nsh run examples/dcc-demo
 cargo run --manifest-path vendor/nsh/Cargo.toml -p nsh-cli -- run "$PWD/examples/dcc-demo"
 ```
 
-在视口里拖拽即可 orbit，滚轮缩放，点击 cube 选中它，并用 NSH 面板重置相机、暂停 turntable
-或切换 material/normal 颜色。
+在视口里 Alt+拖拽（或直接拖拽）orbit，中键拖拽 pan，滚轮或触控板 pinch 缩放，点击 cube
+选中它，并用 NSH 面板重置相机、暂停 turntable 或切换 material/normal 颜色。
 
 ## 测试
 

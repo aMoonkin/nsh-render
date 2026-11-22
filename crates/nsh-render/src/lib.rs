@@ -44,18 +44,16 @@ pub enum SceneUpdate {
 }
 
 /// Native input routed to a render view without a JavaScript round trip.
+///
+/// All positions and deltas are logical points from the view's top left.
+/// A receiver that needs physical texels (a picking readback, say)
+/// multiplies by `WgpuContext::scale_factor`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum RenderInput {
-    /// A pointer transition in logical view coordinates.
-    Pointer {
-        /// The transition phase.
-        phase: PointerPhase,
-        /// The position in logical points, from the view's top left.
-        position: [f32; 2],
-        /// The movement since the previous sample, in logical points.
-        delta: [f32; 2],
-    },
+    /// One pointer transition: a move, a button press or release, an
+    /// enter or leave, or a cancellation.
+    Pointer(PointerInput),
     /// A wheel or trackpad scroll in logical points.
     Scroll {
         /// The pointer position in logical points.
@@ -64,19 +62,367 @@ pub enum RenderInput {
         delta: [f32; 2],
         /// Whether this came from a precision device.
         precise: bool,
+        /// The modifiers held while scrolling.
+        modifiers: Modifiers,
     },
+    /// A trackpad pinch gesture. `magnification` is the change ratio of
+    /// this sample (positive opens the pinch); `rotation` is the gesture's
+    /// rotation in degrees, 0 until a host forwards it.
+    Pinch {
+        /// The gesture's phase.
+        phase: GesturePhase,
+        /// The pointer position in logical points.
+        position: [f32; 2],
+        /// The magnification change ratio of this sample.
+        magnification: f32,
+        /// The rotation in degrees, 0 until a host forwards it.
+        rotation: f32,
+    },
+    /// A key transition. This carries the portable keymap only; text
+    /// input and IME are deliberately not modelled.
+    Key {
+        /// The key's phase.
+        phase: KeyPhase,
+        /// The key, by its portable identity or raw platform code.
+        key: Key,
+        /// The modifiers held at the time of the transition.
+        modifiers: Modifiers,
+    },
+    /// The viewport's keyboard focus changed.
+    Focus {
+        /// Whether the viewport is focused.
+        focused: bool,
+    },
+    /// The pointer capture state changed: a captured pointer keeps
+    /// reporting its drag to the view even outside the view's bounds.
+    Capture {
+        /// Whether the pointer is captured.
+        captured: bool,
+    },
+}
+
+/// One pointer transition, with the state of every button and modifier at
+/// the moment it happened.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointerInput {
+    /// The transition phase.
+    pub phase: PointerPhase,
+    /// The position in logical points, from the view's top left.
+    pub position: [f32; 2],
+    /// The movement since the previous sample, in logical points.
+    pub delta: [f32; 2],
+    /// The button a `Down` or `Up` transition belongs to, or the button a
+    /// `Cancel` cancels. `Move`, `Enter` and `Leave` carry `None`.
+    pub button: Option<PointerButton>,
+    /// The buttons held at the moment the transition happened.
+    pub buttons: ButtonMask,
+    /// The modifiers held at the moment the transition happened.
+    pub modifiers: Modifiers,
+    /// Which pointer produced the transition (the mouse is `PointerId(0)`).
+    pub pointer: PointerId,
+    /// The kind of device that produced the transition.
+    pub device: PointerDevice,
+    /// The touch or pen pressure in `0.0..=1.0`, 0 for the mouse.
+    pub pressure: f32,
+    /// The pen tilt in `-1.0..=1.0` on both axes, `[0.0, 0.0]` for the
+    /// mouse.
+    pub tilt: [f32; 2],
+}
+
+impl PointerInput {
+    /// Creates a transition of `phase` at `position` with every other
+    /// field at its default: no button, no held buttons or modifiers, the
+    /// mouse pointer, no pressure or tilt.
+    pub fn new(phase: PointerPhase, position: [f32; 2]) -> Self {
+        Self {
+            phase,
+            position,
+            delta: [0.0, 0.0],
+            button: None,
+            buttons: ButtonMask::NONE,
+            modifiers: Modifiers::default(),
+            pointer: PointerId::default(),
+            device: PointerDevice::default(),
+            pressure: 0.0,
+            tilt: [0.0, 0.0],
+        }
+    }
 }
 
 /// A pointer transition's phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PointerPhase {
-    /// A drag started.
+    /// The pointer entered the view.
+    Enter,
+    /// The pointer left the view.
+    Leave,
+    /// A button was pressed.
     Down,
     /// The pointer moved.
     Move,
-    /// A drag ended.
+    /// A button was released.
     Up,
+    /// The platform cancelled the transition (the window lost key status,
+    /// the view was hidden or removed): an in-progress gesture must end.
+    Cancel,
+}
+
+/// A pointer's button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PointerButton {
+    /// The primary (left) button.
+    Left,
+    /// The secondary (right) button.
+    Right,
+    /// The middle button.
+    Middle,
+    /// Another button, by its raw platform button number.
+    Other(u16),
+}
+
+/// The set of pointer buttons held at a moment in time.
+///
+/// Bits 0–2 are the left, right and middle buttons; a raw button number
+/// `n` of [`PointerButton::Other`] maps to bit `3 + n` while that fits in
+/// 32 bits (`n < 29`). Higher raw numbers have no bit: `insert` ignores
+/// them and `contains` reports them as not held.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ButtonMask(u32);
+
+impl ButtonMask {
+    /// No button held.
+    pub const NONE: Self = Self(0);
+
+    fn bit(button: PointerButton) -> Option<u32> {
+        match button {
+            PointerButton::Left => Some(1 << 0),
+            PointerButton::Right => Some(1 << 1),
+            PointerButton::Middle => Some(1 << 2),
+            PointerButton::Other(n) if n < 29 => Some(1 << (3 + n)),
+            PointerButton::Other(_) => None,
+        }
+    }
+
+    /// Whether `button` is in the set.
+    pub fn contains(self, button: PointerButton) -> bool {
+        Self::bit(button).is_some_and(|bit| self.0 & bit != 0)
+    }
+
+    /// Adds `button` to the set.
+    pub fn insert(&mut self, button: PointerButton) {
+        if let Some(bit) = Self::bit(button) {
+            self.0 |= bit;
+        }
+    }
+
+    /// Whether no button is in the set.
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// The keyboard modifiers held at a moment in time.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Modifiers {
+    /// Either Shift key.
+    pub shift: bool,
+    /// Either Control key.
+    pub control: bool,
+    /// Either Alt (Option) key.
+    pub alt: bool,
+    /// Either Meta (Command, Windows) key.
+    pub meta: bool,
+}
+
+impl Modifiers {
+    /// Whether no modifier is held.
+    pub fn is_empty(self) -> bool {
+        !self.shift && !self.control && !self.alt && !self.meta
+    }
+}
+
+/// Identifies one pointer: the mouse is `PointerId(0)`; touch contacts
+/// and pens take ids from 1.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PointerId(pub u32);
+
+/// The kind of device behind a pointer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PointerDevice {
+    /// A mouse or trackpad pointer.
+    #[default]
+    Mouse,
+    /// A pen or stylus.
+    Pen,
+    /// A touch contact.
+    Touch,
+}
+
+/// A gesture's phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GesturePhase {
+    /// The gesture started.
+    Begin,
+    /// The gesture's value changed.
+    Change,
+    /// The gesture ended or was cancelled.
+    End,
+}
+
+/// A key transition's phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeyPhase {
+    /// The key was pressed.
+    Down,
+    /// The key repeated while held.
+    Repeat,
+    /// The key was released.
+    Up,
+}
+
+/// A key of the portable keymap, or a raw platform key code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Key {
+    /// The `A` key.
+    A,
+    /// The `B` key.
+    B,
+    /// The `C` key.
+    C,
+    /// The `D` key.
+    D,
+    /// The `E` key.
+    E,
+    /// The `F` key.
+    F,
+    /// The `G` key.
+    G,
+    /// The `H` key.
+    H,
+    /// The `I` key.
+    I,
+    /// The `J` key.
+    J,
+    /// The `K` key.
+    K,
+    /// The `L` key.
+    L,
+    /// The `M` key.
+    M,
+    /// The `N` key.
+    N,
+    /// The `O` key.
+    O,
+    /// The `P` key.
+    P,
+    /// The `Q` key.
+    Q,
+    /// The `R` key.
+    R,
+    /// The `S` key.
+    S,
+    /// The `T` key.
+    T,
+    /// The `U` key.
+    U,
+    /// The `V` key.
+    V,
+    /// The `W` key.
+    W,
+    /// The `X` key.
+    X,
+    /// The `Y` key.
+    Y,
+    /// The `Z` key.
+    Z,
+    /// The main-row digit key `0`.
+    Digit0,
+    /// The main-row digit key `1`.
+    Digit1,
+    /// The main-row digit key `2`.
+    Digit2,
+    /// The main-row digit key `3`.
+    Digit3,
+    /// The main-row digit key `4`.
+    Digit4,
+    /// The main-row digit key `5`.
+    Digit5,
+    /// The main-row digit key `6`.
+    Digit6,
+    /// The main-row digit key `7`.
+    Digit7,
+    /// The main-row digit key `8`.
+    Digit8,
+    /// The main-row digit key `9`.
+    Digit9,
+    /// The `F1` key.
+    F1,
+    /// The `F2` key.
+    F2,
+    /// The `F3` key.
+    F3,
+    /// The `F4` key.
+    F4,
+    /// The `F5` key.
+    F5,
+    /// The `F6` key.
+    F6,
+    /// The `F7` key.
+    F7,
+    /// The `F8` key.
+    F8,
+    /// The `F9` key.
+    F9,
+    /// The `F10` key.
+    F10,
+    /// The `F11` key.
+    F11,
+    /// The `F12` key.
+    F12,
+    /// The Escape key.
+    Escape,
+    /// The Return (Enter) key.
+    Return,
+    /// The Tab key.
+    Tab,
+    /// The Space bar.
+    Space,
+    /// The forward-delete key.
+    Delete,
+    /// The backward-delete (Backspace) key.
+    Backspace,
+    /// The left arrow key.
+    Left,
+    /// The right arrow key.
+    Right,
+    /// The up arrow key.
+    Up,
+    /// The down arrow key.
+    Down,
+    /// The Home key.
+    Home,
+    /// The End key.
+    End,
+    /// The Page Up key.
+    PageUp,
+    /// The Page Down key.
+    PageDown,
+    /// Either Shift key, reported by a modifier transition.
+    Shift,
+    /// Either Control key, reported by a modifier transition.
+    Control,
+    /// Either Alt (Option) key, reported by a modifier transition.
+    Alt,
+    /// Either Meta (Command, Windows) key, reported by a modifier transition.
+    Meta,
+    /// A key outside the portable keymap, by its raw platform key code.
+    Other(u32),
 }
 
 /// A physical render-target extent.
@@ -259,8 +605,9 @@ impl std::error::Error for RenderError {}
 
 /// A bounded queue that preserves business-update order.
 ///
-/// Only adjacent moves of the same pointer may coalesce. All other updates
-/// remain ordered and are never silently dropped.
+/// Only adjacent moves of the same pointer with the same held buttons,
+/// modifiers and device may coalesce. All other updates remain ordered
+/// and are never silently dropped.
 #[derive(Debug)]
 pub struct UpdateQueue {
     updates: Vec<SceneUpdate>,
@@ -285,22 +632,29 @@ impl UpdateQueue {
     /// Appends an update or reports an explicit quota error.
     pub fn push(&mut self, update: SceneUpdate) -> Result<(), RenderError> {
         if let (
-            Some(SceneUpdate::Input(RenderInput::Pointer {
-                phase: PointerPhase::Move,
-                position: previous_position,
-                delta: previous_delta,
-            })),
-            SceneUpdate::Input(RenderInput::Pointer {
-                phase: PointerPhase::Move,
-                position,
-                delta,
-            }),
+            Some(SceneUpdate::Input(RenderInput::Pointer(previous))),
+            SceneUpdate::Input(RenderInput::Pointer(next)),
         ) = (self.updates.last_mut(), &update)
         {
-            *previous_position = *position;
-            previous_delta[0] += delta[0];
-            previous_delta[1] += delta[1];
-            return Ok(());
+            // Two adjacent moves of one pointer coalesce only while the
+            // whole button/modifier/device context matches: a move of the
+            // left-button drag must never merge with one of the right
+            // button's. The position, pressure and tilt of the later
+            // sample win; the distance travelled accumulates.
+            let coalesce = previous.phase == PointerPhase::Move
+                && next.phase == PointerPhase::Move
+                && previous.pointer == next.pointer
+                && previous.buttons == next.buttons
+                && previous.modifiers == next.modifiers
+                && previous.device == next.device;
+            if coalesce {
+                previous.position = next.position;
+                previous.delta[0] += next.delta[0];
+                previous.delta[1] += next.delta[1];
+                previous.pressure = next.pressure;
+                previous.tilt = next.tilt;
+                return Ok(());
+            }
         }
         if self.updates.len() == self.capacity {
             return Err(RenderError::new(
@@ -333,11 +687,43 @@ mod tests {
     use super::*;
 
     fn pointer(phase: PointerPhase, x: f32, dx: f32) -> SceneUpdate {
-        SceneUpdate::Input(RenderInput::Pointer {
-            phase,
-            position: [x, 20.0],
-            delta: [dx, 1.0],
-        })
+        let mut input = PointerInput::new(phase, [x, 20.0]);
+        input.delta = [dx, 1.0];
+        SceneUpdate::Input(RenderInput::Pointer(input))
+    }
+
+    fn held(button: PointerButton) -> ButtonMask {
+        let mut mask = ButtonMask::NONE;
+        mask.insert(button);
+        mask
+    }
+
+    fn pointer_with(
+        button: Option<PointerButton>,
+        buttons: ButtonMask,
+        modifiers: Modifiers,
+        pointer: PointerId,
+        device: PointerDevice,
+    ) -> SceneUpdate {
+        SceneUpdate::Input(RenderInput::Pointer(PointerInput {
+            phase: PointerPhase::Move,
+            position: [10.0, 20.0],
+            delta: [2.0, 1.0],
+            button,
+            buttons,
+            modifiers,
+            pointer,
+            device,
+            pressure: 0.0,
+            tilt: [0.0, 0.0],
+        }))
+    }
+
+    fn alt() -> Modifiers {
+        Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        }
     }
 
     #[test]
@@ -347,18 +733,147 @@ mod tests {
         queue.push(pointer(PointerPhase::Move, 14.0, 4.0)).unwrap();
         assert_eq!(queue.len(), 1);
         let drained = queue.drain();
-        let [
-            SceneUpdate::Input(RenderInput::Pointer {
-                phase: PointerPhase::Move,
-                position,
-                delta,
-            }),
-        ] = drained.as_slice()
-        else {
+        let [SceneUpdate::Input(RenderInput::Pointer(input))] = drained.as_slice() else {
             panic!("one pointer move remains");
         };
-        assert_eq!(*position, [14.0, 20.0]);
-        assert_eq!(*delta, [6.0, 2.0]);
+        assert_eq!(input.position, [14.0, 20.0]);
+        assert_eq!(input.delta, [6.0, 2.0]);
+    }
+
+    #[test]
+    fn moves_of_one_drag_coalesce_and_take_the_latest_pressure() {
+        let mut queue = UpdateQueue::default();
+        queue
+            .push(pointer_with(
+                None,
+                held(PointerButton::Left),
+                Modifiers::default(),
+                PointerId(0),
+                PointerDevice::Mouse,
+            ))
+            .unwrap();
+        let mut latest = PointerInput::new(PointerPhase::Move, [16.0, 24.0]);
+        latest.delta = [4.0, 2.0];
+        latest.buttons = held(PointerButton::Left);
+        latest.pressure = 0.5;
+        latest.tilt = [0.25, -0.5];
+        queue
+            .push(SceneUpdate::Input(RenderInput::Pointer(latest)))
+            .unwrap();
+        assert_eq!(queue.len(), 1);
+        let drained = queue.drain();
+        let [SceneUpdate::Input(RenderInput::Pointer(input))] = drained.as_slice() else {
+            panic!("one pointer move remains");
+        };
+        assert_eq!(input.position, [16.0, 24.0]);
+        assert_eq!(input.delta, [6.0, 3.0]);
+        assert_eq!(input.pressure, 0.5);
+        assert_eq!(input.tilt, [0.25, -0.5]);
+    }
+
+    #[test]
+    fn moves_with_different_held_buttons_do_not_coalesce() {
+        let mut queue = UpdateQueue::default();
+        queue
+            .push(pointer_with(
+                None,
+                held(PointerButton::Left),
+                Modifiers::default(),
+                PointerId(0),
+                PointerDevice::Mouse,
+            ))
+            .unwrap();
+        queue
+            .push(pointer_with(
+                None,
+                held(PointerButton::Right),
+                Modifiers::default(),
+                PointerId(0),
+                PointerDevice::Mouse,
+            ))
+            .unwrap();
+        assert_eq!(queue.len(), 2);
+    }
+
+    #[test]
+    fn moves_with_different_modifiers_do_not_coalesce() {
+        let mut queue = UpdateQueue::default();
+        queue
+            .push(pointer_with(
+                None,
+                held(PointerButton::Left),
+                Modifiers::default(),
+                PointerId(0),
+                PointerDevice::Mouse,
+            ))
+            .unwrap();
+        queue
+            .push(pointer_with(
+                None,
+                held(PointerButton::Left),
+                alt(),
+                PointerId(0),
+                PointerDevice::Mouse,
+            ))
+            .unwrap();
+        assert_eq!(queue.len(), 2);
+    }
+
+    #[test]
+    fn moves_of_different_pointers_or_devices_do_not_coalesce() {
+        let mut queue = UpdateQueue::default();
+        queue
+            .push(pointer_with(
+                None,
+                ButtonMask::NONE,
+                Modifiers::default(),
+                PointerId(0),
+                PointerDevice::Mouse,
+            ))
+            .unwrap();
+        queue
+            .push(pointer_with(
+                None,
+                ButtonMask::NONE,
+                Modifiers::default(),
+                PointerId(1),
+                PointerDevice::Touch,
+            ))
+            .unwrap();
+        queue
+            .push(pointer_with(
+                None,
+                ButtonMask::NONE,
+                Modifiers::default(),
+                PointerId(1),
+                PointerDevice::Pen,
+            ))
+            .unwrap();
+        assert_eq!(queue.len(), 3);
+    }
+
+    #[test]
+    fn keys_focus_and_gestures_are_barriers_to_coalescing() {
+        for barrier in [
+            SceneUpdate::Input(RenderInput::Key {
+                phase: KeyPhase::Down,
+                key: Key::Space,
+                modifiers: Modifiers::default(),
+            }),
+            SceneUpdate::Input(RenderInput::Focus { focused: true }),
+            SceneUpdate::Input(RenderInput::Pinch {
+                phase: GesturePhase::Change,
+                position: [0.0, 0.0],
+                magnification: 0.1,
+                rotation: 0.0,
+            }),
+        ] {
+            let mut queue = UpdateQueue::default();
+            queue.push(pointer(PointerPhase::Move, 10.0, 2.0)).unwrap();
+            queue.push(barrier).unwrap();
+            queue.push(pointer(PointerPhase::Move, 14.0, 4.0)).unwrap();
+            assert_eq!(queue.len(), 3, "a barrier stops coalescing");
+        }
     }
 
     #[test]
@@ -382,6 +897,24 @@ mod tests {
         let error = queue.push(pointer(PointerPhase::Up, 1.0, 1.0)).unwrap_err();
         assert_eq!(error.code, "ERR_NSH_QUOTA_EXCEEDED");
         assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn the_button_mask_tracks_numbered_buttons_until_it_runs_out_of_bits() {
+        let mut mask = ButtonMask::NONE;
+        assert!(mask.is_empty());
+        mask.insert(PointerButton::Left);
+        mask.insert(PointerButton::Other(3));
+        mask.insert(PointerButton::Other(28));
+        assert!(mask.contains(PointerButton::Left));
+        assert!(mask.contains(PointerButton::Other(3)));
+        assert!(mask.contains(PointerButton::Other(28)));
+        assert!(!mask.contains(PointerButton::Right));
+        assert!(!mask.is_empty());
+        // Raw numbers at or above 29 have no bit: untracked, never
+        // colliding with another button's bit.
+        mask.insert(PointerButton::Other(29));
+        assert!(!mask.contains(PointerButton::Other(29)));
     }
 
     #[test]

@@ -797,6 +797,12 @@ impl UpdateQueue {
         std::mem::take(&mut self.updates)
     }
 
+    /// Drops every pending update. Only a reset may do this: the
+    /// application resends the state it still cares about afterwards.
+    pub fn clear(&mut self) {
+        self.updates.clear();
+    }
+
     /// The number of queued updates.
     pub fn len(&self) -> usize {
         self.updates.len()

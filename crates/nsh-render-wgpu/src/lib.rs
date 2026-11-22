@@ -54,7 +54,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -231,12 +231,59 @@ pub trait WgpuScene: Send + 'static {
     /// The default drops the result.
     fn readback(&mut self, _cx: &WgpuContext, _result: ReadbackResult) {}
 
+    /// The application's state was dropped or it asked to reset: forget any
+    /// derived CPU state; the application resends its props next.
+    ///
+    /// Called from [`WgpuHandle::reset`] after the pending updates were
+    /// dropped. GPU resources are untouched — rebuilding them is
+    /// `teardown`/`setup`'s job, on device recovery. The default keeps
+    /// everything.
+    fn reset(&mut self, _cx: &WgpuContext) {}
+
     /// Releases the resources of the current device generation.
     ///
     /// Called before every `setup` — including the first and every recovery
     /// retry — so it must be safe after a failed `setup` and safe to repeat.
     /// The scene object itself survives: keep its CPU state.
     fn teardown(&mut self) {}
+}
+
+/// Collapses a burst of update drops into one overload episode. Both
+/// overflow points — the handle's full worker channel and the worker's
+/// full update queue — are one pipeline to the application, so they share
+/// one latch: the first drop reports a single error, later drops of the
+/// same episode only count, and the first successful delivery after the
+/// burst ends the episode and reports its total as `overloadRecovered`.
+#[derive(Default)]
+struct OverloadLatch {
+    overloaded: AtomicBool,
+    dropped: AtomicU64,
+}
+
+impl OverloadLatch {
+    /// Records one dropped update and returns the drop count of the
+    /// current episode: 1 marks the episode's first drop — the moment to
+    /// report the one error.
+    fn note_drop(&self) -> u64 {
+        let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        self.overloaded.store(true, Ordering::Relaxed);
+        dropped
+    }
+
+    /// Records one successful delivery: while overloaded this ends the
+    /// episode and returns its drop total; otherwise nothing happened.
+    fn note_delivery(&self) -> Option<u64> {
+        self.overloaded
+            .swap(false, Ordering::Relaxed)
+            .then(|| self.dropped.swap(0, Ordering::Relaxed))
+    }
+
+    /// Forgets the current episode without reporting it (a reset resends
+    /// everything anyway).
+    fn clear(&self) {
+        self.overloaded.store(false, Ordering::Relaxed);
+        self.dropped.store(0, Ordering::Relaxed);
+    }
 }
 
 /// A running scene. Methods are cheap, non-blocking channel operations.
@@ -246,6 +293,8 @@ pub struct WgpuHandle {
     event_sink: EventSink,
     /// The worker's subscription to the domain's clock.
     clock: (WgpuDeviceDomain, u64),
+    /// The overload episode shared with the worker.
+    overload: Arc<OverloadLatch>,
 }
 
 impl WgpuHandle {
@@ -303,14 +352,44 @@ impl WgpuHandle {
         let _ = self.tx.try_send(Message::Shutdown);
     }
 
+    /// Resets the scene's CPU-side state: pending updates are dropped, any
+    /// overload episode is forgotten and the scene's [`WgpuScene::reset`]
+    /// runs so it can forget derived state — the application resends its
+    /// props next. GPU resources are not rebuilt (rebuilding them is
+    /// `teardown`/`setup`'s job, on device recovery); rendering continues.
+    pub fn reset(&self) {
+        self.send(Message::Reset);
+    }
+
     fn send(&self, message: Message) {
-        if let Err(TrySendError::Full(_)) = self.tx.try_send(message) {
-            (self.event_sink)(RenderEvent::Error(RenderError::new(
-                "ERR_NSH_QUOTA_EXCEEDED",
-                "the render worker channel is full",
-            )));
+        match self.tx.try_send(message) {
+            Ok(()) => {
+                if let Some(dropped) = self.overload.note_delivery() {
+                    emit_overload_recovered(&self.event_sink, dropped);
+                }
+            }
+            Err(TrySendError::Full(_)) => {
+                if self.overload.note_drop() == 1 {
+                    (self.event_sink)(RenderEvent::Error(RenderError::new(
+                        "ERR_NSH_QUOTA_EXCEEDED",
+                        "the render worker channel is full; further drops are counted, the last \
+                        valid frame stays on screen, and the application should resend its state \
+                        or call reset when overloadRecovered reports the total",
+                    )));
+                }
+            }
+            Err(TrySendError::Disconnected(_)) => {}
         }
     }
+}
+
+/// Ends an overload episode: the burst's drops, counted across the handle's
+/// channel and the worker's update queue, are reported once.
+fn emit_overload_recovered(event_sink: &EventSink, dropped: u64) {
+    (event_sink)(RenderEvent::Business {
+        name: "overloadRecovered".into(),
+        data: json!({ "dropped": dropped }),
+    });
 }
 
 pub(crate) fn spawn<S: WgpuScene>(
@@ -322,15 +401,29 @@ pub(crate) fn spawn<S: WgpuScene>(
     let (tx, rx) = crossbeam_channel::bounded(domain.options().update_capacity.max(1));
     let clock = (domain.clone(), domain.clock_subscribe(tx.clone()));
     let worker_events = event_sink.clone();
+    let overload = Arc::new(OverloadLatch::default());
+    let worker_overload = overload.clone();
     let id = NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed);
     thread::Builder::new()
         .name(format!("nsh-render-wgpu-{}", domain.id()))
-        .spawn(move || Worker::new(id, scene, domain, rx, frame_sink, worker_events).run())
+        .spawn(move || {
+            Worker::new(
+                id,
+                scene,
+                domain,
+                rx,
+                frame_sink,
+                worker_events,
+                worker_overload,
+            )
+            .run()
+        })
         .expect("create the wgpu render worker");
     WgpuHandle {
         tx,
         event_sink,
         clock,
+        overload,
     }
 }
 
@@ -361,6 +454,9 @@ pub(crate) enum Message {
     ScaleFactor(f32),
     /// Wakes a blocked worker without a tick (a lost or replaced device).
     Wake,
+    /// The application dropped its state or asked to start over: pending
+    /// updates are stale by definition.
+    Reset,
     Shutdown,
 }
 
@@ -711,6 +807,8 @@ struct Worker<S> {
     /// Restarts since the last generation that reached `stable_for`.
     restart_streak: u32,
     updates: UpdateQueue,
+    /// The overload episode shared with the handle.
+    overload: Arc<OverloadLatch>,
     size: PhysicalSize,
     continuous: bool,
     dirty: bool,
@@ -784,6 +882,7 @@ impl<S: WgpuScene> Worker<S> {
         rx: Receiver<Message>,
         frame_sink: FrameSink,
         event_sink: EventSink,
+        overload: Arc<OverloadLatch>,
     ) -> Self {
         let options = domain.options().clone();
         let updates = UpdateQueue::new(options.update_capacity.max(1));
@@ -803,6 +902,7 @@ impl<S: WgpuScene> Worker<S> {
             scale_factor: 1.0,
             restart_streak: 0,
             updates,
+            overload,
             size: PhysicalSize::new(1, 1),
             continuous: false,
             dirty: true,
@@ -1274,8 +1374,26 @@ impl<S: WgpuScene> Worker<S> {
                 if self.dirty {
                     self.stats.coalesced += 1;
                 }
-                if let Err(error) = self.updates.push(update) {
-                    (self.event_sink)(RenderEvent::Error(error));
+                match self.updates.push(update) {
+                    Ok(()) => {
+                        if let Some(dropped) = self.overload.note_delivery() {
+                            emit_overload_recovered(&self.event_sink, dropped);
+                        }
+                    }
+                    // One error per overload episode; the rest only count.
+                    Err(error) => {
+                        if self.overload.note_drop() == 1 {
+                            (self.event_sink)(RenderEvent::Error(RenderError::new(
+                                error.code,
+                                format!(
+                                    "{}; further drops are counted, the last valid frame stays \
+                                    on screen, and the application should resend its state or \
+                                    call reset when overloadRecovered reports the total",
+                                    error.message
+                                ),
+                            )));
+                        }
+                    }
                 }
                 self.dirty = true;
             }
@@ -1345,6 +1463,20 @@ impl<S: WgpuScene> Worker<S> {
             // its top notices the lost or replaced device the wake
             // announces, and recovery starts while the viewport is hidden.
             Message::Wake => {}
+            // The application dropped its state or asked to start over:
+            // pending updates predate the reset and are stale by definition,
+            // and the overload episode (whose drops the resend will repair)
+            // is forgotten. The scene forgets its derived CPU state and the
+            // application resends its props; GPU resources are not rebuilt —
+            // that is teardown/setup's job, on device recovery.
+            Message::Reset => {
+                self.updates.clear();
+                self.overload.clear();
+                if let Some(generation) = self.generation.as_ref() {
+                    self.scene.reset(&generation.cx);
+                }
+                self.dirty = true;
+            }
             Message::Shutdown => self.running = false,
         }
     }
@@ -3240,6 +3372,229 @@ mod target_tests {
             "{:?}",
             rig.target_changed()
         );
+        rig.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod backpressure_tests {
+    use std::{
+        sync::{Condvar, Mutex, atomic::AtomicUsize},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use super::*;
+
+    /// A scene that renders nothing and records the updates it applied and
+    /// how often `reset` ran. Its `setup` waits on a gate so the test
+    /// decides when the worker's first generation may exist, and can fail
+    /// its first calls to keep the worker generation-less during a recovery
+    /// backoff.
+    struct TestScene {
+        updates: Arc<Mutex<Vec<u64>>>,
+        resets: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        fail_setups: usize,
+        setup_calls: usize,
+    }
+
+    impl WgpuScene for TestScene {
+        fn setup(&mut self, _cx: &WgpuContext) -> Result<(), RenderError> {
+            let (open, released) = &*self.gate;
+            let mut open = open.lock().unwrap_or_else(|e| e.into_inner());
+            while !*open {
+                open = released.wait(open).unwrap_or_else(|e| e.into_inner());
+            }
+            drop(open);
+            self.setup_calls += 1;
+            if self.setup_calls <= self.fail_setups {
+                return Err(RenderError::invalid("forced setup failure"));
+            }
+            Ok(())
+        }
+
+        fn update(&mut self, _cx: &WgpuContext, update: SceneUpdate) -> Result<(), RenderError> {
+            if let SceneUpdate::Command { args, .. } = update {
+                self.updates
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(args.as_u64().expect("a sequence number"));
+            }
+            Ok(())
+        }
+
+        fn render(
+            &mut self,
+            _cx: &WgpuContext,
+            _target: &mut WgpuTarget<'_>,
+        ) -> Result<(), RenderError> {
+            Ok(())
+        }
+
+        fn reset(&mut self, _cx: &WgpuContext) {
+            self.resets.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for TestScene {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct Rig {
+        updates: Arc<Mutex<Vec<u64>>>,
+        resets: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+        frames: Arc<AtomicU64>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        handle: WgpuHandle,
+    }
+
+    impl Rig {
+        fn updates(&self) -> Vec<u64> {
+            self.updates
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+
+        fn frames(&self) -> u64 {
+            self.frames.load(Ordering::SeqCst)
+        }
+
+        /// Lets the scene's `setup` proceed.
+        fn open_setup_gate(&self) {
+            let (open, released) = &*self.gate;
+            *open.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            released.notify_all();
+        }
+
+        fn update(&self, sequence: u64) {
+            self.handle.update(SceneUpdate::Command {
+                name: "seq".into(),
+                args: sequence.into(),
+            });
+        }
+
+        fn shutdown(&self) {
+            self.handle.shutdown();
+            wait_for("worker shutdown", || self.dropped.load(Ordering::SeqCst));
+        }
+    }
+
+    /// Spawns a worker whose scene blocks in `setup` until
+    /// `Rig::open_setup_gate`: messages sent before that are processed in
+    /// order once the worker moves on. `fail_setups` setup calls fail after
+    /// the gate opens, driving a real recovery backoff.
+    fn spawn_rig(fail_setups: usize) -> Rig {
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let resets = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let frames = Arc::new(AtomicU64::new(0));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let domain = WgpuDeviceDomain::new(WgpuOptions {
+            allow_software_adapter: true,
+            recovery: RecoveryOptions {
+                max_attempts: 3,
+                initial_backoff: Duration::from_millis(20),
+                max_backoff: Duration::from_millis(40),
+            },
+            ..Default::default()
+        });
+        let frame_sink: FrameSink = {
+            let frames = frames.clone();
+            Arc::new(move |_| {
+                frames.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let event_sink: EventSink = Arc::new(|_| {});
+        let scene = TestScene {
+            updates: updates.clone(),
+            resets: resets.clone(),
+            dropped: dropped.clone(),
+            gate: gate.clone(),
+            fail_setups,
+            setup_calls: 0,
+        };
+        let handle = domain.spawn(scene, frame_sink, event_sink);
+        handle.resize(PhysicalSize::new(64, 64));
+        handle.set_continuous(true);
+        Rig {
+            updates,
+            resets,
+            dropped,
+            frames,
+            gate,
+            handle,
+        }
+    }
+
+    fn wait_for(what: &str, condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if condition() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(condition(), "timed out waiting for {what}");
+    }
+
+    #[test]
+    fn overload_reports_one_error_per_episode() {
+        let latch = OverloadLatch::default();
+        assert_eq!(latch.note_drop(), 1, "the first drop is reported");
+        assert_eq!(latch.note_drop(), 2, "later drops only count");
+        assert_eq!(latch.note_delivery(), Some(2));
+        assert_eq!(latch.note_delivery(), None, "the episode ended");
+        // A drop after the recovery is a new episode: reported again.
+        assert_eq!(latch.note_drop(), 1);
+        // A reset forgets the episode without reporting it.
+        latch.clear();
+        assert_eq!(latch.note_delivery(), None);
+        assert_eq!(latch.note_drop(), 1, "a forgotten episode restarts");
+    }
+
+    #[test]
+    fn reset_drops_pending_updates_and_calls_the_scene() {
+        let rig = spawn_rig(0);
+        // Sent while the worker is still in its first `setup`: update 1 is
+        // queued when the reset runs, so the reset drops it and the scene
+        // never applies it.
+        rig.update(1);
+        rig.handle.reset();
+        rig.update(2);
+        rig.open_setup_gate();
+        wait_for("the updates surviving the reset", || rig.updates() == [2]);
+        // The reset is ordered before update 2: it already ran.
+        assert_eq!(rig.resets.load(Ordering::SeqCst), 1);
+        // Updates sent after the reset still reach the scene...
+        rig.update(3);
+        wait_for("the post-reset update", || rig.updates() == [2, 3]);
+        // ... and the worker keeps rendering frames.
+        let frames = rig.frames();
+        wait_for("frames after the reset", || rig.frames() >= frames + 2);
+        rig.shutdown();
+    }
+
+    #[test]
+    fn reset_before_a_generation_still_clears_the_queue() {
+        // The first two setup calls fail: the worker spends a recovery
+        // backoff with no generation at all, and the reset is processed
+        // there — the queue clears, the scene's reset cannot run, and
+        // nothing panics.
+        let rig = spawn_rig(2);
+        rig.update(1);
+        rig.handle.reset();
+        rig.update(2);
+        rig.open_setup_gate();
+        wait_for("the updates surviving the reset", || rig.updates() == [2]);
+        assert_eq!(rig.resets.load(Ordering::SeqCst), 0);
+        // Recovery then establishes a generation and rendering continues.
+        wait_for("frames after the recovery", || rig.frames() > 0);
         rig.shutdown();
     }
 }

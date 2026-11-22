@@ -189,14 +189,14 @@ mod tests {
             }
         }
 
-        /// The latest `selectionChange` ids, if one arrived.
+        /// The latest `selectionChanged` ids, if one arrived.
         fn selection(&self) -> Option<JsonValue> {
             self.events
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .iter()
                 .rev()
-                .find(|(name, _)| name == "selectionChange")
+                .find(|(name, _)| name == "selectionChanged")
                 .map(|(_, data)| data["ids"].clone())
         }
 
@@ -232,7 +232,7 @@ mod tests {
         }
 
         /// Clicks at a logical position and waits for its
-        /// `selectionChange`.
+        /// `selectionChanged`.
         fn click(&self, position: [f32; 2]) -> JsonValue {
             let mut down = PointerInput::new(PointerPhase::Down, position);
             down.button = Some(PointerButton::Left);
@@ -245,7 +245,7 @@ mod tests {
                     SceneUpdate::Input(RenderInput::Pointer(up)),
                 ],
                 |rig| rig.selection().is_some(),
-                &format!("selectionChange for a click at {position:?}"),
+                &format!("selectionChanged for a click at {position:?}"),
             );
             self.selection().unwrap()
         }

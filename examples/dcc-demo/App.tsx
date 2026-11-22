@@ -27,6 +27,7 @@ type ViewportProps = {
 type ViewportEvents = {
   deviceReady: { domainId: number; backend: string; adapter: string; generation: number };
   deviceRecovered: { generation: number; attempts: number; cause: string };
+  overloadRecovered: { dropped: number };
   targetChanged: {
     requested: { colorSpace: string; alpha: string; sampleCount: number };
     granted: {
@@ -39,7 +40,7 @@ type ViewportEvents = {
     };
     reasons: string[];
   };
-  selectionChange: { ids: string[] };
+  selectionChanged: { ids: string[] };
   cameraChange: { yaw: number; pitch: number; distance: number };
   frameStats: {
     submitted: number;
@@ -79,8 +80,9 @@ const Viewport = nativeComponent<ViewportProps, ViewportEvents>("dcc.viewport", 
   events: [
     "deviceReady",
     "deviceRecovered",
+    "overloadRecovered",
     "targetChanged",
-    "selectionChange",
+    "selectionChanged",
     "cameraChange",
     "frameStats",
     "error",
@@ -341,6 +343,12 @@ function App() {
                   `viewport recovered on device generation ${generation} after ${attempts} attempt(s), cause ${cause}`,
                 );
               }}
+              onOverloadRecovered={({ dropped }) => {
+                console.log(`overload recovered: ${dropped} updates dropped`);
+                // Which state to resend after an overload — or whether to
+                // call reset — is the application's own policy; this demo
+                // leaves the scene as it is.
+              }}
               onTargetChanged={({ requested, granted, reasons }) => {
                 for (const reason of reasons) {
                   console.log(`target preference downgraded: ${reason}`);
@@ -357,10 +365,7 @@ function App() {
                   `Target · ${colorSpace} ${format} · MSAA ${granted.sampleCount}×${suffix}`,
                 );
               }}
-              onSelectionChange={(event) => {
-                // The viewport shares the prop name with text selection, so
-                // narrow to the ids payload this component emits.
-                const ids = "ids" in event ? event.ids : [];
+              onSelectionChanged={({ ids }) => {
                 selection.set(
                   ids.length ? `Selected · ${ids.join(", ")}` : "Nothing selected",
                 );

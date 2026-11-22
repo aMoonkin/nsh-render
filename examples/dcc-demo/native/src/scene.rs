@@ -523,7 +523,7 @@ impl DccSceneCore {
         } else {
             // The web host has no readback service yet: keep the
             // placeholder selection.
-            emit("selectionChange", json!({ "ids": ["cube"] }));
+            emit("selectionChanged", json!({ "ids": ["cube"] }));
         }
     }
 
@@ -768,7 +768,7 @@ impl DccSceneCore {
             .first_chunk::<4>()
             .map_or(0, |bytes| u32::from_le_bytes(*bytes));
         let ids: &[&str] = if id == 1 { &["cube"] } else { &[] };
-        emit("selectionChange", json!({ "ids": ids }));
+        emit("selectionChanged", json!({ "ids": ids }));
     }
 }
 

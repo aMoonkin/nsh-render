@@ -11,6 +11,10 @@
 - 以 AppView 为作用域的 `WgpuDeviceDomain`：在场景 worker 上懒初始化，共享 Device/Queue，
   并提供带类型检查的资源缓存，用于 pipeline、buffer 及其他应用资源。
 - 每个视图一个 wgpu worker：有序的场景更新、三个渲染/回读目标、背压与帧统计。
+- 声明式的合并契约：属性与动画值按名字合并（后写覆盖先写），命令与输入保持顺序。
+  通道或更新队列溢出时，一串丢弃收敛为每个过载 episode 一条错误，恢复时发
+  `overloadRecovered` 报告丢弃数；`reset()` 清空待处理更新并通知场景，由应用重发
+  自己的状态。
 - 由 vsync 驱动的帧时钟：每个可见视图挂一颗 `NSView.displayLink`（macOS 14+），device
   domain 对同一 vsync 内的回调去重，再把一个 tick 扇出给所有可见 worker。On-demand（默认）
   每个 tick 最多渲染一帧，且只在 dirty 时；continuous 模式每个 tick 都渲染。不可见的视口
@@ -64,7 +68,8 @@ macOS 的 wgpu worker 上驱动它；其中没有布局代码。
 `ref.command("resetCamera")` 以 `SceneUpdate::Command` 到达。指针与滚轮输入以
 `SceneUpdate::Input` 到达，不经过 JavaScript 往返。结果通过 `cx.emit` 回传：`deviceReady`
 （domain id、backend 和设备代际）、`deviceRecovered`（重启后的代际、尝试次数和原因）、
-`selectionChange`、`cameraChange`、`frameStats`（submitted/displayed/coalesced/rendered
+`overloadRecovered`（一个过载 episode 丢弃了多少更新）、`selectionChanged`、`cameraChange`、
+`frameStats`（submitted/displayed/coalesced/rendered
 的帧数、收到的 tick 与各跳过原因的计数、tick 间隔和实测有效帧率——状态栏显示该帧率）以及
 `error`。像素从不经过 JavaScript；由 presenter 呈现。在示例日志中，两个视口报告相同的
 device domain id 和 Metal backend，并且都打出 "render target presentation: IOSurface

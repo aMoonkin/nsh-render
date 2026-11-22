@@ -8,6 +8,16 @@ use std::{fmt, sync::Arc};
 use serde_json::Value as JsonValue;
 
 /// An ordered business update delivered to a scene before its next frame.
+///
+/// Props and animated values are *state*: a later write to the same name
+/// supersedes an earlier one, so adjacent writes of one name may coalesce
+/// into the latest (a `None` prop value, a removal, is the latest write
+/// too). Commands and input are *events*: each carries its own moment and
+/// they must arrive in order, so they never coalesce and act as barriers
+/// between the updates around them — the one exception is adjacent pointer
+/// moves of one pointer with an identical button, modifier and device
+/// context, which coalesce losslessly (the latest position wins, the
+/// distance travelled accumulates).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum SceneUpdate {
@@ -670,9 +680,19 @@ impl std::error::Error for RenderError {}
 
 /// A bounded queue that preserves business-update order.
 ///
-/// Only adjacent moves of the same pointer with the same held buttons,
-/// modifiers and device may coalesce. All other updates remain ordered
-/// and are never silently dropped.
+/// Coalescing follows the state/event split of [`SceneUpdate`], comparing
+/// each new update with the last queued one only:
+///
+/// - Two adjacent `Prop` updates of one name coalesce into the latest
+///   value; `AnimatedNumber` and `AnimatedColor` do the same per name.
+/// - Two adjacent moves of one pointer coalesce while the held buttons,
+///   modifiers and device match, accumulating the distance travelled.
+/// - Everything else — commands, input, different names, different kinds —
+///   never coalesces: order is preserved and nothing is silently dropped,
+///   so any such update is a barrier between two coalesceable ones.
+///
+/// Coalescing only ever shrinks the queue; the capacity semantics are
+/// unchanged and a full queue reports `ERR_NSH_QUOTA_EXCEEDED`.
 #[derive(Debug)]
 pub struct UpdateQueue {
     updates: Vec<SceneUpdate>,
@@ -696,29 +716,70 @@ impl UpdateQueue {
 
     /// Appends an update or reports an explicit quota error.
     pub fn push(&mut self, update: SceneUpdate) -> Result<(), RenderError> {
-        if let (
-            Some(SceneUpdate::Input(RenderInput::Pointer(previous))),
-            SceneUpdate::Input(RenderInput::Pointer(next)),
-        ) = (self.updates.last_mut(), &update)
-        {
-            // Two adjacent moves of one pointer coalesce only while the
-            // whole button/modifier/device context matches: a move of the
-            // left-button drag must never merge with one of the right
-            // button's. The position, pressure and tilt of the later
-            // sample win; the distance travelled accumulates.
-            let coalesce = previous.phase == PointerPhase::Move
-                && next.phase == PointerPhase::Move
-                && previous.pointer == next.pointer
-                && previous.buttons == next.buttons
-                && previous.modifiers == next.modifiers
-                && previous.device == next.device;
-            if coalesce {
-                previous.position = next.position;
-                previous.delta[0] += next.delta[0];
-                previous.delta[1] += next.delta[1];
-                previous.pressure = next.pressure;
-                previous.tilt = next.tilt;
-                return Ok(());
+        if let Some(last) = self.updates.last_mut() {
+            match (last, &update) {
+                // Props are state: a later write to one name supersedes the
+                // earlier one, so two adjacent writes coalesce into the
+                // latest — a `None` (removal) is the latest write too.
+                (
+                    SceneUpdate::Prop { name, value },
+                    SceneUpdate::Prop {
+                        name: next_name,
+                        value: next_value,
+                    },
+                ) if **name == **next_name => {
+                    *value = next_value.clone();
+                    return Ok(());
+                }
+                // Animated values are state the same way.
+                (
+                    SceneUpdate::AnimatedNumber { name, value },
+                    SceneUpdate::AnimatedNumber {
+                        name: next_name,
+                        value: next_value,
+                    },
+                ) if **name == **next_name => {
+                    *value = *next_value;
+                    return Ok(());
+                }
+                (
+                    SceneUpdate::AnimatedColor { name, value },
+                    SceneUpdate::AnimatedColor {
+                        name: next_name,
+                        value: next_value,
+                    },
+                ) if **name == **next_name => {
+                    *value = *next_value;
+                    return Ok(());
+                }
+                (
+                    SceneUpdate::Input(RenderInput::Pointer(previous)),
+                    SceneUpdate::Input(RenderInput::Pointer(next)),
+                ) => {
+                    // Two adjacent moves of one pointer coalesce only while the
+                    // whole button/modifier/device context matches: a move of the
+                    // left-button drag must never merge with one of the right
+                    // button's. The position, pressure and tilt of the later
+                    // sample win; the distance travelled accumulates.
+                    let coalesce = previous.phase == PointerPhase::Move
+                        && next.phase == PointerPhase::Move
+                        && previous.pointer == next.pointer
+                        && previous.buttons == next.buttons
+                        && previous.modifiers == next.modifiers
+                        && previous.device == next.device;
+                    if coalesce {
+                        previous.position = next.position;
+                        previous.delta[0] += next.delta[0];
+                        previous.delta[1] += next.delta[1];
+                        previous.pressure = next.pressure;
+                        previous.tilt = next.tilt;
+                        return Ok(());
+                    }
+                }
+                // Commands, input, different names and different kinds are
+                // events or unrelated state: they keep their order and never
+                // coalesce.
+                _ => {}
             }
         }
         if self.updates.len() == self.capacity {
@@ -953,6 +1014,87 @@ mod tests {
             .unwrap();
         queue.push(pointer(PointerPhase::Move, 14.0, 4.0)).unwrap();
         assert_eq!(queue.len(), 3);
+    }
+
+    #[test]
+    fn adjacent_props_of_one_name_coalesce_to_the_latest_value() {
+        let mut queue = UpdateQueue::default();
+        let prop = |value: Option<&str>| SceneUpdate::Prop {
+            name: "shading".into(),
+            value: value.map(JsonValue::from),
+        };
+        queue.push(prop(Some("material"))).unwrap();
+        queue.push(prop(Some("normals"))).unwrap();
+        assert_eq!(queue.len(), 1);
+        // A removal (`None`) is the latest write and wins too.
+        queue.push(prop(None)).unwrap();
+        assert_eq!(queue.len(), 1);
+        let drained = queue.drain();
+        let [SceneUpdate::Prop { name, value }] = drained.as_slice() else {
+            panic!("one prop remains");
+        };
+        assert_eq!(&**name, "shading");
+        assert_eq!(value, &None);
+        // Different names are different state: no coalescing.
+        queue.push(prop(Some("material"))).unwrap();
+        queue
+            .push(SceneUpdate::Prop {
+                name: "frameRate".into(),
+                value: Some(JsonValue::from(60)),
+            })
+            .unwrap();
+        assert_eq!(queue.len(), 2);
+        // A command between two same-name props is a barrier.
+        queue
+            .push(SceneUpdate::Command {
+                name: "select".into(),
+                args: JsonValue::Null,
+            })
+            .unwrap();
+        queue.push(prop(Some("normals"))).unwrap();
+        assert_eq!(queue.len(), 4);
+    }
+
+    #[test]
+    fn animated_values_coalesce_per_name() {
+        let mut queue = UpdateQueue::default();
+        let number = |name: &str, value: f64| SceneUpdate::AnimatedNumber {
+            name: name.into(),
+            value,
+        };
+        let color = |name: &str, value: u32| SceneUpdate::AnimatedColor {
+            name: name.into(),
+            value,
+        };
+        queue.push(number("spin", 1.0)).unwrap();
+        queue.push(number("spin", 2.5)).unwrap();
+        queue.push(color("tint", 0xFF0000FF)).unwrap();
+        queue.push(color("tint", 0xFF00FF00)).unwrap();
+        // One name across different kinds is not one state: no coalescing.
+        queue.push(number("tint", 1.0)).unwrap();
+        // Different names do not coalesce either.
+        queue.push(number("other", 2.0)).unwrap();
+        assert_eq!(queue.len(), 4);
+        let drained = queue.drain();
+        let [first, second, third, fourth] = drained.as_slice() else {
+            panic!("four updates remain: {drained:?}");
+        };
+        let SceneUpdate::AnimatedNumber { name, value } = first else {
+            panic!("a number: {first:?}");
+        };
+        assert_eq!((&**name, *value), ("spin", 2.5));
+        let SceneUpdate::AnimatedColor { name, value } = second else {
+            panic!("a color: {second:?}");
+        };
+        assert_eq!((&**name, *value), ("tint", 0xFF00FF00));
+        let SceneUpdate::AnimatedNumber { name, value } = third else {
+            panic!("a number: {third:?}");
+        };
+        assert_eq!((&**name, *value), ("tint", 1.0));
+        let SceneUpdate::AnimatedNumber { name, value } = fourth else {
+            panic!("a number: {fourth:?}");
+        };
+        assert_eq!((&**name, *value), ("other", 2.0));
     }
 
     #[test]

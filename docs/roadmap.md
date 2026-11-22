@@ -240,15 +240,37 @@ HDR targets, depth, MSAA, picking, shadow maps and post-processing;
 its alpha mode and the composition.
 
 **Today.** The split exists in embryo. The host owns the final
-single-sampled target and picks its format per platform
-(`WgpuDeviceDomain::target_format` in `crates/nsh-render-wgpu/src/domain.rs`),
-tags IOSurfaces as sRGB (`crates/nsh-render-wgpu/src/surface.rs`) and
-enforces a maximum target side (`WgpuOptions::max_side`); the scene owns
-its depth buffer (`examples/dcc-demo/native/src/scene.rs`).
+single-sampled target and picks its format per platform, tags IOSurfaces
+as sRGB (`crates/nsh-render-wgpu/src/surface.rs`) and enforces a maximum
+target side; the scene owns its depth buffer
+(`examples/dcc-demo/native/src/scene.rs`). The negotiation contract now
+exists (`crates/nsh-render-wgpu/src/target.rs`): the application states a
+`TargetPreference` (color space, alpha mode, sample count) in
+`WgpuOptions::target`, and the domain resolves it once at creation into
+the `TargetCapabilities` it actually grants — queryable as
+`WgpuDeviceDomain::capabilities` and `WgpuContext::capabilities`, with
+`target_format()` reading the granted format as the single source of
+truth. The granted format is always the platform's presentation format
+and `copy_source` is always true because the CPU-readback presenter
+copies every frame from it (the IOSurface presenter hands the surface to
+Core Animation instead; picking reads the scene's own id texture, and
+capture snapshots the window). The target pool, its resize rebuild and the
+maximum-side quota read the granted capabilities. A preference the
+platform cannot grant is downgraded with a spelled-out reason in a
+stable order and reported once per worker as a `targetChanged` event
+carrying the requested values, the granted capabilities and the
+reasons — never silently substituted; an application that cannot render
+under the granted capabilities fails its own `setup`, so no new fatal
+error path exists for downgrades. The demo requests 4× MSAA, is granted
+1× with the `msaa-not-implemented` reason and shows both in its status
+line.
 
-**Remaining.** The negotiation itself. Alpha mode, HDR, sample count,
-render scale, transparent background and readback support are hardcoded
-today, not queried or agreed.
+**Remaining.** The implementations behind the negotiation: HDR, MSAA,
+transparent windows and alpha composition, and render scale are reported
+as downgrades today rather than probed or granted. So is per-platform
+capability detection (the D3D shared-texture format set, DMA-BUF
+modifiers), and `COPY_SRC` on the final target only while a readback is
+pending instead of always.
 
 ### 9. Picking and asynchronous queries — partial
 

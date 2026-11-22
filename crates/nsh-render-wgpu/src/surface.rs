@@ -16,15 +16,21 @@ const BGRA: i32 = 0x4247_5241;
 
 /// Makes three IOSurface targets, or `None` if this is not a Metal device or
 /// any surface/texture allocation fails. The caller then uses readback slots.
-pub(super) fn slots(device: &wgpu::Device, size: PhysicalSize) -> Option<Vec<TargetSlot>> {
+/// `sample_count` is the granted capability's; it is 1 today (multisampled
+/// presentation is not implemented, and `resolve` grants no more).
+pub(super) fn slots(
+    device: &wgpu::Device,
+    size: PhysicalSize,
+    sample_count: u32,
+) -> Option<Vec<TargetSlot>> {
     // SAFETY: this only checks the device's actual backend.
     unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
     (0..3)
-        .map(|_| slot(device, size))
+        .map(|_| slot(device, size, sample_count))
         .collect::<Option<Vec<_>>>()
 }
 
-fn slot(device: &wgpu::Device, size: PhysicalSize) -> Option<TargetSlot> {
+fn slot(device: &wgpu::Device, size: PhysicalSize, sample_count: u32) -> Option<TargetSlot> {
     let surface = surface(size.width, size.height)?;
     // SAFETY: the raw device is only read to create a texture on that device.
     let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
@@ -44,14 +50,15 @@ fn slot(device: &wgpu::Device, size: PhysicalSize) -> Option<TargetSlot> {
     };
     drop(hal);
     // SAFETY: `raw` is a single-level, single-layer 2D texture of `device`'s
-    // Metal device, in `FORMAT`, with the stated physical extent.
+    // Metal device, in `FORMAT`, with the stated physical extent and sample
+    // count.
     let hal_texture = unsafe {
         wgpu::hal::metal::Device::texture_from_raw(
             raw,
             FORMAT,
             MTLTextureType::Type2D,
             1,
-            1,
+            sample_count,
             wgpu::hal::CopyExtent {
                 width: size.width,
                 height: size.height,
@@ -71,7 +78,7 @@ fn slot(device: &wgpu::Device, size: PhysicalSize) -> Option<TargetSlot> {
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
-                sample_count: 1,
+                sample_count,
                 dimension: wgpu::TextureDimension::D2,
                 format: FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT

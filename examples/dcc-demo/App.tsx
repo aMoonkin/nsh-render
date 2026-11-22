@@ -27,6 +27,18 @@ type ViewportProps = {
 type ViewportEvents = {
   deviceReady: { domainId: number; backend: string; generation: number };
   deviceRecovered: { generation: number; attempts: number; cause: string };
+  targetChanged: {
+    requested: { colorSpace: string; alpha: string; sampleCount: number };
+    granted: {
+      format: string;
+      colorSpace: string;
+      alpha: string;
+      sampleCount: number;
+      maxSize: number;
+      copySource: boolean;
+    };
+    reasons: string[];
+  };
   selectionChange: { ids: string[] };
   cameraChange: { yaw: number; pitch: number; distance: number };
   frameStats: {
@@ -51,6 +63,7 @@ const Viewport = nativeComponent<ViewportProps, ViewportEvents>("dcc.viewport", 
   events: [
     "deviceReady",
     "deviceRecovered",
+    "targetChanged",
     "selectionChange",
     "cameraChange",
     "frameStats",
@@ -230,6 +243,9 @@ function App() {
   );
   const selection = signal("Nothing selected");
   const frames = signal(web ? "WebGPU starting…" : "GPU starting…");
+  // The web path has no native component and no negotiation: its host owns
+  // an RGBA8 offscreen target and `targetChanged` never fires.
+  const target = signal(web ? "Target · sRGB RGBA8 (web)" : "Target · negotiating…");
   let viewport: NativeComponentRef | undefined;
   let webViewport: WebViewportApi | undefined;
   let frameCount = 0;
@@ -305,6 +321,22 @@ function App() {
               onDeviceRecovered={({ generation, attempts, cause }) => {
                 console.log(
                   `viewport recovered on device generation ${generation} after ${attempts} attempt(s), cause ${cause}`,
+                );
+              }}
+              onTargetChanged={({ requested, granted, reasons }) => {
+                for (const reason of reasons) {
+                  console.log(`target preference downgraded: ${reason}`);
+                }
+                const format = granted.format
+                  .replace("Bgra8Unorm", "BGRA8")
+                  .replace("Rgba8Unorm", "RGBA8");
+                const colorSpace = granted.colorSpace === "srgb" ? "sRGB" : granted.colorSpace;
+                const suffix =
+                  requested.sampleCount === granted.sampleCount
+                    ? ""
+                    : ` (requested ${requested.sampleCount}×)`;
+                target.set(
+                  `Target · ${colorSpace} ${format} · MSAA ${granted.sampleCount}×${suffix}`,
                 );
               }}
               onSelectionChange={({ ids }) => {
@@ -392,6 +424,7 @@ function App() {
             <SectionTitle>STATUS</SectionTitle>
             <Text style={{ color: "#94a3b8", fontSize: 11 }}>{camera()}</Text>
             <Text style={{ color: "#94a3b8", fontSize: 11 }}>{frames()}</Text>
+            <Text style={{ color: "#94a3b8", fontSize: 11 }}>{target()}</Text>
           </View>
         </View>
       </View>

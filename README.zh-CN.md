@@ -28,6 +28,10 @@
 - Metal 目标直接渲染进保留的、带 sRGB 标记的 IOSurface，作为 `CALayer.contents` 显示；这条
   路径没有逐帧的 CPU 回读或像素拷贝。非 Metal 或 surface 分配失败时，回退到异步 RGBA8
   回读，生成 sRGB `CGImage`。
+- 最终渲染目标的能力可协商、可查询：应用声明 `TargetPreference`，domain 一次性解析出实际
+  授予的 `TargetCapabilities`（`WgpuContext::capabilities`）；请求与授予之间的任何落差都会
+  由每个视口以一次 `targetChanged` 事件上报——携带请求值、授予的能力和原因——绝不静默替换。
+  示例请求了尚未实现的 4× MSAA，其状态栏显示实际授予的 1×。
 - `examples/dcc-demo` 采用标准 NSH 结构（TSX 应用加 `native/` Rust crate，详见下文）：两个
   视口共享一个 Metal device、pipeline 与 mesh buffer，同时各自保留独立的相机 uniform、深度
   和渲染目标。

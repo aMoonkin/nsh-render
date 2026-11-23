@@ -248,14 +248,19 @@ readback fallback.
   and the resource adopted back into wgpu with `texture_from_raw` +
   `create_texture_from_hal`. Two shared fences order a frame: the worker
   signals `produced` once the frame's writes are submitted, the window's
-  D3D11 context waits on it and draws the texture through
-  `CreateBitmapFromDxgiSurface` (`D2D1_BITMAP_OPTIONS_NONE`), then signals
-  `consumed` when a newer frame replaces it. The worker renders into a slot
-  only after `consumed` passed the frame that last filled it — the Windows
-  counterpart of the Apple presenter's `IOSurfaceIsInUse` check. A driver
-  that refuses a shareable render target is retried with simultaneous
-  access, then with a private render texture copied into the shared one, the
-  ladder the spike validated.
+  D3D11 context waits on it, copies the frame into a window-owned texture it
+  wraps with `CreateBitmapFromDxgiSurface` (`D2D1_BITMAP_OPTIONS_NONE`) and
+  signals `consumed` in that same submission: nothing in the window reads
+  the shared texture after the copy, so the worker may render into the slot
+  again at its next tick, and a later paint redraws the window's copy. The
+  worker renders into a slot only after `consumed` passed the frame that last
+  filled it — the Windows counterpart of the Apple presenter's
+  `IOSurfaceIsInUse` check. (Releasing the slot only when a newer frame
+  replaced it cost about three vsyncs of turnaround: three slots then held
+  53 frames a second instead of 60, while the copy itself is a 2.8 MB GPU
+  blit.) A driver that refuses a shareable render target is retried with
+  simultaneous access, then with a private render texture copied into the
+  shared one, the ladder the spike validated.
 - **CPU readback (`readback`).** Everything else: the worker's RGBA8 pixels
   become a cached `ID2D1Bitmap1`, one full-frame CPU copy per frame.
 

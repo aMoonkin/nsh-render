@@ -12,7 +12,10 @@
 //! back through the pool's handshake; a pool it cannot open (another adapter,
 //! a device replaced mid-flight) falls back to readback instead of leaving the
 //! viewport blank, and a capture run asks for readback because a shared frame
-//! has no pixels to dump. Off Windows this crate is empty.
+//! has no pixels to dump. Each shared frame is copied into a window-owned
+//! texture in the paint that receives it, and the worker's slot is released in
+//! that same submission, so the copy — not the shared texture — is what a later
+//! paint redraws. Off Windows this crate is empty.
 //!
 //! Registration is lazy: the worker — and with it the domain's device — is
 //! spawned by the first `draw`, which is the first moment the host
@@ -53,10 +56,11 @@ use nsh_platform_windows::{
             ID2D1Bitmap1, ID2D1Device2, ID2D1DeviceContext,
         },
         Direct3D11::{
-            ID3D11Device, ID3D11Device1, ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4,
-            ID3D11Fence, ID3D11Texture2D,
+            D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
+            ID3D11Device1, ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence,
+            ID3D11Texture2D,
         },
-        Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+        Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC},
         Dxgi::IDXGISurface,
     },
     windows::core::{IUnknown, Interface},
@@ -338,20 +342,28 @@ impl NativeRenderComponent {
         state.host = Some(fresh);
     }
 
-    /// Adopts one arriving shared frame as the content to show: opens its pool
-    /// on the window's device when the pool is new, waits for the frame's
-    /// writes, and retires the previously drawn frame so its slot becomes
-    /// reusable.
+    /// Adopts one arriving shared frame: opens its pool when new, copies the
+    /// frame into the window's own snapshot and releases the worker's slot in
+    /// the same submission.
+    ///
+    /// The copy is what makes the release early. The shared texture is read by
+    /// that copy alone, so the worker may render into it again from its next
+    /// tick; holding the slot until a newer frame replaced it cost about three
+    /// vsyncs of turnaround, which three slots could not cover — the viewport
+    /// rendered 53 frames a second instead of 60.
     fn prepare_shared(
         &self,
+        dc: &ID2D1DeviceContext,
         state: &mut DrawState,
         pool: &Arc<SharedTexturePool>,
         slot: usize,
         value: u64,
+        size: PhysicalSize,
+        scale: f32,
     ) {
         let Some(host) = state.host.as_ref() else {
-            // No device to open or draw on: the pool cannot be consumed here,
-            // so the worker should rebuild one once the device is back.
+            // No device to open, copy or draw on: the pool cannot be consumed
+            // here, so the worker should rebuild one once the device is back.
             pool.reject(true);
             return;
         };
@@ -369,26 +381,42 @@ impl NativeRenderComponent {
             // A pool the window already refused: its late frames are dropped.
             return;
         }
-        // The previously drawn frame leaves the screen with this paint. Its
-        // signal goes out after the batch that drew it (the window's earlier
-        // `EndDraw` already pushed that batch to the GPU), so the worker
-        // reuses the slot only once the GPU is done showing it — the Apple
-        // presenter's "not the shown surface" exclusion, expressed as a fence.
-        if let Some((_, previous)) = open.drawn.take() {
-            // SAFETY: live context and fence; the value belongs to this pool.
-            if let Err(error) = unsafe { host.ctx4.Signal(&open.consumed, previous) } {
-                log::warn!("nsh-render-windows: cannot signal a consumed frame: {error}");
+        let current = open
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.size == size && snapshot.scale == scale);
+        if !current {
+            open.snapshot = make_snapshot(host, dc, size, scale);
+            if open.snapshot.is_none() {
+                // Without a snapshot the frame cannot be shown at all: a fresh
+                // pool ends in CPU readback if the window still cannot make
+                // one.
+                pool.reject(true);
+                return;
             }
-            // SAFETY: pushes the signal and this window's batch to the GPU.
-            unsafe { host.imm.Flush() };
         }
-        // The draw below must see the worker's writes: a GPU-side wait, never
-        // a CPU stall.
+        let Some(snapshot) = &open.snapshot else {
+            return;
+        };
+        let Some(source) = open.textures.get(slot) else {
+            return;
+        };
+        // The copy must see the worker's writes: a GPU-side wait on the
+        // frame's fence, already signalled by the time the frame is delivered.
         if let Err(error) = unsafe { host.ctx4.Wait(&open.produced, value) } {
             log::warn!("nsh-render-windows: cannot wait for a shared frame: {error}");
+            pool.reject(true);
             return;
         }
-        open.drawn = Some((slot, value));
+        // SAFETY: two live RGBA8 textures of the frame's size on the window's
+        // device; the shared one is only read here. The copy reports failures
+        // on the device's remove reason, which the identity check picks up.
+        unsafe { host.imm.CopyResource(&snapshot.texture, source) };
+        // The signal follows the copy in the same submission, so the worker
+        // cannot render into the slot before this window stopped reading it.
+        if let Err(error) = unsafe { host.ctx4.Signal(&open.consumed, value) } {
+            log::warn!("nsh-render-windows: cannot release a shared frame: {error}");
+        }
     }
 }
 
@@ -476,7 +504,11 @@ impl NativeComponent for NativeRenderComponent {
                     }
                 }
                 WgpuFrame::Shared {
-                    pool, slot, value, ..
+                    pool,
+                    slot,
+                    value,
+                    size: frame_size,
+                    ..
                 } => {
                     // A capture needs pixels and a shared frame has none: a
                     // capture run presents through readback instead, so the
@@ -494,7 +526,7 @@ impl NativeComponent for NativeRenderComponent {
                         // The previous generation's readback bitmap is stale
                         // once a shared frame arrives.
                         state.bitmap = None;
-                        self.prepare_shared(&mut state, &pool, slot, value);
+                        self.prepare_shared(dc, &mut state, &pool, slot, value, frame_size, scale);
                     }
                 }
             }
@@ -507,17 +539,12 @@ impl NativeComponent for NativeRenderComponent {
             draw_bitmap(dc, &cached.bitmap, size);
             return;
         }
-        let Some(open) = &state.shared else {
-            return;
-        };
-        let Some((slot, _)) = open.drawn else {
-            return;
-        };
-        let Some(texture) = open.textures.get(slot) else {
-            return;
-        };
-        if let Some(bitmap) = shared_bitmap(dc, texture, scale) {
-            draw_bitmap(dc, &bitmap, size);
+        if let Some(snapshot) = state
+            .shared
+            .as_ref()
+            .and_then(|open| open.snapshot.as_ref())
+        {
+            draw_bitmap(dc, &snapshot.bitmap, size);
         }
     }
 
@@ -720,9 +747,9 @@ struct HostDevices {
     imm: ID3D11DeviceContext,
     /// The adapter both devices must share.
     luid: AdapterLuid,
-    /// The device itself, kept alive for the interfaces above (its name says
-    /// why nothing reads it).
-    _device: ID3D11Device,
+    /// The device itself, which makes the window's frame snapshots and keeps
+    /// the interfaces above alive.
+    device: ID3D11Device,
 }
 
 /// One shared pool opened on the window's device.
@@ -732,12 +759,21 @@ struct HostPool {
     textures: [ID3D11Texture2D; 3],
     /// The worker signals this fence once a frame's writes are submitted.
     produced: ID3D11Fence,
-    /// The host signals this one once a drawn frame leaves the screen.
+    /// The host signals this one once a drawn frame left the shared texture.
     consumed: ID3D11Fence,
-    /// The slot and fence value on screen: still checked out by the worker,
-    /// redrawn while no newer frame arrives, and signaled consumed when a
-    /// newer frame replaces it.
-    drawn: Option<(usize, u64)>,
+    /// The window's own copy of the newest frame, which is what later paints
+    /// redraw: the shared slot behind it is free again as soon as the copy is
+    /// submitted.
+    snapshot: Option<Snapshot>,
+}
+
+/// The window's own copy of one shared frame and its Direct2D wrapper.
+struct Snapshot {
+    texture: ID3D11Texture2D,
+    bitmap: ID2D1Bitmap1,
+    size: PhysicalSize,
+    /// The scale the wrapper's DPI was made with.
+    scale: f32,
 }
 
 /// The window's D3D11 device set, derived from the context it draws with:
@@ -768,7 +804,7 @@ fn host_devices(dc: &ID2D1DeviceContext) -> Option<HostDevices> {
         ctx4,
         imm,
         luid,
-        _device: d3d,
+        device: d3d,
     })
 }
 
@@ -844,7 +880,7 @@ fn open_shared_pool(host: &HostDevices, pool: &Arc<SharedTexturePool>) -> Option
         textures: [first, second, third],
         produced,
         consumed,
-        drawn: None,
+        snapshot: None,
     })
 }
 
@@ -876,14 +912,55 @@ unsafe fn close_handle(handle: HANDLE) {
     }
 }
 
-/// Wraps one shared texture as a Direct2D bitmap of the window's context.
+/// Creates the window's own copy of a shared frame and its Direct2D wrapper.
+///
+/// The copy is what lets the worker reuse a slot at its next tick: nothing in
+/// this window reads the shared texture after it, and a later paint redraws
+/// this copy instead. One per frame size and scale, kept until either changes.
+fn make_snapshot(
+    host: &HostDevices,
+    dc: &ID2D1DeviceContext,
+    size: PhysicalSize,
+    scale: f32,
+) -> Option<Snapshot> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: size.width.max(1),
+        Height: size.height.max(1),
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        // The Direct2D wrapper reads it.
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut texture = None;
+    // SAFETY: a valid descriptor and an out pointer to a local.
+    if let Err(error) = unsafe { host.device.CreateTexture2D(&desc, None, Some(&mut texture)) } {
+        log::warn!("nsh-render-windows: cannot create the frame snapshot: {error}");
+        return None;
+    }
+    let texture = texture?;
+    let bitmap = bitmap_from_texture(dc, &texture, scale)?;
+    Some(Snapshot {
+        texture,
+        bitmap,
+        size,
+        scale,
+    })
+}
+
+/// Wraps one of the window's textures as a Direct2D draw source.
 ///
 /// A bitmap made from a DXGI surface cannot be a Direct2D render target, and
-/// the window draws this one as a source, so `D2D1_BITMAP_OPTIONS_NONE` is the
-/// only option that applies; its DPI is the window's, so the physical-pixel
-/// texture covers `size` points. Made per paint: the wrapper is cheap and
-/// caching it would outlive nothing useful.
-fn shared_bitmap(
+/// the window only draws it, so `D2D1_BITMAP_OPTIONS_NONE` applies; its DPI is
+/// the window's, so the physical-pixel texture covers `size` points.
+fn bitmap_from_texture(
     dc: &ID2D1DeviceContext,
     texture: &ID3D11Texture2D,
     scale: f32,
@@ -904,7 +981,7 @@ fn shared_bitmap(
     match unsafe { dc.CreateBitmapFromDxgiSurface(&surface, Some(&properties)) } {
         Ok(bitmap) => Some(bitmap),
         Err(error) => {
-            log::warn!("nsh-render-windows: cannot wrap a shared frame: {error}");
+            log::warn!("nsh-render-windows: cannot wrap a frame texture: {error}");
             None
         }
     }

@@ -92,6 +92,7 @@ const Viewport = nativeComponent<ViewportProps, ViewportEvents>("dcc.viewport", 
 /** The web runtime has no native components: the same scene renders in
  * native/src/web.rs and presents through an <Image>. */
 const web = platform.os === "web";
+const windows = platform.os === "windows";
 
 type WebViewportApi = { resetCamera: () => void };
 
@@ -265,12 +266,40 @@ function App() {
   // an RGBA8 offscreen target and `targetChanged` never fires.
   const target = signal(web ? "Target · sRGB RGBA8 (web)" : "Target · negotiating…");
   const presenter = signal(web ? "Present · WebGPU canvas" : "Present · waiting…");
+  // What presents the viewport: the footer names it, and only the granted
+  // backend can say it (a readback fallback on a native host is not an
+  // IOSurface).
+  const presentation = signal(web ? "WebGPU canvas" : "—");
+  const backend = signal(web ? "WebGPU" : "—");
   const pool = signal(web ? "Slots · browser-managed" : "Slots · waiting…");
   let viewport: NativeComponentRef | undefined;
   let webViewport: WebViewportApi | undefined;
   let frameCount = 0;
   let fpsWindowStart = 0;
   let fps = 0;
+
+  // NSH's Windows host gives a native component no pointer events (the
+  // component's hit test leaves them to the view), so this side forwards the
+  // mouse as `pointer` commands and the presenter turns them into the
+  // scene's input protocol, deltas included. macOS keeps its native input
+  // path.
+  const forwardPointer = (
+    phase: "down" | "move" | "up" | "cancel",
+    position: { x: number; y: number },
+    button: string | null,
+    pressed: string | null,
+    modifiers: { shift: boolean; control: boolean; alt: boolean; platform: boolean },
+  ) => {
+    if (!windows || !viewport) return;
+    viewport.command("pointer", {
+      phase,
+      x: position.x,
+      y: position.y,
+      button,
+      pressed,
+      modifiers,
+    });
+  };
 
   const onWebFrame = (rendered: WebFrame) => {
     camera.set(
@@ -312,7 +341,7 @@ function App() {
           <Text style={{ color: "#94a3b8", fontSize: 12 }}>DCC VIEWPORT</Text>
         </View>
         <Text style={{ color: "#64748b", fontSize: 12 }}>
-          {web ? "TSX UI · Rust wgpu · WebGPU" : "TSX UI · Rust wgpu · Metal"}
+          {`TSX UI · Rust wgpu · ${backend()}`}
         </Text>
       </View>
 
@@ -328,93 +357,111 @@ function App() {
               onError={(message) => frames.set(`Render error · ${message}`)}
             />
           ) : (
-            <Viewport
-              ref={(node) => (viewport = node)}
-              turntable={turntable()}
-              paused={!turntable()}
-              shading={normals() ? "normals" : "material"}
-              onDeviceReady={({ domainId, backend, generation }) => {
-                console.log(
-                  `viewport attached to shared device domain ${domainId} (${backend}, generation ${generation})`,
-                );
-              }}
-              onDeviceRecovered={({ generation, attempts, cause }) => {
-                console.log(
-                  `viewport recovered on device generation ${generation} after ${attempts} attempt(s), cause ${cause}`,
-                );
-              }}
-              onOverloadRecovered={({ dropped }) => {
-                console.log(`overload recovered: ${dropped} updates dropped`);
-                // Which state to resend after an overload — or whether to
-                // call reset — is the application's own policy; this demo
-                // leaves the scene as it is.
-              }}
-              onTargetChanged={({ requested, granted, reasons }) => {
-                for (const reason of reasons) {
-                  console.log(`target preference downgraded: ${reason}`);
-                }
-                const format = granted.format
-                  .replace("Bgra8Unorm", "BGRA8")
-                  .replace("Rgba8Unorm", "RGBA8");
-                const colorSpace = granted.colorSpace === "srgb" ? "sRGB" : granted.colorSpace;
-                const suffix =
-                  requested.sampleCount === granted.sampleCount
-                    ? ""
-                    : ` (requested ${requested.sampleCount}×)`;
-                target.set(
-                  `Target · ${colorSpace} ${format} · MSAA ${granted.sampleCount}×${suffix}`,
-                );
-              }}
-              onSelectionChanged={({ ids }) => {
-                selection.set(
-                  ids.length ? `Selected · ${ids.join(", ")}` : "Nothing selected",
-                );
-              }}
-              onCameraChange={({ yaw, pitch, distance }) => {
-                camera.set(
-                  `Camera · yaw ${yaw.toFixed(2)} · pitch ${pitch.toFixed(2)} · d ${distance.toFixed(1)}`,
-                );
-              }}
-              onFrameStats={({
-                submitted,
-                displayed,
-                effectiveRate,
-                tickInterval,
-                presentMode,
-                generation,
-                targetWidth,
-                targetHeight,
-                poolSlots,
-                poolInFlight,
-                readbackBytes,
-                presentMs,
-                presentMsMax,
-                encodeMs,
-                updateMs,
-              }) => {
-                frames.set(
-                  `GPU · ${displayed} presented / ${submitted} submitted · ${effectiveRate.toFixed(1)} fps · tick ${(tickInterval * 1000).toFixed(2)} ms`,
-                );
-                const mode =
-                  presentMode === "iosurface"
-                    ? "IOSurface"
-                    : presentMode === "readback"
-                      ? "CPU readback"
-                      : presentMode;
-                presenter.set(
-                  `Present · ${mode} · ${targetWidth}×${targetHeight} · gen ${generation}`,
-                );
-                const readback =
-                  readbackBytes > 0
-                    ? ` · readback ${(readbackBytes / 1_000_000).toFixed(1)} MB`
-                    : "";
-                pool.set(
-                  `Slots ${poolSlots} (${poolInFlight} in flight) · present ${presentMs.toFixed(1)} ms (max ${presentMsMax.toFixed(1)}) · encode ${encodeMs.toFixed(1)} ms · update ${updateMs.toFixed(1)} ms${readback}`,
-                );
-              }}
-              onError={({ message }) => frames.set(`Render error · ${message}`)}
+            <View
               style={{ flex: 1 }}
-            />
+              onPressDown={({ position, modifiers }) =>
+                forwardPointer("down", position, "left", null, modifiers)
+              }
+              onMouseMove={({ position, pressedButton, modifiers }) =>
+                forwardPointer("move", position, null, pressedButton, modifiers)
+              }
+              onMouseUp={({ position, button, modifiers }) =>
+                forwardPointer("up", position, button, null, modifiers)
+              }
+              onMouseLeave={({ position, modifiers }) =>
+                forwardPointer("cancel", position, null, null, modifiers)
+              }
+            >
+              <Viewport
+                ref={(node) => (viewport = node)}
+                turntable={turntable()}
+                paused={!turntable()}
+                shading={normals() ? "normals" : "material"}
+                onDeviceReady={({ domainId, backend: granted, generation }) => {
+                  backend.set(granted.toUpperCase());
+                  console.log(
+                    `viewport attached to shared device domain ${domainId} (${granted}, generation ${generation})`,
+                  );
+                }}
+                onDeviceRecovered={({ generation, attempts, cause }) => {
+                  console.log(
+                    `viewport recovered on device generation ${generation} after ${attempts} attempt(s), cause ${cause}`,
+                  );
+                }}
+                onOverloadRecovered={({ dropped }) => {
+                  console.log(`overload recovered: ${dropped} updates dropped`);
+                  // Which state to resend after an overload — or whether to
+                  // call reset — is the application's own policy; this demo
+                  // leaves the scene as it is.
+                }}
+                onTargetChanged={({ requested, granted, reasons }) => {
+                  for (const reason of reasons) {
+                    console.log(`target preference downgraded: ${reason}`);
+                  }
+                  const format = granted.format
+                    .replace("Bgra8Unorm", "BGRA8")
+                    .replace("Rgba8Unorm", "RGBA8");
+                  const colorSpace = granted.colorSpace === "srgb" ? "sRGB" : granted.colorSpace;
+                  const suffix =
+                    requested.sampleCount === granted.sampleCount
+                      ? ""
+                      : ` (requested ${requested.sampleCount}×)`;
+                  target.set(
+                    `Target · ${colorSpace} ${format} · MSAA ${granted.sampleCount}×${suffix}`,
+                  );
+                }}
+                onSelectionChanged={({ ids }) => {
+                  selection.set(
+                    ids.length ? `Selected · ${ids.join(", ")}` : "Nothing selected",
+                  );
+                }}
+                onCameraChange={({ yaw, pitch, distance }) => {
+                  camera.set(
+                    `Camera · yaw ${yaw.toFixed(2)} · pitch ${pitch.toFixed(2)} · d ${distance.toFixed(1)}`,
+                  );
+                }}
+                onFrameStats={({
+                  submitted,
+                  displayed,
+                  effectiveRate,
+                  tickInterval,
+                  presentMode,
+                  generation,
+                  targetWidth,
+                  targetHeight,
+                  poolSlots,
+                  poolInFlight,
+                  readbackBytes,
+                  presentMs,
+                  presentMsMax,
+                  encodeMs,
+                  updateMs,
+                }) => {
+                  frames.set(
+                    `GPU · ${displayed} presented / ${submitted} submitted · ${effectiveRate.toFixed(1)} fps · tick ${(tickInterval * 1000).toFixed(2)} ms`,
+                  );
+                  const mode =
+                    presentMode === "iosurface"
+                      ? "IOSurface"
+                      : presentMode === "readback"
+                        ? "CPU readback"
+                        : presentMode;
+                  presentation.set(mode);
+                  presenter.set(
+                    `Present · ${mode} · ${targetWidth}×${targetHeight} · gen ${generation}`,
+                  );
+                  const readback =
+                    readbackBytes > 0
+                      ? ` · readback ${(readbackBytes / 1_000_000).toFixed(1)} MB`
+                      : "";
+                  pool.set(
+                    `Slots ${poolSlots} (${poolInFlight} in flight) · present ${presentMs.toFixed(1)} ms (max ${presentMsMax.toFixed(1)}) · encode ${encodeMs.toFixed(1)} ms · update ${updateMs.toFixed(1)} ms${readback}`,
+                  );
+                }}
+                onError={({ message }) => frames.set(`Render error · ${message}`)}
+                style={{ flex: 1 }}
+              />
+            </View>
           )}
           {web ? (
             <WebViewportView turntable={() => false} shading={() => "normals"} interactive />
@@ -502,7 +549,7 @@ function App() {
         <Text style={{ color: "#64748b", fontSize: 11 }}>
           {web
             ? "App.tsx · native/web.rs · WebGPU · PNG · Image"
-            : "App.tsx · native/DccScene.rs · Shared device domain · IOSurface"}
+            : `App.tsx · native/DccScene.rs · Shared device domain · ${presentation()}`}
         </Text>
       </View>
     </View>

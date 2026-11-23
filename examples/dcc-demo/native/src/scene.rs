@@ -454,8 +454,13 @@ impl DccSceneCore {
                                 self.camera.click = None;
                                 self.camera.gesture = Some(Gesture::Pan);
                             }
-                            // The right button starts nothing yet; context
-                            // actions are follow-up work.
+                            Some(PointerButton::Right) => {
+                                // The right button pans, as DCC viewports
+                                // usually do; a right click alone changes
+                                // nothing.
+                                self.camera.click = None;
+                                self.camera.gesture = Some(Gesture::Pan);
+                            }
                             _ => {}
                         }
                     }

@@ -24,11 +24,12 @@
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     path::PathBuf,
     rc::Rc,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -48,7 +49,10 @@ use nsh_platform_windows::{
     },
     windows::core::Interface,
 };
-use nsh_render::{FrameGate, Modifiers, PhysicalSize, RenderFrame, RenderInput, SceneUpdate};
+use nsh_render::{
+    ButtonMask, FrameGate, Modifiers, PhysicalSize, PointerButton, PointerDevice, PointerId,
+    PointerInput, PointerPhase, RenderFrame, RenderInput, SceneUpdate,
+};
 use nsh_render_wgpu::{
     AdapterLuid, RenderEvent, WgpuDeviceDomain, WgpuFrame, WgpuHandle, WgpuScene,
 };
@@ -94,9 +98,12 @@ struct NativeRenderComponent {
     /// bitmap, the resize bookkeeping and the capture request live in a
     /// cell, touched from the window's thread only.
     state: RefCell<DrawState>,
-    /// When the window last called `draw`: [`IDLE`] later the clock stops
-    /// ticking, which is this component's only visibility signal.
-    last_draw: Arc<Mutex<Option<Instant>>>,
+    /// The domain's clock (one thread per domain, shared by its viewports)
+    /// and the id `Drop` releases it by.
+    clock: Arc<ClockShared>,
+    domain_id: u64,
+    /// The mouse the window's views forwarded, as the scene hears it.
+    pointer: RefCell<PointerTrack>,
     /// The domain this viewport's worker belongs to, kept so the first
     /// `draw` can pin it to the host's adapter before any device exists.
     domain: WgpuDeviceDomain,
@@ -146,7 +153,6 @@ impl NativeRenderComponent {
     ) -> Self {
         let alive = Arc::new(AtomicBool::new(true));
         let latest: Arc<Mutex<Option<RenderFrame>>> = Arc::new(Mutex::new(None));
-        let last_draw: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let frame_sink = Arc::new({
             let context = context.clone();
             let alive = alive.clone();
@@ -199,42 +205,13 @@ impl NativeRenderComponent {
             let scene = make_scene();
             move || domain.spawn(scene, frame_sink, event_sink)
         };
-        // The frame clock: one thread per viewport (the domain fans one
-        // tick out to every worker of a vsync, so several clocks cost no
-        // extra worker wakeups). It stops with the component; the thread is
-        // never joined, so dropping a viewport never blocks the window.
-        {
-            let domain = domain.clone();
-            let alive = alive.clone();
-            let last_draw = last_draw.clone();
-            thread::Builder::new()
-                .name("nsh-render clock".into())
-                .spawn(move || {
-                    let start = Instant::now();
-                    let mut previous = 0.0_f64;
-                    while alive.load(Ordering::Acquire) {
-                        // SAFETY: `DwmFlush` takes no arguments and only
-                        // waits for the compositor's next frame; without a
-                        // compositor (a locked or session-0 desktop) it
-                        // fails at once and the fallback paces a frame at
-                        // 60 Hz.
-                        if unsafe { DwmFlush() }.is_err() {
-                            thread::sleep(Duration::from_secs_f64(1.0 / 60.0));
-                        }
-                        let now = start.elapsed().as_secs_f64();
-                        let interval = now - previous;
-                        previous = now;
-                        let painting = last_draw
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .is_some_and(|at| at.elapsed() < IDLE);
-                        if painting {
-                            domain.tick(now, interval);
-                        }
-                    }
-                })
-                .expect("create the render clock thread");
-        }
+        // One clock per device domain: every viewport of a domain must feed
+        // the workers the same time base, or the rate window and the tick
+        // interval of one viewport would see another's epochs. The thread
+        // stops with the last viewport of the domain and is never joined,
+        // so dropping a viewport never blocks the window.
+        let domain_id = domain.id();
+        let clock = clock_for(&domain);
         // `NSH_RENDER_CAPTURE` writes one presented frame as a PNG: with no
         // desktop session it is the only way to verify a real run.
         // `NSH_RENDER_CAPTURE_AFTER=<serial>` delays the capture past the
@@ -251,7 +228,9 @@ impl NativeRenderComponent {
         Self {
             alive,
             latest,
-            last_draw,
+            clock,
+            domain_id,
+            pointer: RefCell::new(PointerTrack::default()),
             state: RefCell::new(DrawState {
                 capture,
                 ..DrawState::default()
@@ -347,6 +326,7 @@ impl Drop for NativeRenderComponent {
     fn drop(&mut self) {
         // No frame callback may invalidate the window after this.
         self.alive.store(false, Ordering::Release);
+        release_clock(self.domain_id, &self.clock);
         // A worker that was never spawned (the window never painted) has
         // nothing to shut down.
         if let Some(handle) = self.handle.get_mut().take() {
@@ -357,8 +337,13 @@ impl Drop for NativeRenderComponent {
 
 impl NativeComponent for NativeRenderComponent {
     fn draw(&self, dc: &ID2D1DeviceContext, size: (f32, f32)) {
-        // The window is painting: the clock keeps ticking for [`IDLE`].
-        *self.last_draw.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        // The window is painting: the domain's clock keeps ticking for
+        // [`IDLE`].
+        *self
+            .clock
+            .last_draw
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         self.ensure_worker(dc);
         let mut state = self.state.borrow_mut();
         // The context's DPI names the window's scale: 96 DPI is scale 1.
@@ -452,6 +437,19 @@ impl NativeComponent for NativeRenderComponent {
     }
 
     fn command(&mut self, name: &str, args: &JsonValue) {
+        // The host's mouse events reach the view tree, not a native
+        // component (`ComponentItem::hit` leaves them to the view), so the
+        // TSX side forwards them back as one `pointer` command per event
+        // and this converts them into the scene's input protocol.
+        if name == "pointer" {
+            let updates = pointer_updates(&mut self.pointer.borrow_mut(), args);
+            for input in updates {
+                self.deliver(Pending::Update(SceneUpdate::Input(RenderInput::Pointer(
+                    input,
+                ))));
+            }
+            return;
+        }
         self.deliver(Pending::Update(SceneUpdate::Command {
             name: name.into(),
             args: args.clone(),
@@ -486,6 +484,90 @@ impl NativeComponent for NativeRenderComponent {
             },
         })));
         true
+    }
+}
+
+/// One device domain's clock: the thread that ticks its workers and the
+/// paint signal that gates it.
+struct ClockShared {
+    /// Set false when the domain's last viewport dropped: the thread exits
+    /// on its next turn.
+    alive: AtomicBool,
+    /// When any viewport of the domain last called `draw`: [`IDLE`] later
+    /// the clock stops ticking.
+    last_draw: Mutex<Option<Instant>>,
+    /// Viewports sharing this clock.
+    users: AtomicUsize,
+}
+
+/// The clocks of the process, by domain id.
+static CLOCKS: OnceLock<Mutex<HashMap<u64, Arc<ClockShared>>>> = OnceLock::new();
+
+/// The clock of `domain`, started on the first viewport that asks.
+fn clock_for(domain: &WgpuDeviceDomain) -> Arc<ClockShared> {
+    let clocks = CLOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut clocks = clocks.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(shared) = clocks.get(&domain.id()) {
+        shared.users.fetch_add(1, Ordering::Relaxed);
+        return shared.clone();
+    }
+    let shared = Arc::new(ClockShared {
+        alive: AtomicBool::new(true),
+        last_draw: Mutex::new(None),
+        users: AtomicUsize::new(1),
+    });
+    let thread_shared = shared.clone();
+    let thread_domain = domain.clone();
+    thread::Builder::new()
+        .name(format!("nsh-render clock {}", domain.id()))
+        .spawn(move || clock_loop(thread_domain, thread_shared))
+        .expect("create the render clock thread");
+    clocks.insert(domain.id(), shared.clone());
+    shared
+}
+
+/// Gives back one viewport's share of the clock; the last one stops it.
+fn release_clock(domain_id: u64, shared: &Arc<ClockShared>) {
+    if shared.users.fetch_sub(1, Ordering::AcqRel) != 1 {
+        return;
+    }
+    let Some(clocks) = CLOCKS.get() else {
+        return;
+    };
+    // Under the lock `clock_for` takes, and only while no viewport
+    // took the clock again meanwhile: a viewport made now starts one
+    // of its own rather than sharing the one that is stopping.
+    let mut clocks = clocks.lock().unwrap_or_else(|e| e.into_inner());
+    if shared.users.load(Ordering::Acquire) == 0 {
+        clocks.remove(&domain_id);
+        shared.alive.store(false, Ordering::Release);
+    }
+}
+
+/// Drives the domain's clock: paces on the compositor and ticks every
+/// worker while a viewport of the domain paints.
+fn clock_loop(domain: WgpuDeviceDomain, shared: Arc<ClockShared>) {
+    let start = Instant::now();
+    let mut previous = 0.0_f64;
+    while shared.alive.load(Ordering::Acquire) {
+        // SAFETY: `DwmFlush` takes no arguments and only waits for the
+        // compositor's next frame; without a compositor (a locked or
+        // session-0 desktop) it fails at once and the fallback paces a
+        // frame at 60 Hz.
+        if unsafe { DwmFlush() }.is_err() {
+            thread::sleep(Duration::from_secs_f64(1.0 / 60.0));
+        }
+        let now = start.elapsed().as_secs_f64();
+        let interval = now - previous;
+        previous = now;
+        let painting = shared
+            .last_draw
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|at| at.elapsed() < IDLE);
+        if painting {
+            domain.tick(now, interval);
+        }
     }
 }
 
@@ -560,6 +642,185 @@ fn frame_bitmap(dc: &ID2D1DeviceContext, frame: &RenderFrame, scale: f32) -> Opt
         return None;
     }
     Some(bitmap)
+}
+
+/// What the mouse did between two `pointer` commands: where it last was,
+/// which the scene's deltas come from, and the button a gesture runs for.
+#[derive(Default)]
+struct PointerTrack {
+    at: Option<[f32; 2]>,
+    /// The gesture's button. A right press starts one on its first move:
+    /// the host opens the context menu instead of reporting a press for
+    /// it, so no `down` comes.
+    button: Option<PointerButton>,
+}
+
+/// The scene's input for one `pointer` command — `{ phase, x, y, button,
+/// pressed, modifiers }`, where `button` is the button a `down`/`up`
+/// belongs to, `pressed` the button still held during a `move` (the JS
+/// `onMouseMove`'s `pressedButton`) and `modifiers` the JS `{shift,
+/// control, alt, platform}` object. The events of a drag replay as the
+/// scene's pointer phases, deltas included, so the TSX side keeps no
+/// drag state at all.
+fn pointer_updates(track: &mut PointerTrack, args: &JsonValue) -> Vec<PointerInput> {
+    let Some(phase) = args.get("phase").and_then(JsonValue::as_str) else {
+        return Vec::new();
+    };
+    let number = |name: &str| args.get(name).and_then(JsonValue::as_f64);
+    let (Some(x), Some(y)) = (number("x"), number("y")) else {
+        return Vec::new();
+    };
+    let position = [x as f32, y as f32];
+    let button = args
+        .get("button")
+        .and_then(JsonValue::as_str)
+        .map(pointer_button);
+    let held = args
+        .get("pressed")
+        .and_then(JsonValue::as_str)
+        .map(pointer_button);
+    let modifiers = pointer_modifiers(args.get("modifiers"));
+    let delta = track
+        .at
+        .map_or([0.0; 2], |at| [position[0] - at[0], position[1] - at[1]]);
+    let mut updates = Vec::new();
+    match phase {
+        "down" => {
+            if let Some(button) = button {
+                track.button = Some(button);
+                updates.push(pointer(
+                    PointerPhase::Down,
+                    position,
+                    [0.0; 2],
+                    Some(button),
+                    Some(button),
+                    modifiers,
+                ));
+            }
+        }
+        // A move carries the button still held: the first one after a
+        // press the host reports nothing for starts that button's gesture.
+        "move" => {
+            if let Some(held) = held {
+                if track.button != Some(held) {
+                    updates.push(pointer(
+                        PointerPhase::Down,
+                        position,
+                        [0.0; 2],
+                        Some(held),
+                        Some(held),
+                        modifiers,
+                    ));
+                    track.button = Some(held);
+                }
+                updates.push(pointer(
+                    PointerPhase::Move,
+                    position,
+                    delta,
+                    None,
+                    Some(held),
+                    modifiers,
+                ));
+            } else if track.button.take().is_some() {
+                // The release went to a view that is not this one: the
+                // drag cannot go on.
+                updates.push(pointer(
+                    PointerPhase::Cancel,
+                    position,
+                    [0.0; 2],
+                    None,
+                    None,
+                    modifiers,
+                ));
+            }
+        }
+        "up" => {
+            if let Some(button) = button {
+                if track.button == Some(button) {
+                    track.button = None;
+                }
+                updates.push(pointer(
+                    PointerPhase::Up,
+                    position,
+                    delta,
+                    Some(button),
+                    None,
+                    modifiers,
+                ));
+            }
+        }
+        "cancel" => {
+            if track.button.take().is_some() {
+                updates.push(pointer(
+                    PointerPhase::Cancel,
+                    position,
+                    [0.0; 2],
+                    None,
+                    None,
+                    modifiers,
+                ));
+            }
+        }
+        _ => {}
+    }
+    track.at = Some(position);
+    updates
+}
+
+/// One scene pointer input: `button` is the button that changed and `held`
+/// the one still down (its bit in `buttons`). The mouse reports no
+/// pressure: a button down reads as 0.5, as the DOM's
+/// `PointerEvent.pressure`.
+fn pointer(
+    phase: PointerPhase,
+    position: [f32; 2],
+    delta: [f32; 2],
+    button: Option<PointerButton>,
+    held: Option<PointerButton>,
+    modifiers: Modifiers,
+) -> PointerInput {
+    let mut buttons = ButtonMask::NONE;
+    if let Some(held) = held {
+        buttons.insert(held);
+    }
+    PointerInput {
+        phase,
+        position,
+        delta,
+        button,
+        buttons,
+        modifiers,
+        pointer: PointerId(0),
+        device: PointerDevice::Mouse,
+        pressure: if held.is_some() { 0.5 } else { 0.0 },
+        tilt: [0.0, 0.0],
+    }
+}
+
+/// The JS `{shift, control, alt, platform}` object as the scene's
+/// modifiers.
+fn pointer_modifiers(modifiers: Option<&JsonValue>) -> Modifiers {
+    let held = |name: &str| {
+        modifiers
+            .and_then(|modifiers| modifiers.get(name))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false)
+    };
+    Modifiers {
+        shift: held("shift"),
+        control: held("control"),
+        alt: held("alt"),
+        meta: held("platform"),
+    }
+}
+
+/// The JS `MouseButton` name as the scene's button.
+fn pointer_button(name: &str) -> PointerButton {
+    match name {
+        "right" => PointerButton::Right,
+        "middle" => PointerButton::Middle,
+        _ => PointerButton::Left,
+    }
 }
 
 /// Writes one readback frame as a PNG at `path`: `RenderFrame.size` is in

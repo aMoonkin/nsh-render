@@ -39,7 +39,7 @@ use nsh_platform_macos::{
 };
 use nsh_render::{
     ButtonMask, FrameGate, Key, KeyPhase, PhysicalSize, PointerButton, PointerDevice, PointerId,
-    PointerInput, PointerPhase, PresentMode, RenderFrame, RenderInput, RenderStats, SceneUpdate,
+    PointerInput, PointerPhase, RenderFrame, RenderInput, SceneUpdate, stats_json,
 };
 use nsh_render_wgpu::{
     RenderEvent, SharedIOSurface, WgpuDeviceDomain, WgpuFrame, WgpuHandle, WgpuScene,
@@ -208,47 +208,6 @@ impl NativeComponent for NativeRenderComponent {
             value,
         });
     }
-}
-
-fn stats_json(stats: RenderStats) -> JsonValue {
-    let present_mode = match stats.present_mode {
-        PresentMode::IoSurface => "iosurface",
-        PresentMode::SharedTexture => "sharedTexture",
-        PresentMode::DmaBuf => "dmaBuf",
-        PresentMode::Readback => "readback",
-        // A mode this build does not know yet: report it as readback
-        // rather than as a zero-copy path it may not be.
-        _ => "readback",
-    };
-    json!({
-        "submitted": stats.submitted,
-        "displayed": stats.displayed,
-        "coalesced": stats.coalesced,
-        "ticks": stats.ticks,
-        "rendered": stats.rendered,
-        "skippedInvisible": stats.skipped_invisible,
-        "skippedCapped": stats.skipped_capped,
-        "skippedBusy": stats.skipped_busy,
-        "tickTimestamp": stats.tick_timestamp,
-        "tickInterval": stats.tick_interval,
-        "effectiveRate": stats.effective_rate,
-        "presentMode": present_mode,
-        "generation": stats.generation,
-        "targetWidth": stats.target.width,
-        "targetHeight": stats.target.height,
-        "targetBytes": stats.target_bytes,
-        "poolSlots": stats.pool_slots,
-        "poolInFlight": stats.pool_in_flight,
-        "readbackBytes": stats.readback_bytes,
-        "updateMs": stats.update_ms,
-        "updateMsMax": stats.update_ms_max,
-        "encodeMs": stats.encode_ms,
-        "encodeMsMax": stats.encode_ms_max,
-        "presentMs": stats.present_ms,
-        "presentMsMax": stats.present_ms_max,
-        "slotCycleMs": stats.slot_cycle_ms,
-        "slotCycleMsMax": stats.slot_cycle_ms_max,
-    })
 }
 
 #[derive(Default)]

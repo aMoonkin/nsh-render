@@ -238,44 +238,63 @@ side has consumed a frame, placement/clip/opacity, device loss and a
 readback fallback.
 
 **Today.** `crates/nsh-render-windows` registers a scene through the same
-`register_wgpu` contract as macOS and presents every frame with the
-portable readback path (`PresentMode::Readback`): the worker's RGBA8 pixels
-become a cached `ID2D1Bitmap1` — one full-frame CPU copy per frame — that
-`NativeComponent::draw` draws into the view's bounds at the window's DPI,
-stretching the last frame across a resize until the first frame at the new
-size arrives. Props, commands, animated values and the `wheel` scroll input
-match the macOS host, `frameStats`/`error`/business events forward
-identically (`stats_json` is shared with macOS in
-`crates/nsh-render/src/lib.rs`), frames of a superseded device generation
-are dropped at the sink (`FrameGate`), and
-`NSH_RENDER_CAPTURE`/`NSH_RENDER_CAPTURE_AFTER` write one presented frame
-as a PNG — the only verification without a desktop session. The demo
-registers the same `DccScene` as `dcc.viewport` through
-`#[native_components(windows)]`. The demo pins the domain to
-`wgpu::Backends::DX12` (`WgpuOptions::backends`), the backend the host can
-share textures with, and `deviceReady` reports the granted backend and
-adapter (`{domainId, backend, adapter, generation}`).
+`register_wgpu` contract as macOS. Frames take one of two paths, and
+`frameStats.presentMode` names the one in use:
 
-**Remaining.** A spike proved the transport: the host's D3D11 device —
-recoverable from the draw context's `ID2D1Device` through
-`GetDxgiDevice` — opens a shared `D3D12_HEAP_FLAG_SHARED` texture that
-wgpu renders into (adopted with `texture_from_raw` +
-`create_texture_from_hal`), the two immediate contexts synchronize it with
-shared fences, and `CreateBitmapFromDxgiSurface` draws it with
-`D2D1_BITMAP_OPTIONS_NONE` — three buffers, no CPU copy, ~0.2 ms per
-frame. Productizing it needs the adapter agreement the spike found
-unavoidable (on a dual-GPU machine the domain otherwise lands on a
-different adapter, and NT-handle textures cannot cross adapters): select
-the wgpu adapter whose DXGI LUID matches the host's, defer the worker's
-device creation until the first `draw` knows that LUID, and keep readback
-as the fallback when the adapters cannot agree. The spike also crashes in
-teardown, between the adopted textures and the wgpu device, so the
-presenter must settle that drop order. DirectComposition
-placement/clip/opacity come after that; a child `HWND` stays ruled out for
-its airspace problems with NSH menus, dialogs and overlays. Pointer and
-keyboard input wait for the TSX side:
-`ComponentItem::hit` lets them pass to the NSH view, so they will arrive as
-business commands the component already forwards.
+- **Shared texture (`sharedTexture`).** When the worker's D3D12 device sits
+  on the window's adapter, `crates/nsh-render-wgpu/src/shared.rs` builds
+  three targets the way the spike established: a `D3D12_HEAP_FLAG_SHARED`
+  committed resource created in the COMMON state, its NT handle exported,
+  and the resource adopted back into wgpu with `texture_from_raw` +
+  `create_texture_from_hal`. Two shared fences order a frame: the worker
+  signals `produced` once the frame's writes are submitted, the window's
+  D3D11 context waits on it and draws the texture through
+  `CreateBitmapFromDxgiSurface` (`D2D1_BITMAP_OPTIONS_NONE`), then signals
+  `consumed` when a newer frame replaces it. The worker renders into a slot
+  only after `consumed` passed the frame that last filled it — the Windows
+  counterpart of the Apple presenter's `IOSurfaceIsInUse` check. A driver
+  that refuses a shareable render target is retried with simultaneous
+  access, then with a private render texture copied into the shared one, the
+  ladder the spike validated.
+- **CPU readback (`readback`).** Everything else: the worker's RGBA8 pixels
+  become a cached `ID2D1Bitmap1`, one full-frame CPU copy per frame.
+
+Adapter agreement is the precondition, so the domain is pinned to the host's
+DXGI LUID and the worker's device is created on the first `draw` — the first
+moment the LUID is knowable; a pin the host disagrees with keeps the device
+where it is and that viewport presents through readback. The presenter opens
+a pool on the first shared frame and answers through the pool's `Handshake`:
+a pool it cannot open (another adapter, a device replaced mid-flight) makes
+the worker rebuild, once more as a shared pool and then as readback, so a
+refused pool never leaves the viewport blank. `NSH_RENDER_CAPTURE` needs
+pixels and therefore asks for readback. Adopted textures are raw D3D12
+resources, so a generation clears its slots before dropping the device that
+adopted them — the drop order the spike crashed on.
+
+Both paths share the rest of the presenter: `NativeComponent::draw` draws
+into the view's bounds at the window's DPI, stretching the last content
+across a resize until the first frame at the new size arrives; props,
+commands, animated values, the `wheel` scroll input and the pointer commands
+the TSX side forwards match the macOS host; `frameStats`/`error`/business
+events forward identically (`stats_json` is shared with macOS in
+`crates/nsh-render/src/lib.rs`), frames of a superseded device generation are
+dropped at the sink (`FrameGate`), and
+`NSH_RENDER_CAPTURE`/`NSH_RENDER_CAPTURE_AFTER` write one presented frame as
+a PNG — the only verification without a desktop session. The demo registers
+the same `DccScene` as `dcc.viewport` through
+`#[native_components(windows)]`, pins the domain to `wgpu::Backends::DX12`
+(`WgpuOptions::backends`), and `deviceReady` reports the granted backend,
+the adapter and its LUID (`{domainId, backend, adapter, adapterLuid,
+generation, zeroCopy}`). `zeroCopy` describes the pool the generation built
+when it became ready; `presentMode` stays the live answer.
+
+**Remaining.** DirectComposition placement, clip and opacity for composing
+the viewport with other content (a child `HWND` stays ruled out for its
+airspace problems with NSH menus, dialogs and overlays). The shared presenter
+has been verified by compilation, unit tests and the spike, not yet by a real
+run on a machine whose window and worker land on different adapters — that
+run is what exercises the mismatch fallback — nor by a long run of the
+teardown path. Text and IME input wait for the input model.
 
 ### 7. Linux presenter and capability negotiation — not started
 

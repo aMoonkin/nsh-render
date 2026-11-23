@@ -129,7 +129,13 @@ occluded or zero-sized views do not render; on-demand by default with
 continuous as an option; a frame-rate cap; several viewports sharing one
 clock; pointer-driven interaction answered within the frame being shown.
 
-**Today.** Each visible native view arms one `NSView.displayLink`
+**Today.** On Windows a component brings its own clock: NSH's Windows
+host has no display link a component can arm, so `crates/nsh-render-windows`
+runs one thread per viewport that paces on the compositor (`DwmFlush`, or a
+frame at 60 Hz without one) and calls `WgpuDeviceDomain::tick` only while
+the window paints — `draw`'s last call is the visibility proxy, since the
+host gives a component no visibility callback. On macOS each visible native
+view arms one `NSView.displayLink`
 (macOS 14+) in `crates/nsh-render-macos/src/clock.rs`, and the device
 domain is the single logical clock: `WgpuDeviceDomain::tick`
 (`crates/nsh-render-wgpu/src/domain.rs`, platform-neutral) de-duplicates
@@ -245,15 +251,29 @@ are dropped at the sink (`FrameGate`), and
 `NSH_RENDER_CAPTURE`/`NSH_RENDER_CAPTURE_AFTER` write one presented frame
 as a PNG — the only verification without a desktop session. The demo
 registers the same `DccScene` as `dcc.viewport` through
-`#[native_components(windows)]`.
+`#[native_components(windows)]`. The demo pins the domain to
+`wgpu::Backends::DX12` (`WgpuOptions::backends`), the backend the host can
+share textures with, and `deviceReady` reports the granted backend and
+adapter (`{domainId, backend, adapter, generation}`).
 
-**Remaining.** The zero-copy presenter is unproven: a spike must show that
-the host's D3D11 device — recoverable from the draw context's
-`ID2D1Device` through `GetDxgiDevice` — can share textures with wgpu's
-D3D12 device (NT handles, D3D11On12, shared fences, adapter agreement),
-before the DirectComposition placement/clip/opacity work begins; a child
-`HWND` stays ruled out for its airspace problems with NSH menus, dialogs
-and overlays. Pointer and keyboard input wait for the TSX side:
+**Remaining.** A spike proved the transport: the host's D3D11 device —
+recoverable from the draw context's `ID2D1Device` through
+`GetDxgiDevice` — opens a shared `D3D12_HEAP_FLAG_SHARED` texture that
+wgpu renders into (adopted with `texture_from_raw` +
+`create_texture_from_hal`), the two immediate contexts synchronize it with
+shared fences, and `CreateBitmapFromDxgiSurface` draws it with
+`D2D1_BITMAP_OPTIONS_NONE` — three buffers, no CPU copy, ~0.2 ms per
+frame. Productizing it needs the adapter agreement the spike found
+unavoidable (on a dual-GPU machine the domain otherwise lands on a
+different adapter, and NT-handle textures cannot cross adapters): select
+the wgpu adapter whose DXGI LUID matches the host's, defer the worker's
+device creation until the first `draw` knows that LUID, and keep readback
+as the fallback when the adapters cannot agree. The spike also crashes in
+teardown, between the adopted textures and the wgpu device, so the
+presenter must settle that drop order. DirectComposition
+placement/clip/opacity come after that; a child `HWND` stays ruled out for
+its airspace problems with NSH menus, dialogs and overlays. Pointer and
+keyboard input wait for the TSX side:
 `ComponentItem::hit` lets them pass to the NSH view, so they will arrive as
 business commands the component already forwards.
 

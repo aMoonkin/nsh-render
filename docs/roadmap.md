@@ -223,7 +223,7 @@ are not yet folded into the episode.
 
 ## P1 — General DCC capability
 
-### 6. Windows presenter — not started
+### 6. Windows presenter — partial
 
 **Goal.** wgpu/D3D12 into a shared D3D12 texture consumed by
 D3D11/Direct2D/DirectComposition: NT handles, adapter agreement between
@@ -231,12 +231,31 @@ D3D12 and D3D11, shared fences, three buffers, reuse only after the display
 side has consumed a frame, placement/clip/opacity, device loss and a
 readback fallback.
 
-**Today.** Nothing Windows-specific exists under `crates/`; only the
-portable readback path would run there.
+**Today.** `crates/nsh-render-windows` registers a scene through the same
+`register_wgpu` contract as macOS and presents every frame with the
+portable readback path (`PresentMode::Readback`): the worker's RGBA8 pixels
+become a cached `ID2D1Bitmap1` — one full-frame CPU copy per frame — that
+`NativeComponent::draw` draws into the view's bounds at the window's DPI,
+stretching the last frame across a resize until the first frame at the new
+size arrives. Props, commands, animated values and the `wheel` scroll input
+match the macOS host, `frameStats`/`error`/business events forward
+identically (`stats_json` is shared with macOS in
+`crates/nsh-render/src/lib.rs`), frames of a superseded device generation
+are dropped at the sink (`FrameGate`), and
+`NSH_RENDER_CAPTURE`/`NSH_RENDER_CAPTURE_AFTER` write one presented frame
+as a PNG — the only verification without a desktop session. The demo
+registers the same `DccScene` as `dcc.viewport` through
+`#[native_components(windows)]`.
 
-**Remaining.** The whole presenter. A child `HWND` is deliberately not the
-default: child windows have airspace problems with NSH menus, dialogs and
-overlays, so composition goes through DirectComposition instead.
+**Remaining.** The zero-copy presenter is unproven: a spike must show that
+the host's D3D11 device — recoverable from the draw context's
+`ID2D1Device` through `GetDxgiDevice` — can share textures with wgpu's
+D3D12 device (NT handles, D3D11On12, shared fences, adapter agreement),
+before the DirectComposition placement/clip/opacity work begins; a child
+`HWND` stays ruled out for its airspace problems with NSH menus, dialogs
+and overlays. Pointer and keyboard input wait for the TSX side:
+`ComponentItem::hit` lets them pass to the NSH view, so they will arrive as
+business commands the component already forwards.
 
 ### 7. Linux presenter and capability negotiation — not started
 

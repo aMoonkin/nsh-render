@@ -64,8 +64,9 @@ component, render worker, target pool, input transport and presentation.
   device, pipeline and mesh buffers while keeping independent camera
   uniforms, depth and targets.
 
-Windows, Linux, mobile, direct native backends and their shared-texture
-presentation are subsequent work. The public API is not stable. The demo's
+Linux, mobile, direct native backends and zero-copy shared-texture
+presentation (the Windows presenter reads frames back to the CPU today) are
+subsequent work. The public API is not stable. The demo's
 click selection renders an id pass and reads the texel under the cursor
 back asynchronously — a real GPU pick, still without ray casting or a BVH.
 

@@ -25,7 +25,16 @@ type ViewportProps = {
 };
 
 type ViewportEvents = {
-  deviceReady: { domainId: number; backend: string; adapter: string; generation: number };
+  deviceReady: {
+    domainId: number;
+    backend: string;
+    adapter: string;
+    generation: number;
+    /** The Windows adapter LUID the device landed on, when known. */
+    adapterLuid?: { high: number; low: number };
+    /** Whether frames reach the screen without a CPU copy. */
+    zeroCopy?: boolean;
+  };
   deviceRecovered: { generation: number; attempts: number; cause: string };
   overloadRecovered: { dropped: number };
   targetChanged: {

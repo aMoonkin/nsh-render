@@ -8,6 +8,13 @@
 //! presenter that avoids the copy is follow-up work. Off Windows this
 //! crate is empty.
 //!
+//! Registration is lazy: the worker — and with it the domain's device — is
+//! spawned by the first `draw`, which is the first moment the host
+//! adapter's LUID can be read from the window's device context. The domain
+//! is pinned to that adapter before any device exists, so the shared
+//! texture a later presenter revision introduces can cross from wgpu's
+//! D3D12 device to the host's D3D11 one.
+//!
 //! The component brings its own frame clock: NSH's Windows host has no
 //! display link a component could arm, so a thread of its own paces on the
 //! compositor (`DwmFlush`, or a frame at 60 Hz without one) and calls
@@ -35,13 +42,16 @@ use nsh_platform_windows::{
         Direct2D::{
             Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT},
             D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_INTERPOLATION_MODE_LINEAR,
-            ID2D1Bitmap1, ID2D1DeviceContext,
+            ID2D1Bitmap1, ID2D1Device2, ID2D1DeviceContext,
         },
         Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
     },
+    windows::core::Interface,
 };
 use nsh_render::{FrameGate, Modifiers, PhysicalSize, RenderFrame, RenderInput, SceneUpdate};
-use nsh_render_wgpu::{RenderEvent, WgpuDeviceDomain, WgpuFrame, WgpuHandle, WgpuScene};
+use nsh_render_wgpu::{
+    AdapterLuid, RenderEvent, WgpuDeviceDomain, WgpuFrame, WgpuHandle, WgpuScene,
+};
 use serde_json::{Value as JsonValue, json};
 
 /// How long after the last `draw` the clock keeps ticking. A window that
@@ -74,7 +84,6 @@ pub fn register_wgpu<S, F>(
 }
 
 struct NativeRenderComponent {
-    handle: WgpuHandle,
     /// Set false before the worker shuts down: no frame callback may
     /// invalidate the window after that.
     alive: Arc<AtomicBool>,
@@ -88,7 +97,46 @@ struct NativeRenderComponent {
     /// When the window last called `draw`: [`IDLE`] later the clock stops
     /// ticking, which is this component's only visibility signal.
     last_draw: Arc<Mutex<Option<Instant>>>,
+    /// The domain this viewport's worker belongs to, kept so the first
+    /// `draw` can pin it to the host's adapter before any device exists.
+    domain: WgpuDeviceDomain,
+    /// Everything needed to spawn the worker, taken by the first `draw`:
+    /// the host adapter's LUID is only knowable from a live device context,
+    /// so the worker — and with it the domain's device — starts on the
+    /// first paint, not at registration.
+    spawn: RefCell<Option<Box<dyn FnOnce() -> WgpuHandle>>>,
+    /// The worker, once the first `draw` spawned it.
+    handle: RefCell<Option<WgpuHandle>>,
+    /// Worker-bound messages received before the worker existed, replayed
+    /// in order right after the spawn.
+    pending: RefCell<Vec<Pending>>,
+    /// Set once the pending queue overflowed (the drop is logged once).
+    pending_overflowed: bool,
 }
+
+/// A worker-bound message received before the first `draw` spawned the
+/// worker, replayed in order right after the spawn.
+enum Pending {
+    Update(SceneUpdate),
+    Continuous(bool),
+    FrameRate(Option<u32>),
+}
+
+impl Pending {
+    fn send(self, handle: &WgpuHandle) {
+        match self {
+            Self::Update(update) => handle.update(update),
+            Self::Continuous(continuous) => handle.set_continuous(continuous),
+            Self::FrameRate(rate) => handle.set_frame_rate(rate),
+        }
+    }
+}
+
+/// The pending queue's bound, matching the worker channel's default
+/// (`WgpuOptions::update_capacity`): a window that never paints cannot
+/// apply its updates anyway, so an unbounded queue would only grow until
+/// it did.
+const PENDING_LIMIT: usize = 4096;
 
 impl NativeRenderComponent {
     fn new<S: WgpuScene>(
@@ -146,7 +194,11 @@ impl NativeRenderComponent {
             }
             _ => {}
         });
-        let handle = domain.spawn(make_scene(), frame_sink, event_sink);
+        let spawn = {
+            let domain = domain.clone();
+            let scene = make_scene();
+            move || domain.spawn(scene, frame_sink, event_sink)
+        };
         // The frame clock: one thread per viewport (the domain fans one
         // tick out to every worker of a vsync, so several clocks cost no
         // extra worker wakeups). It stops with the component; the thread is
@@ -197,7 +249,6 @@ impl NativeRenderComponent {
             (PathBuf::from(path), after)
         });
         Self {
-            handle,
             alive,
             latest,
             last_draw,
@@ -205,15 +256,102 @@ impl NativeRenderComponent {
                 capture,
                 ..DrawState::default()
             }),
+            domain,
+            spawn: RefCell::new(Some(Box::new(spawn))),
+            handle: RefCell::new(None),
+            pending: RefCell::new(Vec::new()),
+            pending_overflowed: false,
         }
     }
+
+    /// Spawns the worker on the first `draw`: the host adapter's LUID is
+    /// only knowable from the live device context, and the domain must be
+    /// pinned to it before the worker creates the device. A pin that
+    /// disagrees with an earlier viewport's keeps the device where it is;
+    /// this viewport's frames then take the readback path (a shared texture
+    /// cannot cross adapters).
+    fn ensure_worker(&self, dc: &ID2D1DeviceContext) {
+        if self.handle.borrow().is_some() {
+            return;
+        }
+        let Some(spawn) = self.spawn.borrow_mut().take() else {
+            return;
+        };
+        match host_adapter_luid(dc) {
+            Some(luid) => {
+                let pinned = self.domain.pin_adapter(luid);
+                if pinned != luid {
+                    log::warn!(
+                        "nsh-render-windows: the host adapter {luid:?} differs from the domain's \
+                         pinned adapter {pinned:?}; this viewport presents through CPU readback"
+                    );
+                }
+            }
+            None => log::warn!(
+                "nsh-render-windows: cannot read the host adapter's LUID; shared-texture \
+                 presentation stays disabled for this viewport"
+            ),
+        }
+        let handle = spawn();
+        let pending = std::mem::take(&mut *self.pending.borrow_mut());
+        for message in pending {
+            message.send(&handle);
+        }
+        *self.handle.borrow_mut() = Some(handle);
+    }
+
+    /// Delivers a worker-bound message, or queues it for the spawn replay
+    /// when the first `draw` has not spawned the worker yet.
+    fn deliver(&mut self, message: Pending) {
+        match self.handle.get_mut() {
+            Some(handle) => message.send(handle),
+            None => {
+                let pending = self.pending.get_mut();
+                if pending.len() >= PENDING_LIMIT {
+                    if !self.pending_overflowed {
+                        self.pending_overflowed = true;
+                        log::warn!(
+                            "nsh-render-windows: the window never painted and {PENDING_LIMIT} \
+                             updates are queued; dropping further ones until the first draw"
+                        );
+                    }
+                } else {
+                    pending.push(message);
+                }
+            }
+        }
+    }
+}
+
+/// The LUID of the adapter the window's Direct2D context renders on: `dc`
+/// → its `ID2D1Device` → the DXGI device → the adapter's descriptor.
+/// `None` means the host's device is not discoverable as DXGI; the caller
+/// then never pins and the shared-texture path stays off.
+fn host_adapter_luid(dc: &ID2D1DeviceContext) -> Option<AdapterLuid> {
+    // SAFETY: a COM call on the live context the window is drawing with.
+    let device = unsafe { dc.GetDevice() }.ok()?;
+    let device2: ID2D1Device2 = device.cast().ok()?;
+    // SAFETY: a COM call on the live device.
+    let dxgi = unsafe { device2.GetDxgiDevice() }.ok()?;
+    // SAFETY: a COM call on the live DXGI device.
+    let adapter = unsafe { dxgi.GetAdapter() }.ok()?;
+    // SAFETY: a COM call on the live adapter.
+    let desc = unsafe { adapter.GetDesc() }.ok()?;
+    Some(AdapterLuid::new(
+        desc.AdapterLuid.HighPart as u32,
+        desc.AdapterLuid.LowPart,
+    ))
 }
 
 impl Drop for NativeRenderComponent {
     fn drop(&mut self) {
         // No frame callback may invalidate the window after this.
         self.alive.store(false, Ordering::Release);
-        self.handle.shutdown();
+        // A worker that was never spawned (the window never painted) has
+        // nothing to shut down.
+        if let Some(handle) = self.handle.get_mut().take() {
+            handle.shutdown();
+        }
     }
 }
 
@@ -221,6 +359,7 @@ impl NativeComponent for NativeRenderComponent {
     fn draw(&self, dc: &ID2D1DeviceContext, size: (f32, f32)) {
         // The window is painting: the clock keeps ticking for [`IDLE`].
         *self.last_draw.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        self.ensure_worker(dc);
         let mut state = self.state.borrow_mut();
         // The context's DPI names the window's scale: 96 DPI is scale 1.
         let mut dpi_x = 0.0;
@@ -237,8 +376,10 @@ impl NativeComponent for NativeRenderComponent {
         );
         let resized = (physical, scale.to_bits());
         if state.resized != Some(resized) {
-            self.handle.set_scale_factor(scale);
-            self.handle.resize(physical);
+            if let Some(handle) = self.handle.borrow().as_ref() {
+                handle.set_scale_factor(scale);
+                handle.resize(physical);
+            }
             state.resized = Some(resized);
         }
         // The newest delivered frame becomes the cached bitmap. A device
@@ -292,8 +433,9 @@ impl NativeComponent for NativeRenderComponent {
 
     fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
         if name == "paused" {
-            self.handle
-                .set_continuous(!value.and_then(JsonValue::as_bool).unwrap_or(false));
+            self.deliver(Pending::Continuous(
+                !value.and_then(JsonValue::as_bool).unwrap_or(false),
+            ));
         } else if name == "frameRate" {
             // The viewport's frame-rate cap (`None`: the domain-level
             // `WgpuOptions::frame_rate` fallback).
@@ -301,37 +443,37 @@ impl NativeComponent for NativeRenderComponent {
                 .and_then(JsonValue::as_f64)
                 .map(|rate| rate.round() as u32)
                 .filter(|rate| *rate >= 1);
-            self.handle.set_frame_rate(rate);
+            self.deliver(Pending::FrameRate(rate));
         }
-        self.handle.update(SceneUpdate::Prop {
+        self.deliver(Pending::Update(SceneUpdate::Prop {
             name: name.into(),
             value: value.cloned(),
-        });
+        }));
     }
 
     fn command(&mut self, name: &str, args: &JsonValue) {
-        self.handle.update(SceneUpdate::Command {
+        self.deliver(Pending::Update(SceneUpdate::Command {
             name: name.into(),
             args: args.clone(),
-        });
+        }));
     }
 
     fn set_animated_number(&mut self, name: &str, value: f64) {
-        self.handle.update(SceneUpdate::AnimatedNumber {
+        self.deliver(Pending::Update(SceneUpdate::AnimatedNumber {
             name: name.into(),
             value,
-        });
+        }));
     }
 
     fn set_animated_color(&mut self, name: &str, value: u32) {
-        self.handle.update(SceneUpdate::AnimatedColor {
+        self.deliver(Pending::Update(SceneUpdate::AnimatedColor {
             name: name.into(),
             value,
-        });
+        }));
     }
 
     fn wheel(&mut self, event: &Wheel) -> bool {
-        self.handle.update(SceneUpdate::Input(RenderInput::Scroll {
+        self.deliver(Pending::Update(SceneUpdate::Input(RenderInput::Scroll {
             position: [event.x, event.y],
             delta: [event.dx, event.dy],
             precise: event.precise,
@@ -342,7 +484,7 @@ impl NativeComponent for NativeRenderComponent {
                 // The wheel event carries no meta bit.
                 meta: false,
             },
-        }));
+        })));
         true
     }
 }

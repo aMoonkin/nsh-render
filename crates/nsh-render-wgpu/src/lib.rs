@@ -73,7 +73,7 @@ mod readback;
 mod surface;
 mod target;
 
-pub use domain::{RecoveryOptions, WgpuContext, WgpuDeviceDomain, WgpuOptions};
+pub use domain::{AdapterLuid, RecoveryOptions, WgpuContext, WgpuDeviceDomain, WgpuOptions};
 #[cfg(target_vendor = "apple")]
 pub use objc2_io_surface::IOSurfaceRef;
 use readback::ReadbackService;
@@ -731,6 +731,17 @@ fn present_mode(backing: &TargetBacking) -> PresentMode {
     }
 }
 
+/// Whether a frame on this backing reaches the presenter without a CPU
+/// copy (an Apple IOSurface; the Windows shared D3D12 texture once that
+/// backing lands). Reported as `deviceReady`'s `zeroCopy`.
+fn zero_copy(backing: &TargetBacking) -> bool {
+    match backing {
+        TargetBacking::Readback { .. } => false,
+        #[cfg(target_vendor = "apple")]
+        TargetBacking::Surface { .. } => true,
+    }
+}
+
 /// The bytes one presented frame copies from the GPU to the CPU on this
 /// backing: the whole padded target on the readback path, nothing on a
 /// shared surface.
@@ -998,19 +1009,7 @@ impl<S: WgpuScene> Worker<S> {
             ));
         }
         self.scene.setup(&cx)?;
-        if self.previous_generation == 0 {
-            // The worker's first device: reports which backend and adapter
-            // the domain granted, before the first frame's statistics.
-            cx.emit(
-                "deviceReady",
-                json!({
-                    "domainId": self.domain.id(),
-                    "backend": cx.adapter.backend.to_str(),
-                    "adapter": cx.adapter.name.as_str(),
-                    "generation": cx.generation,
-                }),
-            );
-        }
+        let first_generation = self.previous_generation == 0;
         self.previous_generation = cx.generation;
         let capabilities = cx.capabilities();
         // A zero-sized viewport gets no targets until it has an extent.
@@ -1020,6 +1019,25 @@ impl<S: WgpuScene> Worker<S> {
             self.size
         };
         let slots = targets(&cx.device, pool_size, &capabilities);
+        if first_generation {
+            // The worker's first device: reports which backend and adapter
+            // the domain granted, before the first frame's statistics. It
+            // goes out after the pool is built so `zeroCopy` describes the
+            // presentation path frames will actually take.
+            let mut ready = json!({
+                "domainId": self.domain.id(),
+                "backend": cx.adapter.backend.to_str(),
+                "adapter": cx.adapter.name.as_str(),
+                "generation": cx.generation,
+                "zeroCopy": slots
+                    .first()
+                    .is_some_and(|slot| zero_copy(&slot.backing)),
+            });
+            if let Some(luid) = cx.adapter_luid() {
+                ready["adapterLuid"] = json!({ "high": luid.high, "low": luid.low });
+            }
+            cx.emit("deviceReady", ready);
+        }
         let (completed_tx, completed) = crossbeam_channel::unbounded();
         if !self.target_reported {
             self.target_reported = true;

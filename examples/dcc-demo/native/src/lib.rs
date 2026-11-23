@@ -52,6 +52,10 @@ fn components(components: &nsh_platform_windows::Components) {
     // The same 4x MSAA request as on macOS: granted as 1x and reported
     // once per viewport as `targetChanged`.
     let domain = WgpuDeviceDomain::new(WgpuOptions {
+        // The host composes with Direct3D 11 and Direct2D: only a D3D12
+        // device can share textures with it, so the domain never falls
+        // back to Vulkan here.
+        backends: wgpu::Backends::DX12,
         target: TargetPreference {
             sample_count: 4,
             ..Default::default()

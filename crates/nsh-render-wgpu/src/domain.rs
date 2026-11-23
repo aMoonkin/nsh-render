@@ -21,6 +21,11 @@ use crate::{
 /// Configuration shared by all scenes in one device domain.
 #[derive(Debug, Clone)]
 pub struct WgpuOptions {
+    /// The wgpu backends the domain may create its device on. A platform
+    /// whose presenter interoperates with a specific graphics API pins it
+    /// (Windows: `wgpu::Backends::DX12`, which a D3D11/Direct2D host can
+    /// share textures with); the default leaves every native backend open.
+    pub backends: wgpu::Backends,
     /// Requested adapter power preference.
     pub power_preference: wgpu::PowerPreference,
     /// Required wgpu features.
@@ -52,6 +57,7 @@ pub struct WgpuOptions {
 impl Default for WgpuOptions {
     fn default() -> Self {
         Self {
+            backends: wgpu::Backends::PRIMARY,
             power_preference: wgpu::PowerPreference::HighPerformance,
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::default(),
@@ -709,7 +715,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn create_device(options: &WgpuOptions) -> Result<SharedDevice, RenderError> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::PRIMARY,
+        backends: options.backends,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {

@@ -42,3 +42,26 @@ fn components(components: &nsh_platform_macos::Components) {
         DccScene::DccScene::default,
     );
 }
+
+/// Registers the viewport on every generated Windows AppView: the same
+/// scene and the same options as the macOS registration, presented as
+/// Direct2D bitmaps.
+#[cfg(target_os = "windows")]
+#[native_components(windows)]
+fn components(components: &nsh_platform_windows::Components) {
+    // The same 4x MSAA request as on macOS: granted as 1x and reported
+    // once per viewport as `targetChanged`.
+    let domain = WgpuDeviceDomain::new(WgpuOptions {
+        target: TargetPreference {
+            sample_count: 4,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    nsh_render_windows::register_wgpu(
+        components,
+        "dcc.viewport",
+        domain,
+        DccScene::DccScene::default,
+    );
+}

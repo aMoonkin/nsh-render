@@ -7,6 +7,11 @@
 //! `NativeComponent::draw` draws into the view's bounds. A shared-texture
 //! presenter that avoids the copy is follow-up work. Off Windows this
 //! crate is empty.
+//!
+//! The component brings its own frame clock: NSH's Windows host has no
+//! display link a component could arm, so a thread of its own paces on the
+//! compositor (`DwmFlush`, or a frame at 60 Hz without one) and calls
+//! `WgpuDeviceDomain::tick` while the window paints.
 
 #![cfg(target_os = "windows")]
 
@@ -18,9 +23,12 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    thread,
+    time::{Duration, Instant},
 };
 
 pub use nsh_platform_windows::Components;
+use nsh_platform_windows::windows::Win32::Graphics::Dwm::DwmFlush;
 use nsh_platform_windows::{
     ComponentContext, NativeComponent, Wheel,
     windows::Win32::Graphics::{
@@ -35,6 +43,13 @@ use nsh_platform_windows::{
 use nsh_render::{FrameGate, Modifiers, PhysicalSize, RenderFrame, RenderInput, SceneUpdate};
 use nsh_render_wgpu::{RenderEvent, WgpuDeviceDomain, WgpuFrame, WgpuHandle, WgpuScene};
 use serde_json::{Value as JsonValue, json};
+
+/// How long after the last `draw` the clock keeps ticking. A window that
+/// stops painting — minimized, covered by another window, or on a locked
+/// session — stops driving its worker; the first paint after that starts it
+/// again. NSH's Windows host gives a component no visibility callback, so
+/// `draw` (which the window calls per painted frame) is the only signal.
+const IDLE: Duration = Duration::from_millis(500);
 
 /// Registers a wgpu scene as an NSH native component.
 pub fn register_wgpu<S, F>(
@@ -70,6 +85,9 @@ struct NativeRenderComponent {
     /// bitmap, the resize bookkeeping and the capture request live in a
     /// cell, touched from the window's thread only.
     state: RefCell<DrawState>,
+    /// When the window last called `draw`: [`IDLE`] later the clock stops
+    /// ticking, which is this component's only visibility signal.
+    last_draw: Arc<Mutex<Option<Instant>>>,
 }
 
 impl NativeRenderComponent {
@@ -80,6 +98,7 @@ impl NativeRenderComponent {
     ) -> Self {
         let alive = Arc::new(AtomicBool::new(true));
         let latest: Arc<Mutex<Option<RenderFrame>>> = Arc::new(Mutex::new(None));
+        let last_draw: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let frame_sink = Arc::new({
             let context = context.clone();
             let alive = alive.clone();
@@ -128,6 +147,42 @@ impl NativeRenderComponent {
             _ => {}
         });
         let handle = domain.spawn(make_scene(), frame_sink, event_sink);
+        // The frame clock: one thread per viewport (the domain fans one
+        // tick out to every worker of a vsync, so several clocks cost no
+        // extra worker wakeups). It stops with the component; the thread is
+        // never joined, so dropping a viewport never blocks the window.
+        {
+            let domain = domain.clone();
+            let alive = alive.clone();
+            let last_draw = last_draw.clone();
+            thread::Builder::new()
+                .name("nsh-render clock".into())
+                .spawn(move || {
+                    let start = Instant::now();
+                    let mut previous = 0.0_f64;
+                    while alive.load(Ordering::Acquire) {
+                        // SAFETY: `DwmFlush` takes no arguments and only
+                        // waits for the compositor's next frame; without a
+                        // compositor (a locked or session-0 desktop) it
+                        // fails at once and the fallback paces a frame at
+                        // 60 Hz.
+                        if unsafe { DwmFlush() }.is_err() {
+                            thread::sleep(Duration::from_secs_f64(1.0 / 60.0));
+                        }
+                        let now = start.elapsed().as_secs_f64();
+                        let interval = now - previous;
+                        previous = now;
+                        let painting = last_draw
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_some_and(|at| at.elapsed() < IDLE);
+                        if painting {
+                            domain.tick(now, interval);
+                        }
+                    }
+                })
+                .expect("create the render clock thread");
+        }
         // `NSH_RENDER_CAPTURE` writes one presented frame as a PNG: with no
         // desktop session it is the only way to verify a real run.
         // `NSH_RENDER_CAPTURE_AFTER=<serial>` delays the capture past the
@@ -145,6 +200,7 @@ impl NativeRenderComponent {
             handle,
             alive,
             latest,
+            last_draw,
             state: RefCell::new(DrawState {
                 capture,
                 ..DrawState::default()
@@ -163,6 +219,8 @@ impl Drop for NativeRenderComponent {
 
 impl NativeComponent for NativeRenderComponent {
     fn draw(&self, dc: &ID2D1DeviceContext, size: (f32, f32)) {
+        // The window is painting: the clock keeps ticking for [`IDLE`].
+        *self.last_draw.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let mut state = self.state.borrow_mut();
         // The context's DPI names the window's scale: 96 DPI is scale 1.
         let mut dpi_x = 0.0;

@@ -314,9 +314,23 @@ pub struct WgpuHandle {
     clock: (WgpuDeviceDomain, u64),
     /// The overload episode shared with the worker.
     overload: Arc<OverloadLatch>,
+    /// The worker's completed loop turns. Tests drive the clock with it
+    /// instead of sleeping between ticks: a tick is taken only once the
+    /// previous turn finished, so no tick is folded into an unprocessed
+    /// one. One relaxed store per turn; nothing outside the tests reads
+    /// it, so the field is dead code there.
+    #[cfg_attr(not(test), allow(dead_code))]
+    progress: Arc<AtomicU64>,
 }
 
 impl WgpuHandle {
+    /// The worker's completed loop turns (a test hook: production code has
+    /// no reason to poll it).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn progress(&self) -> u64 {
+        self.progress.load(Ordering::Acquire)
+    }
+
     /// Queues a business update.
     pub fn update(&self, update: SceneUpdate) {
         self.send(Message::Update(update));
@@ -422,11 +436,13 @@ pub(crate) fn spawn<S: WgpuScene>(
     let worker_events = event_sink.clone();
     let overload = Arc::new(OverloadLatch::default());
     let worker_overload = overload.clone();
+    let progress = Arc::new(AtomicU64::new(0));
+    let worker_progress = progress.clone();
     let id = NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed);
     thread::Builder::new()
         .name(format!("nsh-render-wgpu-{}", domain.id()))
         .spawn(move || {
-            Worker::new(
+            let mut worker = Worker::new(
                 id,
                 scene,
                 domain,
@@ -434,8 +450,9 @@ pub(crate) fn spawn<S: WgpuScene>(
                 frame_sink,
                 worker_events,
                 worker_overload,
-            )
-            .run()
+            );
+            worker.progress = worker_progress;
+            worker.run()
         })
         .expect("create the wgpu render worker");
     WgpuHandle {
@@ -443,6 +460,7 @@ pub(crate) fn spawn<S: WgpuScene>(
         event_sink,
         clock,
         overload,
+        progress,
     }
 }
 
@@ -828,6 +846,8 @@ struct Worker<S> {
     updates: UpdateQueue,
     /// The overload episode shared with the handle.
     overload: Arc<OverloadLatch>,
+    /// The worker's completed loop turns, shared with the handle.
+    progress: Arc<AtomicU64>,
     size: PhysicalSize,
     continuous: bool,
     dirty: bool,
@@ -922,6 +942,8 @@ impl<S: WgpuScene> Worker<S> {
             restart_streak: 0,
             updates,
             overload,
+            // Replaced by `spawn` with the handle's counter.
+            progress: Arc::new(AtomicU64::new(0)),
             size: PhysicalSize::new(1, 1),
             continuous: false,
             dirty: true,
@@ -976,6 +998,19 @@ impl<S: WgpuScene> Worker<S> {
             ));
         }
         self.scene.setup(&cx)?;
+        if self.previous_generation == 0 {
+            // The worker's first device: reports which backend and adapter
+            // the domain granted, before the first frame's statistics.
+            cx.emit(
+                "deviceReady",
+                json!({
+                    "domainId": self.domain.id(),
+                    "backend": cx.adapter.backend.to_str(),
+                    "adapter": cx.adapter.name.as_str(),
+                    "generation": cx.generation,
+                }),
+            );
+        }
         self.previous_generation = cx.generation;
         let capabilities = cx.capabilities();
         // A zero-sized viewport gets no targets until it has an extent.
@@ -1096,6 +1131,9 @@ impl<S: WgpuScene> Worker<S> {
             }
         }
         self.log_pacing();
+        // One completed turn: a test's injected tick is now taken, so the
+        // next tick cannot be folded into this one.
+        self.progress.fetch_add(1, Ordering::Release);
     }
 
     /// Whether a frame's completion is still outstanding.
@@ -2347,12 +2385,16 @@ mod clock_tests {
                 .collect()
         }
 
-        /// Sends one clock tick and gives the worker room to process it
-        /// before the next one: faster injection exercises the
-        /// tick-coalescing path instead of per-tick rendering.
+        /// Sends one clock tick and waits until the worker took it: the
+        /// next tick reaches a worker that already applied this one, so the
+        /// per-tick assertions below never depend on how fast the machine
+        /// is, and no tick is folded into an unprocessed one.
         fn tick(&self, now: f64) {
+            let before = self.handle.progress();
             self.domain.tick(now, 1.0 / 120.0);
-            thread::sleep(Duration::from_millis(8));
+            wait_for("the worker to take the tick", || {
+                self.handle.progress() > before
+            });
         }
 
         fn shutdown(&self) {
@@ -2596,10 +2638,7 @@ mod clock_tests {
         }
         let stats = wait_stats(&rig, settled.ticks + 13);
         assert_eq!(stats.rendered, settled.rendered + 7, "{stats:?}");
-        // A tick the worker folds into a later one renders nothing and is
-        // not counted as capped either: the cap held back at least four of
-        // the thirteen, however the worker grouped them.
-        assert!(stats.ticks - stats.rendered >= 4, "{stats:?}");
+        assert!(stats.skipped_capped >= 4, "{stats:?}");
         rig.shutdown();
     }
 

@@ -1,12 +1,18 @@
 //! Win32/Direct2D native-component registration and the Windows presenter
 //! for nsh-render.
 //!
-//! Every frame arrives as an asynchronous CPU readback
-//! (`PresentMode::Readback`): one full-frame pixel copy per frame, with the
-//! worker's RGBA8 pixels becoming a cached `ID2D1Bitmap1` that
-//! `NativeComponent::draw` draws into the view's bounds. A shared-texture
-//! presenter that avoids the copy is follow-up work. Off Windows this
-//! crate is empty.
+//! Frames take one of two paths. When the worker's D3D12 device sits on the
+//! window's adapter it renders into shared textures
+//! (`PresentMode::SharedTexture`), and the host's D3D11/Direct2D device draws
+//! them straight from their NT handles — no CPU copy at all. Otherwise every
+//! frame arrives as an asynchronous CPU readback (`PresentMode::Readback`):
+//! one full-frame pixel copy per frame, whose RGBA8 pixels become a cached
+//! `ID2D1Bitmap1` that `NativeComponent::draw` draws into the view's bounds.
+//! The presenter opens the shared pool on the first shared frame and reports
+//! back through the pool's handshake; a pool it cannot open (another adapter,
+//! a device replaced mid-flight) falls back to readback instead of leaving the
+//! viewport blank, and a capture run asks for readback because a shared frame
+//! has no pixels to dump. Off Windows this crate is empty.
 //!
 //! Registration is lazy: the worker — and with it the domain's device — is
 //! spawned by the first `draw`, which is the first moment the host
@@ -39,22 +45,28 @@ pub use nsh_platform_windows::Components;
 use nsh_platform_windows::windows::Win32::Graphics::Dwm::DwmFlush;
 use nsh_platform_windows::{
     ComponentContext, NativeComponent, Wheel,
+    windows::Win32::Foundation::{CloseHandle, HANDLE},
     windows::Win32::Graphics::{
         Direct2D::{
             Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT},
             D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_INTERPOLATION_MODE_LINEAR,
             ID2D1Bitmap1, ID2D1Device2, ID2D1DeviceContext,
         },
+        Direct3D11::{
+            ID3D11Device, ID3D11Device1, ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4,
+            ID3D11Fence, ID3D11Texture2D,
+        },
         Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+        Dxgi::IDXGISurface,
     },
-    windows::core::Interface,
+    windows::core::{IUnknown, Interface},
 };
 use nsh_render::{
     ButtonMask, FrameGate, Modifiers, PhysicalSize, PointerButton, PointerDevice, PointerId,
     PointerInput, PointerPhase, RenderFrame, RenderInput, SceneUpdate,
 };
 use nsh_render_wgpu::{
-    AdapterLuid, RenderEvent, WgpuDeviceDomain, WgpuFrame, WgpuHandle, WgpuScene,
+    AdapterLuid, RenderEvent, SharedTexturePool, WgpuDeviceDomain, WgpuFrame, WgpuHandle, WgpuScene,
 };
 use serde_json::{Value as JsonValue, json};
 
@@ -93,7 +105,7 @@ struct NativeRenderComponent {
     alive: Arc<AtomicBool>,
     /// The newest frame the worker's callback accepted, taken by the next
     /// `draw`.
-    latest: Arc<Mutex<Option<RenderFrame>>>,
+    latest: Arc<Mutex<Option<WgpuFrame>>>,
     /// `draw`'s side: the trait hands out `&self` there, so the cached
     /// bitmap, the resize bookkeeping and the capture request live in a
     /// cell, touched from the window's thread only.
@@ -152,7 +164,7 @@ impl NativeRenderComponent {
         make_scene: &dyn Fn() -> S,
     ) -> Self {
         let alive = Arc::new(AtomicBool::new(true));
-        let latest: Arc<Mutex<Option<RenderFrame>>> = Arc::new(Mutex::new(None));
+        let latest: Arc<Mutex<Option<WgpuFrame>>> = Arc::new(Mutex::new(None));
         let frame_sink = Arc::new({
             let context = context.clone();
             let alive = alive.clone();
@@ -162,23 +174,12 @@ impl NativeRenderComponent {
                 if !alive.load(Ordering::Acquire) {
                     return;
                 }
-                let frame = match frame {
-                    WgpuFrame::Readback(frame) => frame,
-                    // The worker's targets produce a surface only on Apple
-                    // platforms, where `WgpuFrame::Surface` exists; on
-                    // Windows every frame is a readback.
-                    #[cfg(target_vendor = "apple")]
-                    WgpuFrame::Surface { .. } => {
-                        log::warn!("nsh-render-windows: cannot present a surface frame");
-                        return;
-                    }
-                };
                 // A frame from a superseded device generation must never
                 // reach the window: drop it at the sink.
                 let current = gate
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .accept(frame.serial, frame.generation);
+                    .accept(frame.serial(), frame.generation());
                 if !current {
                     return;
                 }
@@ -300,6 +301,95 @@ impl NativeRenderComponent {
             }
         }
     }
+
+    /// Keeps `state.host` on the window's current D3D11 device set. NSH
+    /// recreates its devices after a device loss, and a pool opened on the old
+    /// one cannot be drawn through the new one: a replacement asks the worker
+    /// for a fresh pool and drops the readback bitmap that device made.
+    fn track_host(&self, dc: &ID2D1DeviceContext, state: &mut DrawState) {
+        let Some(fresh) = host_devices(dc) else {
+            if !state.host_warned {
+                state.host_warned = true;
+                log::warn!(
+                    "nsh-render-windows: cannot reach the window's D3D11 device; a shared \
+                     texture cannot be presented here"
+                );
+            }
+            if let Some(open) = state.shared.take() {
+                open.pool.reject(true);
+            }
+            state.host = None;
+            return;
+        };
+        let replaced = state
+            .host
+            .as_ref()
+            .is_some_and(|old| old.identity != fresh.identity);
+        if replaced {
+            if let Some(open) = state.shared.take() {
+                open.pool.reject(true);
+            }
+            state.bitmap = None;
+            log::warn!(
+                "nsh-render-windows: the window's D3D11 device was replaced; re-handshaking the \
+                 shared texture pool"
+            );
+        }
+        state.host = Some(fresh);
+    }
+
+    /// Adopts one arriving shared frame as the content to show: opens its pool
+    /// on the window's device when the pool is new, waits for the frame's
+    /// writes, and retires the previously drawn frame so its slot becomes
+    /// reusable.
+    fn prepare_shared(
+        &self,
+        state: &mut DrawState,
+        pool: &Arc<SharedTexturePool>,
+        slot: usize,
+        value: u64,
+    ) {
+        let Some(host) = state.host.as_ref() else {
+            // No device to open or draw on: the pool cannot be consumed here,
+            // so the worker should rebuild one once the device is back.
+            pool.reject(true);
+            return;
+        };
+        if state
+            .shared
+            .as_ref()
+            .is_none_or(|open| !Arc::ptr_eq(&open.pool, pool))
+        {
+            state.shared = open_shared_pool(host, pool);
+        }
+        let Some(open) = state.shared.as_mut() else {
+            return;
+        };
+        if !Arc::ptr_eq(&open.pool, pool) {
+            // A pool the window already refused: its late frames are dropped.
+            return;
+        }
+        // The previously drawn frame leaves the screen with this paint. Its
+        // signal goes out after the batch that drew it (the window's earlier
+        // `EndDraw` already pushed that batch to the GPU), so the worker
+        // reuses the slot only once the GPU is done showing it — the Apple
+        // presenter's "not the shown surface" exclusion, expressed as a fence.
+        if let Some((_, previous)) = open.drawn.take() {
+            // SAFETY: live context and fence; the value belongs to this pool.
+            if let Err(error) = unsafe { host.ctx4.Signal(&open.consumed, previous) } {
+                log::warn!("nsh-render-windows: cannot signal a consumed frame: {error}");
+            }
+            // SAFETY: pushes the signal and this window's batch to the GPU.
+            unsafe { host.imm.Flush() };
+        }
+        // The draw below must see the worker's writes: a GPU-side wait, never
+        // a CPU stall.
+        if let Err(error) = unsafe { host.ctx4.Wait(&open.produced, value) } {
+            log::warn!("nsh-render-windows: cannot wait for a shared frame: {error}");
+            return;
+        }
+        open.drawn = Some((slot, value));
+    }
 }
 
 /// The LUID of the adapter the window's Direct2D context renders on: `dc`
@@ -307,19 +397,7 @@ impl NativeRenderComponent {
 /// `None` means the host's device is not discoverable as DXGI; the caller
 /// then never pins and the shared-texture path stays off.
 fn host_adapter_luid(dc: &ID2D1DeviceContext) -> Option<AdapterLuid> {
-    // SAFETY: a COM call on the live context the window is drawing with.
-    let device = unsafe { dc.GetDevice() }.ok()?;
-    let device2: ID2D1Device2 = device.cast().ok()?;
-    // SAFETY: a COM call on the live device.
-    let dxgi = unsafe { device2.GetDxgiDevice() }.ok()?;
-    // SAFETY: a COM call on the live DXGI device.
-    let adapter = unsafe { dxgi.GetAdapter() }.ok()?;
-    // SAFETY: a COM call on the live adapter.
-    let desc = unsafe { adapter.GetDesc() }.ok()?;
-    Some(AdapterLuid::new(
-        desc.AdapterLuid.HighPart as u32,
-        desc.AdapterLuid.LowPart,
-    ))
+    host_devices(dc).map(|host| host.luid)
 }
 
 impl Drop for NativeRenderComponent {
@@ -367,52 +445,79 @@ impl NativeComponent for NativeRenderComponent {
             }
             state.resized = Some(resized);
         }
-        // The newest delivered frame becomes the cached bitmap. A device
-        // restart changes the generation: drop the old generation's bitmap
-        // before building the new frame's, so a failed build never shows
-        // the old generation.
+        self.track_host(dc, &mut state);
+        // The newest delivered frame becomes what the next paint shows. A
+        // device restart changes the generation: the old generation's content
+        // is dropped first, so a failed hand-over never shows it.
         let frame = self.latest.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(frame) = frame {
-            if state
-                .bitmap
-                .as_ref()
-                .is_some_and(|cached| cached.generation != frame.generation)
-            {
-                state.bitmap = None;
-            }
-            if let Some(bitmap) = frame_bitmap(dc, &frame, scale) {
-                state.bitmap = Some(CachedBitmap {
-                    bitmap,
-                    generation: frame.generation,
-                });
-            }
-            let capture = state.capture.take_if(|(_, after)| frame.serial >= *after);
-            if let Some((path, _)) = capture {
-                capture_frame(&path, &frame);
+            match frame {
+                WgpuFrame::Readback(frame) => {
+                    if state
+                        .bitmap
+                        .as_ref()
+                        .is_some_and(|cached| cached.generation != frame.generation)
+                    {
+                        state.bitmap = None;
+                    }
+                    // A readback frame means the worker presents through the
+                    // CPU: a pool opened earlier is dead (the worker rebuilt
+                    // it) and must not be redrawn.
+                    state.shared = None;
+                    if let Some(bitmap) = frame_bitmap(dc, &frame, scale) {
+                        state.bitmap = Some(CachedBitmap {
+                            bitmap,
+                            generation: frame.generation,
+                        });
+                    }
+                    let capture = state.capture.take_if(|(_, after)| frame.serial >= *after);
+                    if let Some((path, _)) = capture {
+                        capture_frame(&path, &frame);
+                    }
+                }
+                WgpuFrame::Shared {
+                    pool, slot, value, ..
+                } => {
+                    // A capture needs pixels and a shared frame has none: a
+                    // capture run presents through readback instead, so the
+                    // frame can be dumped. One pool rebuild, once.
+                    if state.capture.is_some() {
+                        if !state.capture_shared_warned {
+                            state.capture_shared_warned = true;
+                            log::warn!(
+                                "nsh-render-windows: a capture needs pixels, so this viewport \
+                                 presents through CPU readback"
+                            );
+                        }
+                        pool.reject(false);
+                    } else {
+                        // The previous generation's readback bitmap is stale
+                        // once a shared frame arrives.
+                        state.bitmap = None;
+                        self.prepare_shared(&mut state, &pool, slot, value);
+                    }
+                }
             }
         }
-        let Some(cached) = &state.bitmap else {
+        // Paint the current content: the cached readback bitmap, or the shared
+        // texture of the frame on screen. A shared frame is redrawn on every
+        // paint because its slot stays checked out by the worker until a newer
+        // frame replaces it.
+        if let Some(cached) = &state.bitmap {
+            draw_bitmap(dc, &cached.bitmap, size);
+            return;
+        }
+        let Some(open) = &state.shared else {
             return;
         };
-        let dest = D2D_RECT_F {
-            left: 0.0,
-            top: 0.0,
-            right: size.0,
-            bottom: size.1,
+        let Some((slot, _)) = open.drawn else {
+            return;
         };
-        // SAFETY: a COM call on the live context with a live bitmap. After
-        // a resize the old frame stretches across `size` until the worker's
-        // first frame at the new size arrives (the macOS layer's resize
-        // gravity does the same).
-        unsafe {
-            dc.DrawBitmap(
-                &cached.bitmap,
-                Some(&dest),
-                1.0,
-                D2D1_INTERPOLATION_MODE_LINEAR,
-                None,
-                None,
-            );
+        let Some(texture) = open.textures.get(slot) else {
+            return;
+        };
+        if let Some(bitmap) = shared_bitmap(dc, texture, scale) {
+            draw_bitmap(dc, &bitmap, size);
         }
     }
 
@@ -575,17 +680,258 @@ fn clock_loop(domain: WgpuDeviceDomain, shared: Arc<ClockShared>) {
 struct DrawState {
     /// The physical size and scale (in bits) last sent to the worker.
     resized: Option<(PhysicalSize, u32)>,
-    /// The cached frame bitmap.
+    /// The cached frame bitmap of the readback path.
     bitmap: Option<CachedBitmap>,
     /// The capture path and the frame serial to capture from, taken once
     /// written.
     capture: Option<(PathBuf, u64)>,
+    /// The window's D3D11 device set, re-derived from the draw context: a
+    /// device NSH replaced is a different one, and the pool opened on the old
+    /// one goes with it.
+    host: Option<HostDevices>,
+    /// The shared pool currently open on the host, if shared frames flow.
+    shared: Option<HostPool>,
+    /// Warn-once latches.
+    host_warned: bool,
+    capture_shared_warned: bool,
 }
 
 struct CachedBitmap {
     bitmap: ID2D1Bitmap1,
     /// The device generation that produced the frame the bitmap holds.
     generation: u64,
+}
+
+/// The window's D3D11 device set, derived from the Direct2D device context it
+/// draws with: the device that must sit on the worker's adapter, the
+/// interfaces that open and synchronize shared resources on it, and its
+/// identity, which tells a replaced device from the same one.
+struct HostDevices {
+    /// The D3D11 device's `IUnknown` pointer: COM identity compares equal only
+    /// for the same object, so a device NSH replaced reads as a different one
+    /// (an address reused by a new object is theoretically possible, and would
+    /// only defer one re-handshake).
+    identity: *mut std::ffi::c_void,
+    /// The interfaces the shared path uses, before the device they came from:
+    /// they must not outlive it.
+    d3d1: ID3D11Device1,
+    d3d5: ID3D11Device5,
+    ctx4: ID3D11DeviceContext4,
+    imm: ID3D11DeviceContext,
+    /// The adapter both devices must share.
+    luid: AdapterLuid,
+    /// The device itself, kept alive for the interfaces above (its name says
+    /// why nothing reads it).
+    _device: ID3D11Device,
+}
+
+/// One shared pool opened on the window's device.
+struct HostPool {
+    pool: Arc<SharedTexturePool>,
+    /// The opened textures, one per worker slot.
+    textures: [ID3D11Texture2D; 3],
+    /// The worker signals this fence once a frame's writes are submitted.
+    produced: ID3D11Fence,
+    /// The host signals this one once a drawn frame leaves the screen.
+    consumed: ID3D11Fence,
+    /// The slot and fence value on screen: still checked out by the worker,
+    /// redrawn while no newer frame arrives, and signaled consumed when a
+    /// newer frame replaces it.
+    drawn: Option<(usize, u64)>,
+}
+
+/// The window's D3D11 device set, derived from the context it draws with:
+/// `dc` → its `ID2D1Device` → the DXGI device (which is the D3D11 device) →
+/// the adapter both devices must sit on.
+fn host_devices(dc: &ID2D1DeviceContext) -> Option<HostDevices> {
+    // SAFETY: COM calls on the live context the window is drawing with.
+    let device = unsafe { dc.GetDevice() }.ok()?;
+    let device2: ID2D1Device2 = device.cast().ok()?;
+    // SAFETY: a COM call on the live device.
+    let dxgi = unsafe { device2.GetDxgiDevice() }.ok()?;
+    let d3d: ID3D11Device = dxgi.cast().ok()?;
+    let identity = d3d.cast::<IUnknown>().ok()?.as_raw();
+    // SAFETY: a COM call on the live DXGI device.
+    let adapter = unsafe { dxgi.GetAdapter() }.ok()?;
+    // SAFETY: a COM call on the live adapter.
+    let desc = unsafe { adapter.GetDesc() }.ok()?;
+    let luid = AdapterLuid::new(desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart);
+    // SAFETY: a COM call on the live device.
+    let imm = unsafe { d3d.GetImmediateContext() }.ok()?;
+    let ctx4: ID3D11DeviceContext4 = imm.cast().ok()?;
+    let d3d1: ID3D11Device1 = d3d.cast().ok()?;
+    let d3d5: ID3D11Device5 = d3d.cast().ok()?;
+    Some(HostDevices {
+        identity,
+        d3d1,
+        d3d5,
+        ctx4,
+        imm,
+        luid,
+        _device: d3d,
+    })
+}
+
+/// Opens a worker pool on the window's device: the three textures and the two
+/// fences, through the pool's NT handles.
+///
+/// A pool the window cannot open is rejected — `retry` when its own device is
+/// plausibly in flux, so the worker rebuilds once more, and `false` when the
+/// devices can never meet (another adapter) — and `None` comes back; the
+/// worker then presents through CPU readback.
+fn open_shared_pool(host: &HostDevices, pool: &Arc<SharedTexturePool>) -> Option<HostPool> {
+    if pool.adapter_luid() != host.luid {
+        log::warn!(
+            "nsh-render-windows: the worker renders on adapter {:?}, the window on {:?}; \
+             presenting through CPU readback",
+            pool.adapter_luid(),
+            host.luid
+        );
+        pool.reject(false);
+        return None;
+    }
+    let Some(mut handles) = pool.take_handles() else {
+        // The handles were taken once already: an earlier attempt opened the
+        // pool or refused it, and this frame is late.
+        return None;
+    };
+    let produced = match open_fence(host, handles.take_produced()) {
+        Some(fence) => fence,
+        None => {
+            pool.reject(true);
+            return None;
+        }
+    };
+    let consumed = match open_fence(host, handles.take_consumed()) {
+        Some(fence) => fence,
+        None => {
+            pool.reject(true);
+            return None;
+        }
+    };
+    let mut textures = Vec::with_capacity(3);
+    for index in 0..3 {
+        let handle = handles.take_texture(index);
+        // SAFETY: `handle` is one of the pool's live shared-texture handles and
+        // the device sits on the adapter that created it; a failed open does
+        // not consume the handle, which is closed either way.
+        let opened = unsafe { host.d3d1.OpenSharedResource1::<ID3D11Texture2D>(handle) };
+        // SAFETY: a handle this call owns, closed once.
+        unsafe { close_handle(handle) };
+        match opened {
+            Ok(texture) => textures.push(texture),
+            Err(error) => {
+                log::warn!(
+                    "nsh-render-windows: cannot open a shared texture on the window's device: \
+                     {error}; presenting through CPU readback"
+                );
+                pool.reject(true);
+                return None;
+            }
+        }
+    }
+    let Ok([first, second, third]) = <[ID3D11Texture2D; 3]>::try_from(textures) else {
+        return None;
+    };
+    pool.mark_accepted();
+    log::info!(
+        "nsh-render-windows: presenting {}x{} through a shared D3D12 texture",
+        pool.size().width,
+        pool.size().height
+    );
+    Some(HostPool {
+        pool: pool.clone(),
+        textures: [first, second, third],
+        produced,
+        consumed,
+        drawn: None,
+    })
+}
+
+/// Opens one of the pool's shared fences on the window's device.
+fn open_fence(host: &HostDevices, handle: HANDLE) -> Option<ID3D11Fence> {
+    let mut fence: Option<ID3D11Fence> = None;
+    // SAFETY: the handle is a live shared-fence handle of the pool and the
+    // device sits on the adapter that created it; a failed open does not
+    // consume the handle, which is closed either way.
+    let opened = unsafe { host.d3d5.OpenSharedFence(handle, &mut fence) };
+    // SAFETY: a handle this call owns, closed once.
+    unsafe { close_handle(handle) };
+    match opened {
+        Ok(()) => fence,
+        Err(error) => {
+            log::warn!("nsh-render-windows: cannot open a shared frame fence: {error}");
+            None
+        }
+    }
+}
+
+/// Closes one NT handle this component owns.
+///
+/// SAFETY: `handle` must be a live handle nobody closed yet — the pool's
+/// export, or one taken from its handle record.
+unsafe fn close_handle(handle: HANDLE) {
+    if !handle.is_invalid() {
+        let _ = unsafe { CloseHandle(handle) };
+    }
+}
+
+/// Wraps one shared texture as a Direct2D bitmap of the window's context.
+///
+/// A bitmap made from a DXGI surface cannot be a Direct2D render target, and
+/// the window draws this one as a source, so `D2D1_BITMAP_OPTIONS_NONE` is the
+/// only option that applies; its DPI is the window's, so the physical-pixel
+/// texture covers `size` points. Made per paint: the wrapper is cheap and
+/// caching it would outlive nothing useful.
+fn shared_bitmap(
+    dc: &ID2D1DeviceContext,
+    texture: &ID3D11Texture2D,
+    scale: f32,
+) -> Option<ID2D1Bitmap1> {
+    let surface: IDXGISurface = texture.cast().ok()?;
+    let properties = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+        },
+        dpiX: 96.0 * scale,
+        dpiY: 96.0 * scale,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+        colorContext: std::mem::ManuallyDrop::new(None),
+    };
+    // SAFETY: a COM call on the live context with a live surface and a
+    // properties record it reads.
+    match unsafe { dc.CreateBitmapFromDxgiSurface(&surface, Some(&properties)) } {
+        Ok(bitmap) => Some(bitmap),
+        Err(error) => {
+            log::warn!("nsh-render-windows: cannot wrap a shared frame: {error}");
+            None
+        }
+    }
+}
+
+/// Draws `bitmap` across the whole view: its DPI makes the physical-pixel
+/// bitmap cover `size` points, and a frame of another size stretches until the
+/// first frame at the new one arrives (the macOS layer's resize gravity does
+/// the same).
+fn draw_bitmap(dc: &ID2D1DeviceContext, bitmap: &ID2D1Bitmap1, size: (f32, f32)) {
+    let dest = D2D_RECT_F {
+        left: 0.0,
+        top: 0.0,
+        right: size.0,
+        bottom: size.1,
+    };
+    // SAFETY: a COM call on the live context with a live bitmap.
+    unsafe {
+        dc.DrawBitmap(
+            bitmap,
+            Some(&dest),
+            1.0,
+            D2D1_INTERPOLATION_MODE_LINEAR,
+            None,
+            None,
+        );
+    }
 }
 
 /// Builds the cached bitmap of one readback frame on the window's context.

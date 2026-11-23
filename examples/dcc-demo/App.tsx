@@ -452,9 +452,11 @@ function App() {
                   const mode =
                     presentMode === "iosurface"
                       ? "IOSurface"
-                      : presentMode === "readback"
-                        ? "CPU readback"
-                        : presentMode;
+                      : presentMode === "sharedTexture"
+                        ? "Shared texture"
+                        : presentMode === "readback"
+                          ? "CPU readback"
+                          : presentMode;
                   presentation.set(mode);
                   presenter.set(
                     `Present · ${mode} · ${targetWidth}×${targetHeight} · gen ${generation}`,

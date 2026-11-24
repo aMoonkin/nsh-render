@@ -229,7 +229,7 @@ are not yet folded into the episode.
 
 ## P1 — General DCC capability
 
-### 6. Windows presenter — partial
+### 6. Windows presenter — done
 
 **Goal.** wgpu/D3D12 into a shared D3D12 texture consumed by
 D3D11/Direct2D/DirectComposition: NT handles, adapter agreement between
@@ -276,9 +276,28 @@ pixels and therefore asks for readback. Adopted textures are raw D3D12
 resources, so a generation clears its slots before dropping the device that
 adopted them — the drop order the spike crashed on.
 
-Both paths share the rest of the presenter: `NativeComponent::draw` draws
-into the view's bounds at the window's DPI, stretching the last content
-across a resize until the first frame at the new size arrives; props,
+Composed presentation is the default. `NativeComponent::composed` makes
+the window stack a DirectComposition visual for the viewport instead of
+drawing it into its surface, and `placed` hands that visual the frame's
+placement — the transform, the rounded-corner clip, the ancestors' clip and
+the placement's opacity — so a viewport that moves, resizes, fades or is
+covered repaints only itself. The frames go into a
+`CreateSwapChainForComposition` swap chain on the viewport's own D3D11
+device (two buffers, a `D2D1Bitmap1` target on buffer 0 re-used across
+frames, `Present(0, DXGI_PRESENT(0))` after the draw), and the visual shows
+it with `SetContent`: nothing is copied into the window and no child `HWND`
+is involved. Page content drawn after the viewport is arranged in a
+composition layer above the visual, so menus, dialogs and overlays draw over
+the viewport instead of under a child window's airspace.
+`NSH_RENDER_NO_COMPOSE` keeps the drawn path. The window's DPI is read from
+the process's first visible window, because the host's `Placement` is in
+window pixels and carries no scale: a process whose viewports live in
+windows on displays of different scales would read the wrong one.
+
+Both paths share the rest of the presenter: the drawn path's
+`NativeComponent::draw` draws into the view's bounds at the window's DPI,
+stretching the last content across a resize until the first frame at the
+new size arrives; props,
 commands, animated values, the `wheel` scroll input and the pointer commands
 the TSX side forwards match the macOS host; `frameStats`/`error`/business
 events forward identically (`stats_json` is shared with macOS in
@@ -293,13 +312,13 @@ the adapter and its LUID (`{domainId, backend, adapter, adapterLuid,
 generation, zeroCopy}`). `zeroCopy` describes the pool the generation built
 when it became ready; `presentMode` stays the live answer.
 
-**Remaining.** DirectComposition placement, clip and opacity for composing
-the viewport with other content (a child `HWND` stays ruled out for its
-airspace problems with NSH menus, dialogs and overlays). The shared presenter
-has been verified by compilation, unit tests and the spike, not yet by a real
-run on a machine whose window and worker land on different adapters — that
-run is what exercises the mismatch fallback — nor by a long run of the
-teardown path. Text and IME input wait for the input model.
+**Remaining.** Two paths are verified by construction, not by a run: the
+mismatch fallback needs a machine whose window and worker land on different
+adapters (the test machine has one GPU), and the teardown path needs a long
+run. A composed viewport's own device is not rebuilt on device loss yet — the
+drawn path recovers through the window's device generation, while the
+composed path would stay blank until its window is recreated. Text and IME
+input wait for the input model.
 
 ### 7. Linux presenter and capability negotiation — not started
 
@@ -548,8 +567,12 @@ diagnostics.
 
 ## Where this leads
 
-The next step is not more rendering features. It is the device domain, the
-IOSurface presenter and display-link pacing with lifecycle recovery — the
-first two are in place today, the third is the remaining piece. With them,
-`nsh-render` moves from a convincing technical demo to infrastructure a
-real DCC viewport can be built on.
+The platform half of P0 is in place: one device domain per surface, an
+IOSurface presenter on macOS, a shared-texture presenter behind a
+DirectComposition visual on Windows, a native frame clock and lifecycle
+recovery. The next step is not more rendering features but the P1 capability
+layer — what a target can be asked for, picking, and the complete input
+model — then the Linux presenter, with the automated verification of item 14
+(golden images, resize and device-loss storms, long runs) growing alongside
+them. With those, `nsh-render` moves from a convincing technical demo to
+infrastructure a real DCC viewport can be built on.

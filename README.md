@@ -64,9 +64,10 @@ component, render worker, target pool, input transport and presentation.
   device, pipeline and mesh buffers while keeping independent camera
   uniforms, depth and targets.
 
-Linux, mobile, direct native backends and zero-copy shared-texture
-presentation (the Windows presenter reads frames back to the CPU today) are
-subsequent work. The public API is not stable. The demo's
+Linux, mobile and direct native backends are subsequent work. The Windows
+presenter shares D3D12 textures with the window's D3D11 device and shows them
+through a DirectComposition visual, so the frames reach the screen without a
+CPU copy; CPU readback stays as the fallback. The public API is not stable. The demo's
 click selection renders an id pass and reads the texel under the cursor
 back asynchronously — a real GPU pick, still without ray casting or a BVH.
 

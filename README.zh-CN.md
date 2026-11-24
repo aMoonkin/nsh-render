@@ -32,6 +32,9 @@
   授予的 `TargetCapabilities`（`WgpuContext::capabilities`）；请求与授予之间的任何落差都会
   由每个视口以一次 `targetChanged` 事件上报——携带请求值、授予的能力和原因——绝不静默替换。
   示例请求了尚未实现的 4× MSAA，其状态栏显示实际授予的 1×。
+- `frameStats` 携带运行时事实：当前实际生效的 presenter（`iosurface`、`sharedTexture`、
+  `dmaBuf` 或 `readback`）、目标尺寸与字节数、目标池占用，以及每秒的 update / encode /
+  present 耗时——回退到 CPU 回读不会被误认成零拷贝路径。
 - `examples/dcc-demo` 采用标准 NSH 结构（TSX 应用加 `native/` Rust crate，详见下文）：两个
   视口共享一个 Metal device、pipeline 与 mesh buffer，同时各自保留独立的相机 uniform、深度
   和渲染目标。

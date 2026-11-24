@@ -25,7 +25,7 @@ type ViewportProps = {
 };
 
 type ViewportEvents = {
-  deviceReady: { domainId: number; backend: string; generation: number };
+  deviceReady: { domainId: number; backend: string; adapter: string; generation: number };
   deviceRecovered: { generation: number; attempts: number; cause: string };
   targetChanged: {
     requested: { colorSpace: string; alpha: string; sampleCount: number };
@@ -53,6 +53,22 @@ type ViewportEvents = {
     tickTimestamp: number;
     tickInterval: number;
     effectiveRate: number;
+    presentMode: "iosurface" | "sharedTexture" | "dmaBuf" | "readback";
+    generation: number;
+    targetWidth: number;
+    targetHeight: number;
+    targetBytes: number;
+    poolSlots: number;
+    poolInFlight: number;
+    readbackBytes: number;
+    updateMs: number;
+    updateMsMax: number;
+    encodeMs: number;
+    encodeMsMax: number;
+    presentMs: number;
+    presentMsMax: number;
+    slotCycleMs: number;
+    slotCycleMsMax: number;
   };
   error: { code: string; message: string };
 };
@@ -246,6 +262,8 @@ function App() {
   // The web path has no native component and no negotiation: its host owns
   // an RGBA8 offscreen target and `targetChanged` never fires.
   const target = signal(web ? "Target · sRGB RGBA8 (web)" : "Target · negotiating…");
+  const presenter = signal(web ? "Present · WebGPU canvas" : "Present · waiting…");
+  const pool = signal(web ? "Slots · browser-managed" : "Slots · waiting…");
   let viewport: NativeComponentRef | undefined;
   let webViewport: WebViewportApi | undefined;
   let frameCount = 0;
@@ -339,7 +357,10 @@ function App() {
                   `Target · ${colorSpace} ${format} · MSAA ${granted.sampleCount}×${suffix}`,
                 );
               }}
-              onSelectionChange={({ ids }) => {
+              onSelectionChange={(event) => {
+                // The viewport shares the prop name with text selection, so
+                // narrow to the ids payload this component emits.
+                const ids = "ids" in event ? event.ids : [];
                 selection.set(
                   ids.length ? `Selected · ${ids.join(", ")}` : "Nothing selected",
                 );
@@ -349,9 +370,41 @@ function App() {
                   `Camera · yaw ${yaw.toFixed(2)} · pitch ${pitch.toFixed(2)} · d ${distance.toFixed(1)}`,
                 );
               }}
-              onFrameStats={({ submitted, displayed, effectiveRate, tickInterval }) => {
+              onFrameStats={({
+                submitted,
+                displayed,
+                effectiveRate,
+                tickInterval,
+                presentMode,
+                generation,
+                targetWidth,
+                targetHeight,
+                poolSlots,
+                poolInFlight,
+                readbackBytes,
+                presentMs,
+                presentMsMax,
+                encodeMs,
+                updateMs,
+              }) => {
                 frames.set(
                   `GPU · ${displayed} presented / ${submitted} submitted · ${effectiveRate.toFixed(1)} fps · tick ${(tickInterval * 1000).toFixed(2)} ms`,
+                );
+                const mode =
+                  presentMode === "iosurface"
+                    ? "IOSurface"
+                    : presentMode === "readback"
+                      ? "CPU readback"
+                      : presentMode;
+                presenter.set(
+                  `Present · ${mode} · ${targetWidth}×${targetHeight} · gen ${generation}`,
+                );
+                const readback =
+                  readbackBytes > 0
+                    ? ` · readback ${(readbackBytes / 1_000_000).toFixed(1)} MB`
+                    : "";
+                pool.set(
+                  `Slots ${poolSlots} (${poolInFlight} in flight) · present ${presentMs.toFixed(1)} ms (max ${presentMsMax.toFixed(1)}) · encode ${encodeMs.toFixed(1)} ms · update ${updateMs.toFixed(1)} ms${readback}`,
                 );
               }}
               onError={({ message }) => frames.set(`Render error · ${message}`)}
@@ -425,6 +478,8 @@ function App() {
             <Text style={{ color: "#94a3b8", fontSize: 11 }}>{camera()}</Text>
             <Text style={{ color: "#94a3b8", fontSize: 11 }}>{frames()}</Text>
             <Text style={{ color: "#94a3b8", fontSize: 11 }}>{target()}</Text>
+            <Text style={{ color: "#94a3b8", fontSize: 11 }}>{presenter()}</Text>
+            <Text style={{ color: "#94a3b8", fontSize: 11 }}>{pool()}</Text>
           </View>
         </View>
       </View>

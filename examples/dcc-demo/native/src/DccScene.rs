@@ -61,6 +61,7 @@ impl WgpuScene for DccScene {
             json!({
                 "domainId": cx.domain_id(),
                 "backend": format!("{:?}", cx.adapter.backend),
+                "adapter": cx.adapter.name,
                 "generation": cx.generation,
             }),
         );

@@ -96,28 +96,32 @@ impl WebViewport {
         }
     }
 
-    /// Orbit input: `"down"`, `"move"` (with the drag's delta in points) or
-    /// `"up"`, as the macOS path receives pointer transitions. The web host
-    /// has no native event forwarding: every transition is synthesized
-    /// here, as a plain left-button mouse (the defaults of
-    /// `PointerInput::new`: no modifiers, the mouse pointer and device,
-    /// no pressure or tilt). A drag therefore promotes to an orbit and a
-    /// click keeps the placeholder selection, exactly what the macOS
-    /// host's plain left button produces.
-    pub fn pointer(&mut self, phase: String, dx: f64, dy: f64) {
+    /// Pointer input: `"down"`, `"move"` (with the drag's delta in points)
+    /// or `"up"`, and the button dragging (`"left"`, `"right"` or
+    /// `"middle"`), as the desktop hosts report them: the left button
+    /// orbits, the other two pan. The web host has no native event
+    /// forwarding — every transition is synthesized here, with no
+    /// modifiers, the mouse pointer and device, no pressure or tilt — so a
+    /// left drag promotes to an orbit and a click keeps the placeholder
+    /// selection, exactly what a desktop's plain left button produces.
+    pub fn pointer(&mut self, phase: String, dx: f64, dy: f64, button: String) {
         let phase = match phase.as_str() {
             "down" => PointerPhase::Down,
             "move" => PointerPhase::Move,
             _ => PointerPhase::Up,
         };
+        let button = match button.as_str() {
+            "right" => PointerButton::Right,
+            "middle" => PointerButton::Middle,
+            _ => PointerButton::Left,
+        };
         let mut input = PointerInput::new(phase, [0.0, 0.0]);
         input.delta = [dx as f32, dy as f32];
-        input.button = match phase {
-            PointerPhase::Down | PointerPhase::Up => Some(PointerButton::Left),
-            _ => None,
-        };
-        if phase == PointerPhase::Down {
-            input.buttons.insert(PointerButton::Left);
+        if matches!(phase, PointerPhase::Down | PointerPhase::Up) {
+            input.button = Some(button);
+        }
+        if !matches!(phase, PointerPhase::Up) {
+            input.buttons.insert(button);
         }
         self.apply_update(SceneUpdate::Input(RenderInput::Pointer(input)));
     }

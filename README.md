@@ -14,6 +14,12 @@ component, render worker, target pool, input transport and presentation.
   and other application resources.
 - A wgpu worker per view with ordered scene updates, three render/readback
   targets, backpressure and frame statistics.
+- A declared coalescing contract: props and animated values coalesce by
+  name (the latest write wins) while commands and input keep their order.
+  A burst of drops from a full channel or update queue collapses into one
+  error per overload episode, recovery emits `overloadRecovered` with the
+  dropped count, and `reset()` clears pending updates and notifies the
+  scene so the app can resend its state.
 - A vsync-driven frame clock: each visible view arms an
   `NSView.displayLink` (macOS 14+), the device domain de-duplicates the
   callbacks of one vsync and fans one tick out to every visible worker.
@@ -93,7 +99,8 @@ fallback). `ref.command("resetCamera")` arrives as `SceneUpdate::Command`.
 Pointer and wheel input arrive as `SceneUpdate::Input` without a JavaScript
 round trip. Results go back with `cx.emit`: `deviceReady` (domain id,
 backend and device generation), `deviceRecovered` (generation, attempts
-and cause, after a restart), `selectionChange`, `cameraChange`,
+and cause, after a restart), `overloadRecovered` (how many updates an
+overload episode dropped), `selectionChanged`, `cameraChange`,
 `frameStats` (submitted/displayed/coalesced/rendered frames, received
 ticks and the per-skip-reason counters, the tick interval and the measured
 effective rate — the status line shows the rate) and `error`. Pixels never

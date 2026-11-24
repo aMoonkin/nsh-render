@@ -177,7 +177,7 @@ screen's rate — its clean ticks render nothing, but pause-when-clean
 clocking is follow-up work. The web runtime keeps its own
 `requestAnimationFrame` loop.
 
-### 5. Backpressure and overload recovery — partial
+### 5. Backpressure and overload recovery — done
 
 **Goal.** State which props may be coalesced and which commands must never
 be; how pointer moves coalesce; what a view does when its queue is full;
@@ -186,17 +186,40 @@ repeated overload errors. A slow GPU should lose intermediate frames; real
 overload should be one clear, recoverable error that neither blocks the UI
 nor silently corrupts scene state.
 
-**Today.** `UpdateQueue` (`crates/nsh-render/src/lib.rs`) is bounded,
-coalesces only adjacent pointer moves and reports overflow as
-`ERR_NSH_QUOTA_EXCEEDED` instead of silently dropping updates; the worker
-channel is bounded with the same error (`crates/nsh-render-wgpu/src/lib.rs`).
-A slow GPU or a slow display side loses intermediate frames — a busy tick
-defers and is superseded by a newer one (`stats.skipped_busy`,
-`stats.coalesced`) — while the last displayed frame stays on screen.
+**Today.** The coalescing policy is declared on `SceneUpdate`
+(`crates/nsh-render/src/lib.rs`): props and animated values are *state* —
+two adjacent writes of one name coalesce into the latest, a `None` removal
+winning as the latest write — while commands and input are *events* that
+keep their order, never coalesce and act as barriers between the updates
+around them; adjacent pointer moves of one pointer keep coalescing
+losslessly (the latest position wins, the distance travelled accumulates).
+`UpdateQueue` applies the contract by comparing each new update with the
+last queued one only, so coalescing never grows the queue and a full queue
+still reports `ERR_NSH_QUOTA_EXCEEDED` instead of silently dropping. A
+burst of overflow errors collapses into one recoverable episode: an
+`OverloadLatch` shared by the handle and the worker
+(`crates/nsh-render-wgpu/src/lib.rs`) counts drops from both overflow
+points — the bounded worker channel and the bounded update queue — as one
+pipeline, reports the episode's first drop as one
+`ERR_NSH_QUOTA_EXCEEDED` whose message says further drops are counted, the
+last valid frame stays on screen and the application should resend its
+state or reset, and reports the first successful delivery after the burst
+as one `overloadRecovered` event carrying the dropped count; drops in
+between are silent. The reset path is `WgpuHandle::reset`: the worker
+clears its pending updates (`UpdateQueue::clear`), forgets the overload
+episode and calls the scene's `WgpuScene::reset` so it can forget derived
+CPU state — without rebuilding GPU resources, which remains
+`teardown`/`setup`'s job on device recovery — and the application resends
+its props next, which is also the resynchronisation story after an
+overload. A slow GPU or a slow display side still loses intermediate
+frames — a busy tick defers and is superseded by a newer one
+(`stats.skipped_busy`, `stats.coalesced`) — while the last displayed frame
+stays on screen. The demo logs `overloadRecovered`.
 
-**Remaining.** A declared per-prop coalescing policy, prop
-resynchronisation after overload, a reset path, and collapsing a burst of
-overflow errors into one recoverable error.
+**Remaining.** The automatic resend policy after an overload is the
+application's own (the demo deliberately only logs the event). Other
+GPU-side overload signals — a submit that blocks for a long time, say —
+are not yet folded into the episode.
 
 ## P1 — General DCC capability
 
@@ -297,7 +320,7 @@ fragment, the same depth test as the color pass) after its color pass in
 the same encoder; a pointer down records a 1×1 request at the physical
 texel under the cursor (logical points convert through
 `WgpuContext::scale_factor`), keeps only the latest request and emits
-`selectionChange` from the delivered id — clicking empty space clears the
+`selectionChanged` from the delivered id — clicking empty space clears the
 selection. `NSH_RENDER_PICK_AT=x,y` picks one normalized position on the
 first frame and logs it, for unattended verification. The web host has no
 readback service yet and keeps the placeholder selection.

@@ -164,7 +164,7 @@ impl WebViewport {
         self.core
             .apply(&update, &mut |name, data| events.push((name, data)));
         for (name, data) in events {
-            if name == "selectionChange" {
+            if name == "selectionChanged" {
                 self.selected = data
                     .get("ids")
                     .and_then(JsonValue::as_array)

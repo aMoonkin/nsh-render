@@ -17,6 +17,12 @@
 //! that same submission, so the copy — not the shared texture — is what a later
 //! paint redraws. Off Windows this crate is empty.
 //!
+//! The viewport itself is a composition: the window's DirectComposition
+//! stacks a visual where the layout puts the view — its transform, its clip,
+//! its rounded corners and the ancestors' opacity — and the frames are drawn
+//! into a surface of its own, so a viewport that moves, resizes or fades does
+//! not repaint the window. `NSH_RENDER_NO_COMPOSE` keeps the drawn path.
+//!
 //! Registration is lazy: the worker — and with it the domain's device — is
 //! spawned by the first `draw`, which is the first moment the host
 //! adapter's LUID can be read from the window's device context. The domain
@@ -47,23 +53,46 @@ use std::{
 pub use nsh_platform_windows::Components;
 use nsh_platform_windows::windows::Win32::Graphics::Dwm::DwmFlush;
 use nsh_platform_windows::{
-    ComponentContext, NativeComponent, Wheel,
-    windows::Win32::Foundation::{CloseHandle, HANDLE},
+    ComponentContext, NativeComponent, Placement, Wheel,
+    windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM},
     windows::Win32::Graphics::{
         Direct2D::{
-            Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT},
-            D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_INTERPOLATION_MODE_LINEAR,
-            ID2D1Bitmap1, ID2D1Device2, ID2D1DeviceContext,
+            Common::{
+                D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED,
+                D2D1_PIXEL_FORMAT,
+            },
+            D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
+            D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_OPTIONS,
+            D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR, D2D1CreateFactory,
+            ID2D1Bitmap1, ID2D1Device, ID2D1Device2, ID2D1DeviceContext, ID2D1Factory1,
         },
+        Direct3D::D3D_DRIVER_TYPE_HARDWARE,
         Direct3D11::{
-            D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
+            D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
             ID3D11Device1, ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence,
             ID3D11Texture2D,
         },
-        Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC},
-        Dxgi::IDXGISurface,
+        DirectComposition::{
+            IDCompositionDesktopDevice, IDCompositionRectangleClip, IDCompositionVisual2,
+            IDCompositionVisual3,
+        },
+        Dxgi::Common::{
+            DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+        },
+        Dxgi::{
+            DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+            DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice,
+            IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+        },
     },
-    windows::core::{IUnknown, Interface},
+    windows::Win32::System::Threading::GetCurrentProcessId,
+    windows::Win32::UI::HiDpi::GetDpiForWindow,
+    windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+    },
+    windows::core::{BOOL, IUnknown, Interface},
 };
 use nsh_render::{
     ButtonMask, FrameGate, Modifiers, PhysicalSize, PointerButton, PointerDevice, PointerId,
@@ -120,6 +149,12 @@ struct NativeRenderComponent {
     domain_id: u64,
     /// The mouse the window's views forwarded, as the scene hears it.
     pointer: RefCell<PointerTrack>,
+    /// Whether the window composes the viewport instead of drawing it into
+    /// its own surface. `NSH_RENDER_NO_COMPOSE` keeps the drawn path.
+    compose: bool,
+    /// The viewport's content when it is composed, made by the first
+    /// placement: the visuals the window stacks and the surface they show.
+    composed: RefCell<Option<Composed>>,
     /// The domain this viewport's worker belongs to, kept so the first
     /// `draw` can pin it to the host's adapter before any device exists.
     domain: WgpuDeviceDomain,
@@ -236,6 +271,8 @@ impl NativeRenderComponent {
             clock,
             domain_id,
             pointer: RefCell::new(PointerTrack::default()),
+            compose: std::env::var_os("NSH_RENDER_NO_COMPOSE").is_none(),
+            composed: RefCell::new(None),
             state: RefCell::new(DrawState {
                 capture,
                 ..DrawState::default()
@@ -418,6 +455,135 @@ impl NativeRenderComponent {
             log::warn!("nsh-render-windows: cannot release a shared frame: {error}");
         }
     }
+
+    /// Takes the newest delivered frame as `state`'s content at `physical`
+    /// pixels and `scale`: the readback bitmap, or the worker's shared frame
+    /// copied into the window's own snapshot, which releases the slot.
+    fn consume(
+        &self,
+        dc: &ID2D1DeviceContext,
+        state: &mut DrawState,
+        physical: PhysicalSize,
+        scale: f32,
+    ) {
+        let resized = (physical, scale.to_bits());
+        if state.resized != Some(resized) {
+            if let Some(handle) = self.handle.borrow().as_ref() {
+                handle.set_scale_factor(scale);
+                handle.resize(physical);
+            }
+            state.resized = Some(resized);
+        }
+        self.track_host(dc, state);
+        // The newest delivered frame becomes what the next frame shows. A
+        // device restart changes the generation: the old generation's content
+        // is dropped first, so a failed hand-over never shows it.
+        let frame = self.latest.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(frame) = frame else {
+            return;
+        };
+        match frame {
+            WgpuFrame::Readback(frame) => {
+                if state
+                    .bitmap
+                    .as_ref()
+                    .is_some_and(|cached| cached.generation != frame.generation)
+                {
+                    state.bitmap = None;
+                }
+                // A readback frame means the worker presents through the CPU: a
+                // pool opened earlier is dead (the worker rebuilt it) and must
+                // not be redrawn.
+                state.shared = None;
+                if let Some(bitmap) = frame_bitmap(dc, &frame, scale) {
+                    state.bitmap = Some(CachedBitmap {
+                        bitmap,
+                        generation: frame.generation,
+                    });
+                }
+                let capture = state.capture.take_if(|(_, after)| frame.serial >= *after);
+                if let Some((path, _)) = capture {
+                    capture_frame(&path, &frame);
+                }
+            }
+            WgpuFrame::Shared {
+                pool,
+                slot,
+                value,
+                size: frame_size,
+                ..
+            } => {
+                // A capture needs pixels and a shared frame has none: a capture
+                // run presents through readback instead, so the frame can be
+                // dumped. One pool rebuild, once.
+                if state.capture.is_some() {
+                    if !state.capture_shared_warned {
+                        state.capture_shared_warned = true;
+                        log::warn!(
+                            "nsh-render-windows: a capture needs pixels, so this viewport \
+                             presents through CPU readback"
+                        );
+                    }
+                    pool.reject(false);
+                } else {
+                    // The previous generation's readback bitmap is stale once a
+                    // shared frame arrives.
+                    state.bitmap = None;
+                    self.prepare_shared(dc, state, &pool, slot, value, frame_size, scale);
+                }
+            }
+        }
+    }
+
+    /// Draws the content `state` holds across `size` points: the readback
+    /// bitmap, or the shared snapshot behind the frame on screen.
+    fn paint(&self, dc: &ID2D1DeviceContext, state: &DrawState, size: (f32, f32)) {
+        if let Some(cached) = &state.bitmap {
+            draw_bitmap(dc, &cached.bitmap, size);
+            return;
+        }
+        if let Some(snapshot) = state
+            .shared
+            .as_ref()
+            .and_then(|open| open.snapshot.as_ref())
+        {
+            draw_bitmap(dc, &snapshot.bitmap, size);
+        }
+    }
+}
+
+/// The window's scale, in pixels per point.
+///
+/// The host's [`Placement`] is in window pixels, so a composed viewport cannot
+/// read the scale from it, and the ambient `pixel_ratio` belongs to the engine
+/// thread and panics here: this process's own visible window answers instead.
+/// A component is made for one window, which the host makes on this thread.
+fn window_scale() -> f32 {
+    /// The first visible window of this process.
+    unsafe extern "system" fn visible(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` is the out pointer `window_scale` passes.
+        unsafe {
+            let mut pid = 0;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == GetCurrentProcessId() && IsWindowVisible(hwnd).as_bool() {
+                *(lparam.0 as *mut Option<HWND>) = Some(hwnd);
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+    }
+    let mut found: Option<HWND> = None;
+    // SAFETY: plain calls on this process's windows.
+    let scale = unsafe {
+        let out = &mut found as *mut Option<HWND>;
+        let _ = EnumWindows(Some(visible), LPARAM(out as isize));
+        found.map_or(0.0, |hwnd| GetDpiForWindow(hwnd) as f32 / 96.0)
+    };
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
 }
 
 /// The LUID of the adapter the window's Direct2D context renders on: `dc`
@@ -442,6 +608,35 @@ impl Drop for NativeRenderComponent {
 }
 
 impl NativeComponent for NativeRenderComponent {
+    fn composed(&self) -> bool {
+        self.compose
+    }
+
+    fn visual(&mut self, device: &IDCompositionDesktopDevice) -> Option<IDCompositionVisual2> {
+        let capture = self.state.borrow().capture.clone();
+        let composed = Composed::new(device, capture)?;
+        let visual = composed.outer.clone();
+        *self.composed.borrow_mut() = Some(composed);
+        Some(visual)
+    }
+
+    fn placed(&mut self, at: Option<Placement>) {
+        // The window is presenting this viewport: the clock keeps ticking.
+        *self
+            .clock
+            .last_draw
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        let mut slot = self.composed.borrow_mut();
+        let Some(composed) = slot.as_mut() else {
+            return;
+        };
+        match at {
+            Some(at) => composed.present(self, &at),
+            None => composed.hide(),
+        }
+    }
+
     fn draw(&self, dc: &ID2D1DeviceContext, size: (f32, f32)) {
         // The window is painting: the domain's clock keeps ticking for
         // [`IDLE`].
@@ -465,87 +660,8 @@ impl NativeComponent for NativeRenderComponent {
             (size.0 * scale).round().max(0.0) as u32,
             (size.1 * scale).round().max(0.0) as u32,
         );
-        let resized = (physical, scale.to_bits());
-        if state.resized != Some(resized) {
-            if let Some(handle) = self.handle.borrow().as_ref() {
-                handle.set_scale_factor(scale);
-                handle.resize(physical);
-            }
-            state.resized = Some(resized);
-        }
-        self.track_host(dc, &mut state);
-        // The newest delivered frame becomes what the next paint shows. A
-        // device restart changes the generation: the old generation's content
-        // is dropped first, so a failed hand-over never shows it.
-        let frame = self.latest.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(frame) = frame {
-            match frame {
-                WgpuFrame::Readback(frame) => {
-                    if state
-                        .bitmap
-                        .as_ref()
-                        .is_some_and(|cached| cached.generation != frame.generation)
-                    {
-                        state.bitmap = None;
-                    }
-                    // A readback frame means the worker presents through the
-                    // CPU: a pool opened earlier is dead (the worker rebuilt
-                    // it) and must not be redrawn.
-                    state.shared = None;
-                    if let Some(bitmap) = frame_bitmap(dc, &frame, scale) {
-                        state.bitmap = Some(CachedBitmap {
-                            bitmap,
-                            generation: frame.generation,
-                        });
-                    }
-                    let capture = state.capture.take_if(|(_, after)| frame.serial >= *after);
-                    if let Some((path, _)) = capture {
-                        capture_frame(&path, &frame);
-                    }
-                }
-                WgpuFrame::Shared {
-                    pool,
-                    slot,
-                    value,
-                    size: frame_size,
-                    ..
-                } => {
-                    // A capture needs pixels and a shared frame has none: a
-                    // capture run presents through readback instead, so the
-                    // frame can be dumped. One pool rebuild, once.
-                    if state.capture.is_some() {
-                        if !state.capture_shared_warned {
-                            state.capture_shared_warned = true;
-                            log::warn!(
-                                "nsh-render-windows: a capture needs pixels, so this viewport \
-                                 presents through CPU readback"
-                            );
-                        }
-                        pool.reject(false);
-                    } else {
-                        // The previous generation's readback bitmap is stale
-                        // once a shared frame arrives.
-                        state.bitmap = None;
-                        self.prepare_shared(dc, &mut state, &pool, slot, value, frame_size, scale);
-                    }
-                }
-            }
-        }
-        // Paint the current content: the cached readback bitmap, or the shared
-        // texture of the frame on screen. A shared frame is redrawn on every
-        // paint because its slot stays checked out by the worker until a newer
-        // frame replaces it.
-        if let Some(cached) = &state.bitmap {
-            draw_bitmap(dc, &cached.bitmap, size);
-            return;
-        }
-        if let Some(snapshot) = state
-            .shared
-            .as_ref()
-            .and_then(|open| open.snapshot.as_ref())
-        {
-            draw_bitmap(dc, &snapshot.bitmap, size);
-        }
+        self.consume(dc, &mut state, physical, scale);
+        self.paint(dc, &state, size);
     }
 
     fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
@@ -703,6 +819,336 @@ fn clock_loop(domain: WgpuDeviceDomain, shared: Arc<ClockShared>) {
     }
 }
 
+/// The viewport's own composition: the window stacks this visual where the
+/// layout puts the view — its transform, its clip, its rounded corners and the
+/// ancestors' opacity — and the frames go into a composition swap chain, so
+/// moving, resizing or fading the viewport does not repaint the window.
+///
+/// The window's composition device has no rendering device (it composes what
+/// other devices make), so the frames are drawn on a device of the viewport's
+/// own: that device opens the worker's shared textures, and the swap chain it
+/// makes is what the visual shows.
+struct Composed {
+    /// The ancestors' clip and the view's opacity.
+    outer: IDCompositionVisual2,
+    /// The view's transform, its rounded corners and the frame's content.
+    inner: IDCompositionVisual2,
+    corners: IDCompositionRectangleClip,
+    /// What was placed last: an unchanged placement costs nothing.
+    applied: Option<Placement>,
+    /// The viewport's own devices, made by its first placement.
+    devices: Option<Devices>,
+    /// The swap chain the frames go into, at its size in pixels.
+    swap: Option<IDXGISwapChain1>,
+    /// Buffer 0 of that swap chain, as a Direct2D target.
+    target: Option<Target>,
+    /// The frames and the device they are opened on: the drawn path's state,
+    /// kept apart from it because its bitmaps belong to this device.
+    frame: DrawState,
+}
+
+/// The viewport's own rendering devices.
+struct Devices {
+    /// The Direct3D device the shared textures and the swap chain live on.
+    host: HostDevices,
+    /// The Direct2D context the frames are drawn with.
+    context: ID2D1DeviceContext,
+    /// The factory the composition swap chain is made with.
+    factory: IDXGIFactory2,
+}
+
+/// The swap chain buffer a composed viewport draws into.
+struct Target {
+    bitmap: ID2D1Bitmap1,
+    size: PhysicalSize,
+}
+
+impl Devices {
+    /// A hardware device of the default adapter, with its Direct2D context and
+    /// the factory its swap chain is made from.
+    fn make() -> Option<Self> {
+        // SAFETY: plain calls making this viewport's own devices.
+        unsafe {
+            let mut d3d: Option<ID3D11Device> = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d),
+                None,
+                None,
+            )
+            .ok()?;
+            let host = HostDevices::of(d3d?)?;
+            let dxgi: IDXGIDevice = host.device.cast().ok()?;
+            let adapter = dxgi.GetAdapter().ok()?;
+            let factory: IDXGIFactory2 = adapter.GetParent().ok()?;
+            let options = D2D1_FACTORY_OPTIONS::default();
+            let d2d: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&options)).ok()?;
+            let device: ID2D1Device = d2d.CreateDevice(&dxgi).ok()?;
+            let context = device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .ok()?;
+            Some(Self {
+                host,
+                context,
+                factory,
+            })
+        }
+    }
+}
+
+impl Composed {
+    /// The visuals of a viewport, with no content until its first placement.
+    fn new(device: &IDCompositionDesktopDevice, capture: Option<(PathBuf, u64)>) -> Option<Self> {
+        // SAFETY: plain calls on the live composition device, on the window's
+        // thread.
+        unsafe {
+            let outer = device.CreateVisual().ok()?;
+            let inner = device.CreateVisual().ok()?;
+            let corners = device.CreateRectangleClip().ok()?;
+            inner.SetClip(&corners).ok()?;
+            outer.AddVisual(&inner, true, None).ok()?;
+            Some(Self {
+                outer,
+                inner,
+                corners,
+                applied: None,
+                devices: None,
+                swap: None,
+                target: None,
+                frame: DrawState {
+                    capture,
+                    ..DrawState::default()
+                },
+            })
+        }
+    }
+
+    /// Draws the newest frame into the swap chain the visual shows, at `at`.
+    /// The window commits its composition after, so it appears as it is now.
+    fn present(&mut self, owner: &NativeRenderComponent, at: &Placement) {
+        self.place(at);
+        let Self {
+            devices,
+            inner,
+            swap,
+            target,
+            frame,
+            ..
+        } = self;
+        if devices.is_none() {
+            *devices = Devices::make();
+        }
+        let Some(devices) = devices.as_mut() else {
+            return;
+        };
+        let scale = window_scale();
+        let size = PhysicalSize::new(at.size.0.max(1) as u32, at.size.1.max(1) as u32);
+        if target.as_ref().is_none_or(|target| target.size != size)
+            && !Self::resize(devices, inner, swap, target, frame, size)
+        {
+            return;
+        }
+        let Some(target) = target.as_mut() else {
+            return;
+        };
+        // SAFETY: COM calls on the live context, its own target.
+        unsafe {
+            devices.context.SetTarget(&target.bitmap);
+            // The frames' DPI is the window's, so the draw code that fills
+            // `size` points covers the target's pixels exactly.
+            devices.context.SetDpi(96.0 * scale, 96.0 * scale);
+            devices.context.BeginDraw();
+        }
+        owner.ensure_worker(&devices.context);
+        owner.consume(&devices.context, frame, size, scale);
+        owner.paint(
+            &devices.context,
+            frame,
+            (size.width as f32 / scale, size.height as f32 / scale),
+        );
+        // SAFETY: closes the drawing `BeginDraw` opened, and releases the
+        // target before the swap chain presents it.
+        let drawn = unsafe { devices.context.EndDraw(None, None) };
+        // SAFETY: a COM call on the live context.
+        unsafe { devices.context.SetTarget(None) };
+        if let Err(error) = drawn {
+            log::warn!("nsh-render-windows: cannot draw a composed frame: {error}");
+            return;
+        }
+        // SAFETY: plain call on the live swap chain.
+        if let Some(chain) = swap.as_ref()
+            && let Err(error) = unsafe { chain.Present(0, DXGI_PRESENT(0)) }.ok()
+        {
+            log::warn!("nsh-render-windows: cannot present a composed frame: {error}");
+        }
+    }
+
+    /// Puts the visual at `at`: transform, rounded corners, clip and opacity.
+    fn place(&mut self, at: &Placement) {
+        if self.applied.replace(*at) == Some(*at) {
+            return;
+        }
+        let (w, h) = (at.size.0 as f32, at.size.1 as f32);
+        let [tl, tr, br, bl] = at.radii;
+        // SAFETY: plain calls on the live visuals, on the window's thread.
+        unsafe {
+            let _ = self.inner.SetTransform2(&at.matrix);
+            let corners = &self.corners;
+            let _ = corners.SetLeft2(0.0);
+            let _ = corners.SetTop2(0.0);
+            let _ = corners.SetRight2(w);
+            let _ = corners.SetBottom2(h);
+            let _ = corners.SetTopLeftRadiusX2(tl);
+            let _ = corners.SetTopLeftRadiusY2(tl);
+            let _ = corners.SetTopRightRadiusX2(tr);
+            let _ = corners.SetTopRightRadiusY2(tr);
+            let _ = corners.SetBottomRightRadiusX2(br);
+            let _ = corners.SetBottomRightRadiusY2(br);
+            let _ = corners.SetBottomLeftRadiusX2(bl);
+            let _ = corners.SetBottomLeftRadiusY2(bl);
+            let _ = self.outer.SetClip2(&at.clip);
+            if let Ok(visual) = self.outer.cast::<IDCompositionVisual3>() {
+                let _ = visual.SetOpacity2(at.alpha.clamp(0.0, 1.0));
+            }
+        }
+    }
+
+    /// The swap chain and target of `size` pixels, made or resized; false when
+    /// neither.
+    fn resize(
+        devices: &Devices,
+        inner: &IDCompositionVisual2,
+        chains: &mut Option<IDXGISwapChain1>,
+        target: &mut Option<Target>,
+        frame: &mut DrawState,
+        size: PhysicalSize,
+    ) -> bool {
+        // The target bitmap holds its buffer: drop it before the buffers move.
+        *target = None;
+        match chains.as_ref() {
+            None => {
+                let desc = DXGI_SWAP_CHAIN_DESC1 {
+                    Width: size.width,
+                    Height: size.height,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Stereo: false.into(),
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2,
+                    Scaling: DXGI_SCALING_STRETCH,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                    AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    Flags: 0,
+                };
+                // SAFETY: plain call on the viewport's own device and factory.
+                let made = unsafe {
+                    devices
+                        .factory
+                        .CreateSwapChainForComposition(&devices.host.device, &desc, None)
+                };
+                match made {
+                    Ok(chain) => {
+                        // SAFETY: plain call on the live visual and swap chain.
+                        if let Err(error) = unsafe { inner.SetContent(&chain) } {
+                            log::warn!(
+                                "nsh-render-windows: cannot show a composition swap chain: {error}"
+                            );
+                            return false;
+                        }
+                        *chains = Some(chain);
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "nsh-render-windows: cannot make a {}x{} composition swap chain: {error}",
+                            size.width,
+                            size.height
+                        );
+                        return false;
+                    }
+                }
+            }
+            Some(chain) => {
+                // SAFETY: no target bitmap holds a buffer anymore.
+                let resized = unsafe {
+                    chain.ResizeBuffers(
+                        0,
+                        size.width,
+                        size.height,
+                        DXGI_FORMAT_UNKNOWN,
+                        DXGI_SWAP_CHAIN_FLAG(0),
+                    )
+                };
+                if let Err(error) = resized {
+                    log::warn!(
+                        "nsh-render-windows: cannot resize a composition swap chain: {error}"
+                    );
+                    *chains = None;
+                    return false;
+                }
+            }
+        }
+        let Some(chain) = chains.as_ref() else {
+            return false;
+        };
+        // SAFETY: a COM call on the live swap chain.
+        let buffer: IDXGISurface = match unsafe { chain.GetBuffer(0) } {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                log::warn!("nsh-render-windows: cannot reach a composition buffer: {error}");
+                return false;
+            }
+        };
+        let properties = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            // Window pixels, not points: the frames fill the buffer exactly.
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        // SAFETY: a COM call on the live context with a live buffer.
+        let bitmap = match unsafe {
+            devices
+                .context
+                .CreateBitmapFromDxgiSurface(&buffer, Some(&properties))
+        } {
+            Ok(bitmap) => bitmap,
+            Err(error) => {
+                log::warn!("nsh-render-windows: cannot target a composition buffer: {error}");
+                return false;
+            }
+        };
+        log::info!(
+            "nsh-render-windows: composing {}x{} through a DirectComposition swap chain",
+            size.width,
+            size.height
+        );
+        *target = Some(Target { bitmap, size });
+        let capture = frame.capture.take();
+        *frame = DrawState {
+            capture,
+            ..DrawState::default()
+        };
+        true
+    }
+
+    /// The viewport is not drawn: the window leaves its visual out of the tree,
+    /// so nothing more is presented until it is placed again.
+    fn hide(&self) {}
+}
+
 #[derive(Default)]
 struct DrawState {
     /// The physical size and scale (in bits) last sent to the worker.
@@ -806,6 +1252,31 @@ fn host_devices(dc: &ID2D1DeviceContext) -> Option<HostDevices> {
         luid,
         device: d3d,
     })
+}
+
+impl HostDevices {
+    /// The set around a device the presenter made itself.
+    fn of(device: ID3D11Device) -> Option<Self> {
+        let identity = device.cast::<IUnknown>().ok()?.as_raw();
+        let dxgi: IDXGIDevice = device.cast().ok()?;
+        // SAFETY: COM calls on the live device.
+        let adapter = unsafe { dxgi.GetAdapter() }.ok()?;
+        let desc = unsafe { adapter.GetDesc() }.ok()?;
+        let luid = AdapterLuid::new(desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart);
+        let imm = unsafe { device.GetImmediateContext() }.ok()?;
+        let ctx4: ID3D11DeviceContext4 = imm.cast().ok()?;
+        let d3d1: ID3D11Device1 = device.cast().ok()?;
+        let d3d5: ID3D11Device5 = device.cast().ok()?;
+        Some(Self {
+            identity,
+            d3d1,
+            d3d5,
+            ctx4,
+            imm,
+            luid,
+            device,
+        })
+    }
 }
 
 /// Opens a worker pool on the window's device: the three textures and the two

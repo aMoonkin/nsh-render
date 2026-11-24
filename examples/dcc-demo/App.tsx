@@ -105,6 +105,17 @@ const windows = platform.os === "windows";
 
 type WebViewportApi = { resetCamera: () => void };
 
+/** What every pointer payload carries: where it happened in the view. */
+type PointerPlace = { position: { x: number; y: number } };
+
+/** The modifier keys, as every pointer payload reports them. */
+type PointerModifiers = {
+  shift: boolean;
+  control: boolean;
+  alt: boolean;
+  platform: boolean;
+};
+
 type WebViewportViewProps = {
   turntable: Accessor<boolean>;
   shading: Accessor<"material" | "normals">;
@@ -150,7 +161,7 @@ function WebViewportView(props: WebViewportViewProps) {
     onPanResponderGrant: () => {
       drag = undefined;
       pinch = 0;
-      viewport.pointer("down", 0, 0);
+      viewport.pointer("down", 0, 0, "left");
       dirty = true;
     },
     onPanResponderMove: (e, g) => {
@@ -169,14 +180,49 @@ function WebViewportView(props: WebViewportViewProps) {
       pinch = 0;
       const move: [number, number] = [g.dx, g.dy];
       if (drag) {
-        viewport.pointer("move", move[0] - drag[0], move[1] - drag[1]);
+        viewport.pointer("move", move[0] - drag[0], move[1] - drag[1], "left");
         dirty = true;
       }
       drag = move;
     },
-    onPanResponderRelease: () => viewport.pointer("up", 0, 0),
-    onPanResponderTerminate: () => viewport.pointer("up", 0, 0),
+    onPanResponderRelease: () => viewport.pointer("up", 0, 0, "left"),
+    onPanResponderTerminate: () => viewport.pointer("up", 0, 0, "left"),
   });
+
+  // The pan responder owns the primary button (orbit and pinch). The
+  // middle and right buttons pan, as the desktop hosts report them, and
+  // the web host reports no press for those either: this starts the drag
+  // on its first move and keeps the button held and the last position
+  // for the deltas.
+  let held: string | undefined;
+  let heldAt: { x: number; y: number } | undefined;
+  const dragButton = (
+    pressed: string | null,
+    position: { x: number; y: number },
+  ) => {
+    if (props.interactive !== true) return;
+    if (!pressed || pressed === "left") {
+      if (held) {
+        viewport.pointer("up", 0, 0, held);
+        held = undefined;
+        dirty = true;
+      }
+      heldAt = undefined;
+      return;
+    }
+    if (held !== pressed) {
+      held = pressed;
+      heldAt = position;
+      viewport.pointer("down", 0, 0, pressed);
+      dirty = true;
+      return;
+    }
+    const dx = position.x - (heldAt?.x ?? position.x);
+    const dy = position.y - (heldAt?.y ?? position.y);
+    heldAt = position;
+    viewport.pointer("move", dx, dy, pressed);
+    dirty = true;
+  };
 
   let alive = true;
   let busy = false;
@@ -210,6 +256,14 @@ function WebViewportView(props: WebViewportViewProps) {
   return (
     <Image
       {...pan.panHandlers}
+      onMouseMove={(e) => dragButton(e.pressedButton, e.position)}
+      onMouseUp={(e) => {
+        if (!e.button || held !== e.button) return;
+        viewport.pointer("up", 0, 0, e.button);
+        held = undefined;
+        heldAt = undefined;
+        dirty = true;
+      }}
       onWheel={(e) => {
         if (props.interactive !== true) return;
         // As the platform's own wheel zoom scales deltas: a line is about
@@ -282,6 +336,7 @@ function App() {
   const backend = signal(web ? "WebGPU" : "—");
   const pool = signal(web ? "Slots · browser-managed" : "Slots · waiting…");
   let viewport: NativeComponentRef | undefined;
+  let second: NativeComponentRef | undefined;
   let webViewport: WebViewportApi | undefined;
   let frameCount = 0;
   let fpsWindowStart = 0;
@@ -293,14 +348,15 @@ function App() {
   // scene's input protocol, deltas included. macOS keeps its native input
   // path.
   const forwardPointer = (
+    target: NativeComponentRef | undefined,
     phase: "down" | "move" | "up" | "cancel",
     position: { x: number; y: number },
     button: string | null,
     pressed: string | null,
-    modifiers: { shift: boolean; control: boolean; alt: boolean; platform: boolean },
+    modifiers: PointerModifiers,
   ) => {
-    if (!windows || !viewport) return;
-    viewport.command("pointer", {
+    if (!windows || !target) return;
+    target.command("pointer", {
       phase,
       x: position.x,
       y: position.y,
@@ -309,6 +365,21 @@ function App() {
       modifiers,
     });
   };
+
+  // One set of handlers per viewport. They read their ref when the
+  // event fires: it is assigned after the first render.
+  const pointerDown = (target: () => NativeComponentRef | undefined) =>
+    (e: PointerPlace & { modifiers: PointerModifiers }) =>
+      forwardPointer(target(), "down", e.position, "left", null, e.modifiers);
+  const pointerMove = (target: () => NativeComponentRef | undefined) =>
+    (e: PointerPlace & { pressedButton: string | null; modifiers: PointerModifiers }) =>
+      forwardPointer(target(), "move", e.position, null, e.pressedButton, e.modifiers);
+  const pointerUp = (target: () => NativeComponentRef | undefined) =>
+    (e: PointerPlace & { button: string | null; modifiers: PointerModifiers }) =>
+      forwardPointer(target(), "up", e.position, e.button, null, e.modifiers);
+  const pointerLeave = (target: () => NativeComponentRef | undefined) =>
+    (e: PointerPlace & { modifiers: PointerModifiers }) =>
+      forwardPointer(target(), "cancel", e.position, null, null, e.modifiers);
 
   const onWebFrame = (rendered: WebFrame) => {
     camera.set(
@@ -368,18 +439,10 @@ function App() {
           ) : (
             <View
               style={{ flex: 1 }}
-              onPressDown={({ position, modifiers }) =>
-                forwardPointer("down", position, "left", null, modifiers)
-              }
-              onMouseMove={({ position, pressedButton, modifiers }) =>
-                forwardPointer("move", position, null, pressedButton, modifiers)
-              }
-              onMouseUp={({ position, button, modifiers }) =>
-                forwardPointer("up", position, button, null, modifiers)
-              }
-              onMouseLeave={({ position, modifiers }) =>
-                forwardPointer("cancel", position, null, null, modifiers)
-              }
+              onPressDown={pointerDown(() => viewport)}
+              onMouseMove={pointerMove(() => viewport)}
+              onMouseUp={pointerUp(() => viewport)}
+              onMouseLeave={pointerLeave(() => viewport)}
             >
               <Viewport
                 ref={(node) => (viewport = node)}
@@ -477,23 +540,32 @@ function App() {
           {web ? (
             <WebViewportView turntable={() => false} shading={() => "normals"} interactive />
           ) : (
-            <Viewport
-              turntable={false}
-              paused
-              shading="normals"
-              frameRate={30}
-              onDeviceReady={({ domainId, backend, generation }) => {
-                console.log(
-                  `second viewport attached to shared device domain ${domainId} (${backend}, generation ${generation})`,
-                );
-              }}
-              onDeviceRecovered={({ generation, attempts, cause }) => {
-                console.log(
-                  `second viewport recovered on device generation ${generation} after ${attempts} attempt(s), cause ${cause}`,
-                );
-              }}
+            <View
               style={{ flex: 1 }}
-            />
+              onPressDown={pointerDown(() => second)}
+              onMouseMove={pointerMove(() => second)}
+              onMouseUp={pointerUp(() => second)}
+              onMouseLeave={pointerLeave(() => second)}
+            >
+              <Viewport
+                  ref={(node) => (second = node)}
+                  turntable={false}
+                  paused
+                  shading="normals"
+                  frameRate={30}
+                  onDeviceReady={({ domainId, backend, generation }) => {
+                    console.log(
+                      `second viewport attached to shared device domain ${domainId} (${backend}, generation ${generation})`,
+                    );
+                  }}
+                  onDeviceRecovered={({ generation, attempts, cause }) => {
+                    console.log(
+                      `second viewport recovered on device generation ${generation} after ${attempts} attempt(s), cause ${cause}`,
+                    );
+                  }}
+                  style={{ flex: 1 }}
+                />
+            </View>
           )}
         </View>
 

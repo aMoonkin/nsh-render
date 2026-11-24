@@ -43,7 +43,8 @@
   视口共享一个 Metal device、pipeline 与 mesh buffer，同时各自保留独立的相机 uniform、深度
   和渲染目标。
 
-Windows、Linux、移动端、直接原生后端及其共享纹理呈现是后续工作。公共 API 尚不稳定。示例的
+Linux、移动端、直接原生后端以及零拷贝共享纹理呈现（Windows presenter 目前经 CPU 回读上屏）
+是后续工作。公共 API 尚不稳定。示例的
 点击选中会渲染一个 id pass，并异步读回光标下的 texel——这是真实的 GPU 拾取，但仍然没有
 ray casting 或 BVH。
 

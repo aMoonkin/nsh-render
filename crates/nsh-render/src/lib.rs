@@ -572,6 +572,56 @@ pub struct RenderStats {
     pub slot_cycle_ms_max: f64,
 }
 
+/// The `frameStats` event payload for [`RenderStats`], shared by every
+/// platform presenter so all of them report the same keys.
+///
+/// `presentMode` names the zero-copy paths only when one is really in use:
+/// a mode this build does not know yet is reported as `readback` rather
+/// than as a zero-copy path it may not be.
+pub fn stats_json(stats: RenderStats) -> JsonValue {
+    let present_mode = match stats.present_mode {
+        PresentMode::IoSurface => "iosurface",
+        PresentMode::SharedTexture => "sharedTexture",
+        PresentMode::DmaBuf => "dmaBuf",
+        PresentMode::Readback => "readback",
+        // A mode this build does not know yet: report it as readback
+        // rather than as a zero-copy path it may not be. Unreachable only
+        // because the defining crate sees every variant of the
+        // `#[non_exhaustive]` enum; keep the fallback for the next one.
+        #[allow(unreachable_patterns)]
+        _ => "readback",
+    };
+    serde_json::json!({
+        "submitted": stats.submitted,
+        "displayed": stats.displayed,
+        "coalesced": stats.coalesced,
+        "ticks": stats.ticks,
+        "rendered": stats.rendered,
+        "skippedInvisible": stats.skipped_invisible,
+        "skippedCapped": stats.skipped_capped,
+        "skippedBusy": stats.skipped_busy,
+        "tickTimestamp": stats.tick_timestamp,
+        "tickInterval": stats.tick_interval,
+        "effectiveRate": stats.effective_rate,
+        "presentMode": present_mode,
+        "generation": stats.generation,
+        "targetWidth": stats.target.width,
+        "targetHeight": stats.target.height,
+        "targetBytes": stats.target_bytes,
+        "poolSlots": stats.pool_slots,
+        "poolInFlight": stats.pool_in_flight,
+        "readbackBytes": stats.readback_bytes,
+        "updateMs": stats.update_ms,
+        "updateMsMax": stats.update_ms_max,
+        "encodeMs": stats.encode_ms,
+        "encodeMsMax": stats.encode_ms_max,
+        "presentMs": stats.present_ms,
+        "presentMsMax": stats.present_ms_max,
+        "slotCycleMs": stats.slot_cycle_ms,
+        "slotCycleMsMax": stats.slot_cycle_ms_max,
+    })
+}
+
 /// The largest payload one readback request may ask for, in bytes
 /// (`size.width * size.height * bytes_per_texel`). Larger requests are
 /// rejected with `ERR_NSH_RENDER_READBACK_TOO_LARGE`.
@@ -1186,5 +1236,70 @@ mod tests {
         assert_eq!(copied, stats);
         assert_eq!(copied.present_mode, PresentMode::Readback);
         assert_eq!(copied.target, PhysicalSize::new(64, 64));
+    }
+
+    #[test]
+    fn stats_json_reports_a_stable_key_set() {
+        let stats = RenderStats {
+            submitted: 7,
+            generation: 2,
+            target: PhysicalSize::new(64, 32),
+            ..RenderStats::default()
+        };
+        let payload = stats_json(stats);
+        let object = payload.as_object().expect("stats are a JSON object");
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "coalesced",
+                "displayed",
+                "effectiveRate",
+                "encodeMs",
+                "encodeMsMax",
+                "generation",
+                "poolInFlight",
+                "poolSlots",
+                "presentMode",
+                "presentMs",
+                "presentMsMax",
+                "readbackBytes",
+                "rendered",
+                "skippedBusy",
+                "skippedCapped",
+                "skippedInvisible",
+                "slotCycleMs",
+                "slotCycleMsMax",
+                "submitted",
+                "targetBytes",
+                "targetHeight",
+                "targetWidth",
+                "tickInterval",
+                "tickTimestamp",
+                "ticks",
+                "updateMs",
+                "updateMsMax",
+            ]
+        );
+        assert_eq!(payload["submitted"], 7);
+        assert_eq!(payload["generation"], 2);
+        assert_eq!(payload["targetWidth"], 64);
+        assert_eq!(payload["targetHeight"], 32);
+    }
+
+    #[test]
+    fn stats_json_maps_the_present_mode() {
+        let payload = |mode| {
+            let stats = RenderStats {
+                present_mode: mode,
+                ..RenderStats::default()
+            };
+            stats_json(stats)["presentMode"].clone()
+        };
+        assert_eq!(payload(PresentMode::IoSurface), "iosurface");
+        assert_eq!(payload(PresentMode::SharedTexture), "sharedTexture");
+        assert_eq!(payload(PresentMode::DmaBuf), "dmaBuf");
+        assert_eq!(payload(PresentMode::Readback), "readback");
     }
 }

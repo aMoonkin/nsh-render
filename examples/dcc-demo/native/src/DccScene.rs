@@ -2,7 +2,6 @@ use std::{sync::Arc, time::Instant};
 
 use nsh_render::{ReadbackResult, RenderError, SceneUpdate};
 use nsh_render_wgpu::{WgpuContext, WgpuScene, WgpuTarget};
-use serde_json::json;
 
 use crate::scene::{self, DccSceneCore, SharedDccResources};
 
@@ -56,15 +55,9 @@ impl WgpuScene for DccScene {
             })?;
         self.core.attach(&cx.device, shared);
         self.core.set_picking(true);
-        cx.emit(
-            "deviceReady",
-            json!({
-                "domainId": cx.domain_id(),
-                "backend": format!("{:?}", cx.adapter.backend),
-                "adapter": cx.adapter.name,
-                "generation": cx.generation,
-            }),
-        );
+        // `deviceReady` is the worker's: it fires once per viewport with
+        // `{domainId, backend, adapter, generation}` and needs no scene
+        // duplicate here.
         Ok(())
     }
 

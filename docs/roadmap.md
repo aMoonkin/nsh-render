@@ -129,7 +129,13 @@ occluded or zero-sized views do not render; on-demand by default with
 continuous as an option; a frame-rate cap; several viewports sharing one
 clock; pointer-driven interaction answered within the frame being shown.
 
-**Today.** Each visible native view arms one `NSView.displayLink`
+**Today.** On Windows a component brings its own clock: NSH's Windows
+host has no display link a component can arm, so `crates/nsh-render-windows`
+runs one thread per viewport that paces on the compositor (`DwmFlush`, or a
+frame at 60 Hz without one) and calls `WgpuDeviceDomain::tick` only while
+the window paints — `draw`'s last call is the visibility proxy, since the
+host gives a component no visibility callback. On macOS each visible native
+view arms one `NSView.displayLink`
 (macOS 14+) in `crates/nsh-render-macos/src/clock.rs`, and the device
 domain is the single logical clock: `WgpuDeviceDomain::tick`
 (`crates/nsh-render-wgpu/src/domain.rs`, platform-neutral) de-duplicates
@@ -223,7 +229,7 @@ are not yet folded into the episode.
 
 ## P1 — General DCC capability
 
-### 6. Windows presenter — not started
+### 6. Windows presenter — partial
 
 **Goal.** wgpu/D3D12 into a shared D3D12 texture consumed by
 D3D11/Direct2D/DirectComposition: NT handles, adapter agreement between
@@ -231,12 +237,69 @@ D3D12 and D3D11, shared fences, three buffers, reuse only after the display
 side has consumed a frame, placement/clip/opacity, device loss and a
 readback fallback.
 
-**Today.** Nothing Windows-specific exists under `crates/`; only the
-portable readback path would run there.
+**Today.** `crates/nsh-render-windows` registers a scene through the same
+`register_wgpu` contract as macOS. Frames take one of two paths, and
+`frameStats.presentMode` names the one in use:
 
-**Remaining.** The whole presenter. A child `HWND` is deliberately not the
-default: child windows have airspace problems with NSH menus, dialogs and
-overlays, so composition goes through DirectComposition instead.
+- **Shared texture (`sharedTexture`).** When the worker's D3D12 device sits
+  on the window's adapter, `crates/nsh-render-wgpu/src/shared.rs` builds
+  three targets the way the spike established: a `D3D12_HEAP_FLAG_SHARED`
+  committed resource created in the COMMON state, its NT handle exported,
+  and the resource adopted back into wgpu with `texture_from_raw` +
+  `create_texture_from_hal`. Two shared fences order a frame: the worker
+  signals `produced` once the frame's writes are submitted, the window's
+  D3D11 context waits on it, copies the frame into a window-owned texture it
+  wraps with `CreateBitmapFromDxgiSurface` (`D2D1_BITMAP_OPTIONS_NONE`) and
+  signals `consumed` in that same submission: nothing in the window reads
+  the shared texture after the copy, so the worker may render into the slot
+  again at its next tick, and a later paint redraws the window's copy. The
+  worker renders into a slot only after `consumed` passed the frame that last
+  filled it — the Windows counterpart of the Apple presenter's
+  `IOSurfaceIsInUse` check. (Releasing the slot only when a newer frame
+  replaced it cost about three vsyncs of turnaround: three slots then held
+  53 frames a second instead of 60, while the copy itself is a 2.8 MB GPU
+  blit.) A driver that refuses a shareable render target is retried with
+  simultaneous access, then with a private render texture copied into the
+  shared one, the ladder the spike validated.
+- **CPU readback (`readback`).** Everything else: the worker's RGBA8 pixels
+  become a cached `ID2D1Bitmap1`, one full-frame CPU copy per frame.
+
+Adapter agreement is the precondition, so the domain is pinned to the host's
+DXGI LUID and the worker's device is created on the first `draw` — the first
+moment the LUID is knowable; a pin the host disagrees with keeps the device
+where it is and that viewport presents through readback. The presenter opens
+a pool on the first shared frame and answers through the pool's `Handshake`:
+a pool it cannot open (another adapter, a device replaced mid-flight) makes
+the worker rebuild, once more as a shared pool and then as readback, so a
+refused pool never leaves the viewport blank. `NSH_RENDER_CAPTURE` needs
+pixels and therefore asks for readback. Adopted textures are raw D3D12
+resources, so a generation clears its slots before dropping the device that
+adopted them — the drop order the spike crashed on.
+
+Both paths share the rest of the presenter: `NativeComponent::draw` draws
+into the view's bounds at the window's DPI, stretching the last content
+across a resize until the first frame at the new size arrives; props,
+commands, animated values, the `wheel` scroll input and the pointer commands
+the TSX side forwards match the macOS host; `frameStats`/`error`/business
+events forward identically (`stats_json` is shared with macOS in
+`crates/nsh-render/src/lib.rs`), frames of a superseded device generation are
+dropped at the sink (`FrameGate`), and
+`NSH_RENDER_CAPTURE`/`NSH_RENDER_CAPTURE_AFTER` write one presented frame as
+a PNG — the only verification without a desktop session. The demo registers
+the same `DccScene` as `dcc.viewport` through
+`#[native_components(windows)]`, pins the domain to `wgpu::Backends::DX12`
+(`WgpuOptions::backends`), and `deviceReady` reports the granted backend,
+the adapter and its LUID (`{domainId, backend, adapter, adapterLuid,
+generation, zeroCopy}`). `zeroCopy` describes the pool the generation built
+when it became ready; `presentMode` stays the live answer.
+
+**Remaining.** DirectComposition placement, clip and opacity for composing
+the viewport with other content (a child `HWND` stays ruled out for its
+airspace problems with NSH menus, dialogs and overlays). The shared presenter
+has been verified by compilation, unit tests and the spike, not yet by a real
+run on a machine whose window and worker land on different adapters — that
+run is what exercises the mismatch fallback — nor by a long run of the
+teardown path. Text and IME input wait for the input model.
 
 ### 7. Linux presenter and capability negotiation — not started
 

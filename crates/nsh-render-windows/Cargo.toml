@@ -1,0 +1,15 @@
+[package]
+name = "nsh-render-windows"
+description = "Win32/Direct2D native-component presenter for nsh-render."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+log.workspace = true
+nsh-platform-windows.workspace = true
+nsh-render.workspace = true
+nsh-render-wgpu.workspace = true
+png.workspace = true
+serde_json.workspace = true

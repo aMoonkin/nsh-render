@@ -14,12 +14,14 @@ import {
   View,
 } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import { WebViewport, type WebFrame } from "dcc-demo/native";
+import { WebHost, type WebFrame } from "dcc-demo/native";
+
+type Shading = "material" | "normals";
 
 type ViewportProps = {
   turntable?: boolean;
   paused?: boolean;
-  shading?: "material" | "normals";
+  shading?: Shading;
   /** This viewport's frame-rate cap; without it the domain's fallback applies. */
   frameRate?: number;
 };
@@ -83,7 +85,7 @@ type ViewportEvents = {
   error: { code: string; message: string };
 };
 
-/** The wgpu scene implemented in native/src/DccScene.rs. */
+/** The wgpu scene implemented in native/src/hosts/native.rs. */
 const Viewport = nativeComponent<ViewportProps, ViewportEvents>("dcc.viewport", {
   props: ["turntable", "paused", "shading", "frameRate"],
   events: [
@@ -99,7 +101,7 @@ const Viewport = nativeComponent<ViewportProps, ViewportEvents>("dcc.viewport", 
 });
 
 /** The web runtime has no native components: the same scene renders in
- * native/src/web.rs and presents through an <Image>. */
+ * native/src/hosts/web.rs and presents through an <Image>. */
 const web = platform.os === "web";
 const windows = platform.os === "windows";
 
@@ -118,14 +120,14 @@ type PointerModifiers = {
 
 type WebViewportViewProps = {
   turntable: Accessor<boolean>;
-  shading: Accessor<"material" | "normals">;
+  shading: Accessor<Shading>;
   interactive?: boolean;
   api?: (api: WebViewportApi) => void;
   onFrame?: (frame: WebFrame) => void;
   onError?: (message: string) => void;
 };
 
-/** A viewport presented through `<Image>`: the Rust `WebViewport` class
+/** A viewport presented through `<Image>`: the Rust `WebHost` class
  * renders one offscreen WebGPU frame per animation frame and answers it as
  * a PNG the image view shows. The view's `<img>` keeps displaying the last
  * decoded frame until the next one has decoded, so presentation never
@@ -133,7 +135,7 @@ type WebViewportViewProps = {
  * while the turntable runs, else when input, layout or prop changes make
  * the scene dirty. */
 function WebViewportView(props: WebViewportViewProps) {
-  const viewport = new WebViewport();
+  const viewport = new WebHost();
   const frame = signal("");
   const size = signal({ width: 0, height: 0 });
   let dirty = true;
@@ -317,7 +319,7 @@ function SectionTitle(props: { children: string }) {
 
 function App() {
   const turntable = signal(true);
-  const normals = signal(false);
+  const shading = signal<Shading>("material");
   const camera = signal(
     web
       ? "Orbit: drag · Zoom: wheel / pinch"
@@ -430,7 +432,7 @@ function App() {
           {web ? (
             <WebViewportView
               turntable={turntable}
-              shading={() => (normals() ? "normals" : "material")}
+              shading={shading}
               interactive
               api={(api) => (webViewport = api)}
               onFrame={onWebFrame}
@@ -448,7 +450,7 @@ function App() {
                 ref={(node) => (viewport = node)}
                 turntable={turntable()}
                 paused={!turntable()}
-                shading={normals() ? "normals" : "material"}
+                shading={shading()}
                 onDeviceReady={({ domainId, backend: granted, generation }) => {
                   backend.set(granted.toUpperCase());
                   console.log(
@@ -603,8 +605,10 @@ function App() {
               onPress={() => turntable.set(!turntable())}
             />
             <Button
-              title={normals() ? "Material colors" : "Normal colors"}
-              onPress={() => normals.set(!normals())}
+              title={shading() === "normals" ? "Material colors" : "Normal colors"}
+              onPress={() =>
+                shading.set(shading() === "normals" ? "material" : "normals")
+              }
             />
           </View>
 
@@ -631,8 +635,8 @@ function App() {
       >
         <Text style={{ color: "#64748b", fontSize: 11 }}>
           {web
-            ? "App.tsx · native/web.rs · WebGPU · PNG · Image"
-            : `App.tsx · native/DccScene.rs · Shared device domain · ${presentation()}`}
+            ? "App.tsx · native/hosts/web.rs · WebGPU · PNG · Image"
+            : `App.tsx · native/hosts/native.rs · Shared device domain · ${presentation()}`}
         </Text>
       </View>
     </View>

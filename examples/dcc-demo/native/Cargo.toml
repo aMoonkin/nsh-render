@@ -18,7 +18,7 @@ nsh-render.workspace = true
 serde_json.workspace = true
 wgpu.workspace = true
 
-# The desktop presentations (`DccScene.rs`): a render worker per view on
+# The native host (`hosts/native.rs`): a render worker per view on
 # threads. WebAssembly has neither, so the web build does not link them.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 nsh-render-wgpu.workspace = true
@@ -33,7 +33,7 @@ nsh-platform-macos.workspace = true
 nsh-render-windows.workspace = true
 nsh-platform-windows.workspace = true
 
-# The web presentation (`web.rs`): WebGPU in WebAssembly, offscreen rendering
+# The web host (`hosts/web.rs`): WebGPU in WebAssembly, offscreen rendering
 # and PNG readback. Off WebAssembly the crate is empty.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 nsh-render-web.workspace = true

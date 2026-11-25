@@ -46,8 +46,8 @@ worker (the UI thread never blocks on device creation) and offers a
 type-checked resource cache through `WgpuContext::shared_resource`. The
 demo creates one domain per AppView whose two viewports share its pipeline
 and mesh buffers (`examples/dcc-demo/native/src/lib.rs`,
-`examples/dcc-demo/native/src/DccScene.rs`), while each viewport still
-resizes, pauses and shuts down on its own worker.
+`examples/dcc-demo/native/src/hosts/native.rs`), while each viewport
+still resizes, pauses and shuts down on its own worker.
 
 **Remaining.** Per-scene feature and limit negotiation — a domain takes one
 `WgpuOptions` today and has no way to refuse or group scenes whose
@@ -305,7 +305,7 @@ events forward identically (`stats_json` is shared with macOS in
 dropped at the sink (`FrameGate`), and
 `NSH_RENDER_CAPTURE`/`NSH_RENDER_CAPTURE_AFTER` write one presented frame as
 a PNG — the only verification without a desktop session. The demo registers
-the same `DccScene` as `dcc.viewport` through
+the same `NativeHost` as `dcc.viewport` through
 `#[native_components(windows)]`, pins the domain to `wgpu::Backends::DX12`
 (`WgpuOptions::backends`), and `deviceReady` reports the granted backend,
 the adapter and its LUID (`{domainId, backend, adapter, adapterLuid,

@@ -1,73 +1,34 @@
-//! The DCC viewport scene shared by every presentation path: the WGSL
-//! shader, the mesh and ground-grid geometry, the orbit camera and the
-//! render pass. `DccScene.rs` drives it on the macOS wgpu worker;
-//! `web.rs` drives it from the WebAssembly WebGPU path.
+//! The DCC viewport scene used by every presentation path: the mesh and
+//! ground-grid geometry, the orbit camera and the render pass; its WGSL is
+//! in `shaders/scene.wgsl`. `hosts/native.rs` drives it on the native wgpu
+//! render worker (macOS and Windows); `hosts/web.rs` drives it from the
+//! WebAssembly WebGPU path.
 
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use nsh_render::{
-    PhysicalSize, PointerButton, PointerPhase, ReadbackRequest, ReadbackResult, RenderError,
-    SceneUpdate,
+    PhysicalSize, PointerButton, PointerInput, PointerPhase, ReadbackRequest, ReadbackResult,
+    RenderError, SceneUpdate,
 };
 use serde_json::{Value as JsonValue, json};
 use wgpu::util::DeviceExt;
 
+use crate::protocol::{
+    COMMAND_RESET_CAMERA, CUBE, EVENT_CAMERA_CHANGE, EVENT_SELECTION_CHANGED, FIELD_DISTANCE,
+    FIELD_IDS, FIELD_PITCH, FIELD_TARGET, FIELD_YAW, PROP_SHADING, PROP_TURNTABLE,
+    SHADING_MATERIAL, SHADING_NORMALS,
+};
+
 pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 /// The picking id texture's format: one document id per texel, 0 for none.
 pub(crate) const ID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
-pub(crate) const SHADER: &str = r#"
-struct Camera {
-    view_proj: mat4x4f,
-    eye: vec4f,
-    params: vec4f,
-};
-@group(0) @binding(0) var<uniform> camera: Camera;
-
-struct VertexInput {
-    @location(0) position: vec3f,
-    @location(1) normal: vec3f,
-    @location(2) color: vec4f,
-};
-struct VertexOutput {
-    @builtin(position) position: vec4f,
-    @location(0) world_position: vec3f,
-    @location(1) normal: vec3f,
-    @location(2) color: vec4f,
-};
-
-@vertex
-fn vertex(input: VertexInput) -> VertexOutput {
-    var out: VertexOutput;
-    out.position = camera.view_proj * vec4f(input.position, 1.0);
-    out.world_position = input.position;
-    out.normal = normalize(input.normal);
-    out.color = input.color;
-    return out;
-}
-
-@fragment
-fn fragment(input: VertexOutput) -> @location(0) vec4f {
-    let light = normalize(vec3f(0.55, 0.85, 0.45));
-    let diffuse = max(dot(normalize(input.normal), light), 0.0);
-    let view = normalize(camera.eye.xyz - input.world_position);
-    let half_vector = normalize(light + view);
-    let specular = pow(max(dot(normalize(input.normal), half_vector), 0.0), 48.0);
-    let lit = input.color.rgb * (0.22 + 0.72 * diffuse) + vec3f(specular * 0.22);
-    let normal_color = normalize(input.normal) * 0.5 + vec3f(0.5);
-    let shaded = mix(lit, normal_color, camera.params.x);
-    return vec4f(shaded, input.color.a);
-}
-
-@fragment
-fn fragment_id(input: VertexOutput) -> @location(0) u32 {
-    // The document id of the demo's one selectable object, the cube. When a
-    // second Piece arrives, replace this constant with a per-object id
-    // lookup from a Piece table.
-    return 1u;
-}
-"#;
+/// The document id the id shader writes for the cube, the one selectable
+/// object.
+const CUBE_DOCUMENT_ID: u32 = 1;
+/// The scene's WGSL: the color pass and the id pass share the vertex shader.
+const SHADER: &str = include_str!("shaders/scene.wgsl");
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -85,22 +46,49 @@ struct CameraUniform {
     params: [f32; 4],
 }
 
-/// The camera manipulation in progress: an orbit or a pan drag.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Gesture {
+/// How far a press may move, in logical points, before it becomes an
+/// orbit instead of a click.
+const CLICK_DRAG_THRESHOLD: f32 = 4.0;
+
+/// The pointer interaction in progress. A plain left press stays pending
+/// until released in place (a pick) or dragged past [`CLICK_DRAG_THRESHOLD`]
+/// (an orbit); the web host, whose synthesized events carry no modifiers,
+/// depends on that promotion for its drag orbit.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum PointerGesture {
+    /// No interaction: the turntable runs.
+    #[default]
+    Idle,
+    /// A plain left press, not yet resolved.
+    PressPending {
+        /// The press position, where the pick lands on a click.
+        position: [f32; 2],
+        /// The distance dragged since the press, in logical points.
+        moved: f32,
+    },
+    /// An orbit drag.
     Orbit,
+    /// A pan drag.
     Pan,
 }
 
-/// A plain left press that is not yet resolved: released in place it is
-/// a click (a pick); dragged past a few logical points it becomes an
-/// orbit. The web host, whose synthesized events carry no modifiers,
-/// depends on this promotion for its drag orbit.
-struct ClickCandidate {
-    /// The press position, where the pick lands on a click.
-    position: [f32; 2],
-    /// The distance dragged since the press, in logical points.
-    moved: f32,
+/// The interaction a button press starts.
+enum PressAction {
+    Orbit,
+    Click([f32; 2]),
+    Pan,
+}
+
+/// Binds a button press to the interaction it starts. Alt+left orbits, a
+/// plain left press waits for a click, and middle or right pans, as DCC
+/// viewports usually do; other buttons do nothing.
+fn press_binding(pointer: &PointerInput) -> Option<PressAction> {
+    match pointer.button {
+        Some(PointerButton::Left) if pointer.modifiers.alt => Some(PressAction::Orbit),
+        Some(PointerButton::Left) => Some(PressAction::Click(pointer.position)),
+        Some(PointerButton::Middle | PointerButton::Right) => Some(PressAction::Pan),
+        _ => None,
+    }
 }
 
 struct Camera {
@@ -108,8 +96,7 @@ struct Camera {
     pitch: f32,
     distance: f32,
     target: Vec3,
-    gesture: Option<Gesture>,
-    click: Option<ClickCandidate>,
+    gesture: PointerGesture,
     eye: Vec3,
 }
 
@@ -124,8 +111,7 @@ impl Default for Camera {
             pitch,
             distance,
             target,
-            gesture: None,
-            click: None,
+            gesture: PointerGesture::Idle,
             eye: target + camera_offset(yaw, pitch, distance),
         }
     }
@@ -138,7 +124,67 @@ impl Camera {
 
     /// Whether a press or drag holds the camera (the turntable pauses).
     fn dragging(&self) -> bool {
-        self.gesture.is_some() || self.click.is_some()
+        !matches!(self.gesture, PointerGesture::Idle)
+    }
+
+    /// Starts the interaction a press binds to; other buttons leave the
+    /// current state alone.
+    fn press(&mut self, pointer: &PointerInput) {
+        match press_binding(pointer) {
+            Some(PressAction::Orbit) => self.gesture = PointerGesture::Orbit,
+            Some(PressAction::Click(position)) => {
+                self.gesture = PointerGesture::PressPending {
+                    position,
+                    moved: 0.0,
+                };
+            }
+            Some(PressAction::Pan) => self.gesture = PointerGesture::Pan,
+            None => {}
+        }
+    }
+
+    /// Applies one move sample; returns whether the camera changed.
+    fn drag(&mut self, delta: [f32; 2]) -> bool {
+        let promote = match &mut self.gesture {
+            PointerGesture::PressPending { moved, .. } => {
+                *moved += delta[0].hypot(delta[1]);
+                *moved > CLICK_DRAG_THRESHOLD
+            }
+            _ => false,
+        };
+        if promote {
+            self.gesture = PointerGesture::Orbit;
+        }
+        match self.gesture {
+            PointerGesture::Orbit => {
+                self.yaw -= delta[0] * 0.008;
+                self.pitch += delta[1] * 0.008;
+                self.update();
+                true
+            }
+            PointerGesture::Pan => {
+                self.pan(delta);
+                self.update();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Ends the interaction, returning the click of a press released in
+    /// place.
+    fn release(&mut self) -> Option<[f32; 2]> {
+        let pick = match self.gesture {
+            PointerGesture::PressPending { position, .. } => Some(position),
+            _ => None,
+        };
+        self.gesture = PointerGesture::Idle;
+        pick
+    }
+
+    /// Ends the interaction without a pick.
+    fn cancel(&mut self) {
+        self.gesture = PointerGesture::Idle;
     }
 
     fn update(&mut self) {
@@ -160,10 +206,10 @@ impl Camera {
 
     fn event(&self) -> JsonValue {
         json!({
-            "yaw": self.yaw,
-            "pitch": self.pitch,
-            "distance": self.distance,
-            "target": [self.target.x, self.target.y, self.target.z],
+            (FIELD_YAW): self.yaw,
+            (FIELD_PITCH): self.pitch,
+            (FIELD_DISTANCE): self.distance,
+            (FIELD_TARGET): [self.target.x, self.target.y, self.target.z],
         })
     }
 }
@@ -176,6 +222,10 @@ fn camera_offset(yaw: f32, pitch: f32, distance: f32) -> Vec3 {
         distance * pitch.cos() * yaw.sin(),
     )
 }
+
+/// The domain-wide key of the shared mesh pipeline and buffers.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SHARED_RESOURCE_KEY: &str = "dcc-demo/mesh-pipeline-v1";
 
 /// The pipeline and mesh buffers every view of the scene shares.
 pub(crate) struct SharedDccResources {
@@ -325,56 +375,21 @@ pub(crate) fn shared_resources(
     })
 }
 
-/// The scene's state and per-view GPU resources. The presentation paths own
-/// device creation, targets and readback; events they should forward come
-/// back through the `emit` callbacks.
-pub(crate) struct DccSceneCore {
-    camera: Camera,
-    normal_colors: bool,
-    turntable: bool,
-    shared: Option<Arc<SharedDccResources>>,
-    bind_group: Option<wgpu::BindGroup>,
-    uniform: Option<wgpu::Buffer>,
+/// The scene's GPU resources for one device generation: the camera uniform
+/// and bind group, the depth buffer and picking id texture, and the shared
+/// pipeline and mesh buffers. Created by [`Scene::attach`] and dropped by
+/// [`Scene::detach`]; the two textures are recreated when the target size
+/// changes.
+struct SceneGpu {
+    shared: Arc<SharedDccResources>,
+    bind_group: wgpu::BindGroup,
+    uniform: wgpu::Buffer,
     depth: Option<(wgpu::Texture, wgpu::TextureView, (u32, u32))>,
-    /// The picking id texture and its view, recreated on a size or device
-    /// generation change.
     id: Option<(wgpu::Texture, wgpu::TextureView, (u32, u32))>,
-    /// Whether the id pass renders and clicks pick (the macOS host; the
-    /// web host has no readback service yet).
-    picking: bool,
-    /// The latest pointer-down position in logical points, awaiting its
-    /// readback request on the next recorded frame.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pending_pick: Option<[f32; 2]>,
-    /// The next pick request id.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pick_serial: u64,
-    /// The only request whose result is still accepted.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    latest_pick: Option<u64>,
 }
 
-impl DccSceneCore {
-    pub(crate) fn new() -> Self {
-        Self {
-            camera: Camera::default(),
-            normal_colors: false,
-            turntable: true,
-            shared: None,
-            bind_group: None,
-            uniform: None,
-            depth: None,
-            id: None,
-            picking: false,
-            pending_pick: None,
-            pick_serial: 0,
-            latest_pick: None,
-        }
-    }
-
-    /// Creates the view's camera uniform and bind group on the shared
-    /// resources.
-    pub(crate) fn attach(&mut self, device: &wgpu::Device, shared: Arc<SharedDccResources>) {
+impl SceneGpu {
+    fn new(device: &wgpu::Device, shared: Arc<SharedDccResources>) -> Self {
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("DCC viewport camera uniform"),
             size: size_of::<CameraUniform>() as u64,
@@ -389,261 +404,17 @@ impl DccSceneCore {
                 resource: uniform.as_entire_binding(),
             }],
         });
-        self.shared = Some(shared);
-        self.uniform = Some(uniform);
-        self.bind_group = Some(bind_group);
-    }
-
-    /// Releases the view's GPU resources.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn detach(&mut self) {
-        self.shared = None;
-        self.bind_group = None;
-        self.uniform = None;
-        self.depth = None;
-        self.id = None;
-    }
-
-    /// The camera's yaw, pitch and distance for status displays.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn camera(&self) -> (f32, f32, f32) {
-        (self.camera.yaw, self.camera.pitch, self.camera.distance)
-    }
-
-    /// Applies one ordered update, forwarding the events it causes.
-    pub(crate) fn apply(
-        &mut self,
-        update: &SceneUpdate,
-        emit: &mut dyn FnMut(&'static str, JsonValue),
-    ) {
-        match update {
-            SceneUpdate::Prop { name, value } => match &**name {
-                "turntable" => {
-                    self.turntable = value.as_ref().and_then(JsonValue::as_bool).unwrap_or(true)
-                }
-                "shading" => {
-                    self.normal_colors =
-                        value.as_ref().and_then(JsonValue::as_str) == Some("normals")
-                }
-                _ => {}
-            },
-            SceneUpdate::Command { name, .. } if &**name == "resetCamera" => {
-                self.camera.reset();
-                emit("cameraChange", self.camera.event());
-            }
-            SceneUpdate::Input(nsh_render::RenderInput::Pointer(pointer)) => {
-                match pointer.phase {
-                    PointerPhase::Down => {
-                        match pointer.button {
-                            Some(PointerButton::Left) if pointer.modifiers.alt => {
-                                // Alt + left starts an orbit immediately.
-                                self.camera.click = None;
-                                self.camera.gesture = Some(Gesture::Orbit);
-                            }
-                            Some(PointerButton::Left) => {
-                                // A plain left press is a click
-                                // candidate: released in place it picks;
-                                // dragged past the threshold it orbits.
-                                self.camera.gesture = None;
-                                self.camera.click = Some(ClickCandidate {
-                                    position: pointer.position,
-                                    moved: 0.0,
-                                });
-                            }
-                            Some(PointerButton::Middle) => {
-                                self.camera.click = None;
-                                self.camera.gesture = Some(Gesture::Pan);
-                            }
-                            Some(PointerButton::Right) => {
-                                // The right button pans, as DCC viewports
-                                // usually do; a right click alone changes
-                                // nothing.
-                                self.camera.click = None;
-                                self.camera.gesture = Some(Gesture::Pan);
-                            }
-                            _ => {}
-                        }
-                    }
-                    PointerPhase::Move => {
-                        if let Some(click) = &mut self.camera.click {
-                            click.moved += pointer.delta[0].hypot(pointer.delta[1]);
-                            if click.moved > 4.0 {
-                                self.camera.click = None;
-                                self.camera.gesture = Some(Gesture::Orbit);
-                            }
-                        }
-                        match self.camera.gesture {
-                            Some(Gesture::Orbit) => {
-                                self.camera.yaw -= pointer.delta[0] * 0.008;
-                                self.camera.pitch += pointer.delta[1] * 0.008;
-                                self.camera.update();
-                                emit("cameraChange", self.camera.event());
-                            }
-                            Some(Gesture::Pan) => {
-                                self.camera.pan(pointer.delta);
-                                self.camera.update();
-                                emit("cameraChange", self.camera.event());
-                            }
-                            None => {}
-                        }
-                    }
-                    PointerPhase::Up => {
-                        if let Some(click) = self.camera.click.take() {
-                            self.pick(click.position, emit);
-                        }
-                        self.camera.gesture = None;
-                    }
-                    // A cancellation must end the gesture: nothing may be
-                    // stuck in a drag when the window loses focus.
-                    PointerPhase::Cancel => {
-                        self.camera.click = None;
-                        self.camera.gesture = None;
-                    }
-                    _ => {}
-                }
-            }
-            SceneUpdate::Input(nsh_render::RenderInput::Scroll { delta, .. }) => {
-                self.camera.distance *= (-delta[1] * 0.012).exp();
-                self.camera.update();
-                emit("cameraChange", self.camera.event());
-            }
-            SceneUpdate::Input(nsh_render::RenderInput::Pinch { magnification, .. }) => {
-                // A pinch zooms like a precise scroll: the magnification
-                // ratio maps to an exponential distance change.
-                self.camera.distance *= (-magnification * 4.0).exp();
-                self.camera.update();
-                emit("cameraChange", self.camera.event());
-            }
-            _ => {}
+        Self {
+            shared,
+            bind_group,
+            uniform,
+            depth: None,
+            id: None,
         }
     }
 
-    /// Fires the pick of a resolved click at a logical position: the real
-    /// readback where picking is on, the placeholder selection elsewhere.
-    fn pick(&mut self, position: [f32; 2], emit: &mut dyn FnMut(&'static str, JsonValue)) {
-        if self.picking {
-            // The real pick is read back from the id texture on the next
-            // recorded frame; only the latest click is kept.
-            self.pending_pick = Some(position);
-        } else {
-            // The web host has no readback service yet: keep the
-            // placeholder selection.
-            emit("selectionChanged", json!({ "ids": ["cube"] }));
-        }
-    }
-
-    /// Advances the turntable by `dt` seconds, unless a drag holds the camera.
-    pub(crate) fn advance(&mut self, dt: f32) {
-        if self.turntable && !self.camera.dragging() {
-            use std::f32::consts::PI;
-            self.camera.yaw = (self.camera.yaw + dt * 0.32).rem_euclid(2.0 * PI);
-            self.camera.update();
-        }
-    }
-
-    /// Records the scene's render pass into `encoder` for a color target of
-    /// `size`, recreating the depth buffer when the size changed.
-    pub(crate) fn record(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        view: &wgpu::TextureView,
-        size: PhysicalSize,
-        encoder: &mut wgpu::CommandEncoder,
-    ) -> Result<(), RenderError> {
-        self.ensure_depth(device, size);
-        if self.picking {
-            self.ensure_id(device, size);
-        }
-        let projection = Mat4::perspective_rh(
-            45.0_f32.to_radians(),
-            size.width as f32 / size.height.max(1) as f32,
-            0.1,
-            100.0,
-        );
-        let view_matrix = Mat4::look_at_rh(self.camera.eye, self.camera.target, Vec3::Y);
-        let uniform = CameraUniform {
-            view_proj: (projection * view_matrix).to_cols_array_2d(),
-            eye: self.camera.eye.extend(1.0).into(),
-            params: [self.normal_colors as u32 as f32, 0.0, 0.0, 0.0],
-        };
-        queue.write_buffer(
-            self.uniform.as_ref().unwrap(),
-            0,
-            bytemuck::bytes_of(&uniform),
-        );
-        let shared = self.shared.as_ref().unwrap();
-        let (_, depth, _) = self.depth.as_ref().unwrap();
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("DCC main pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.018,
-                        g: 0.023,
-                        b: 0.035,
-                        a: 1.0,
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&shared.pipeline);
-        pass.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[]);
-        pass.set_vertex_buffer(0, shared.vertex_buffer.slice(..));
-        pass.set_index_buffer(shared.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..shared.index_count, 0, 0..1);
-        drop(pass);
-        if self.picking {
-            let (_, id_view, _) = self.id.as_ref().unwrap();
-            // The id pass renders the same geometry with the same depth
-            // test right after the color pass, into the id texture cleared
-            // to 0, so a picked texel is the frontmost fragment of exactly
-            // this frame.
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("DCC id pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: id_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&shared.id_pipeline);
-            pass.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[]);
-            pass.set_vertex_buffer(0, shared.vertex_buffer.slice(..));
-            pass.set_index_buffer(shared.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..shared.index_count, 0, 0..1);
-        }
-        Ok(())
+    fn id_texture(&self) -> Option<&wgpu::Texture> {
+        self.id.as_ref().map(|(texture, _, _)| texture)
     }
 
     fn ensure_depth(&mut self, device: &wgpu::Device, size: PhysicalSize) {
@@ -697,14 +468,332 @@ impl DccSceneCore {
     }
 }
 
+/// How the scene shades its meshes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Shading {
+    /// Lit material colors.
+    #[default]
+    Material,
+    /// Surface normals as colors.
+    Normals,
+}
+
+impl Shading {
+    /// Parses the `shading` prop's value; `None` for an unknown mode.
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            SHADING_MATERIAL => Some(Self::Material),
+            SHADING_NORMALS => Some(Self::Normals),
+            _ => None,
+        }
+    }
+
+    /// The `camera.params.x` value the fragment shader mixes by.
+    fn shader_param(self) -> f32 {
+        match self {
+            Self::Material => 0.0,
+            Self::Normals => 1.0,
+        }
+    }
+}
+
+/// The scene's per-view settings: how meshes are shaded, and whether the
+/// turntable runs.
+struct ViewSettings {
+    shading: Shading,
+    turntable: bool,
+}
+
+impl Default for ViewSettings {
+    fn default() -> Self {
+        Self {
+            shading: Shading::default(),
+            turntable: true,
+        }
+    }
+}
+
+/// The scene: its CPU state and per-view GPU resources. It owns the camera,
+/// view settings, input semantics, picking requests and the render passes,
+/// and knows nothing about the runtime that drives it. Its GPU resources
+/// live in a [`SceneGpu`] rebuilt for each device generation; the
+/// presentation paths own device creation, targets and readback, and events
+/// they should forward come back through the `emit` callbacks.
+pub(crate) struct Scene {
+    camera: Camera,
+    view: ViewSettings,
+    /// The GPU resources of the current device generation.
+    gpu: Option<SceneGpu>,
+    /// Whether the id pass renders. A resolved click is always recorded in
+    /// `pending_pick`; a host with a readback turns it into a pick request,
+    /// one without a readback consumes it through [`Self::take_click`].
+    picking: bool,
+    /// The latest resolved click position in logical points, awaiting the
+    /// host: a readback request on a host with picking, a placeholder
+    /// selection on one without it.
+    pending_pick: Option<[f32; 2]>,
+    /// The next pick request id.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pick_serial: u64,
+    /// The only request whose result is still accepted.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    latest_pick: Option<u64>,
+}
+
+impl Scene {
+    pub(crate) fn new() -> Self {
+        Self {
+            camera: Camera::default(),
+            view: ViewSettings::default(),
+            gpu: None,
+            picking: false,
+            pending_pick: None,
+            pick_serial: 0,
+            latest_pick: None,
+        }
+    }
+
+    /// Creates this device generation's GPU resources on the shared
+    /// pipeline and buffers.
+    pub(crate) fn attach(&mut self, device: &wgpu::Device, shared: Arc<SharedDccResources>) {
+        self.gpu = Some(SceneGpu::new(device, shared));
+    }
+
+    /// Releases the view's GPU resources.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn detach(&mut self) {
+        self.gpu = None;
+    }
+
+    /// The camera's yaw, pitch and distance for status displays.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn camera(&self) -> (f32, f32, f32) {
+        (self.camera.yaw, self.camera.pitch, self.camera.distance)
+    }
+
+    /// Applies one ordered update, forwarding the events it causes.
+    pub(crate) fn apply(
+        &mut self,
+        update: &SceneUpdate,
+        emit: &mut dyn FnMut(&'static str, JsonValue),
+    ) {
+        match update {
+            SceneUpdate::Prop { name, value } => match &**name {
+                PROP_TURNTABLE => {
+                    self.view.turntable =
+                        value.as_ref().and_then(JsonValue::as_bool).unwrap_or(true)
+                }
+                PROP_SHADING => {
+                    self.view.shading = value
+                        .as_ref()
+                        .and_then(JsonValue::as_str)
+                        .and_then(Shading::from_name)
+                        .unwrap_or_default();
+                }
+                _ => {}
+            },
+            SceneUpdate::Command { name, .. } if &**name == COMMAND_RESET_CAMERA => {
+                self.camera.reset();
+                emit(EVENT_CAMERA_CHANGE, self.camera.event());
+            }
+            SceneUpdate::Input(nsh_render::RenderInput::Pointer(pointer)) => {
+                self.on_pointer(pointer, emit);
+            }
+            SceneUpdate::Input(nsh_render::RenderInput::Scroll { delta, .. }) => {
+                self.camera.distance *= (-delta[1] * 0.012).exp();
+                self.camera.update();
+                emit(EVENT_CAMERA_CHANGE, self.camera.event());
+            }
+            SceneUpdate::Input(nsh_render::RenderInput::Pinch { magnification, .. }) => {
+                // A pinch zooms like a precise scroll: the magnification
+                // ratio maps to an exponential distance change.
+                self.camera.distance *= (-magnification * 4.0).exp();
+                self.camera.update();
+                emit(EVENT_CAMERA_CHANGE, self.camera.event());
+            }
+            _ => {}
+        }
+    }
+
+    /// Dispatches one pointer sample to the interaction it belongs to.
+    fn on_pointer(
+        &mut self,
+        pointer: &PointerInput,
+        emit: &mut dyn FnMut(&'static str, JsonValue),
+    ) {
+        match pointer.phase {
+            PointerPhase::Down => self.on_pointer_down(pointer),
+            PointerPhase::Move => self.on_pointer_move(pointer, emit),
+            PointerPhase::Up => self.on_pointer_up(),
+            PointerPhase::Cancel => self.on_pointer_cancel(),
+            _ => {}
+        }
+    }
+
+    fn on_pointer_down(&mut self, pointer: &PointerInput) {
+        self.camera.press(pointer);
+    }
+
+    fn on_pointer_move(
+        &mut self,
+        pointer: &PointerInput,
+        emit: &mut dyn FnMut(&'static str, JsonValue),
+    ) {
+        if self.camera.drag(pointer.delta) {
+            emit(EVENT_CAMERA_CHANGE, self.camera.event());
+        }
+    }
+
+    fn on_pointer_up(&mut self) {
+        if let Some(position) = self.camera.release() {
+            self.pick(position);
+        }
+    }
+
+    /// A cancellation must end the interaction: nothing may be stuck in a
+    /// drag when the window loses focus.
+    fn on_pointer_cancel(&mut self) {
+        self.camera.cancel();
+    }
+
+    /// Records the pick of a resolved click at a logical position. The
+    /// scene only keeps the click; whether it becomes a readback request or
+    /// a host-side placeholder is the host's decision.
+    fn pick(&mut self, position: [f32; 2]) {
+        // Only the latest click is kept.
+        self.pending_pick = Some(position);
+    }
+
+    /// Takes the resolved click without turning it into a readback request.
+    /// A host with no readback service consumes it here instead (the web
+    /// host's placeholder selection).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn take_click(&mut self) -> Option<[f32; 2]> {
+        self.pending_pick.take()
+    }
+
+    /// Advances the turntable by `dt` seconds, unless a drag holds the camera.
+    pub(crate) fn advance(&mut self, dt: f32) {
+        if self.view.turntable && !self.camera.dragging() {
+            use std::f32::consts::PI;
+            self.camera.yaw = (self.camera.yaw + dt * 0.32).rem_euclid(2.0 * PI);
+            self.camera.update();
+        }
+    }
+
+    /// Records the scene's render pass into `encoder` for a color target of
+    /// `size`, recreating the depth buffer when the size changed.
+    pub(crate) fn record(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view: &wgpu::TextureView,
+        size: PhysicalSize,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<(), RenderError> {
+        let gpu = self.gpu.as_mut().expect("record called before attach");
+        gpu.ensure_depth(device, size);
+        if self.picking {
+            gpu.ensure_id(device, size);
+        }
+        let projection = Mat4::perspective_rh(
+            45.0_f32.to_radians(),
+            size.width as f32 / size.height.max(1) as f32,
+            0.1,
+            100.0,
+        );
+        let view_matrix = Mat4::look_at_rh(self.camera.eye, self.camera.target, Vec3::Y);
+        let uniform = CameraUniform {
+            view_proj: (projection * view_matrix).to_cols_array_2d(),
+            eye: self.camera.eye.extend(1.0).into(),
+            params: [self.view.shading.shader_param(), 0.0, 0.0, 0.0],
+        };
+        queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&uniform));
+        let shared = gpu.shared.as_ref();
+        let (_, depth, _) = gpu.depth.as_ref().unwrap();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("DCC main pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.018,
+                        g: 0.023,
+                        b: 0.035,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&shared.pipeline);
+        pass.set_bind_group(0, &gpu.bind_group, &[]);
+        pass.set_vertex_buffer(0, shared.vertex_buffer.slice(..));
+        pass.set_index_buffer(shared.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..shared.index_count, 0, 0..1);
+        drop(pass);
+        if self.picking {
+            let (_, id_view, _) = gpu.id.as_ref().unwrap();
+            // The id pass renders the same geometry with the same depth
+            // test right after the color pass, into the id texture cleared
+            // to 0, so a picked texel is the frontmost fragment of exactly
+            // this frame.
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("DCC id pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: id_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&shared.id_pipeline);
+            pass.set_bind_group(0, &gpu.bind_group, &[]);
+            pass.set_vertex_buffer(0, shared.vertex_buffer.slice(..));
+            pass.set_index_buffer(shared.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..shared.index_count, 0, 0..1);
+        }
+        Ok(())
+    }
+}
+
 /// GPU picking: the id pass, the click's readback request and the
 /// selection. Only the latest request's result is accepted; everything
 /// older — a superseded click or a dead device generation — is dropped.
-/// The web host has no readback service yet, so these are used only by the
-/// macOS scene.
+/// The web host has no readback service yet, so only the native host uses
+/// these.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-impl DccSceneCore {
-    /// Turns GPU picking on or off.
+impl Scene {
+    /// Turns the id pass on or off. With it off, clicks still resolve to
+    /// `pending_pick` for a host-side placeholder, but no readback request
+    /// is valid.
     pub(crate) fn set_picking(&mut self, picking: bool) {
         self.picking = picking;
         if !picking {
@@ -716,7 +805,7 @@ impl DccSceneCore {
     /// The picking id texture of the current size and generation, once a
     /// frame recorded it.
     pub(crate) fn id_texture(&self) -> Option<&wgpu::Texture> {
-        self.id.as_ref().map(|(texture, _, _)| texture)
+        self.gpu.as_ref()?.id_texture()
     }
 
     /// Takes the pending click, if any, as a 1×1 readback request: the
@@ -772,8 +861,8 @@ impl DccSceneCore {
             .bytes
             .first_chunk::<4>()
             .map_or(0, |bytes| u32::from_le_bytes(*bytes));
-        let ids: &[&str] = if id == 1 { &["cube"] } else { &[] };
-        emit("selectionChanged", json!({ "ids": ids }));
+        let ids: &[&str] = if id == CUBE_DOCUMENT_ID { &[CUBE] } else { &[] };
+        emit(EVENT_SELECTION_CHANGED, json!({ (FIELD_IDS): ids }));
     }
 }
 
@@ -866,3 +955,6 @@ fn add_cube(vertices: &mut Vec<Vertex>, indices: &mut Vec<u32>) {
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 }
+
+#[cfg(test)]
+mod tests;

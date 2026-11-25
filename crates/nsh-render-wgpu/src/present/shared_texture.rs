@@ -68,34 +68,6 @@ pub(crate) fn slot_reusable(delivered: u64, consumed: u64) -> bool {
     delivered == 0 || consumed >= delivered
 }
 
-/// What the worker does about a shared pool after the host's answer.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PoolAction {
-    /// The handshake is still open or a frame of the pool is in flight:
-    /// nothing to decide yet.
-    Wait,
-    /// The host asked for a rebuild and the retry budget allows one.
-    Retry,
-    /// No shared pool can work in this generation: present through CPU
-    /// readback.
-    Readback,
-}
-
-/// The presenter fallback decision: keep waiting, rebuild the shared pool
-/// once more (the host's device was in flux), or settle on CPU readback
-/// (another adapter, no shared handles, or the retry budget spent).
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) fn pool_action(handshake: Handshake, retries_left: u32, in_flight: bool) -> PoolAction {
-    if in_flight || matches!(handshake, Handshake::Pending | Handshake::Accepted) {
-        return PoolAction::Wait;
-    }
-    if matches!(handshake, Handshake::Retry) && retries_left > 0 {
-        return PoolAction::Retry;
-    }
-    PoolAction::Readback
-}
-
 #[cfg(target_os = "windows")]
 pub(crate) use platform::slots;
 #[cfg(target_os = "windows")]
@@ -131,35 +103,6 @@ mod tests {
         assert!(slot_reusable(4, 4), "the fence reached the frame's value");
         assert!(slot_reusable(4, 7), "a later fence value is already past");
     }
-
-    #[test]
-    fn the_worker_waits_while_the_handshake_is_open_or_a_frame_is_in_flight() {
-        for handshake in [Handshake::Pending, Handshake::Accepted] {
-            assert_eq!(pool_action(handshake, 2, false), PoolAction::Wait);
-            assert_eq!(pool_action(handshake, 0, false), PoolAction::Wait);
-            assert_eq!(pool_action(handshake, 2, true), PoolAction::Wait);
-        }
-        // A refused pool with frames still on the queue is not rebuilt until
-        // they are collected.
-        assert_eq!(pool_action(Handshake::Retry, 2, true), PoolAction::Wait);
-        assert_eq!(
-            pool_action(Handshake::Unsupported, 2, true),
-            PoolAction::Wait
-        );
-    }
-
-    #[test]
-    fn a_retry_rebuilds_only_while_its_budget_lasts() {
-        assert_eq!(pool_action(Handshake::Retry, 1, false), PoolAction::Retry);
-        assert_eq!(
-            pool_action(Handshake::Retry, 0, false),
-            PoolAction::Readback
-        );
-        assert_eq!(
-            pool_action(Handshake::Unsupported, 2, false),
-            PoolAction::Readback
-        );
-    }
 }
 
 #[cfg(target_os = "windows")]
@@ -188,8 +131,9 @@ mod platform {
 
     use super::{Handshake, slot_reusable};
     use crate::AdapterLuid;
+    use crate::TARGET_SLOTS;
     use crate::capabilities::TargetCapabilities;
-    use crate::{TargetBacking, TargetSlot};
+    use crate::present::{TargetBacking, TargetSlot};
 
     /// The resource flags a shared target is tried with, in order: a shared
     /// render target, the same with simultaneous access (some drivers refuse
@@ -217,7 +161,7 @@ mod platform {
     /// "the presenter closes what it takes" and "a failed open closes it too"
     /// the same rule.
     pub struct SharedHandles {
-        textures: [HANDLE; 3],
+        textures: [HANDLE; TARGET_SLOTS],
         produced: HANDLE,
         consumed: HANDLE,
     }
@@ -296,7 +240,7 @@ mod platform {
         consumed: ID3D12Fence,
         /// The `produced` value each slot's last frame carried (0: never
         /// used).
-        slot_values: [AtomicU64; 3],
+        slot_values: [AtomicU64; TARGET_SLOTS],
         /// The next value to signal on `produced`.
         next_value: AtomicU64,
     }
@@ -442,7 +386,7 @@ mod platform {
                     continue;
                 }
             };
-            let mut handles = [HANDLE(std::ptr::null_mut()); 3];
+            let mut handles = [HANDLE(std::ptr::null_mut()); TARGET_SLOTS];
             for (index, texture) in textures.iter_mut().enumerate() {
                 handles[index] = mem::replace(&mut texture.handle, HANDLE(std::ptr::null_mut()));
             }
@@ -458,7 +402,7 @@ mod platform {
                 queue,
                 produced,
                 consumed,
-                slot_values: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+                slot_values: [const { AtomicU64::new(0) }; TARGET_SLOTS],
                 next_value: AtomicU64::new(1),
             });
             log::debug!("shared texture pool built as a {description}");
@@ -471,7 +415,7 @@ mod platform {
                         view: texture.view,
                         size,
                         in_flight: false,
-                        backing: TargetBacking::Shared {
+                        backing: TargetBacking::SharedTexture {
                             pool: pool.clone(),
                             slot: index,
                             copy_target: texture.copy_target,
@@ -509,9 +453,9 @@ mod platform {
         flags: D3D12_RESOURCE_FLAGS,
     ) -> Result<Vec<RungTexture>, String> {
         let direct = flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
-        let mut textures = Vec::with_capacity(3);
+        let mut textures = Vec::with_capacity(TARGET_SLOTS);
         let mut handles = Handles::default();
-        for _ in 0..3 {
+        for _ in 0..TARGET_SLOTS {
             let (shared, handle) = shared_texture(
                 d3d12,
                 size,

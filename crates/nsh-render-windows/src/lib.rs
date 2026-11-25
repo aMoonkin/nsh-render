@@ -100,7 +100,8 @@ use nsh_render::{
     protocol::{events, props},
 };
 use nsh_render_wgpu::{
-    AdapterLuid, RenderEvent, SharedTexturePool, WgpuDeviceDomain, WgpuFrame, WgpuHandle, WgpuScene,
+    AdapterLuid, RenderEvent, SharedTexturePool, TARGET_SLOTS, WgpuDeviceDomain, WgpuFrame,
+    WgpuHandle, WgpuScene,
 };
 use serde_json::Value as JsonValue;
 
@@ -1200,7 +1201,7 @@ struct HostDevices {
 struct HostPool {
     pool: Arc<SharedTexturePool>,
     /// The opened textures, one per worker slot.
-    textures: [ID3D11Texture2D; 3],
+    textures: [ID3D11Texture2D; TARGET_SLOTS],
     /// The worker signals this fence once a frame's writes are submitted.
     produced: ID3D11Fence,
     /// The host signals this one once a drawn frame left the shared texture.
@@ -1314,8 +1315,8 @@ fn open_shared_pool(host: &HostDevices, pool: &Arc<SharedTexturePool>) -> Option
             return None;
         }
     };
-    let mut textures = Vec::with_capacity(3);
-    for index in 0..3 {
+    let mut textures = Vec::with_capacity(TARGET_SLOTS);
+    for index in 0..TARGET_SLOTS {
         let handle = handles.take_texture(index);
         // SAFETY: `handle` is one of the pool's live shared-texture handles and
         // the device sits on the adapter that created it; a failed open does
@@ -1335,7 +1336,7 @@ fn open_shared_pool(host: &HostDevices, pool: &Arc<SharedTexturePool>) -> Option
             }
         }
     }
-    let Ok([first, second, third]) = <[ID3D11Texture2D; 3]>::try_from(textures) else {
+    let Ok(textures) = <[ID3D11Texture2D; TARGET_SLOTS]>::try_from(textures) else {
         return None;
     };
     pool.mark_accepted();
@@ -1346,7 +1347,7 @@ fn open_shared_pool(host: &HostDevices, pool: &Arc<SharedTexturePool>) -> Option
     );
     Some(HostPool {
         pool: pool.clone(),
-        textures: [first, second, third],
+        textures,
         produced,
         consumed,
         snapshot: None,

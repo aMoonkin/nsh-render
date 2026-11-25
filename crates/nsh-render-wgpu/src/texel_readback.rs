@@ -2,6 +2,11 @@
 //! into the frame's own submission, a pooled set of staging buffers and
 //! delivery of the tightly packed bytes once the map completes.
 //!
+//! One service belongs to one device generation: it is created with the
+//! generation's device and dropped with the generation, so staging buffers
+//! of a dead device can never be reused and its pending results are never
+//! delivered.
+//!
 //! A request's copy is recorded into the same encoder — and therefore the
 //! same submission — as the frame that issued it, so the delivered bytes are
 //! exactly what that frame contained. The result carries the requesting
@@ -11,10 +16,9 @@
 //!
 //! Recording never fails: an invalid request is reported as one
 //! [`RenderEvent::Error`] and dropped, so a readback mistake can never
-//! restart the device. A device restart drops every pending request and the
-//! whole buffer pool ([`ReadbackService::drop_generation`]): buffers of the
-//! old device must never be reused on the new one, and results of the old
-//! generation are never delivered.
+//! restart the device. A device restart drops the whole service with its
+//! generation: buffers of the old device must never be reused on the new
+//! one, and results of the old generation are never delivered.
 
 use std::sync::{
     Arc,
@@ -36,7 +40,7 @@ struct PendingReadback {
     serial: u64,
     bytes_per_texel: u32,
     padded_bytes_per_row: u32,
-    /// The map completion flag, registered by [`ReadbackService::submit`];
+    /// The map completion flag, registered by [`TexelReadbackService::submit`];
     /// `None` while the owning frame is not submitted yet.
     ready: Option<Arc<AtomicBool>>,
 }
@@ -82,28 +86,23 @@ impl PendingReadback {
     }
 }
 
-/// The worker's readback state: the staging-buffer pool and the in-flight
-/// requests of the current device generation.
-pub(crate) struct ReadbackService {
-    device: Option<Arc<wgpu::Device>>,
+/// One device generation's texel readback state: the staging-buffer pool
+/// and the in-flight requests that belong to that generation.
+pub(crate) struct TexelReadbackService {
+    device: Arc<wgpu::Device>,
     pending: Vec<PendingReadback>,
     pool: Vec<wgpu::Buffer>,
 }
 
-impl ReadbackService {
-    pub(crate) fn new() -> Self {
+impl TexelReadbackService {
+    /// A service for `device`'s generation: it starts with no pending
+    /// requests and no pooled buffers.
+    pub(crate) fn new(device: Arc<wgpu::Device>) -> Self {
         Self {
-            device: None,
+            device,
             pending: Vec::new(),
             pool: Vec::new(),
         }
-    }
-
-    /// Points the service at a freshly acquired device. Called by the worker
-    /// on every established generation, after the previous generation's
-    /// state was dropped with [`Self::drop_generation`].
-    pub(crate) fn set_device(&mut self, device: Arc<wgpu::Device>) {
-        self.device = Some(device);
     }
 
     /// Records the request's copy into `encoder` and holds the staging
@@ -174,10 +173,7 @@ impl ReadbackService {
         let padded_bytes_per_row =
             (size.width * bytes_per_texel).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let required = u64::from(padded_bytes_per_row) * u64::from(size.height);
-        let Some(device) = self.device.clone() else {
-            // The worker always sets the device before recording a frame.
-            return;
-        };
+        let device = self.device.clone();
         let buffer = self.take_buffer(&device, required);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
@@ -228,9 +224,9 @@ impl ReadbackService {
             let ready = Arc::new(AtomicBool::new(false));
             // The callback only flags completion; the bytes are read on the
             // worker thread in `poll`. A failed map (a lost device) never
-            // sets the flag: the entry is then dropped by `drop_generation`
-            // without a result — a readback failure never restarts the
-            // device.
+            // sets the flag: the whole service is dropped with its
+            // generation without a result — a readback failure never
+            // restarts the device.
             pending.buffer.slice(..).map_async(wgpu::MapMode::Read, {
                 let ready = ready.clone();
                 move |result| ready.store(result.is_ok(), Ordering::Release)
@@ -281,21 +277,20 @@ impl ReadbackService {
         }
         results
     }
+}
 
-    /// Drops every pending request and the whole buffer pool on a device
-    /// restart. A worker records only on its current generation, so all of
-    /// it belongs to the dropped one: buffers of the old device must never
-    /// be reused on the new one, and results of the old generation are
-    /// never delivered.
-    pub(crate) fn drop_generation(&mut self, generation: u64) {
-        log::debug!(
-            "dropping {} pending readbacks and {} pooled buffers of generation {generation}",
-            self.pending.len(),
-            self.pool.len(),
-        );
-        self.pending.clear();
-        self.pool.clear();
-        self.device = None;
+impl Drop for TexelReadbackService {
+    fn drop(&mut self) {
+        // The buffers belong to the device this service was created with;
+        // dropping the service with its generation is what keeps them from
+        // ever being reused on its successor.
+        if !self.pending.is_empty() || !self.pool.is_empty() {
+            log::debug!(
+                "dropping {} pending readbacks and {} pooled buffers with their generation",
+                self.pending.len(),
+                self.pool.len(),
+            );
+        }
     }
 }
 
@@ -323,7 +318,7 @@ mod tests {
     use crate::{EventSink, WgpuDeviceDomain, WgpuOptions};
 
     #[test]
-    fn dropping_a_generation_discards_its_pending_readbacks_and_buffer_pool() {
+    fn a_generations_readback_state_is_private_to_that_generation() {
         let domain = WgpuDeviceDomain::new(WgpuOptions {
             allow_software_adapter: true,
             ..Default::default()
@@ -344,13 +339,9 @@ mod tests {
             usage: wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let mut service = ReadbackService::new();
-        service.set_device(cx.device.clone());
-        let request = |request| ReadbackRequest {
-            request,
-            origin: [0, 0],
-            size: PhysicalSize::new(1, 1),
-        };
+        let mut service = TexelReadbackService::new(cx.device.clone());
+        assert!(service.pending.is_empty());
+        assert!(service.pool.is_empty());
         let mut encoder = cx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -359,38 +350,23 @@ mod tests {
         service.record(
             &mut encoder,
             &texture,
-            request(1),
+            ReadbackRequest {
+                request: 1,
+                origin: [0, 0],
+                size: PhysicalSize::new(1, 1),
+            },
             cx.generation,
             1,
             &events,
         );
         assert_eq!(service.pending.len(), 1, "the request is pending");
 
-        // A restart drops the whole generation: pending requests and the
-        // staging buffers that belong to the dead device go with it, so no
-        // result of the old generation can ever be delivered.
-        service.drop_generation(cx.generation);
-        assert!(service.pending.is_empty());
-        assert!(service.pool.is_empty());
-        assert!(service.device.is_none());
-        assert!(service.poll(&cx.device).is_empty());
-
-        // Until the worker points the service at the new generation's
-        // device, a record is dropped silently rather than using a buffer
-        // of the previous one.
-        let mut encoder = cx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("readback lifecycle test"),
-            });
-        service.record(
-            &mut encoder,
-            &texture,
-            request(2),
-            cx.generation,
-            2,
-            &events,
-        );
-        assert!(service.pending.is_empty());
+        // A restart drops the whole generation and with it this service:
+        // its successor starts empty, so no staging buffer of the dead
+        // device is reused and no result of the old generation is delivered.
+        drop(service);
+        let successor = TexelReadbackService::new(cx.device.clone());
+        assert!(successor.pending.is_empty());
+        assert!(successor.pool.is_empty());
     }
 }

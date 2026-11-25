@@ -9,7 +9,10 @@ use objc2_metal::{
     MTLDevice, MTLPixelFormat, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
 };
 
-use crate::{PhysicalSize, TargetBacking, TargetSlot};
+use nsh_render::PhysicalSize;
+
+use super::{TargetBacking, TargetSlot};
+use crate::TARGET_SLOTS;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 const BGRA: i32 = 0x4247_5241;
@@ -25,7 +28,7 @@ pub(super) fn slots(
 ) -> Option<Vec<TargetSlot>> {
     // SAFETY: this only checks the device's actual backend.
     unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
-    (0..3)
+    (0..TARGET_SLOTS)
         .map(|_| slot(device, size, sample_count))
         .collect::<Option<Vec<_>>>()
 }
@@ -93,7 +96,7 @@ fn slot(device: &wgpu::Device, size: PhysicalSize, sample_count: u32) -> Option<
         texture,
         size,
         in_flight: false,
-        backing: TargetBacking::Surface { surface },
+        backing: TargetBacking::IoSurface { surface },
         submitted_at: None,
         presented_at: None,
     })

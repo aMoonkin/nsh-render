@@ -71,19 +71,22 @@ mod capabilities;
 mod clock;
 mod device;
 mod event;
-mod readback;
-mod shared;
-#[cfg(target_vendor = "apple")]
-mod surface;
+mod present;
+mod texel_readback;
 
 pub use capabilities::{AlphaMode, ColorSpace, TargetCapabilities, TargetPreference};
 pub use device::{AdapterLuid, RecoveryOptions, WgpuContext, WgpuDeviceDomain, WgpuOptions};
 #[cfg(target_vendor = "apple")]
 pub use objc2_io_surface::IOSurfaceRef;
-use readback::ReadbackService;
 #[cfg(target_os = "windows")]
-pub use shared::{SharedHandles, SharedTexturePool};
+pub use present::shared_texture::{SharedHandles, SharedTexturePool};
+use present::{PoolDecision, PoolPlan, PresenterFacts, TargetBacking, TargetPool};
+use texel_readback::TexelReadbackService;
 pub use wgpu;
+
+/// The number of target slots in every presenter's pool: enough frames in
+/// flight to cover a display side that holds the last one shown.
+pub const TARGET_SLOTS: usize = 3;
 
 /// A retained IOSurface that can be handed to the main queue for display.
 ///
@@ -207,7 +210,7 @@ pub struct WgpuTarget<'a> {
     /// The render clock's timestamp.
     pub now: Instant,
     /// The worker's readback service, injected by the worker.
-    readback: &'a mut ReadbackService,
+    readback: &'a mut TexelReadbackService,
     /// The device generation recording this frame.
     generation: u64,
     /// Where rejected readback requests are reported.
@@ -646,117 +649,22 @@ struct Timings {
     cycle: (f64, f64),
 }
 
-enum TargetBacking {
-    Readback {
-        buffer: wgpu::Buffer,
-        padded_bytes_per_row: u32,
-    },
-    #[cfg(target_vendor = "apple")]
-    Surface {
-        surface: objc2_core_foundation::CFRetained<IOSurfaceRef>,
-    },
-    #[cfg(target_os = "windows")]
-    Shared {
-        /// The pool this target belongs to.
-        pool: Arc<SharedTexturePool>,
-        /// The index of the target's texture in the pool.
-        slot: usize,
-        /// The shared texture a copy-mode frame is copied into; `None` when
-        /// the frame renders into the shared texture directly.
-        copy_target: Option<wgpu::Texture>,
-    },
-}
-
-struct TargetSlot {
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
-    size: PhysicalSize,
-    in_flight: bool,
-    backing: TargetBacking,
-    /// When the occupying frame was submitted (the pacing log's base).
-    submitted_at: Option<Instant>,
-    /// When the occupying frame was handed to the presenter; read at the
-    /// slot's next reuse for the retention phase timing.
-    presented_at: Option<Instant>,
-}
-
-/// One frame completion of the current generation: slot index, frame serial,
-/// when the completion callback fired, and the map/submission result.
-type Completion = (usize, u64, Instant, Result<(), String>);
-
-/// Everything derived from one device generation: the context, the target
-/// pool, the presentation state and the completion channel. A restart drops
-/// all of it; late completion callbacks of the old generation then fail to
-/// send on their dropped channel, so no stale frame can be delivered.
-struct Generation {
-    cx: WgpuContext,
-    slots: Vec<TargetSlot>,
-    /// The byte count of one pooled target (width × height × the format's
-    /// texel size), computed once when the pool is built, for the stats.
-    target_bytes: u64,
-    shown: Option<usize>,
-    established: Instant,
-    completed_tx: Sender<Completion>,
-    completed: Receiver<Completion>,
-}
-
-impl Generation {
-    /// The presenter and pool facts a stats snapshot reports: the
-    /// machine-readable answer to how frames reach the screen right now.
-    /// Three slots, so cheap enough to compute per emitted snapshot.
-    fn facts(&self) -> GenerationFacts {
-        let first = self.slots.first();
-        GenerationFacts {
-            generation: self.cx.generation,
-            present_mode: first.map_or(PresentMode::default(), |slot| present_mode(&slot.backing)),
-            target: first.map_or(PhysicalSize::default(), |slot| slot.size),
-            target_bytes: self.target_bytes,
-            pool_slots: self.slots.len() as u32,
-            pool_in_flight: self.slots.iter().filter(|slot| slot.in_flight).count() as u32,
-            readback_bytes: first.map_or(0, |slot| readback_bytes(&slot.backing, slot.size.height)),
-        }
-    }
-}
-
-impl Drop for Generation {
-    fn drop(&mut self) {
-        // A Windows slot's texture is a raw D3D12 resource adopted into wgpu:
-        // dropping it calls back into the device it was adopted on, so it must
-        // die first. `cx` holds the device and comes first in the field order,
-        // which would destroy the device under the adopted textures — the
-        // spike crashed exactly there — so the slots go first.
-        self.slots.clear();
-    }
-}
-
-/// The presenter and target-pool facts one stats snapshot reports.
-#[derive(Clone, Copy)]
-struct GenerationFacts {
-    generation: u64,
-    present_mode: PresentMode,
-    target: PhysicalSize,
-    target_bytes: u64,
-    pool_slots: u32,
-    pool_in_flight: u32,
-    readback_bytes: u64,
-}
-
 /// Builds the stats snapshot to emit: the counters, the last completed
 /// diagnostic second's timings and the live pool's presenter facts. The
 /// presenter fields stay at their defaults before the first generation.
 fn stats_snapshot(
     base: RenderStats,
     timings: Timings,
-    facts: Option<GenerationFacts>,
+    live: Option<(u64, PresenterFacts)>,
 ) -> RenderStats {
     let mut stats = base;
     (stats.update_ms, stats.update_ms_max) = timings.update;
     (stats.encode_ms, stats.encode_ms_max) = timings.encode;
     (stats.present_ms, stats.present_ms_max) = timings.present;
     (stats.slot_cycle_ms, stats.slot_cycle_ms_max) = timings.cycle;
-    if let Some(facts) = facts {
+    if let Some((generation, facts)) = live {
+        stats.generation = generation;
         stats.present_mode = facts.present_mode;
-        stats.generation = facts.generation;
         stats.target = facts.target;
         stats.target_bytes = facts.target_bytes;
         stats.pool_slots = facts.pool_slots;
@@ -766,164 +674,115 @@ fn stats_snapshot(
     stats
 }
 
-/// The presenter mode a target backing implies: an IOSurface goes to Core
-/// Animation; anything else is a full-frame CPU readback.
-fn present_mode(backing: &TargetBacking) -> PresentMode {
-    match backing {
-        TargetBacking::Readback { .. } => PresentMode::Readback,
-        #[cfg(target_vendor = "apple")]
-        TargetBacking::Surface { .. } => PresentMode::IoSurface,
-        #[cfg(target_os = "windows")]
-        TargetBacking::Shared { .. } => PresentMode::SharedTexture,
+/// One frame completion of the current generation: slot index, frame serial,
+/// when the completion callback fired, and the map/submission result.
+type Completion = (usize, u64, Instant, Result<(), String>);
+
+/// Everything derived from one device generation: the target pool, the
+/// generation's texel readback service and the shared context, plus the
+/// completion channel.
+///
+/// Field order is the ownership contract: `pool` (whose Windows slots hold
+/// adopted D3D12 textures) and `readback` (whose staging buffers belong to
+/// the device) come before `cx`. Fields drop in declaration order, so those
+/// resources die before the device they belong to — the spike crashed when
+/// an adopted texture outlived its device. A restart drops the whole value;
+/// late completion callbacks then fail to send on the dropped channel, so
+/// no stale frame can be delivered.
+struct DeviceGeneration {
+    pool: TargetPool,
+    readback: TexelReadbackService,
+    cx: WgpuContext,
+    shown: Option<usize>,
+    established: Instant,
+    completed_tx: Sender<Completion>,
+    completed: Receiver<Completion>,
+}
+
+impl DeviceGeneration {
+    /// The generation and the presenter facts a stats snapshot reports.
+    fn live_facts(&self) -> (u64, PresenterFacts) {
+        (self.cx.generation, self.pool.facts())
     }
-}
-
-/// Whether a frame on this backing reaches the presenter without a CPU
-/// copy (an Apple IOSurface; the Windows shared D3D12 texture once that
-/// backing lands). Reported as `deviceReady`'s `zeroCopy`.
-fn zero_copy(backing: &TargetBacking) -> bool {
-    match backing {
-        TargetBacking::Readback { .. } => false,
-        #[cfg(target_vendor = "apple")]
-        TargetBacking::Surface { .. } => true,
-        #[cfg(target_os = "windows")]
-        TargetBacking::Shared { .. } => true,
-    }
-}
-
-/// The bytes one presented frame copies from the GPU to the CPU on this
-/// backing: the whole padded target on the readback path, nothing on a
-/// shared surface.
-fn readback_bytes(backing: &TargetBacking, height: u32) -> u64 {
-    match backing {
-        TargetBacking::Readback {
-            padded_bytes_per_row,
-            ..
-        } => u64::from(*padded_bytes_per_row) * u64::from(height),
-        #[cfg(target_vendor = "apple")]
-        TargetBacking::Surface { .. } => 0,
-        #[cfg(target_os = "windows")]
-        TargetBacking::Shared { .. } => 0,
-    }
-}
-
-/// The byte count of one render target: width × height × the format's
-/// texel size (0 for a format without a fixed block size; none today).
-fn target_bytes(size: PhysicalSize, format: wgpu::TextureFormat) -> u64 {
-    let texel = u64::from(format.block_copy_size(None).unwrap_or(0));
-    u64::from(size.width) * u64::from(size.height) * texel
-}
-
-/// Whether the presenter still holds the Apple surface in `index`, so the
-/// worker may not render into it again: the slot on screen and a surface
-/// Core Animation reports in use are both excluded.
-#[cfg(target_vendor = "apple")]
-fn surface_slot_free(shown: Option<usize>, index: usize, in_use: bool) -> bool {
-    shown != Some(index) && !in_use
-}
-
-/// Whether one target slot can be picked for a new frame — a slot already in
-/// flight is excluded by the caller. A readback slot is free again once its
-/// completion was collected (the consumer has the CPU copy); an Apple surface
-/// must have left the screen, and a Windows shared slot must have been
-/// consumed by the host's fence.
-fn slot_available(backing: &TargetBacking, shown: Option<usize>, index: usize) -> bool {
-    #[cfg(not(target_vendor = "apple"))]
-    let _ = shown;
-    match backing {
-        TargetBacking::Readback { .. } => true,
-        #[cfg(target_vendor = "apple")]
-        TargetBacking::Surface { surface } => surface_slot_free(shown, index, surface.is_in_use()),
-        #[cfg(target_os = "windows")]
-        TargetBacking::Shared {
-            pool, slot: shared, ..
-        } => {
-            debug_assert_eq!(index, *shared, "a pool slot sits at its own index");
-            pool.slot_free(*shared)
-        }
-    }
-}
-
-fn readback_targets(
-    device: &wgpu::Device,
-    size: PhysicalSize,
-    capabilities: &TargetCapabilities,
-) -> Vec<TargetSlot> {
-    (0..3)
-        .map(|_| {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("nsh-render readback target"),
-                size: wgpu::Extent3d {
-                    width: size.width,
-                    height: size.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: capabilities.sample_count,
-                dimension: wgpu::TextureDimension::D2,
-                format: capabilities.format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let padded_bytes_per_row =
-                (size.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("nsh-render readback"),
-                size: u64::from(padded_bytes_per_row) * u64::from(size.height),
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            TargetSlot {
-                texture,
-                view,
-                size,
-                in_flight: false,
-                backing: TargetBacking::Readback {
-                    buffer,
-                    padded_bytes_per_row,
-                },
-                submitted_at: None,
-                presented_at: None,
-            }
-        })
-        .collect()
-}
-
-fn targets(
-    device: &wgpu::Device,
-    size: PhysicalSize,
-    capabilities: &TargetCapabilities,
-    allow_shared: bool,
-) -> Vec<TargetSlot> {
-    #[cfg(target_os = "windows")]
-    if allow_shared && let Some(slots) = shared::slots(device, size, capabilities) {
-        log::info!(
-            "render target presentation: shared D3D12 texture ({:?})",
-            capabilities.format
-        );
-        return slots;
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = allow_shared;
-    #[cfg(target_vendor = "apple")]
-    if capabilities.format == wgpu::TextureFormat::Bgra8Unorm
-        && let Some(slots) = surface::slots(device, size, capabilities.sample_count)
-    {
-        log::info!("render target presentation: IOSurface (BGRA8Unorm)");
-        return slots;
-    }
-    log::info!(
-        "render target presentation: asynchronous CPU readback ({:?})",
-        capabilities.format
-    );
-    readback_targets(device, size, capabilities)
 }
 
 /// How many times one device generation rebuilds its shared pool after the
 /// host reported its device replaced, before it settles on CPU readback.
 #[cfg(target_os = "windows")]
 const MAX_SHARED_RETRIES: u32 = 2;
+
+/// The shared-pool retry budget of a fresh generation (zero where the
+/// shared path does not exist).
+fn shared_retry_budget() -> u32 {
+    #[cfg(target_os = "windows")]
+    {
+        MAX_SHARED_RETRIES
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        0
+    }
+}
+
+/// The presenter fallback state of one worker generation: whether a shared
+/// pool may still be tried and how many rebuilds are left.
+struct PresenterState {
+    /// Shared-pool rebuilds left in this generation.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    shared_retries_left: u32,
+    /// The host said shared textures can never work here.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    shared_unsupported: bool,
+}
+
+impl Default for PresenterState {
+    fn default() -> Self {
+        Self {
+            shared_retries_left: shared_retry_budget(),
+            shared_unsupported: false,
+        }
+    }
+}
+
+impl PresenterState {
+    /// Whether a new pool may try the shared-texture path.
+    fn allow_shared(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            !self.shared_unsupported
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    /// Applies the pure presenter decision, consuming a retry when the pool
+    /// is rebuilt and settling on readback when the host refuses the path.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    fn decide(
+        &mut self,
+        plan: PoolPlan,
+        handshake: present::Handshake,
+        in_flight: bool,
+    ) -> PoolDecision {
+        let decision = present::decide(plan, handshake, self.shared_retries_left, in_flight);
+        match decision {
+            PoolDecision::Keep => {}
+            PoolDecision::Rebuild(_) => {
+                self.shared_retries_left = self.shared_retries_left.saturating_sub(1);
+            }
+            PoolDecision::Fallback(_) => self.shared_unsupported = true,
+        }
+        decision
+    }
+
+    /// A fresh device generation gets fresh hands.
+    fn reset(&mut self) {
+        self.shared_retries_left = shared_retry_budget();
+        self.shared_unsupported = false;
+    }
+}
 
 /// One scene's render worker: owns the scene, the pending updates and the
 /// current device generation, and drives recovery after a failure.
@@ -937,19 +796,11 @@ struct Worker<S> {
     event_sink: EventSink,
     options: WgpuOptions,
     diagnostics: Diagnostics,
-    generation: Option<Generation>,
-    /// Pending and pooled readbacks of the current device generation.
-    readback: ReadbackService,
+    generation: Option<DeviceGeneration>,
     /// The generation of the last acquired device (0 before the first).
     previous_generation: u64,
-    /// The host refused the shared pool as unusable (`Unsupported`): this
-    /// generation presents through CPU readback.
-    #[cfg(target_os = "windows")]
-    shared_unsupported: bool,
-    /// Shared-pool rebuilds after the host reported its device replaced,
-    /// bounded per generation.
-    #[cfg(target_os = "windows")]
-    shared_retries: u32,
+    /// The shared-pool fallback state of the current generation.
+    presenter: PresenterState,
     /// Whether the granted-target report (`targetChanged`) was emitted: it
     /// goes out once per worker, after the first successful establish —
     /// a restart grants the same capabilities, so re-reporting would be
@@ -1051,12 +902,8 @@ impl<S: WgpuScene> Worker<S> {
             options,
             diagnostics: Diagnostics::from_env(),
             generation: None,
-            readback: ReadbackService::new(),
             previous_generation: 0,
-            #[cfg(target_os = "windows")]
-            shared_unsupported: false,
-            #[cfg(target_os = "windows")]
-            shared_retries: 0,
+            presenter: PresenterState::default(),
             target_reported: false,
             scale_factor: 1.0,
             restart_streak: 0,
@@ -1108,7 +955,6 @@ impl<S: WgpuScene> Worker<S> {
         let cx = self
             .domain
             .acquire(self.previous_generation, self.event_sink.clone())?;
-        self.readback.set_device(cx.device.clone());
         cx.set_scale_factor(self.scale_factor);
         self.diagnostics.setup_calls += 1;
         if self.diagnostics.force_setup_failure_at == Some(self.diagnostics.setup_calls) {
@@ -1129,22 +975,14 @@ impl<S: WgpuScene> Worker<S> {
         };
         // A fresh device generation gets fresh hands: the host may
         // consume shared textures now even if it could not before.
-        #[cfg(target_os = "windows")]
-        {
-            self.shared_unsupported = false;
-            self.shared_retries = 0;
-        }
-        let allow_shared = {
-            #[cfg(target_os = "windows")]
-            {
-                true
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                false
-            }
-        };
-        let slots = targets(&cx.device, pool_size, &capabilities, allow_shared);
+        self.presenter.reset();
+        let pool = TargetPool::build(
+            &cx.device,
+            pool_size,
+            &capabilities,
+            self.presenter.allow_shared(),
+        );
+        let zero_copy = pool.facts().zero_copy;
         if first_generation {
             // The worker's first device: reports which backend and adapter
             // the domain granted, before the first frame's statistics. It
@@ -1158,7 +996,7 @@ impl<S: WgpuScene> Worker<S> {
                     adapter: cx.adapter.name.clone(),
                     adapter_luid: cx.adapter_luid(),
                     generation: cx.generation,
-                    zero_copy: slots.first().is_some_and(|slot| zero_copy(&slot.backing)),
+                    zero_copy,
                 },
             );
         }
@@ -1177,10 +1015,11 @@ impl<S: WgpuScene> Worker<S> {
                 );
             }
         }
-        self.generation = Some(Generation {
+        let readback = TexelReadbackService::new(cx.device.clone());
+        self.generation = Some(DeviceGeneration {
+            pool,
+            readback,
             cx,
-            slots,
-            target_bytes: target_bytes(pool_size, capabilities.format),
             shown: None,
             established: Instant::now(),
             completed_tx,
@@ -1205,30 +1044,25 @@ impl<S: WgpuScene> Worker<S> {
     fn maintain_shared_pool(&mut self) {
         #[cfg(target_os = "windows")]
         {
-            let Some((pool, in_flight, size, capabilities)) = (|| {
+            let Some((plan, handshake, in_flight, size, capabilities)) = (|| {
                 let generation = self.generation.as_ref()?;
-                let pool = generation
-                    .slots
-                    .iter()
-                    .find_map(|slot| match &slot.backing {
-                        TargetBacking::Shared { pool, .. } => Some(pool.clone()),
-                        _ => None,
-                    })?;
-                let in_flight = generation.slots.iter().any(|slot| slot.in_flight);
-                let size = generation.slots.first().map_or(self.size, |slot| slot.size);
-                Some((pool, in_flight, size, generation.cx.capabilities()))
+                let plan = generation.pool.plan();
+                let pool = generation.pool.shared_pool()?;
+                let in_flight = generation.pool.any_in_flight();
+                let size = generation.pool.size();
+                Some((
+                    plan,
+                    pool.handshake(),
+                    in_flight,
+                    size,
+                    generation.cx.capabilities(),
+                ))
             })() else {
                 return;
             };
-            let action = shared::pool_action(
-                pool.handshake(),
-                MAX_SHARED_RETRIES - self.shared_retries,
-                in_flight,
-            );
-            let retry = match action {
-                shared::PoolAction::Wait => return,
-                shared::PoolAction::Retry => {
-                    self.shared_retries += 1;
+            let rebuild_shared = match self.presenter.decide(plan, handshake, in_flight) {
+                PoolDecision::Keep => return,
+                PoolDecision::Rebuild(_) => {
                     log::warn!(
                         "render worker of domain {}: rebuilding the shared texture pool after \
                          the host's device changed",
@@ -1236,8 +1070,7 @@ impl<S: WgpuScene> Worker<S> {
                     );
                     true
                 }
-                shared::PoolAction::Readback => {
-                    self.shared_unsupported = true;
+                PoolDecision::Fallback(_) => {
                     log::warn!(
                         "render worker of domain {}: the host cannot consume shared textures; \
                          presenting through CPU readback",
@@ -1249,8 +1082,8 @@ impl<S: WgpuScene> Worker<S> {
             let Some(generation) = self.generation.as_mut() else {
                 return;
             };
-            generation.slots = targets(&generation.cx.device, size, &capabilities, retry);
-            generation.target_bytes = target_bytes(size, capabilities.format);
+            generation.pool =
+                TargetPool::build(&generation.cx.device, size, &capabilities, rebuild_shared);
             self.dirty = true;
         }
     }
@@ -1322,7 +1155,7 @@ impl<S: WgpuScene> Worker<S> {
         // completes readback maps: their results go to the scene and may
         // make it dirty (a selection or highlight to draw).
         if let Some(generation) = self.generation.as_mut() {
-            let results = self.readback.poll(&generation.cx.device);
+            let results = generation.readback.poll(&generation.cx.device);
             if !results.is_empty() {
                 for result in results {
                     self.scene.readback(&generation.cx, result);
@@ -1340,7 +1173,7 @@ impl<S: WgpuScene> Worker<S> {
     fn frame_in_flight(&self) -> bool {
         self.generation
             .as_ref()
-            .is_some_and(|generation| generation.slots.iter().any(|slot| slot.in_flight))
+            .is_some_and(|generation| generation.pool.any_in_flight())
     }
 
     /// When the worker next wakes without a message, and why: while a
@@ -1398,7 +1231,10 @@ impl<S: WgpuScene> Worker<S> {
         if pacing.ticks == 0 && pacing.rendered == 0 && pacing.displayed == 0 {
             return;
         }
-        let facts = self.generation.as_ref().map(Generation::facts);
+        let facts = self
+            .generation
+            .as_ref()
+            .map(|generation| generation.pool.facts());
         let (update, update_max) = (self.timings.update.0, self.timings.update.1);
         let (encode, encode_max) = (self.timings.encode.0, self.timings.encode.1);
         let (present, present_max) = (self.timings.present.0, self.timings.present.1);
@@ -1490,7 +1326,7 @@ impl<S: WgpuScene> Worker<S> {
         let stats = stats_snapshot(
             self.stats,
             self.timings,
-            self.generation.as_ref().map(Generation::facts),
+            self.generation.as_ref().map(DeviceGeneration::live_facts),
         );
         (self.event_sink)(RenderEvent::Stats(stats));
     }
@@ -1557,14 +1393,12 @@ impl<S: WgpuScene> Worker<S> {
             self.domain.id()
         );
         (self.event_sink)(RenderEvent::Error(cause.clone()));
-        // Dropping the generation drops the target pool and the completion
-        // channel: in-flight callbacks of the dead device go nowhere. Its
-        // pending readbacks and their staging buffers go with it: a buffer
-        // of the old device must never be reused on the new one, and a
-        // result of the old generation is never delivered.
-        if let Some(generation) = self.generation.take() {
-            self.readback.drop_generation(generation.cx.generation);
-        }
+        // Dropping the generation drops the target pool, the texel
+        // readback service with its staging buffers, and the completion
+        // channel: in-flight callbacks of the dead device go nowhere, a
+        // buffer of the old device is never reused, and a result of the old
+        // generation is never delivered.
+        self.generation = None;
         let recovery = self.options.recovery;
         let mut attempt = 0;
         loop {
@@ -1747,8 +1581,8 @@ impl<S: WgpuScene> Worker<S> {
             let collected_at = Instant::now();
             // The stats facts for this completion: computed with its slot
             // still counted in flight, corrected below once it is freed.
-            let mut facts = generation.facts();
-            let Some(slot) = generation.slots.get_mut(index) else {
+            let mut facts = generation.pool.facts();
+            let Some(slot) = generation.pool.slots.get_mut(index) else {
                 continue;
             };
             slot.in_flight = false;
@@ -1763,105 +1597,85 @@ impl<S: WgpuScene> Worker<S> {
                     .record(collected_at.saturating_duration_since(callback_at));
             }
             match result {
-                Ok(()) => match &slot.backing {
-                    TargetBacking::Readback {
-                        buffer,
-                        padded_bytes_per_row,
-                    } => {
-                        let mapped = buffer.slice(..).get_mapped_range();
-                        let frame_size = slot.size;
-                        let mut pixels =
-                            vec![0_u8; (frame_size.width * frame_size.height * 4) as usize];
-                        let tight = (frame_size.width * 4) as usize;
-                        for (row, target) in pixels.chunks_exact_mut(tight).enumerate() {
-                            let start = row * *padded_bytes_per_row as usize;
-                            target.copy_from_slice(&mapped[start..start + tight]);
-                        }
-                        drop(mapped);
-                        buffer.unmap();
-                        if generation.cx.target_format() == wgpu::TextureFormat::Bgra8Unorm {
-                            for pixel in pixels.as_chunks_mut::<4>().0 {
-                                pixel.swap(0, 2);
+                Ok(()) => {
+                    // Build this completion's frame from its backing, then
+                    // deliver it on the one path all presenters share.
+                    let frame = match &slot.backing {
+                        TargetBacking::Readback {
+                            buffer,
+                            padded_bytes_per_row,
+                        } => {
+                            let mapped = buffer.slice(..).get_mapped_range();
+                            let frame_size = slot.size;
+                            let mut pixels =
+                                vec![0_u8; (frame_size.width * frame_size.height * 4) as usize];
+                            let tight = (frame_size.width * 4) as usize;
+                            for (row, target) in pixels.chunks_exact_mut(tight).enumerate() {
+                                let start = row * *padded_bytes_per_row as usize;
+                                target.copy_from_slice(&mapped[start..start + tight]);
                             }
+                            drop(mapped);
+                            buffer.unmap();
+                            if generation.cx.target_format() == wgpu::TextureFormat::Bgra8Unorm {
+                                for pixel in pixels.as_chunks_mut::<4>().0 {
+                                    pixel.swap(0, 2);
+                                }
+                            }
+                            WgpuFrame::Readback(RenderFrame {
+                                pixels,
+                                size: frame_size,
+                                serial,
+                                generation: generation.cx.generation,
+                            })
                         }
-                        (self.frame_sink)(WgpuFrame::Readback(RenderFrame {
-                            pixels,
-                            size: frame_size,
-                            serial,
-                            generation: generation.cx.generation,
-                        }));
-                        if let Some(submitted_at) = submitted_at {
-                            self.pacing.present.record(submitted_at.elapsed());
-                        }
-                        self.pacing
-                            .collect_to_present
-                            .record(collected_at.elapsed());
-                        self.stats.displayed += 1;
-                        self.pacing.displayed += 1;
-                        (self.event_sink)(RenderEvent::Stats(stats_snapshot(
-                            self.stats,
-                            self.timings,
-                            Some(facts),
-                        )));
-                    }
-                    #[cfg(target_vendor = "apple")]
-                    TargetBacking::Surface { surface } => {
-                        (self.frame_sink)(WgpuFrame::Surface {
+                        #[cfg(target_vendor = "apple")]
+                        TargetBacking::IoSurface { surface } => WgpuFrame::Surface {
                             surface: SharedIOSurface(surface.clone()),
                             size: slot.size,
                             serial,
                             generation: generation.cx.generation,
-                        });
-                        let presented_at = Instant::now();
-                        if let Some(submitted_at) = submitted_at {
-                            self.pacing
-                                .present
-                                .record(presented_at.saturating_duration_since(submitted_at));
-                        }
-                        self.pacing
-                            .collect_to_present
-                            .record(presented_at.saturating_duration_since(collected_at));
-                        slot.presented_at = Some(presented_at);
-                        generation.shown = Some(index);
-                        self.stats.displayed += 1;
-                        self.pacing.displayed += 1;
-                        (self.event_sink)(RenderEvent::Stats(stats_snapshot(
-                            self.stats,
-                            self.timings,
-                            Some(facts),
-                        )));
-                    }
-                    #[cfg(target_os = "windows")]
-                    TargetBacking::Shared {
-                        pool, slot: shared, ..
-                    } => {
-                        (self.frame_sink)(WgpuFrame::Shared {
+                        },
+                        #[cfg(target_os = "windows")]
+                        TargetBacking::SharedTexture {
+                            pool, slot: shared, ..
+                        } => WgpuFrame::Shared {
                             pool: pool.clone(),
                             slot: *shared,
                             value: pool.slot_value(*shared),
                             size: slot.size,
                             serial,
                             generation: generation.cx.generation,
-                        });
-                        let presented_at = Instant::now();
-                        if let Some(submitted_at) = submitted_at {
-                            self.pacing
-                                .present
-                                .record(presented_at.saturating_duration_since(submitted_at));
-                        }
+                        },
+                    };
+                    // A readback frame reaches the presenter as CPU pixels,
+                    // so its slot is free at once; a zero-copy frame keeps
+                    // the slot until the display side releases it.
+                    let retains_slot = !matches!(slot.backing, TargetBacking::Readback { .. });
+                    (self.frame_sink)(frame);
+                    let presented_at = Instant::now();
+                    if let Some(submitted_at) = submitted_at {
                         self.pacing
-                            .collect_to_present
-                            .record(presented_at.saturating_duration_since(collected_at));
-                        slot.presented_at = Some(presented_at);
-                        self.stats.displayed += 1;
-                        self.pacing.displayed += 1;
-                        (self.event_sink)(RenderEvent::Stats(stats_snapshot(
-                            self.stats,
-                            self.timings,
-                            Some(facts),
-                        )));
+                            .present
+                            .record(presented_at.saturating_duration_since(submitted_at));
                     }
-                },
+                    self.pacing
+                        .collect_to_present
+                        .record(presented_at.saturating_duration_since(collected_at));
+                    if retains_slot {
+                        slot.presented_at = Some(presented_at);
+                    }
+                    #[cfg(target_vendor = "apple")]
+                    if matches!(slot.backing, TargetBacking::IoSurface { .. }) {
+                        generation.shown = Some(index);
+                    }
+                    self.stats.displayed += 1;
+                    self.pacing.displayed += 1;
+                    (self.event_sink)(RenderEvent::Stats(stats_snapshot(
+                        self.stats,
+                        self.timings,
+                        Some((generation.cx.generation, facts)),
+                    )));
+                }
                 Err(error) => {
                     // No buffer.unmap() here: a failed completion means the
                     // device is gone and may already have destroyed the
@@ -1912,30 +1726,16 @@ impl<S: WgpuScene> Worker<S> {
             return None;
         }
         if !self.size.is_empty()
-            && generation
-                .slots
-                .first()
-                .is_some_and(|slot| slot.size != self.size)
-            && generation.slots.iter().all(|slot| !slot.in_flight)
+            && generation.pool.size() != self.size
+            && !generation.pool.any_in_flight()
         {
             let capabilities = generation.cx.capabilities();
-            let allow_shared = {
-                #[cfg(target_os = "windows")]
-                {
-                    !self.shared_unsupported
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    false
-                }
-            };
-            generation.slots = targets(
+            generation.pool = TargetPool::build(
                 &generation.cx.device,
                 self.size,
                 &capabilities,
-                allow_shared,
+                self.presenter.allow_shared(),
             );
-            generation.target_bytes = target_bytes(self.size, capabilities.format);
             generation.shown = None;
             self.dirty = true;
         }
@@ -1957,17 +1757,10 @@ impl<S: WgpuScene> Worker<S> {
             }
         }
         self.pacing.tick_to_render.record(queued_at.elapsed());
-        let free = generation
-            .slots
-            .iter()
-            .enumerate()
-            .position(|(index, slot)| {
-                !slot.in_flight && slot_available(&slot.backing, generation.shown, index)
-            });
-        let Some(index) = free else {
+        let Some(index) = generation.pool.free_slot(generation.shown) else {
             self.stats.skipped_busy += 1;
             self.pacing.skipped_busy += 1;
-            for (index, slot) in generation.slots.iter().enumerate() {
+            for (index, slot) in generation.pool.slots.iter().enumerate() {
                 if slot.in_flight {
                     self.pacing.busy_in_flight += 1;
                 } else if generation.shown == Some(index) {
@@ -1983,13 +1776,13 @@ impl<S: WgpuScene> Worker<S> {
             self.dirty = true;
             return None;
         };
-        let slot = &mut generation.slots[index];
+        let slot = &mut generation.pool.slots[index];
         // The GPU must not overwrite a texture the host still shows. The
         // selection above already ruled that out on the CPU side; the queue
         // wait states it for the frame itself, and is already satisfied
         // whenever the slot passed `slot_free`.
         #[cfg(target_os = "windows")]
-        if let TargetBacking::Shared {
+        if let TargetBacking::SharedTexture {
             pool, slot: shared, ..
         } = &slot.backing
             && let Err(error) = pool.wait_consumed(*shared)
@@ -2025,7 +1818,7 @@ impl<S: WgpuScene> Worker<S> {
             format: generation.cx.target_format(),
             serial,
             now: Instant::now(),
-            readback: &mut self.readback,
+            readback: &mut generation.readback,
             generation: generation.cx.generation,
             events: &self.event_sink,
         };
@@ -2061,7 +1854,7 @@ impl<S: WgpuScene> Worker<S> {
             );
         }
         #[cfg(target_os = "windows")]
-        if let TargetBacking::Shared {
+        if let TargetBacking::SharedTexture {
             copy_target: Some(shared),
             ..
         } = &slot.backing
@@ -2095,11 +1888,11 @@ impl<S: WgpuScene> Worker<S> {
         // The frame is on the queue: the readback copies it carries can be
         // mapped now (wgpu refuses to submit a command buffer that uses a
         // buffer with a pending map).
-        self.readback.submit();
+        generation.readback.submit();
         // The frame's fence value follows its submission on the same queue,
         // so a presenter that waits on it sees the frame's writes.
         #[cfg(target_os = "windows")]
-        if let TargetBacking::Shared {
+        if let TargetBacking::SharedTexture {
             pool, slot: shared, ..
         } = &slot.backing
         {
@@ -2147,13 +1940,13 @@ impl<S: WgpuScene> Worker<S> {
                     });
             }
             #[cfg(target_vendor = "apple")]
-            TargetBacking::Surface { .. } => {
+            TargetBacking::IoSurface { .. } => {
                 generation.cx.queue.on_submitted_work_done(move || {
                     let _ = mapped.send((index, serial, Instant::now(), Ok(())));
                 });
             }
             #[cfg(target_os = "windows")]
-            TargetBacking::Shared { .. } => {
+            TargetBacking::SharedTexture { .. } => {
                 generation.cx.queue.on_submitted_work_done(move || {
                     let _ = mapped.send((index, serial, Instant::now(), Ok(())));
                 });
@@ -2174,16 +1967,18 @@ mod tests {
         let events: EventSink = Arc::new(|_| {});
         let cx = domain.acquire(0, events).expect("Metal test device");
         assert_eq!(cx.target_format(), wgpu::TextureFormat::Bgra8Unorm);
-        let slots = targets(
+        let pool = TargetPool::build(
             &cx.device,
             PhysicalSize::new(64, 32),
             &cx.capabilities(),
             false,
         );
-        assert_eq!(slots.len(), 3);
-        assert!(slots.iter().all(|slot| {
-            matches!(slot.backing, TargetBacking::Surface { .. }) && !slot.in_flight
+        assert_eq!(pool.slots.len(), TARGET_SLOTS);
+        assert_eq!(pool.plan(), PoolPlan::IoSurface);
+        assert!(pool.slots.iter().all(|slot| {
+            matches!(slot.backing, TargetBacking::IoSurface { .. }) && !slot.in_flight
         }));
+        assert!(pool.facts().zero_copy);
     }
 
     #[test]
@@ -2202,45 +1997,45 @@ mod tests {
             buffer,
             padded_bytes_per_row: 256,
         };
-        assert_eq!(present_mode(&readback), PresentMode::Readback);
-        assert_eq!(readback_bytes(&readback, 64), 256 * 64);
-        let slots =
-            surface::slots(&cx.device, PhysicalSize::new(64, 64), 1).expect("IOSurface slots");
-        assert!(slots.iter().all(|slot| {
-            present_mode(&slot.backing) == PresentMode::IoSurface
-                && readback_bytes(&slot.backing, slot.size.height) == 0
-        }));
+        assert_eq!(readback.present_mode(), PresentMode::Readback);
+        assert_eq!(readback.readback_bytes(64), 256 * 64);
+        assert!(!readback.zero_copy());
+        let pool = TargetPool::build(
+            &cx.device,
+            PhysicalSize::new(64, 64),
+            &cx.capabilities(),
+            false,
+        );
+        let facts = pool.facts();
+        assert_eq!(facts.present_mode, PresentMode::IoSurface);
+        assert_eq!(facts.readback_bytes, 0);
+        assert!(facts.zero_copy);
     }
 
     #[test]
     fn readback_facts_report_the_copied_bytes() {
         // The readback presenter cannot be forced on the test device (its
-        // IOSurface allocation does not fail), so the facts of a hand-built
-        // readback pool stand in for the live fallback: a frame on that
-        // path copies the whole padded target, never zero bytes.
+        // IOSurface allocation does not fail), so the facts of a pool built
+        // for a format the surface path cannot present stand in for the live
+        // fallback: a frame on that path copies the whole padded target,
+        // never zero bytes.
         let domain = WgpuDeviceDomain::new(WgpuOptions::default());
         let events: EventSink = Arc::new(|_| {});
         let cx = domain.acquire(0, events).expect("Metal test device");
-        let capabilities = cx.capabilities();
+        let mut capabilities = cx.capabilities();
+        capabilities.format = wgpu::TextureFormat::Rgba8Unorm;
         let size = PhysicalSize::new(64, 64);
-        let (completed_tx, completed) = crossbeam_channel::unbounded();
-        let generation = Generation {
-            target_bytes: target_bytes(size, capabilities.format),
-            slots: readback_targets(&cx.device, size, &capabilities),
-            cx,
-            shown: None,
-            established: Instant::now(),
-            completed_tx,
-            completed,
-        };
-        let facts = generation.facts();
+        let pool = TargetPool::build(&cx.device, size, &capabilities, false);
+        let facts = pool.facts();
+        assert_eq!(pool.plan(), PoolPlan::Readback);
         assert_eq!(facts.present_mode, PresentMode::Readback);
         assert_eq!(facts.target, size);
         assert_eq!(facts.target_bytes, 64 * 64 * 4);
-        assert_eq!(facts.pool_slots, 3);
+        assert_eq!(facts.pool_slots, TARGET_SLOTS as u32);
         assert_eq!(facts.pool_in_flight, 0);
         // 64 texels × 4 bytes is already row-aligned: no padding.
         assert_eq!(facts.readback_bytes, 64 * 64 * 4);
+        assert!(!facts.zero_copy);
     }
 
     #[test]
@@ -2255,16 +2050,16 @@ mod tests {
             present: (5.0, 6.0),
             cycle: (7.0, 8.0),
         };
-        let facts = GenerationFacts {
-            generation: 2,
+        let facts = PresenterFacts {
             present_mode: PresentMode::Readback,
+            zero_copy: false,
             target: PhysicalSize::new(32, 16),
             target_bytes: 32 * 16 * 4,
             pool_slots: 3,
             pool_in_flight: 1,
             readback_bytes: 32 * 16 * 4,
         };
-        let stats = stats_snapshot(base, timings, Some(facts));
+        let stats = stats_snapshot(base, timings, Some((2, facts)));
         assert_eq!(stats.submitted, 7);
         assert_eq!((stats.update_ms, stats.update_ms_max), (1.0, 2.0));
         assert_eq!((stats.encode_ms, stats.encode_ms_max), (3.0, 4.0));
@@ -2284,12 +2079,11 @@ mod tests {
     }
 }
 
-/// Characterization tests: what the current code observably does, pinned
-/// before the refactor moves the structures that do it. The Windows-only
-/// halves (the adopted D3D12 textures' destruction, the shared-pool
-/// fallback) are pinned through the platform-neutral rules and declarations
-/// they rely on; `scripts/verify.sh` checks the Windows build, and a Windows
-/// machine runs the same tests.
+/// Characterization tests: what the code observably does, pinned before the
+/// refactor moved the structures that do it. The Windows-only halves (the
+/// adopted D3D12 textures' destruction, the shared-pool fallback) are pinned
+/// through the platform-neutral rules they rely on; `scripts/verify.sh`
+/// checks the Windows build, and a Windows machine runs the same tests.
 #[cfg(all(test, target_vendor = "apple"))]
 mod characterization_tests {
     use super::*;
@@ -2302,37 +2096,34 @@ mod characterization_tests {
 
     #[test]
     fn an_apple_surface_is_not_reused_while_it_is_on_screen_or_in_use() {
-        // The reuse rule the worker's slot selection applies: the slot on
-        // screen and a surface the display side reports in use are held.
-        assert!(surface_slot_free(None, 0, false));
-        assert!(!surface_slot_free(Some(0), 0, false));
-        assert!(surface_slot_free(Some(1), 0, false));
-        assert!(!surface_slot_free(None, 0, true));
-        assert!(!surface_slot_free(Some(0), 0, true));
-
         let cx = test_context();
-        let slots = surface::slots(&cx.device, PhysicalSize::new(64, 64), 1)
-            .expect("IOSurface slots on the test device");
-        assert_eq!(slots.len(), 3);
-        let addresses: Vec<*const IOSurfaceRef> = slots
+        let pool = TargetPool::build(
+            &cx.device,
+            PhysicalSize::new(64, 64),
+            &cx.capabilities(),
+            false,
+        );
+        assert_eq!(pool.plan(), PoolPlan::IoSurface);
+        let addresses: Vec<*const IOSurfaceRef> = pool
+            .slots
             .iter()
             .map(|slot| match &slot.backing {
-                TargetBacking::Surface { surface } => &**surface as *const IOSurfaceRef,
+                TargetBacking::IoSurface { surface } => &**surface as *const IOSurfaceRef,
                 _ => panic!("the Metal test device presents through IOSurfaces"),
             })
             .collect();
         for (window, pair) in addresses.windows(2).enumerate() {
             assert_ne!(pair[0], pair[1], "slot {} is a surface of its own", window);
         }
-        for (index, slot) in slots.iter().enumerate() {
-            assert!(slot_available(&slot.backing, None, index));
+        for index in 0..pool.slots.len() {
+            assert!(pool.slot_available(index, None));
             assert!(
-                !slot_available(&slot.backing, Some(index), index),
+                !pool.slot_available(index, Some(index)),
                 "the slot on screen is never rendered into"
             );
-            let other = (index + 1) % slots.len();
+            let other = (index + 1) % pool.slots.len();
             assert!(
-                slot_available(&slot.backing, Some(other), index),
+                pool.slot_available(index, Some(other)),
                 "another slot on screen does not hold this one"
             );
         }
@@ -2341,12 +2132,14 @@ mod characterization_tests {
     #[test]
     fn a_readback_slot_is_free_again_as_soon_as_its_frame_was_collected() {
         let cx = test_context();
-        let slots = readback_targets(&cx.device, PhysicalSize::new(64, 64), &cx.capabilities());
-        assert_eq!(slots.len(), 3);
-        for (index, slot) in slots.iter().enumerate() {
+        let mut capabilities = cx.capabilities();
+        capabilities.format = wgpu::TextureFormat::Rgba8Unorm;
+        let pool = TargetPool::build(&cx.device, PhysicalSize::new(64, 64), &capabilities, false);
+        assert_eq!(pool.plan(), PoolPlan::Readback);
+        for index in 0..pool.slots.len() {
             // The CPU has the frame once the completion was collected, so
             // being the slot handed to the presenter does not hold it.
-            assert!(slot_available(&slot.backing, Some(index), index));
+            assert!(pool.slot_available(index, Some(index)));
         }
     }
 
@@ -2358,64 +2151,50 @@ mod characterization_tests {
         // The Apple presenter's ladder: an IOSurface first, whether or not a
         // shared texture was ever allowed on this platform.
         for allow_shared in [false, true] {
-            let slots = targets(&cx.device, size, &capabilities, allow_shared);
+            let pool = TargetPool::build(&cx.device, size, &capabilities, allow_shared);
+            assert_eq!(pool.plan(), PoolPlan::IoSurface);
             assert!(
-                slots
+                pool.slots
                     .iter()
-                    .all(|slot| matches!(slot.backing, TargetBacking::Surface { .. }))
+                    .all(|slot| matches!(slot.backing, TargetBacking::IoSurface { .. }))
             );
-            assert_eq!(present_mode(&slots[0].backing), PresentMode::IoSurface);
-            assert!(zero_copy(&slots[0].backing));
-            assert_eq!(readback_bytes(&slots[0].backing, size.height), 0);
+            let facts = pool.facts();
+            assert_eq!(facts.present_mode, PresentMode::IoSurface);
+            assert!(facts.zero_copy);
+            assert_eq!(facts.readback_bytes, 0);
         }
         // A format the IOSurface path cannot present — the RGBA8 one a
         // non-Apple device grants — settles on the CPU readback pool.
         let mut readback_capabilities = capabilities;
         readback_capabilities.format = wgpu::TextureFormat::Rgba8Unorm;
-        let slots = targets(&cx.device, size, &readback_capabilities, false);
+        let pool = TargetPool::build(&cx.device, size, &readback_capabilities, false);
+        assert_eq!(pool.plan(), PoolPlan::Readback);
         assert!(
-            slots
+            pool.slots
                 .iter()
                 .all(|slot| matches!(slot.backing, TargetBacking::Readback { .. }))
         );
-        assert_eq!(present_mode(&slots[0].backing), PresentMode::Readback);
-        assert!(!zero_copy(&slots[0].backing));
+        let facts = pool.facts();
+        assert_eq!(facts.present_mode, PresentMode::Readback);
+        assert!(!facts.zero_copy);
         let padded_bytes_per_row =
             (size.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        assert_eq!(
-            readback_bytes(&slots[0].backing, size.height),
-            u64::from(padded_bytes_per_row) * u64::from(size.height)
-        );
-        // The pool facts describe that same fallback.
-        let (completed_tx, completed) = crossbeam_channel::unbounded();
-        let generation = Generation {
-            cx,
-            slots,
-            target_bytes: target_bytes(size, readback_capabilities.format),
-            shown: None,
-            established: Instant::now(),
-            completed_tx,
-            completed,
-        };
-        let facts = generation.facts();
-        assert_eq!(facts.present_mode, PresentMode::Readback);
-        assert_eq!(facts.target, size);
-        assert_eq!(facts.pool_slots, 3);
-        assert_eq!(facts.pool_in_flight, 0);
         assert_eq!(
             facts.readback_bytes,
             u64::from(padded_bytes_per_row) * u64::from(size.height)
         );
+        assert_eq!(facts.target, size);
+        assert_eq!(facts.pool_slots, TARGET_SLOTS as u32);
+        assert_eq!(facts.pool_in_flight, 0);
     }
 }
 
 /// The Windows half of the destruction-order characterization: a shared
 /// slot's texture is a raw D3D12 resource adopted into wgpu, so it must die
-/// before the device it was adopted on. `Generation` declares `cx` first and
-/// relies on its explicit `Drop` clearing the slots; dropping a real
-/// generation with adopted textures is the observable behavior that pins it.
-/// The test runs on a Windows machine (`scripts/verify.sh` only compiles it
-/// here).
+/// before the device it was adopted on. `DeviceGeneration` declares the pool
+/// and the texel readback service before its context, so fields drop in that
+/// order; dropping a real generation with adopted textures pins it. The test
+/// runs on a Windows machine (`scripts/verify.sh` only compiles it here).
 #[cfg(all(test, target_os = "windows"))]
 mod destruction_order_tests {
     use super::*;
@@ -2427,13 +2206,14 @@ mod destruction_order_tests {
         let cx = domain.acquire(0, events).expect("a D3D12 test device");
         let size = PhysicalSize::new(64, 64);
         let capabilities = cx.capabilities();
-        let slots = shared::slots(&cx.device, size, &capabilities)
-            .expect("shared texture slots on a D3D12 test device");
+        let pool = TargetPool::build(&cx.device, size, &capabilities, true);
+        assert_eq!(pool.plan(), PoolPlan::SharedTexture);
+        let readback = TexelReadbackService::new(cx.device.clone());
         let (completed_tx, completed) = crossbeam_channel::unbounded();
-        let generation = Generation {
+        let generation = DeviceGeneration {
+            pool,
+            readback,
             cx,
-            slots,
-            target_bytes: target_bytes(size, capabilities.format),
             shown: None,
             established: Instant::now(),
             completed_tx,

@@ -1573,6 +1573,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-render-host"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "nsh-render",
+ "nsh-render-wgpu",
+ "serde_json",
+]
+
+[[package]]
 name = "nsh-render-macos"
 version = "0.1.0"
 dependencies = [
@@ -1581,6 +1591,7 @@ dependencies = [
  "log",
  "nsh-platform-macos",
  "nsh-render",
+ "nsh-render-host",
  "nsh-render-wgpu",
  "objc2",
  "objc2-app-kit",
@@ -1626,6 +1637,7 @@ dependencies = [
  "log",
  "nsh-platform-windows",
  "nsh-render",
+ "nsh-render-host",
  "nsh-render-wgpu",
  "png",
  "serde_json",

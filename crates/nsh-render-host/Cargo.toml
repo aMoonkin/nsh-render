@@ -1,0 +1,13 @@
+[package]
+name = "nsh-render-host"
+description = "Shared native-component host glue for nsh-render presenters."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+log.workspace = true
+nsh-render.workspace = true
+nsh-render-wgpu.workspace = true
+serde_json.workspace = true

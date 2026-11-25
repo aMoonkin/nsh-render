@@ -115,6 +115,13 @@ impl WgpuDeviceDomain {
         self.inner.id
     }
 
+    /// The maximum ordered updates waiting in each worker channel. A host
+    /// that has to buffer messages before its worker exists uses the same
+    /// bound for its own queue.
+    pub fn update_capacity(&self) -> usize {
+        self.inner.options.update_capacity
+    }
+
     /// Starts a scene that shares this domain's device and resource cache.
     pub fn spawn<S: WgpuScene>(
         &self,

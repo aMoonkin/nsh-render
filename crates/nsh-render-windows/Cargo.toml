@@ -10,6 +10,7 @@ license.workspace = true
 log.workspace = true
 nsh-platform-windows.workspace = true
 nsh-render.workspace = true
+nsh-render-host.workspace = true
 nsh-render-wgpu.workspace = true
 png.workspace = true
 serde_json.workspace = true

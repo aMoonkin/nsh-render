@@ -40,7 +40,6 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
-    path::PathBuf,
     rc::Rc,
     sync::{
         Arc, Mutex, OnceLock,
@@ -95,15 +94,18 @@ use nsh_platform_windows::{
     windows::core::{BOOL, IUnknown, Interface},
 };
 use nsh_render::{
-    ButtonMask, FrameGate, Modifiers, PhysicalSize, PointerButton, PointerDevice, PointerId,
-    PointerInput, PointerPhase, RenderFrame, RenderInput, SceneUpdate, error_json,
-    protocol::{events, props},
+    Modifiers, PhysicalSize, RenderError, RenderFrame, RenderInput, SceneUpdate,
+    protocol::{codes, events},
+};
+use nsh_render_host::{
+    CaptureRequest, HostProp, PointerAdapter, PreSpawnMessage, PreSpawnQueue, forward_event,
+    gated_frame_sink,
 };
 use nsh_render_wgpu::{
-    AdapterLuid, RenderEvent, SharedTexturePool, TARGET_SLOTS, WgpuDeviceDomain, WgpuFrame,
-    WgpuHandle, WgpuScene,
+    AdapterLuid, EventSink, RenderEvent, SharedTexturePool, TARGET_SLOTS, WgpuDeviceDomain,
+    WgpuFrame, WgpuHandle, WgpuScene,
 };
-use serde_json::Value as JsonValue;
+use serde_json::{Value as JsonValue, json};
 
 /// How long after the last `draw` the clock keeps ticking. A window that
 /// stops painting — minimized, covered by another window, or on a locked
@@ -150,7 +152,7 @@ struct NativeRenderComponent {
     clock: Arc<ClockShared>,
     domain_id: u64,
     /// The mouse the window's views forwarded, as the scene hears it.
-    pointer: RefCell<PointerTrack>,
+    pointer: RefCell<PointerAdapter>,
     /// Whether the window composes the viewport instead of drawing it into
     /// its own surface. `NSH_RENDER_NO_COMPOSE` keeps the drawn path.
     compose: bool,
@@ -169,34 +171,13 @@ struct NativeRenderComponent {
     handle: RefCell<Option<WgpuHandle>>,
     /// Worker-bound messages received before the worker existed, replayed
     /// in order right after the spawn.
-    pending: RefCell<Vec<Pending>>,
-    /// Set once the pending queue overflowed (the drop is logged once).
-    pending_overflowed: bool,
+    pending: RefCell<PreSpawnQueue>,
+    /// Set once the pending queue overflow was reported.
+    pending_overflow_warned: bool,
+    /// The host's event sink, used to report a pre-spawn overflow with the
+    /// same protocol events as the worker.
+    events: EventSink,
 }
-
-/// A worker-bound message received before the first `draw` spawned the
-/// worker, replayed in order right after the spawn.
-enum Pending {
-    Update(SceneUpdate),
-    Continuous(bool),
-    FrameRate(Option<u32>),
-}
-
-impl Pending {
-    fn send(self, handle: &WgpuHandle) {
-        match self {
-            Self::Update(update) => handle.update(update),
-            Self::Continuous(continuous) => handle.set_continuous(continuous),
-            Self::FrameRate(rate) => handle.set_frame_rate(rate),
-        }
-    }
-}
-
-/// The pending queue's bound, matching the worker channel's default
-/// (`WgpuOptions::update_capacity`): a window that never paints cannot
-/// apply its updates anyway, so an unbounded queue would only grow until
-/// it did.
-const PENDING_LIMIT: usize = 4096;
 
 impl NativeRenderComponent {
     fn new<S: WgpuScene>(
@@ -206,39 +187,19 @@ impl NativeRenderComponent {
     ) -> Self {
         let alive = Arc::new(AtomicBool::new(true));
         let latest: Arc<Mutex<Option<WgpuFrame>>> = Arc::new(Mutex::new(None));
-        let frame_sink = Arc::new({
+        let frame_sink = gated_frame_sink(alive.clone(), {
             let context = context.clone();
-            let alive = alive.clone();
             let latest = latest.clone();
-            let gate = Mutex::new(FrameGate::default());
             move |frame: WgpuFrame| {
-                if !alive.load(Ordering::Acquire) {
-                    return;
-                }
-                // A frame from a superseded device generation must never
-                // reach the window: drop it at the sink.
-                let current = gate
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .accept(frame.serial(), frame.generation());
-                if !current {
-                    return;
-                }
                 *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
                 context.redraw();
             }
         });
-        let business_context = context.clone();
-        let error_context = context.clone();
-        let stats_context = context.clone();
-        let event_sink = Arc::new(move |event: RenderEvent| match event {
-            RenderEvent::Business { name, data } => business_context.emit(&name, data),
-            RenderEvent::Error(error) => error_context.emit(events::ERROR, error_json(&error)),
-            RenderEvent::Stats(stats) => {
-                stats_context.emit(events::FRAME_STATS, nsh_render::stats_json(stats));
-            }
-            _ => {}
+        let event_sink = forward_event({
+            let context = context.clone();
+            move |name, data| context.emit(name, data)
         });
+        let events = event_sink.clone();
         let spawn = {
             let domain = domain.clone();
             let scene = make_scene();
@@ -256,20 +217,14 @@ impl NativeRenderComponent {
         // `NSH_RENDER_CAPTURE_AFTER=<serial>` delays the capture past the
         // first frames (default 8), so a run can capture a settled or a
         // recovered viewport instead of the startup one.
-        let capture = std::env::var_os("NSH_RENDER_CAPTURE").map(|path| {
-            let after = std::env::var_os("NSH_RENDER_CAPTURE_AFTER")
-                .and_then(|after| after.to_str().map(str::to_owned))
-                .and_then(|after| after.parse::<u64>().ok())
-                .filter(|after| *after >= 1)
-                .unwrap_or(8);
-            (PathBuf::from(path), after)
-        });
+        let capture = CaptureRequest::from_env();
+        let pending_capacity = domain.update_capacity();
         Self {
             alive,
             latest,
             clock,
             domain_id,
-            pointer: RefCell::new(PointerTrack::default()),
+            pointer: RefCell::new(PointerAdapter::new()),
             compose: std::env::var_os("NSH_RENDER_NO_COMPOSE").is_none(),
             composed: RefCell::new(None),
             state: RefCell::new(DrawState {
@@ -279,8 +234,9 @@ impl NativeRenderComponent {
             domain,
             spawn: RefCell::new(Some(Box::new(spawn))),
             handle: RefCell::new(None),
-            pending: RefCell::new(Vec::new()),
-            pending_overflowed: false,
+            pending: RefCell::new(PreSpawnQueue::new(pending_capacity)),
+            pending_overflow_warned: false,
+            events,
         }
     }
 
@@ -313,30 +269,53 @@ impl NativeRenderComponent {
             ),
         }
         let handle = spawn();
-        let pending = std::mem::take(&mut *self.pending.borrow_mut());
+        let (pending, dropped) = {
+            let mut queue = self.pending.borrow_mut();
+            let messages = queue.drain();
+            (messages, queue.dropped())
+        };
         for message in pending {
-            message.send(&handle);
+            match message {
+                PreSpawnMessage::Update(update) => handle.update(update),
+                PreSpawnMessage::Continuous(continuous) => handle.set_continuous(continuous),
+                PreSpawnMessage::FrameRate(rate) => handle.set_frame_rate(rate),
+            }
+        }
+        if dropped > 0 {
+            // The window never painted while the queue filled: report the
+            // episode once, with the same event the worker's latch uses.
+            (self.events)(RenderEvent::Business {
+                name: events::OVERLOAD_RECOVERED.into(),
+                data: json!({ "dropped": dropped }),
+            });
         }
         *self.handle.borrow_mut() = Some(handle);
     }
 
     /// Delivers a worker-bound message, or queues it for the spawn replay
     /// when the first `draw` has not spawned the worker yet.
-    fn deliver(&mut self, message: Pending) {
+    fn deliver(&mut self, message: PreSpawnMessage) {
         match self.handle.get_mut() {
-            Some(handle) => message.send(handle),
+            Some(handle) => match message {
+                PreSpawnMessage::Update(update) => handle.update(update),
+                PreSpawnMessage::Continuous(continuous) => handle.set_continuous(continuous),
+                PreSpawnMessage::FrameRate(rate) => handle.set_frame_rate(rate),
+            },
             None => {
-                let pending = self.pending.get_mut();
-                if pending.len() >= PENDING_LIMIT {
-                    if !self.pending_overflowed {
-                        self.pending_overflowed = true;
-                        log::warn!(
-                            "nsh-render-windows: the window never painted and {PENDING_LIMIT} \
-                             updates are queued; dropping further ones until the first draw"
-                        );
-                    }
-                } else {
-                    pending.push(message);
+                if !self.pending.borrow_mut().push(message) && !self.pending_overflow_warned {
+                    self.pending_overflow_warned = true;
+                    let capacity = self.domain.update_capacity();
+                    log::warn!(
+                        "nsh-render-windows: the window never painted and {capacity} messages \
+                         are queued; dropping further ones until the first draw"
+                    );
+                    (self.events)(RenderEvent::Error(RenderError::new(
+                        codes::QUOTA_EXCEEDED,
+                        format!(
+                            "the pre-spawn render queue is full ({capacity}); further messages \
+                             are dropped until the first draw"
+                        ),
+                    )));
                 }
             }
         }
@@ -500,9 +479,9 @@ impl NativeRenderComponent {
                         generation: frame.generation,
                     });
                 }
-                let capture = state.capture.take_if(|(_, after)| frame.serial >= *after);
-                if let Some((path, _)) = capture {
-                    capture_frame(&path, &frame);
+                let capture = state.capture.take_if(|capture| capture.wants(frame.serial));
+                if let Some(capture) = capture {
+                    capture_frame(capture.path(), &frame);
                 }
             }
             WgpuFrame::Shared {
@@ -664,20 +643,12 @@ impl NativeComponent for NativeRenderComponent {
     }
 
     fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
-        if name == props::PAUSED {
-            self.deliver(Pending::Continuous(
-                !value.and_then(JsonValue::as_bool).unwrap_or(false),
-            ));
-        } else if name == props::FRAME_RATE {
-            // The viewport's frame-rate cap (`None`: the domain-level
-            // `WgpuOptions::frame_rate` fallback).
-            let rate = value
-                .and_then(JsonValue::as_f64)
-                .map(|rate| rate.round() as u32)
-                .filter(|rate| *rate >= 1);
-            self.deliver(Pending::FrameRate(rate));
+        match HostProp::parse(name, value) {
+            HostProp::Paused(paused) => self.deliver(PreSpawnMessage::Continuous(!paused)),
+            HostProp::FrameRate(rate) => self.deliver(PreSpawnMessage::FrameRate(rate)),
+            HostProp::Unknown => {}
         }
-        self.deliver(Pending::Update(SceneUpdate::Prop {
+        self.deliver(PreSpawnMessage::Update(SceneUpdate::Prop {
             name: name.into(),
             value: value.cloned(),
         }));
@@ -689,47 +660,49 @@ impl NativeComponent for NativeRenderComponent {
         // TSX side forwards them back as one `pointer` command per event
         // and this converts them into the scene's input protocol.
         if name == "pointer" {
-            let updates = pointer_updates(&mut self.pointer.borrow_mut(), args);
+            let updates = self.pointer.borrow_mut().updates(args);
             for input in updates {
-                self.deliver(Pending::Update(SceneUpdate::Input(RenderInput::Pointer(
-                    input,
-                ))));
+                self.deliver(PreSpawnMessage::Update(SceneUpdate::Input(
+                    RenderInput::Pointer(input),
+                )));
             }
             return;
         }
-        self.deliver(Pending::Update(SceneUpdate::Command {
+        self.deliver(PreSpawnMessage::Update(SceneUpdate::Command {
             name: name.into(),
             args: args.clone(),
         }));
     }
 
     fn set_animated_number(&mut self, name: &str, value: f64) {
-        self.deliver(Pending::Update(SceneUpdate::AnimatedNumber {
+        self.deliver(PreSpawnMessage::Update(SceneUpdate::AnimatedNumber {
             name: name.into(),
             value,
         }));
     }
 
     fn set_animated_color(&mut self, name: &str, value: u32) {
-        self.deliver(Pending::Update(SceneUpdate::AnimatedColor {
+        self.deliver(PreSpawnMessage::Update(SceneUpdate::AnimatedColor {
             name: name.into(),
             value,
         }));
     }
 
     fn wheel(&mut self, event: &Wheel) -> bool {
-        self.deliver(Pending::Update(SceneUpdate::Input(RenderInput::Scroll {
-            position: [event.x, event.y],
-            delta: [event.dx, event.dy],
-            precise: event.precise,
-            modifiers: Modifiers {
-                shift: event.shift,
-                control: event.ctrl,
-                alt: event.alt,
-                // The wheel event carries no meta bit.
-                meta: false,
+        self.deliver(PreSpawnMessage::Update(SceneUpdate::Input(
+            RenderInput::Scroll {
+                position: [event.x, event.y],
+                delta: [event.dx, event.dy],
+                precise: event.precise,
+                modifiers: Modifiers {
+                    shift: event.shift,
+                    control: event.ctrl,
+                    alt: event.alt,
+                    // The wheel event carries no meta bit.
+                    meta: false,
+                },
             },
-        })));
+        )));
         true
     }
 }
@@ -903,7 +876,7 @@ impl Devices {
 
 impl Composed {
     /// The visuals of a viewport, with no content until its first placement.
-    fn new(device: &IDCompositionDesktopDevice, capture: Option<(PathBuf, u64)>) -> Option<Self> {
+    fn new(device: &IDCompositionDesktopDevice, capture: Option<CaptureRequest>) -> Option<Self> {
         // SAFETY: plain calls on the live composition device, on the window's
         // thread.
         unsafe {
@@ -1154,9 +1127,8 @@ struct DrawState {
     resized: Option<(PhysicalSize, u32)>,
     /// The cached frame bitmap of the readback path.
     bitmap: Option<CachedBitmap>,
-    /// The capture path and the frame serial to capture from, taken once
-    /// written.
-    capture: Option<(PathBuf, u64)>,
+    /// The capture request, taken by the first frame it matches.
+    capture: Option<CaptureRequest>,
     /// The window's D3D11 device set, re-derived from the draw context: a
     /// device NSH replaced is a different one, and the pool opened on the old
     /// one goes with it.
@@ -1535,185 +1507,6 @@ fn frame_bitmap(dc: &ID2D1DeviceContext, frame: &RenderFrame, scale: f32) -> Opt
         return None;
     }
     Some(bitmap)
-}
-
-/// What the mouse did between two `pointer` commands: where it last was,
-/// which the scene's deltas come from, and the button a gesture runs for.
-#[derive(Default)]
-struct PointerTrack {
-    at: Option<[f32; 2]>,
-    /// The gesture's button. A right press starts one on its first move:
-    /// the host opens the context menu instead of reporting a press for
-    /// it, so no `down` comes.
-    button: Option<PointerButton>,
-}
-
-/// The scene's input for one `pointer` command — `{ phase, x, y, button,
-/// pressed, modifiers }`, where `button` is the button a `down`/`up`
-/// belongs to, `pressed` the button still held during a `move` (the JS
-/// `onMouseMove`'s `pressedButton`) and `modifiers` the JS `{shift,
-/// control, alt, platform}` object. The events of a drag replay as the
-/// scene's pointer phases, deltas included, so the TSX side keeps no
-/// drag state at all.
-fn pointer_updates(track: &mut PointerTrack, args: &JsonValue) -> Vec<PointerInput> {
-    let Some(phase) = args.get("phase").and_then(JsonValue::as_str) else {
-        return Vec::new();
-    };
-    let number = |name: &str| args.get(name).and_then(JsonValue::as_f64);
-    let (Some(x), Some(y)) = (number("x"), number("y")) else {
-        return Vec::new();
-    };
-    let position = [x as f32, y as f32];
-    let button = args
-        .get("button")
-        .and_then(JsonValue::as_str)
-        .map(pointer_button);
-    let held = args
-        .get("pressed")
-        .and_then(JsonValue::as_str)
-        .map(pointer_button);
-    let modifiers = pointer_modifiers(args.get("modifiers"));
-    let delta = track
-        .at
-        .map_or([0.0; 2], |at| [position[0] - at[0], position[1] - at[1]]);
-    let mut updates = Vec::new();
-    match phase {
-        "down" => {
-            if let Some(button) = button {
-                track.button = Some(button);
-                updates.push(pointer(
-                    PointerPhase::Down,
-                    position,
-                    [0.0; 2],
-                    Some(button),
-                    Some(button),
-                    modifiers,
-                ));
-            }
-        }
-        // A move carries the button still held: the first one after a
-        // press the host reports nothing for starts that button's gesture.
-        "move" => {
-            if let Some(held) = held {
-                if track.button != Some(held) {
-                    updates.push(pointer(
-                        PointerPhase::Down,
-                        position,
-                        [0.0; 2],
-                        Some(held),
-                        Some(held),
-                        modifiers,
-                    ));
-                    track.button = Some(held);
-                }
-                updates.push(pointer(
-                    PointerPhase::Move,
-                    position,
-                    delta,
-                    None,
-                    Some(held),
-                    modifiers,
-                ));
-            } else if track.button.take().is_some() {
-                // The release went to a view that is not this one: the
-                // drag cannot go on.
-                updates.push(pointer(
-                    PointerPhase::Cancel,
-                    position,
-                    [0.0; 2],
-                    None,
-                    None,
-                    modifiers,
-                ));
-            }
-        }
-        "up" => {
-            if let Some(button) = button {
-                if track.button == Some(button) {
-                    track.button = None;
-                }
-                updates.push(pointer(
-                    PointerPhase::Up,
-                    position,
-                    delta,
-                    Some(button),
-                    None,
-                    modifiers,
-                ));
-            }
-        }
-        "cancel" => {
-            if track.button.take().is_some() {
-                updates.push(pointer(
-                    PointerPhase::Cancel,
-                    position,
-                    [0.0; 2],
-                    None,
-                    None,
-                    modifiers,
-                ));
-            }
-        }
-        _ => {}
-    }
-    track.at = Some(position);
-    updates
-}
-
-/// One scene pointer input: `button` is the button that changed and `held`
-/// the one still down (its bit in `buttons`). The mouse reports no
-/// pressure: a button down reads as 0.5, as the DOM's
-/// `PointerEvent.pressure`.
-fn pointer(
-    phase: PointerPhase,
-    position: [f32; 2],
-    delta: [f32; 2],
-    button: Option<PointerButton>,
-    held: Option<PointerButton>,
-    modifiers: Modifiers,
-) -> PointerInput {
-    let mut buttons = ButtonMask::NONE;
-    if let Some(held) = held {
-        buttons.insert(held);
-    }
-    PointerInput {
-        phase,
-        position,
-        delta,
-        button,
-        buttons,
-        modifiers,
-        pointer: PointerId(0),
-        device: PointerDevice::Mouse,
-        pressure: if held.is_some() { 0.5 } else { 0.0 },
-        tilt: [0.0, 0.0],
-    }
-}
-
-/// The JS `{shift, control, alt, platform}` object as the scene's
-/// modifiers.
-fn pointer_modifiers(modifiers: Option<&JsonValue>) -> Modifiers {
-    let held = |name: &str| {
-        modifiers
-            .and_then(|modifiers| modifiers.get(name))
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false)
-    };
-    Modifiers {
-        shift: held("shift"),
-        control: held("control"),
-        alt: held("alt"),
-        meta: held("platform"),
-    }
-}
-
-/// The JS `MouseButton` name as the scene's button.
-fn pointer_button(name: &str) -> PointerButton {
-    match name {
-        "right" => PointerButton::Right,
-        "middle" => PointerButton::Middle,
-        _ => PointerButton::Left,
-    }
 }
 
 /// Writes one readback frame as a PNG at `path`: `RenderFrame.size` is in

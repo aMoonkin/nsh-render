@@ -13,7 +13,7 @@ use std::{
     ptr::NonNull,
     rc::Rc,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -38,14 +38,11 @@ use nsh_platform_macos::{
     },
 };
 use nsh_render::{
-    ButtonMask, FrameGate, Key, KeyPhase, PhysicalSize, PointerButton, PointerDevice, PointerId,
-    PointerInput, PointerPhase, RenderFrame, RenderInput, SceneUpdate, error_json,
-    protocol::{events, props},
-    stats_json,
+    ButtonMask, Key, KeyPhase, PhysicalSize, PointerButton, PointerDevice, PointerId, PointerInput,
+    PointerPhase, RenderFrame, RenderInput, SceneUpdate,
 };
-use nsh_render_wgpu::{
-    RenderEvent, SharedIOSurface, WgpuDeviceDomain, WgpuFrame, WgpuHandle, WgpuScene,
-};
+use nsh_render_host::{CaptureRequest, HostProp, forward_event, gated_frame_sink};
+use nsh_render_wgpu::{SharedIOSurface, WgpuDeviceDomain, WgpuFrame, WgpuHandle, WgpuScene};
 use objc2_core_foundation::CGRect;
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetBytesPerRow,
@@ -104,21 +101,16 @@ impl NativeRenderComponent {
         }
 
         let presenter = MainThreadView::new(&view);
-        let frame_sink = Arc::new({
+        let frame_sink = gated_frame_sink(presenter.alive.clone(), {
             let presenter = presenter.clone();
             move |frame: WgpuFrame| {
                 let presenter = presenter.clone();
                 DispatchQueue::main().exec_sync(move || presenter.present(frame));
             }
         });
-        let business_context = context.clone();
-        let error_context = context.clone();
-        let stats_context = context.clone();
-        let event_sink = Arc::new(move |event: RenderEvent| match event {
-            RenderEvent::Business { name, data } => business_context.emit(&name, data),
-            RenderEvent::Error(error) => error_context.emit(events::ERROR, error_json(&error)),
-            RenderEvent::Stats(stats) => stats_context.emit(events::FRAME_STATS, stats_json(stats)),
-            _ => {}
+        let event_sink = forward_event({
+            let context = context.clone();
+            move |name, data| context.emit(name, data)
         });
         let handle = domain.spawn(make_scene(), frame_sink, event_sink);
         view.ivars().handle.replace(Some(handle.clone()));
@@ -130,17 +122,7 @@ impl NativeRenderComponent {
         view.ivars()
             .clock
             .replace(Some(clock::Clock::new(&view, domain, handle.clone())));
-        if let Some(path) = std::env::var_os("NSH_RENDER_CAPTURE") {
-            // `NSH_RENDER_CAPTURE_AFTER=<serial>` delays the capture past
-            // the first frames (default 8), so a run can capture a settled
-            // or a recovered viewport instead of the startup one.
-            let after = std::env::var_os("NSH_RENDER_CAPTURE_AFTER")
-                .and_then(|after| after.to_str().map(str::to_owned))
-                .and_then(|after| after.parse::<u64>().ok())
-                .filter(|after| *after >= 1)
-                .unwrap_or(8);
-            view.ivars().capture.replace(Some((path.into(), after)));
-        }
+        view.ivars().capture.replace(CaptureRequest::from_env());
         resize(&view);
         Self {
             view,
@@ -169,17 +151,10 @@ impl NativeComponent for NativeRenderComponent {
     }
 
     fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
-        if name == props::PAUSED {
-            self.handle
-                .set_continuous(!value.and_then(JsonValue::as_bool).unwrap_or(false));
-        } else if name == props::FRAME_RATE {
-            // The viewport's frame-rate cap (`None`: the domain-level
-            // `WgpuOptions::frame_rate` fallback).
-            let rate = value
-                .and_then(JsonValue::as_f64)
-                .map(|rate| rate.round() as u32)
-                .filter(|rate| *rate >= 1);
-            self.handle.set_frame_rate(rate);
+        match HostProp::parse(name, value) {
+            HostProp::Paused(paused) => self.handle.set_continuous(!paused),
+            HostProp::FrameRate(rate) => self.handle.set_frame_rate(rate),
+            HostProp::Unknown => {}
         }
         self.handle.update(SceneUpdate::Prop {
             name: name.into(),
@@ -213,8 +188,8 @@ impl NativeComponent for NativeRenderComponent {
 struct NativeRenderViewIvars {
     handle: RefCell<Option<WgpuHandle>>,
     clock: RefCell<Option<clock::Clock>>,
-    /// The capture path and the frame serial to capture from.
-    capture: RefCell<Option<(std::path::PathBuf, u64)>>,
+    /// The capture request, taken by the first frame it matches.
+    capture: RefCell<Option<CaptureRequest>>,
     /// The pointer buttons currently held, in press order: the source of
     /// the `buttons` mask and of the cancels sent when a drag is
     /// interrupted.
@@ -635,7 +610,6 @@ fn resize(view: &NativeRenderView) {
 struct MainThreadView {
     address: usize,
     alive: Arc<AtomicBool>,
-    gate: Arc<Mutex<FrameGate>>,
 }
 
 impl MainThreadView {
@@ -643,25 +617,13 @@ impl MainThreadView {
         Self {
             address: view as *const NativeRenderView as usize,
             alive: Arc::new(AtomicBool::new(true)),
-            gate: Arc::new(Mutex::new(FrameGate::default())),
         }
     }
 
     fn present(self, frame: WgpuFrame) {
+        // The frame sink already gated the generation; a queued hop can
+        // still outlive the component, so the liveness check stays.
         if !self.alive.load(Ordering::Acquire) {
-            return;
-        }
-        // A frame from a superseded device generation must never reach the
-        // layer: drop it here, at the presenter. This is the last line of
-        // defense — the worker already abandons a dead generation's frames
-        // with its completion channel, but a queued presentation can still
-        // outlive the generation that produced it.
-        let current = self
-            .gate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .accept(frame.serial(), frame.generation());
-        if !current {
             return;
         }
         // SAFETY: this method only runs on the main queue. The component owns
@@ -688,9 +650,9 @@ fn present(view: &NativeRenderView, frame: WgpuFrame) {
         .ivars()
         .capture
         .borrow_mut()
-        .take_if(|(_, after)| serial >= *after);
-    if let Some((path, _)) = capture {
-        capture_window(view, &path);
+        .take_if(|capture| capture.wants(serial));
+    if let Some(capture) = capture {
+        capture_window(view, capture.path());
     }
 }
 

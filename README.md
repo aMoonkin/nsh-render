@@ -67,12 +67,44 @@ component, render worker, target pool, input transport and presentation.
 Linux, mobile and direct native backends are subsequent work. The Windows
 presenter shares D3D12 textures with the window's D3D11 device and shows them
 through a DirectComposition visual, so the frames reach the screen without a
-CPU copy; CPU readback stays as the fallback. The public API is not stable. The demo's
+CPU copy; CPU readback stays as the fallback. The crates are version 0.1: the
+public Rust API only changes additively within a minor version, and any
+breaking change is listed with a migration path. The TSX wire protocol (prop,
+command and event names and their payloads) is a live contract and does not
+change silently. The demo's
 click selection renders an id pass and reads the texel under the cursor
 back asynchronously — a real GPU pick, still without ray casting or a BVH.
 
-The engineering roadmap from this slice to a reliable render component is
-in [docs/roadmap.md](docs/roadmap.md).
+The crate and module boundaries, the GPU lifetime rules and the wire
+protocol are recorded in [docs/architecture.md](docs/architecture.md). The
+engineering roadmap from this slice to a reliable render component is in
+[docs/roadmap.md](docs/roadmap.md).
+
+### Statistics
+
+`frameStats` is the runtime truth, and its counters mean:
+
+- `ticks` counts vsync ticks received; `rendered` the frames they produced;
+  `skippedInvisible`/`skippedCapped`/`skippedBusy` the ticks that produced
+  none, by reason.
+- `submitted` and `rendered` advance together today (every rendered frame is
+  submitted in the same turn); `displayed` counts hand-offs to the platform
+  presenter, not frames the compositor painted — on Windows a newer frame may
+  replace an undrawn one before the next paint.
+- `coalesced` counts updates the update queue folded because a newer write to
+  the same state superseded them.
+- The `*_ms` timings are averages and worst cases over the same completed
+  one-second window as the `pacing` log line and `effectiveRate`.
+
+### Windows visibility
+
+macOS reports each view's visibility, so a hidden or occluded viewport
+receives no ticks and does no work. NSH's Windows host has no per-view
+visibility callback, so the Windows clock is a **domain-wide paint gate**:
+one clock thread per device domain ticks while any viewport of the domain
+painted within the last 500 ms. A covered viewport of a painting domain can
+still receive ticks; per-view visibility needs a host callback and is future
+work.
 
 ## DCC example
 
@@ -245,9 +277,19 @@ material/normal colors.
 ## Test
 
 ```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets
+scripts/verify.sh          # the full local matrix; exits non-zero on failure
+scripts/verify.sh --quick  # host-only: fmt, clippy, tests, docs
 ```
+
+`scripts/verify.sh` runs formatting, clippy with `-D warnings`, the workspace
+tests, documentation, the demo host check, the Windows and wasm cross-checks,
+the demo's wasm check and the dependency-direction check. Every step logs
+under `target/verify/`.
+
+On a machine with an unlocked GUI session, `scripts/smoke-macos.sh` launches
+the demo host through a temporary `.app` and captures the window to
+`target/verify/smoke-macos.png`; it reports SKIP (exit 2) when the screen is
+locked.
 
 To exercise the real AppKit renderer and capture the window through the same
 `cacheDisplayInRect:` mechanism used by NSH's native tests:

@@ -1,0 +1,217 @@
+# Architecture
+
+This document records the crate and module boundaries, the ownership rules
+around the GPU, the wire protocol and the platform differences. It is the
+reference the framework's reviews and tests assume; `docs/refactor-plan.md`
+records the refactor that produced it.
+
+## Crates and dependency direction
+
+```text
+vendor/nsh  (read-only upstream)
+  └─ nsh-platform-macos / nsh-platform-windows
+        └─ nsh-render-macos / nsh-render-windows ──┐
+                                                   ├─> nsh-render-host ─> nsh-render-wgpu ─> nsh-render
+nsh-render-web ────────────────────────────────────┘              (wgpu also used directly by web)
+```
+
+- **`nsh-render`** is the backend-neutral contract and the wire vocabulary.
+  It does not depend on wgpu, NSH or a platform.
+- **`nsh-render-wgpu`** owns the wgpu device domain, the scene worker, the
+  GPU-side target pool and texel readback.
+- **`nsh-render-host`** owns the native-component host rules shared by the
+  platform presenters: host props, capture environment variables, event
+  forwarding, the frame gate, the JS pointer state machine and the
+  pre-spawn queue. It has no vendor or platform dependency, so its logic is
+  testable on any machine.
+- **`nsh-render-macos` / `nsh-render-windows`** own the NSH component, the
+  native view/window, the display side of the presenter, the platform clock
+  and input mapping.
+- **`nsh-render-web`** is the independent WebGPU offscreen presenter.
+
+The dependency direction is checked by `scripts/verify.sh`: `nsh-render`
+must not depend on wgpu, NSH or a platform crate, and `nsh-render-host`
+must not depend on NSH, a platform crate or an Objective-C/Win32 binding.
+
+## Module map
+
+```text
+crates/nsh-render/src/
+  lib.rs              re-exports only
+  update.rs           SceneUpdate, UpdateQueue (coalescing)
+  input.rs            RenderInput, PointerInput, Key, Modifiers, ButtonMask
+  frame.rs            PhysicalSize, RenderFrame, FrameGate
+  presentation.rs     PresentMode (wire values unchanged)
+  stats.rs            RenderStats
+  readback.rs         ReadbackRequest/Result, MAX_READBACK_BYTES
+  error.rs            RenderError
+  protocol.rs         events/props/codes, stats_json, error_json
+
+crates/nsh-render-wgpu/src/
+  lib.rs              public contract (handle, frame, scene traits) and spawn
+  control.rs          ViewportControl: the one visible/continuous/rate/size/scale state
+  clock.rs            DomainClock: vsync de-duplication, fan-out, rate aggregate
+  device/             domain, adapter, context, options, cache, loss
+  capabilities.rs     target capability preference/grant/negotiation
+  present/            TargetPool, TargetSlot, TargetBacking, PresenterFacts,
+                      PoolPlan/PoolDecision, readback/iosurface/shared_texture
+  texel_readback.rs   one generation's staging buffers and pending readbacks
+  event.rs            typed host-event payloads and their one wire()
+  worker/             mod (loop), message, schedule, recovery, pacing,
+                      generation, render, tests/
+
+crates/nsh-render-host/src/
+  control.rs          HostProp::parse (paused, frameRate)
+  capture.rs          CaptureRequest (NSH_RENDER_CAPTURE/_AFTER)
+  events.rs           forward_event (Business/Error/Stats)
+  frame.rs            gated_frame_sink (liveness + FrameGate)
+  pointer.rs          PointerAdapter (JS pointer command -> PointerInput)
+  pending.rs          PreSpawnQueue (bounded pre-spawn messages)
+
+crates/nsh-render-macos/src/    lib.rs, host.rs, view.rs, presenter.rs, capture.rs, input.rs, clock.rs
+crates/nsh-render-windows/src/  lib.rs, host.rs, presenter/{mod,shared,readback}.rs,
+                                composed.rs, clock.rs, capture.rs
+crates/nsh-render-web/src/      lib.rs (WebGPU offscreen presenter)
+```
+
+## GPU lifetime and ownership
+
+A worker distinguishes four lifetimes:
+
+1. **The scene** owns CPU application state and survives restarts.
+2. **The device generation** is a domain-wide counter bumped on every device
+   creation. `WgpuContext::generation` names it.
+3. **`DeviceGeneration`** owns everything derived from one generation: the
+   `TargetPool`, the `TexelReadbackService` and the `WgpuContext`, plus the
+   completion channel. Its fields are declared in that order, and Rust drops
+   fields in declaration order — so the Windows adopted D3D12 textures and
+   the readback staging buffers die before the device they belong to. Do not
+   reorder those fields.
+4. **The target pool** holds `TARGET_SLOTS` slots built for one `PoolPlan`
+   (readback, IOSurface or shared texture). A slot is picked only when it is
+   not in flight and the presenter released it: a readback slot is free once
+   its completion was collected, an Apple surface once it is neither the last
+   shown slot nor `IOSurfaceIsInUse`, a Windows shared slot once the host's
+   consumed fence passed it.
+
+A restart reports the cause as an `error`, drops the `DeviceGeneration`
+(which drops buffers, fences and textures and closes the completion channel,
+so late callbacks go nowhere), backs off, acquires the domain's device,
+calls the scene's `teardown`/`setup` and reports `deviceReady` (first
+generation) or `deviceRecovered`.
+
+## Control plane and data plane
+
+`ViewportControl` is the single shared state for visibility, continuous
+mode, the frame-rate cap, the target size and the scale factor. The handle
+writes it; the worker and the domain clock read it. These changes are never
+messages and cannot be lost to a full update channel.
+
+The bounded update channel carries ordered business updates (`Update`),
+ticks (`Tick`, droppable — the worker folds them into one frame and the
+domain counts full-channel tick drops) and resets (`Reset`, sent with a
+blocking send so it is neither lost nor reordered). Shutdown is an atomic
+flag plus a best-effort wake: the flag is the truth.
+
+## Wire protocol
+
+The native-component protocol is a live contract with the app's TSX code;
+`nsh-render/src/protocol.rs` is its single owner.
+
+Events: `deviceReady`, `deviceRecovered`, `targetChanged`,
+`overloadRecovered`, `frameStats`, `error`.
+Props interpreted by the host: `paused`, `frameRate`. Every other prop,
+command and input is forwarded to the scene unchanged.
+
+Error codes: `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`,
+`ERR_NSH_RENDER_INVALID_OPERATION`, `ERR_NSH_QUOTA_EXCEEDED`,
+`ERR_NSH_RENDER_DEVICE_LOST`, `ERR_NSH_RENDER_RECOVERY_EXHAUSTED`,
+`ERR_NSH_RENDER_READBACK_{TOO_LARGE,OUT_OF_BOUNDS,UNSUPPORTED_FORMAT}`,
+`ERR_NSH_RENDER_FORCED_FAILURE`.
+
+`frameStats` keys: `submitted`, `displayed`, `coalesced`, `ticks`,
+`rendered`, `skippedInvisible`, `skippedCapped`, `skippedBusy`,
+`tickTimestamp`, `tickInterval`, `effectiveRate`, `presentMode`,
+`generation`, `targetWidth`, `targetHeight`, `targetBytes`, `poolSlots`,
+`poolInFlight`, `readbackBytes`, `updateMs`, `updateMsMax`, `encodeMs`,
+`encodeMsMax`, `presentMs`, `presentMsMax`, `slotCycleMs`,
+`slotCycleMsMax`. `presentMode` is `iosurface`, `sharedTexture`, `dmaBuf`
+or `readback`.
+
+## Statistics semantics
+
+- `ticks` counts vsync ticks received; `rendered` the frames those ticks
+  produced; `skippedInvisible`/`skippedCapped`/`skippedBusy` the ticks that
+  produced none, by reason.
+- `submitted` and `rendered` advance together today: every frame a tick
+  renders is submitted in the same turn. They stay separate for a future
+  non-tick submission.
+- `displayed` counts hand-offs to the platform presenter, not frames the
+  compositor painted: on Windows a newer frame may replace an undrawn one
+  before the next paint.
+- `coalesced` counts updates the update queue folded because a newer write
+  to the same state superseded them.
+- `*_ms` timings are averages and maxima over the last completed one-second
+  diagnostic window — the same window the `pacing` log line describes.
+
+## Platform differences
+
+- **macOS**: each visible view arms its own `NSView.displayLink`; the domain
+  de-duplicates the callbacks of one vsync and fans one tick out to visible
+  workers. Hiding a view (hidden, minimized, occluded, off screen, zero
+  sized) stops its link and reports the viewport invisible.
+- **Windows**: the host gives a component no visibility callback. One clock
+  thread per device domain paces on `DwmFlush` and ticks while any viewport
+  of the domain painted within the last 500 ms. Visibility is therefore a
+  **domain-wide paint gate**, not per-view: a covered viewport of a painting
+  domain can still receive ticks. Per-view visibility needs a host callback
+  and is future work.
+- Windows frames reach the screen through a shared D3D12 texture copied into
+  a window-owned snapshot, or through CPU readback when the shared path is
+  unavailable; a capture run selects readback because a shared frame has no
+  pixels to dump.
+
+## Verification matrix
+
+Run `scripts/verify.sh` for the full local matrix (format, clippy with
+`-D warnings`, workspace tests, docs, the demo host, Windows and wasm
+cross-checks, the demo wasm check and the dependency-direction check). Every
+step logs under `target/verify/` and any failure exits non-zero.
+`scripts/verify.sh --quick` runs the host-only subset.
+
+On a Windows machine:
+
+```sh
+cargo test -p nsh-render-wgpu -p nsh-render-host -p nsh-render-windows
+NSH_RENDER_CAPTURE=... nsh run -v examples/dcc-demo
+NSH_RENDER_NO_COMPOSE=1 NSH_RENDER_CAPTURE=... nsh run -v examples/dcc-demo
+```
+
+On a machine with an unlocked GUI session (macOS):
+
+```sh
+scripts/smoke-macos.sh    # capture through a temporary .app; skips if locked
+NSH_RENDER_FORCE_DEVICE_LOST=30 nsh run -v examples/dcc-demo
+NSH_RENDER_FORCE_SETUP_FAILURE=2 nsh run -v examples/dcc-demo
+NSH_RENDER_FORCE_HIDDEN=180,destroy nsh run -v examples/dcc-demo
+NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo
+```
+
+The web presenter is verified with `nsh run --target web` (wasm target,
+`llvm-ar`, `wasm-bindgen-cli`; see the README).
+
+## Review checklist
+
+- GPU pass resources belong to the scene; the final target belongs to
+  `nsh-render-wgpu`'s present module; display-side resources belong to the
+  platform host.
+- Protocol strings live only in `nsh-render/src/protocol.rs` or
+  `nsh-render-host`; other crates use the constants.
+- The control plane is lossless; the update plane is bounded and may drop
+  (with the overload episode reported once).
+- `DeviceGeneration` owns the pool, the texel readback service and the
+  context, in that field order.
+- Tests for a module live in `<module>/tests.rs` (or `worker/tests/` with
+  shared support); a new pure rule gets a truth-table test.
+- Every change runs `scripts/verify.sh`; a Windows-only change needs a
+  Windows machine run, not just the cross-check.

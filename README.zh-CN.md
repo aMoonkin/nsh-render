@@ -44,7 +44,9 @@
   和渲染目标。
 
 Linux、移动端与直接原生后端是后续工作。Windows presenter 已经与窗口的 D3D11 设备共享
-D3D12 纹理，并经 DirectComposition visual 上屏，帧不再经过 CPU 拷贝；CPU 回读仅作回退。公共 API 尚不稳定。示例的
+D3D12 纹理，并经 DirectComposition visual 上屏，帧不再经过 CPU 拷贝；CPU 回读仅作回退。这些 crate 处于 0.1：公开 Rust API 在同一 minor 版本内只做增量变更；
+任何破坏性变更都会单列并给出迁移路径。TSX wire 协议（prop、command、event 的名字与 payload）
+是活契约，不会静默变更。示例的
 点击选中会渲染一个 id pass，并异步读回光标下的 texel——这是真实的 GPU 拾取，但仍然没有
 ray casting 或 BVH。
 
@@ -76,6 +78,13 @@ domain, NativeHost::default)`。`native/src/scene.rs` 存放两条呈现路径�
 `error`。像素从不经过 JavaScript；由 presenter 呈现。在示例日志中，两个视口报告相同的
 device domain id 和 Metal backend，并且都打出 "render target presentation: IOSurface
 (BGRA8Unorm)"。
+
+## Windows 可见性
+
+macOS 会逐视图报告可见性，因此隐藏或被遮挡的视口不会收到 tick，也不做任何工作。NSH 的 Windows
+host 没有逐视图的可见性回调，所以 Windows 的时钟是 **domain 级的 paint gate**：每个设备域一个
+时钟线程，只要该域的任一视口在最近 500 ms 内绘制过就持续发 tick。一个正在绘制的域里被遮挡的视口
+仍可能收到 tick；逐视图可见性需要 host 提供回调，属于后续工作。
 
 ## 帧时钟与可见性（macOS）
 
@@ -178,9 +187,14 @@ cargo run --manifest-path vendor/nsh/Cargo.toml -p nsh-cli -- run "$PWD/examples
 ## 测试
 
 ```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets
+scripts/verify.sh          # 完整本地验证；任何一步失败就以非零退出
+scripts/verify.sh --quick  # 仅宿主机：fmt、clippy、测试、文档
 ```
+
+`scripts/verify.sh` 依次运行格式化、`-D warnings` 的 clippy、workspace 测试、文档、
+demo host 检查、Windows/wasm 交叉检查、demo 的 wasm 检查以及依赖方向检查；每一步的日志在
+`target/verify/`。在未锁屏的 GUI 会话里，`scripts/smoke-macos.sh` 会把 demo host 包进临时
+`.app` 启动并把窗口截图写入 `target/verify/smoke-macos.png`；锁屏时它以 SKIP（退出码 2）结束。
 
 要通过与 NSH 原生测试相同的 `cacheDisplayInRect:` 机制运行真实的 AppKit 渲染器并抓取窗口：
 

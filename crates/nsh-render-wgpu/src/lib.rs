@@ -63,12 +63,12 @@ use std::{
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
 use nsh_render::{
     PhysicalSize, PresentMode, ReadbackRequest, ReadbackResult, RenderError, RenderFrame,
-    RenderStats, SceneUpdate, UpdateQueue,
-    protocol::{codes, events},
+    RenderStats, SceneUpdate, UpdateQueue, protocol::codes,
 };
-use serde_json::{Value as JsonValue, json};
+use serde_json::Value as JsonValue;
 
 mod domain;
+mod event;
 mod readback;
 mod shared;
 #[cfg(target_vendor = "apple")]
@@ -445,10 +445,7 @@ impl WgpuHandle {
 /// Ends an overload episode: the burst's drops, counted across the handle's
 /// channel and the worker's update queue, are reported once.
 fn emit_overload_recovered(event_sink: &EventSink, dropped: u64) {
-    (event_sink)(RenderEvent::Business {
-        name: events::OVERLOAD_RECOVERED.into(),
-        data: json!({ "dropped": dropped }),
-    });
+    event::emit(event_sink, &event::OverloadRecovered { dropped });
 }
 
 pub(crate) fn spawn<S: WgpuScene>(
@@ -1152,32 +1149,30 @@ impl<S: WgpuScene> Worker<S> {
             // the domain granted, before the first frame's statistics. It
             // goes out after the pool is built so `zeroCopy` describes the
             // presentation path frames will actually take.
-            let mut ready = json!({
-                "domainId": self.domain.id(),
-                "backend": cx.adapter.backend.to_str(),
-                "adapter": cx.adapter.name.as_str(),
-                "generation": cx.generation,
-                "zeroCopy": slots
-                    .first()
-                    .is_some_and(|slot| zero_copy(&slot.backing)),
-            });
-            if let Some(luid) = cx.adapter_luid() {
-                ready["adapterLuid"] = json!({ "high": luid.high, "low": luid.low });
-            }
-            cx.emit(events::DEVICE_READY, ready);
+            event::emit(
+                &self.event_sink,
+                &event::DeviceReady {
+                    domain_id: self.domain.id(),
+                    backend: cx.adapter.backend,
+                    adapter: cx.adapter.name.clone(),
+                    adapter_luid: cx.adapter_luid(),
+                    generation: cx.generation,
+                    zero_copy: slots.first().is_some_and(|slot| zero_copy(&slot.backing)),
+                },
+            );
         }
         let (completed_tx, completed) = crossbeam_channel::unbounded();
         if !self.target_reported {
             self.target_reported = true;
             let downgrades = self.domain.target_downgrades();
             if !downgrades.is_empty() {
-                cx.emit(
-                    events::TARGET_CHANGED,
-                    json!({
-                        "requested": self.options.target.json(),
-                        "granted": capabilities.json(),
-                        "reasons": downgrades,
-                    }),
+                event::emit(
+                    &self.event_sink,
+                    &event::TargetChanged {
+                        requested: &self.options.target,
+                        granted: &capabilities,
+                        reasons: downgrades,
+                    },
                 );
             }
         }
@@ -1579,14 +1574,14 @@ impl<S: WgpuScene> Worker<S> {
             match self.establish() {
                 Ok(()) => {
                     if restarting {
-                        (self.event_sink)(RenderEvent::Business {
-                            name: events::DEVICE_RECOVERED.into(),
-                            data: json!({
-                                "generation": self.previous_generation,
-                                "attempts": attempt,
-                                "cause": cause.code,
-                            }),
-                        });
+                        event::emit(
+                            &self.event_sink,
+                            &event::DeviceRecovered {
+                                generation: self.previous_generation,
+                                attempts: attempt,
+                                cause: cause.code,
+                            },
+                        );
                     }
                     return true;
                 }
@@ -2451,6 +2446,7 @@ mod destruction_order_tests {
 
 #[cfg(test)]
 mod recovery_tests {
+    use serde_json::json;
     use std::{
         sync::{
             Mutex,
@@ -3735,6 +3731,7 @@ mod readback_tests {
 
 #[cfg(test)]
 mod target_tests {
+    use serde_json::json;
     use std::{
         sync::{
             Arc, Mutex,

@@ -26,15 +26,21 @@ use crate::presentation::PresentMode;
 /// numbers, and a window without renders reads as zero.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct RenderStats {
-    /// Frames submitted to wgpu.
+    /// Frames submitted to wgpu. Every frame rendered today is also
+    /// submitted, so this advances with `rendered`; a future non-tick
+    /// submission would separate them.
     pub submitted: u64,
-    /// Frames delivered to the presenter.
+    /// Frames delivered to the platform presenter — a hand-off count, not
+    /// a count of frames the compositor actually put on screen (on Windows
+    /// a newer frame may replace an undrawn one before the next paint).
     pub displayed: u64,
-    /// Drawing requests coalesced because a newer one superseded them.
+    /// Updates folded by the update queue because a newer write to the same
+    /// state (a prop, an animated value or a pointer move) superseded them.
     pub coalesced: u64,
     /// Vsync ticks received from the domain's clock.
     pub ticks: u64,
-    /// Frames rendered in response to ticks.
+    /// Frames rendered in response to ticks. Today every rendered frame is
+    /// submitted in the same turn, so this advances with `submitted`.
     pub rendered: u64,
     /// Ticks skipped because the viewport was invisible or zero-sized.
     pub skipped_invisible: u64,

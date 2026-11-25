@@ -1,0 +1,537 @@
+//! The scene worker: its loop, messages, schedule, recovery, pacing and
+//! frame rendering.
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use crossbeam_channel::{Receiver, RecvTimeoutError};
+use nsh_render::{PhysicalSize, RenderError, RenderStats, UpdateQueue, protocol::codes};
+
+#[cfg(target_os = "windows")]
+use crate::present::PoolDecision;
+use crate::present::TargetPool;
+use crate::texel_readback::TexelReadbackService;
+use crate::{
+    EventSink, FrameSink, OverloadLatch, RenderEvent, WgpuDeviceDomain, WgpuOptions, WgpuScene,
+    emit_overload_recovered, event,
+};
+
+pub(crate) mod generation;
+pub(crate) mod message;
+pub(crate) mod pacing;
+pub(crate) mod recovery;
+pub(crate) mod render;
+pub(crate) mod schedule;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use message::WorkerMessage;
+
+use generation::{DeviceGeneration, PresenterState};
+use pacing::{PacingWindow, Timings};
+use recovery::Diagnostics;
+use schedule::RenderSchedule;
+
+/// One scene's render worker: owns the scene, the pending updates and the
+/// current device generation, and drives recovery after a failure.
+pub(crate) struct Worker<S> {
+    /// The worker's id, for the pacing log.
+    pub(crate) id: u64,
+    pub(crate) scene: S,
+    pub(crate) domain: WgpuDeviceDomain,
+    pub(crate) rx: Receiver<WorkerMessage>,
+    pub(crate) frame_sink: FrameSink,
+    pub(crate) event_sink: EventSink,
+    pub(crate) options: WgpuOptions,
+    pub(crate) diagnostics: Diagnostics,
+    pub(crate) generation: Option<DeviceGeneration>,
+    /// The generation of the last acquired device (0 before the first).
+    pub(crate) previous_generation: u64,
+    /// The shared-pool fallback state of the current generation.
+    pub(crate) presenter: PresenterState,
+    /// Whether the granted-target report (`targetChanged`) was emitted: it
+    /// goes out once per worker, after the first successful establish —
+    /// a restart grants the same capabilities, so re-reporting would be
+    /// noise.
+    pub(crate) target_reported: bool,
+    /// The viewport's scale factor, re-applied to each generation's context.
+    pub(crate) scale_factor: f32,
+    /// Restarts since the last generation that reached `stable_for`.
+    pub(crate) restart_streak: u32,
+    pub(crate) updates: UpdateQueue,
+    /// The overload episode shared with the handle.
+    pub(crate) overload: Arc<OverloadLatch>,
+    /// The worker's completed loop turns, shared with the handle.
+    pub(crate) progress: Arc<AtomicU64>,
+    pub(crate) size: PhysicalSize,
+    pub(crate) continuous: bool,
+    pub(crate) serial: u64,
+    pub(crate) stats: RenderStats,
+    /// Whether the platform reports the viewport visible: an invisible one
+    /// receives no ticks and renders nothing.
+    pub(crate) visible: bool,
+    /// The viewport's frame-rate cap from its `frameRate` prop (`None`: the
+    /// domain-level `WgpuOptions::frame_rate` fallback).
+    pub(crate) frame_rate: Option<u32>,
+    /// What is dirty, what tick is owed and the stall/rate bookkeeping.
+    pub(crate) schedule: RenderSchedule,
+    /// The per-second pacing diagnostics window.
+    pub(crate) pacing: PacingWindow,
+    /// The last completed diagnostic second's timings: the stats carry
+    /// this snapshot, so a mid-window frame reports the previous full
+    /// second, never a partially accumulated one.
+    pub(crate) timings: Timings,
+    pub(crate) running: bool,
+}
+
+/// Why the worker wakes without a message: to collect a frame completion
+/// (and sample slot releases), or to open the stall valve.
+enum Wake {
+    Completion(Instant),
+    Stall(Instant),
+}
+
+impl Wake {
+    fn deadline(&self) -> Instant {
+        match self {
+            Self::Completion(deadline) | Self::Stall(deadline) => *deadline,
+        }
+    }
+}
+
+/// A dirty worker whose clock stalls still renders: without this valve a
+/// display link that never fires would wedge the viewport. Long enough
+/// never to fire between the ticks of a healthy clock.
+const STALL_AFTER: Duration = Duration::from_millis(50);
+
+/// While a frame's completion is outstanding the worker wakes this often
+/// to collect it, so a delivered frame does not wait for the next tick.
+const COMPLETION_POLL: Duration = Duration::from_millis(4);
+
+impl<S: WgpuScene> Worker<S> {
+    pub(crate) fn new(
+        id: u64,
+        scene: S,
+        domain: WgpuDeviceDomain,
+        rx: Receiver<WorkerMessage>,
+        frame_sink: FrameSink,
+        event_sink: EventSink,
+        overload: Arc<OverloadLatch>,
+    ) -> Self {
+        let options = domain.options().clone();
+        let updates = UpdateQueue::new(options.update_capacity.max(1));
+        Self {
+            id,
+            scene,
+            domain,
+            rx,
+            frame_sink,
+            event_sink,
+            options,
+            diagnostics: Diagnostics::from_env(),
+            generation: None,
+            previous_generation: 0,
+            presenter: PresenterState::default(),
+            target_reported: false,
+            scale_factor: 1.0,
+            restart_streak: 0,
+            updates,
+            overload,
+            // Replaced by `spawn` with the handle's counter.
+            progress: Arc::new(AtomicU64::new(0)),
+            size: PhysicalSize::new(1, 1),
+            continuous: false,
+            schedule: RenderSchedule::new(),
+            serial: 0,
+            stats: RenderStats::default(),
+            visible: true,
+            frame_rate: None,
+            pacing: PacingWindow::default(),
+            timings: Timings::default(),
+            running: true,
+        }
+    }
+
+    pub(crate) fn run(&mut self) {
+        if let Err(cause) = self.establish() {
+            self.restart(cause);
+        }
+        while self.running {
+            self.iterate();
+        }
+        if self.generation.is_some() {
+            self.scene.teardown();
+        }
+    }
+
+    /// Tears the scene down, acquires the domain's device — creating the next
+    /// generation when the caller's is still current — and sets the scene up
+    /// on the fresh context. The target pool and the completion channel are
+    /// rebuilt from the new device; queued updates stay queued.
+    fn establish(&mut self) -> Result<(), RenderError> {
+        // The contract is `teardown` then `setup` on the fresh context: the
+        // scene keeps its CPU state and rebuilds every GPU resource.
+        self.scene.teardown();
+        let cx = self
+            .domain
+            .acquire(self.previous_generation, self.event_sink.clone())?;
+        cx.set_scale_factor(self.scale_factor);
+        self.diagnostics.setup_calls += 1;
+        if self.diagnostics.force_setup_failure_at == Some(self.diagnostics.setup_calls) {
+            return Err(RenderError::new(
+                codes::FORCED_FAILURE,
+                "setup forced to fail by NSH_RENDER_FORCE_SETUP_FAILURE",
+            ));
+        }
+        self.scene.setup(&cx)?;
+        let first_generation = self.previous_generation == 0;
+        self.previous_generation = cx.generation;
+        let capabilities = cx.capabilities();
+        // A zero-sized viewport gets no targets until it has an extent.
+        let pool_size = if self.size.is_empty() {
+            PhysicalSize::new(1, 1)
+        } else {
+            self.size
+        };
+        // A fresh device generation gets fresh hands: the host may
+        // consume shared textures now even if it could not before.
+        self.presenter.reset();
+        let pool = TargetPool::build(
+            &cx.device,
+            pool_size,
+            &capabilities,
+            self.presenter.allow_shared(),
+        );
+        let zero_copy = pool.facts().zero_copy;
+        if first_generation {
+            // The worker's first device: reports which backend and adapter
+            // the domain granted, before the first frame's statistics. It
+            // goes out after the pool is built so `zeroCopy` describes the
+            // presentation path frames will actually take.
+            event::emit(
+                &self.event_sink,
+                &event::DeviceReady {
+                    domain_id: self.domain.id(),
+                    backend: cx.adapter.backend,
+                    adapter: cx.adapter.name.clone(),
+                    adapter_luid: cx.adapter_luid(),
+                    generation: cx.generation,
+                    zero_copy,
+                },
+            );
+        }
+        let (completed_tx, completed) = crossbeam_channel::unbounded();
+        if !self.target_reported {
+            self.target_reported = true;
+            let downgrades = self.domain.target_downgrades();
+            if !downgrades.is_empty() {
+                event::emit(
+                    &self.event_sink,
+                    &event::TargetChanged {
+                        requested: &self.options.target,
+                        granted: &capabilities,
+                        reasons: downgrades,
+                    },
+                );
+            }
+        }
+        let readback = TexelReadbackService::new(cx.device.clone());
+        self.generation = Some(DeviceGeneration {
+            pool,
+            readback,
+            cx,
+            shown: None,
+            established: Instant::now(),
+            completed_tx,
+            completed,
+        });
+        self.schedule.dirty = true;
+        // The fresh generation's slots are all free: no deferred retry.
+        self.schedule.busy_deferred = false;
+        // The fresh generation's first render is due at once, whatever the
+        // cap bookkeeping said for the old one.
+        self.schedule.last_render_now = None;
+        Ok(())
+    }
+
+    /// One turn of the worker loop: finish completed frames, notice a lost
+    /// or replaced device, block for a message, apply updates and — only
+    /// when a tick (or the stall valve) asked for one — render one frame.
+    /// Rebuilds the shared pool after the host refused it: once more as a
+    /// shared pool when its device was merely in flux, then — after
+    /// [`MAX_SHARED_RETRIES`] — as the portable CPU readback. Late frames of
+    /// the refused pool are still on the queue, so the rebuild waits for them.
+    fn maintain_shared_pool(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            let Some((plan, handshake, in_flight, size, capabilities)) = (|| {
+                let generation = self.generation.as_ref()?;
+                let plan = generation.pool.plan();
+                let pool = generation.pool.shared_pool()?;
+                let in_flight = generation.pool.any_in_flight();
+                let size = generation.pool.size();
+                Some((
+                    plan,
+                    pool.handshake(),
+                    in_flight,
+                    size,
+                    generation.cx.capabilities(),
+                ))
+            })() else {
+                return;
+            };
+            let rebuild_shared = match self.presenter.decide(plan, handshake, in_flight) {
+                PoolDecision::Keep => return,
+                PoolDecision::Rebuild(_) => {
+                    log::warn!(
+                        "render worker of domain {}: rebuilding the shared texture pool after \
+                         the host's device changed",
+                        self.domain.id()
+                    );
+                    true
+                }
+                PoolDecision::Fallback(_) => {
+                    log::warn!(
+                        "render worker of domain {}: the host cannot consume shared textures; \
+                         presenting through CPU readback",
+                        self.domain.id()
+                    );
+                    false
+                }
+            };
+            let Some(generation) = self.generation.as_mut() else {
+                return;
+            };
+            generation.pool =
+                TargetPool::build(&generation.cx.device, size, &capabilities, rebuild_shared);
+            self.schedule.dirty = true;
+        }
+    }
+
+    fn iterate(&mut self) {
+        if let Some(cause) = self.collect_completed() {
+            self.restart(cause);
+            return;
+        }
+        if let Some(cause) = self.restart_cause() {
+            self.restart(cause);
+            return;
+        }
+        self.maintain_shared_pool();
+        let wake = self.wake_at();
+        let message = match wake.as_ref() {
+            Some(wake) => self
+                .rx
+                .recv_timeout(wake.deadline().saturating_duration_since(Instant::now())),
+            None => self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match message {
+            Ok(message) => self.apply_message(message),
+            // A stall deadline expiring means the clock stalled. A
+            // completion poll expiring means the frame is not done yet;
+            // the top of the next turn collects it.
+            Err(RecvTimeoutError::Timeout) => {
+                if matches!(wake, Some(Wake::Stall(_))) {
+                    self.stalled_tick();
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => self.running = false,
+        }
+        if !self.running {
+            return;
+        }
+        while let Ok(message) = self.rx.try_recv() {
+            self.apply_message(message);
+            if !self.running {
+                return;
+            }
+        }
+        if let Some(generation) = self.generation.as_ref() {
+            let updates = self.updates.drain();
+            if !updates.is_empty() {
+                let updated_at = Instant::now();
+                for update in updates {
+                    if let Err(error) = self.scene.update(&generation.cx, update) {
+                        (self.event_sink)(RenderEvent::Error(error));
+                    }
+                }
+                self.pacing.update.record(updated_at.elapsed());
+            }
+        }
+        if let Some((now, queued_at)) = self.schedule.pending_tick.take() {
+            if let Some(cause) = self.render_on_tick(now, queued_at) {
+                self.restart(cause);
+                return;
+            }
+            if self.schedule.busy_deferred {
+                // The tick's frame is owed but every slot was busy: keep
+                // the tick pending; the completion poll retries it as soon
+                // as a slot frees.
+                self.schedule.pending_tick = Some((now, queued_at));
+            }
+        }
+        // wgpu fires the device-lost callback from `poll`; polling every
+        // turn keeps loss detection off the blocking path. The same poll
+        // completes readback maps: their results go to the scene and may
+        // make it dirty (a selection or highlight to draw).
+        if let Some(generation) = self.generation.as_mut() {
+            let results = generation.readback.poll(&generation.cx.device);
+            if !results.is_empty() {
+                for result in results {
+                    self.scene.readback(&generation.cx, result);
+                }
+                self.schedule.dirty = true;
+            }
+        }
+        self.log_pacing();
+        // One completed turn: a test's injected tick is now taken, so the
+        // next tick cannot be folded into this one.
+        self.progress.fetch_add(1, Ordering::Release);
+    }
+
+    /// Whether a frame's completion is still outstanding.
+    fn frame_in_flight(&self) -> bool {
+        self.generation
+            .as_ref()
+            .is_some_and(|generation| generation.pool.any_in_flight())
+    }
+
+    /// When the worker next wakes without a message, and why: while a
+    /// frame is in flight or a busy-skipped tick's render is still owed,
+    /// soon, on the completion poll's cadence; while a render is due
+    /// (dirty or continuous, visible, with an extent) but the clock
+    /// stalled, at the stall deadline. `None`: block until a message
+    /// arrives — an idle or invisible viewport sleeps.
+    fn wake_at(&self) -> Option<Wake> {
+        if self.frame_in_flight() || self.retry_due() {
+            return Some(Wake::Completion(Instant::now() + COMPLETION_POLL));
+        }
+        if self.generation.is_none()
+            || !(self.schedule.dirty || self.continuous)
+            || !self.visible
+            || self.size.is_empty()
+        {
+            return None;
+        }
+        Some(Wake::Stall(self.schedule.last_tick_at + self.stall_after()))
+    }
+
+    pub(crate) fn apply_message(&mut self, message: WorkerMessage) {
+        match message {
+            WorkerMessage::Update(update) => {
+                let queued = self.updates.len();
+                match self.updates.push(update) {
+                    Ok(()) => {
+                        // The queue folds adjacent writes of one state into
+                        // the latest: a push that did not grow it was
+                        // coalesced.
+                        if self.updates.len() == queued {
+                            self.stats.coalesced += 1;
+                        }
+                        if let Some(dropped) = self.overload.note_delivery() {
+                            emit_overload_recovered(&self.event_sink, dropped);
+                        }
+                    }
+                    // One error per overload episode; the rest only count.
+                    Err(error) => {
+                        if self.overload.note_drop() == 1 {
+                            (self.event_sink)(RenderEvent::Error(RenderError::new(
+                                error.code,
+                                format!(
+                                    "{}; further drops are counted, the last valid frame stays \
+                                    on screen, and the application should resend its state or \
+                                    call reset when overloadRecovered reports the total",
+                                    error.message
+                                ),
+                            )));
+                        }
+                    }
+                }
+                self.schedule.dirty = true;
+            }
+            WorkerMessage::Resize(next) => {
+                if self.size != next {
+                    self.size = next;
+                    self.schedule.dirty = true;
+                }
+            }
+            WorkerMessage::Continuous(next) => {
+                self.continuous = next;
+                self.schedule.dirty = true;
+            }
+            WorkerMessage::Tick {
+                now,
+                interval,
+                queued_at,
+            } => {
+                self.schedule.stalled = false;
+                self.schedule.last_tick_at = Instant::now();
+                self.schedule.last_tick_now = now;
+                self.stats.ticks += 1;
+                self.stats.tick_timestamp = now;
+                self.stats.tick_interval = interval;
+                // A tick queued behind an unrendered one is folded into it:
+                // the turn renders at most one frame, at the latest tick's
+                // time.
+                self.schedule.pending_tick = Some((now, queued_at));
+                // A second of ticks closes the rate window, also for an
+                // idle viewport, whose rate decays to zero.
+                if let Some(start) = self.schedule.rate_start
+                    && now - start >= 1.0
+                {
+                    self.stats.effective_rate =
+                        self.schedule.rate_frames as f32 / (now - start) as f32;
+                    self.schedule.rate_start = Some(now);
+                    self.schedule.rate_frames = 0;
+                    self.emit_stats();
+                }
+            }
+            WorkerMessage::Visible(visible) => {
+                if self.visible != visible {
+                    self.visible = visible;
+                    if visible {
+                        // The first tick after the viewport shows renders.
+                        self.schedule.dirty = true;
+                        self.schedule.last_tick_at = Instant::now();
+                    } else {
+                        // A hidden viewport owes no retries and never polls.
+                        self.schedule.busy_deferred = false;
+                    }
+                }
+            }
+            WorkerMessage::FrameRate(frame_rate) => {
+                self.frame_rate = frame_rate;
+            }
+            WorkerMessage::ScaleFactor(scale_factor) => {
+                self.scale_factor = scale_factor;
+                if let Some(generation) = self.generation.as_ref() {
+                    generation.cx.set_scale_factor(scale_factor);
+                }
+            }
+            // A blocked worker runs one turn anyway: the housekeeping at
+            // its top notices the lost or replaced device the wake
+            // announces, and recovery starts while the viewport is hidden.
+            WorkerMessage::Wake => {}
+            // The application dropped its state or asked to start over:
+            // pending updates predate the reset and are stale by definition,
+            // and the overload episode (whose drops the resend will repair)
+            // is forgotten. The scene forgets its derived CPU state and the
+            // application resends its props; GPU resources are not rebuilt —
+            // that is teardown/setup's job, on device recovery.
+            WorkerMessage::Reset => {
+                self.updates.clear();
+                self.overload.clear();
+                if let Some(generation) = self.generation.as_ref() {
+                    self.scene.reset(&generation.cx);
+                }
+                self.schedule.dirty = true;
+            }
+            WorkerMessage::Shutdown => self.running = false,
+        }
+    }
+}

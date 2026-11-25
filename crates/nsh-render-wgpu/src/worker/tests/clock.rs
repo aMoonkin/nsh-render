@@ -1,0 +1,601 @@
+//! The clock worker tests.
+
+use nsh_render::PresentMode;
+
+use super::support::wait_for;
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+use crate::*;
+
+/// A scene that draws nothing (the untouched target still presents);
+/// the worker's clock behavior is observed through the frame sink, the
+/// events and the emitted stats. Updates are counted: an applied update
+/// proves the worker has processed every message ordered before it.
+struct TestScene {
+    updates: Arc<AtomicUsize>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl WgpuScene for TestScene {
+    fn setup(&mut self, _cx: &WgpuContext) -> Result<(), RenderError> {
+        Ok(())
+    }
+
+    fn update(&mut self, _cx: &WgpuContext, _update: SceneUpdate) -> Result<(), RenderError> {
+        self.updates.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn render(
+        &mut self,
+        _cx: &WgpuContext,
+        _target: &mut WgpuTarget<'_>,
+    ) -> Result<(), RenderError> {
+        Ok(())
+    }
+}
+
+impl Drop for TestScene {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+/// What the worker emitted, split by kind for assertions.
+#[derive(Default)]
+struct Observed {
+    frames: Mutex<Vec<(u64, u64)>>,
+    stats: Mutex<Vec<RenderStats>>,
+    errors: Mutex<Vec<RenderError>>,
+    business: Mutex<Vec<(String, JsonValue)>>,
+}
+
+struct Rig {
+    domain: WgpuDeviceDomain,
+    observed: Arc<Observed>,
+    updates: Arc<AtomicUsize>,
+    dropped: Arc<AtomicBool>,
+    handle: WgpuHandle,
+}
+
+impl Rig {
+    fn frames(&self) -> Vec<(u64, u64)> {
+        self.observed
+            .frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The latest stats snapshot, if the worker emitted one.
+    fn stats(&self) -> Option<RenderStats> {
+        self.observed
+            .stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last()
+            .copied()
+    }
+
+    fn errors(&self) -> Vec<RenderError> {
+        self.observed
+            .errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn recovered(&self) -> Vec<JsonValue> {
+        self.observed
+            .business
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(name, _)| name == "deviceRecovered")
+            .map(|(_, data)| data.clone())
+            .collect()
+    }
+
+    /// Sends one clock tick and waits until the worker took it: the
+    /// next tick reaches a worker that already applied this one, so the
+    /// per-tick assertions below never depend on how fast the machine
+    /// is, and no tick is folded into an unprocessed one.
+    fn tick(&self, now: f64) {
+        let before = self.handle.progress();
+        self.domain.tick(now, 1.0 / 120.0);
+        wait_for("the worker to take the tick", || {
+            self.handle.progress() > before
+        });
+    }
+
+    fn shutdown(&self) {
+        self.handle.shutdown();
+        wait_for("worker shutdown", || self.dropped.load(Ordering::SeqCst));
+    }
+}
+
+fn spawn_rig(options: WgpuOptions) -> Rig {
+    let domain = WgpuDeviceDomain::new(WgpuOptions {
+        allow_software_adapter: true,
+        recovery: RecoveryOptions {
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(40),
+        },
+        ..options
+    });
+    let observed = Arc::new(Observed::default());
+    let updates = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let frame_sink: FrameSink = {
+        let observed = observed.clone();
+        Arc::new(move |frame| {
+            observed
+                .frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((frame.serial(), frame.generation()));
+        })
+    };
+    let event_sink: EventSink = {
+        let observed = observed.clone();
+        Arc::new(move |event| match event {
+            RenderEvent::Error(error) => observed
+                .errors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(error),
+            RenderEvent::Business { name, data } => observed
+                .business
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((name.to_string(), data)),
+            RenderEvent::Stats(stats) => observed
+                .stats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(stats),
+        })
+    };
+    let scene = TestScene {
+        updates: updates.clone(),
+        dropped: dropped.clone(),
+    };
+    let handle = domain.spawn(scene, frame_sink, event_sink);
+    handle.resize(PhysicalSize::new(64, 64));
+    Rig {
+        domain,
+        observed,
+        updates,
+        dropped,
+        handle,
+    }
+}
+
+/// Waits for a stats snapshot that saw at least `ticks` ticks.
+fn wait_stats(rig: &Rig, ticks: u64) -> RenderStats {
+    wait_for(&format!("stats with {ticks} ticks"), || {
+        rig.stats().is_some_and(|stats| stats.ticks >= ticks)
+    });
+    rig.stats().expect("stats observed above")
+}
+
+/// The tick the worker starts from: however the first (dirty) frame
+/// renders — a platform tick or the stall valve — later assertions are
+/// relative to the state once it is in.
+fn settled(rig: &Rig) -> RenderStats {
+    wait_for("the first frame", || !rig.frames().is_empty());
+    rig.stats().expect("a frame emits stats")
+}
+
+#[test]
+fn stats_report_the_presenter_and_the_pool() {
+    let rig = spawn_rig(WgpuOptions::default());
+    settled(&rig);
+    // The first frame's submit-time snapshot counts its own slot in
+    // flight; the later display-time one already freed it.
+    let stats = rig
+        .observed
+        .stats
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .find(|stats| stats.pool_in_flight > 0)
+        .expect("the submit-time snapshot reports its slot in flight");
+    // On Apple the Metal device presents IOSurfaces; anything else is
+    // the CPU readback — never mistaken for zero-copy either way.
+    #[cfg(target_vendor = "apple")]
+    assert_eq!(stats.present_mode, PresentMode::IoSurface);
+    #[cfg(not(target_vendor = "apple"))]
+    assert_eq!(stats.present_mode, PresentMode::Readback);
+    assert_eq!(stats.generation, 1);
+    assert_eq!(stats.pool_slots, 3);
+    assert!(stats.pool_in_flight > 0 && stats.pool_in_flight <= 3);
+    rig.shutdown();
+}
+
+#[test]
+fn stats_carry_the_target_size_and_bytes() {
+    let rig = spawn_rig(WgpuOptions::default());
+    let stats = settled(&rig);
+    assert_eq!(stats.target, PhysicalSize::new(64, 64));
+    // BGRA8/RGBA8: four bytes per texel.
+    assert_eq!(stats.target_bytes, 64 * 64 * 4);
+    rig.shutdown();
+}
+
+#[test]
+fn stats_measure_update_encode_and_present() {
+    use std::cell::Cell;
+
+    let rig = spawn_rig(WgpuOptions::default());
+    rig.handle.set_continuous(true);
+    settled(&rig);
+    // Drive the clock past one full diagnostic second: snapshots then
+    // carry that window's timings, same semantics as `effective_rate`.
+    let now = Cell::new(10.0);
+    wait_for("a full diagnostic window of frames", || {
+        rig.tick(now.get());
+        now.set(now.get() + 1.0 / 120.0);
+        rig.stats().is_some_and(|stats| {
+            stats.encode_ms > 0.0 && stats.present_ms > 0.0 && stats.slot_cycle_ms > 0.0
+        })
+    });
+    // The window that applies an update reports its drain time once it
+    // closes; keep ticking until that second elapses.
+    rig.handle.update(SceneUpdate::Command {
+        name: "touch".into(),
+        args: JsonValue::Null,
+    });
+    wait_for("the update's window to close", || {
+        rig.tick(now.get());
+        now.set(now.get() + 1.0 / 120.0);
+        rig.stats().is_some_and(|stats| stats.update_ms > 0.0)
+    });
+    rig.shutdown();
+}
+
+#[test]
+fn on_demand_renders_only_dirty_ticks_and_once_per_tick() {
+    let rig = spawn_rig(WgpuOptions::default());
+    let settled = settled(&rig);
+    // Ticks alone render nothing once the worker is clean.
+    rig.tick(10.0);
+    rig.tick(11.0);
+    assert_eq!(
+        rig.frames().len(),
+        1,
+        "clean on-demand ticks render nothing"
+    );
+    // An update marks the worker dirty; the following tick draws it.
+    rig.handle.update(SceneUpdate::Command {
+        name: "touch".into(),
+        args: JsonValue::Null,
+    });
+    rig.tick(12.0);
+    wait_for("the update's frame", || rig.frames().len() == 2);
+    // Two updates collapse into one frame for the next tick, and a
+    // further tick without an update renders nothing.
+    rig.handle.update(SceneUpdate::Command {
+        name: "a".into(),
+        args: JsonValue::Null,
+    });
+    rig.handle.update(SceneUpdate::Command {
+        name: "b".into(),
+        args: JsonValue::Null,
+    });
+    rig.tick(13.0);
+    wait_for("the coalesced frame", || rig.frames().len() == 3);
+    rig.tick(14.0);
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(rig.frames().len(), 3, "at most one frame per dirty tick");
+    let stats = wait_stats(&rig, settled.ticks + 5);
+    assert_eq!(stats.ticks, settled.ticks + 5);
+    assert!(stats.rendered >= 3);
+    rig.shutdown();
+}
+
+#[test]
+fn continuous_renders_every_tick_and_stops_when_disabled() {
+    let rig = spawn_rig(WgpuOptions::default());
+    let settled = settled(&rig);
+    rig.handle.set_continuous(true);
+    for k in 1..=4 {
+        rig.tick(k as f64);
+    }
+    wait_for("four continuous frames", || {
+        rig.stats()
+            .is_some_and(|stats| stats.rendered >= settled.rendered + 4)
+    });
+    let rendered = rig.stats().expect("stats").rendered;
+    // Turning continuous off marks the worker dirty once: at most one
+    // more frame, then ticks pass without rendering.
+    rig.handle.set_continuous(false);
+    rig.tick(5.0);
+    rig.tick(6.0);
+    thread::sleep(Duration::from_millis(30));
+    let after = rig.stats().expect("stats").rendered;
+    assert!(
+        after <= rendered + 1,
+        "a disabled continuous worker stops: {rendered} then {after}"
+    );
+    rig.shutdown();
+}
+
+#[test]
+fn the_domain_cap_skips_ticks_sooner_than_it() {
+    let rig = spawn_rig(WgpuOptions {
+        frame_rate: Some(60),
+        ..Default::default()
+    });
+    rig.handle.set_continuous(true);
+    let settled = settled(&rig);
+    // Ticks at 120 Hz under a 60 fps cap: every other one renders. The
+    // timestamps start past the first frame's (valve-rendered) time.
+    for k in 1..=13 {
+        rig.tick(10.0 + f64::from(k) / 120.0);
+    }
+    let stats = wait_stats(&rig, settled.ticks + 13);
+    assert_eq!(stats.rendered, settled.rendered + 7, "{stats:?}");
+    assert!(stats.skipped_capped >= 4, "{stats:?}");
+    rig.shutdown();
+}
+
+#[test]
+fn a_viewports_frame_rate_overrides_the_domain_fallback() {
+    let rig = spawn_rig(WgpuOptions {
+        frame_rate: Some(30),
+        ..Default::default()
+    });
+    rig.handle.set_continuous(true);
+    assert_eq!(rig.domain.max_frame_rate(), Some(30));
+    let settled = settled(&rig);
+    // The domain fallback (30) applies to an unconfigured viewport:
+    // ticks at 120 Hz render every fourth. The timestamps start past
+    // the first frame's (valve-rendered) time.
+    for k in 1..=13 {
+        rig.tick(10.0 + f64::from(k) / 120.0);
+    }
+    let stats = wait_stats(&rig, settled.ticks + 13);
+    assert_eq!(stats.rendered, settled.rendered + 4, "{stats:?}");
+    // The viewport's own cap (120) overrides the domain fallback.
+    rig.handle.set_frame_rate(Some(120));
+    assert_eq!(rig.domain.max_frame_rate(), Some(120));
+    let settled = rig.stats().expect("stats");
+    for k in 14..=19 {
+        rig.tick(10.0 + f64::from(k) / 120.0);
+    }
+    let stats = wait_stats(&rig, settled.ticks + 6);
+    assert_eq!(stats.rendered, settled.rendered + 6, "{stats:?}");
+    // A stricter per-viewport cap replaces the looser fallback too.
+    rig.handle.set_frame_rate(Some(60));
+    let settled = wait_stats(&rig, settled.ticks + 6);
+    for k in 20..=25 {
+        rig.tick(10.0 + f64::from(k) / 120.0);
+    }
+    let stats = wait_stats(&rig, settled.ticks + 6);
+    assert_eq!(stats.rendered, settled.rendered + 3, "{stats:?}");
+    // Removing the prop returns to the domain fallback.
+    rig.handle.set_frame_rate(None);
+    assert_eq!(rig.domain.max_frame_rate(), Some(30));
+    rig.shutdown();
+}
+
+#[test]
+fn invisible_and_zero_sized_viewports_render_nothing() {
+    let rig = spawn_rig(WgpuOptions::default());
+    rig.handle.set_continuous(true);
+    let settled = settled(&rig);
+    // An update is ordered after `Visible(false)` on the worker's
+    // channel: once it is applied the worker is hidden — no ticks (the
+    // domain gates them), no stall valve, no frames.
+    rig.handle.set_visible(false);
+    rig.handle.update(SceneUpdate::Command {
+        name: "hidden".into(),
+        args: JsonValue::Null,
+    });
+    wait_for("the hidden state applied", || {
+        rig.updates.load(Ordering::SeqCst) == 1
+    });
+    let frozen = rig.frames().len();
+    rig.domain.tick(100.0, 1.0 / 120.0);
+    rig.domain.tick(101.0, 1.0 / 120.0);
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(rig.frames().len(), frozen, "hidden: no new frames");
+    // Showing again marks the worker dirty: the first tick renders.
+    rig.handle.set_visible(true);
+    rig.tick(102.0);
+    wait_for("the first frame after showing again", || {
+        rig.frames().len() == frozen + 1
+    });
+    let stats = wait_stats(&rig, settled.ticks + 1);
+    assert_eq!(
+        stats.ticks,
+        settled.ticks + 1,
+        "the hidden phase's ticks never arrived: {stats:?}"
+    );
+    // A zero-sized viewport receives ticks but renders nothing. The
+    // skips emit no stats themselves; they surface in the snapshot the
+    // next render emits.
+    rig.handle.resize(PhysicalSize::new(0, 0));
+    rig.tick(103.0);
+    rig.tick(104.0);
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(rig.frames().len(), frozen + 1, "zero-sized: no frames");
+    rig.handle.resize(PhysicalSize::new(64, 64));
+    rig.tick(105.0);
+    wait_for("rendering resumes at a real size", || {
+        rig.frames().len() == frozen + 2
+    });
+    let stats = wait_stats(&rig, stats.ticks + 3);
+    assert!(
+        stats.skipped_invisible >= 2,
+        "zero-sized ticks are counted: {stats:?}"
+    );
+    rig.shutdown();
+}
+
+#[test]
+fn several_links_callbacks_in_one_vsync_fan_out_once_with_one_timestamp() {
+    // Two viewports (workers) on one shared device domain.
+    let first = spawn_rig(WgpuOptions::default());
+    let domain = first.domain.clone();
+    let second = spawn_rig_on(&domain);
+    let settled_first = settled(&first);
+    let settled_second = settled(&second);
+    // Two display links reporting the same vsync (one timestamp) are
+    // one tick; a stale callback (an older timestamp) is dropped too.
+    domain.tick(42.0, 1.0 / 60.0);
+    domain.tick(42.0, 1.0 / 60.0);
+    domain.tick(41.0, 1.0 / 60.0);
+    // Both were clean: nothing renders, so count via a dirty frame each.
+    first.handle.update(SceneUpdate::Command {
+        name: "a".into(),
+        args: JsonValue::Null,
+    });
+    second.handle.update(SceneUpdate::Command {
+        name: "b".into(),
+        args: JsonValue::Null,
+    });
+    domain.tick(43.0, 1.0 / 60.0);
+    domain.tick(43.0, 1.0 / 60.0);
+    wait_for("both viewports' frames", || {
+        first.frames().len() >= 2 && second.frames().len() >= 2
+    });
+    let first_stats = wait_stats(&first, settled_first.ticks + 2);
+    let second_stats = wait_stats(&second, settled_second.ticks + 2);
+    assert_eq!(
+        first_stats.ticks,
+        settled_first.ticks + 2,
+        "{first_stats:?}"
+    );
+    assert_eq!(
+        second_stats.ticks,
+        settled_second.ticks + 2,
+        "{second_stats:?}"
+    );
+    assert_eq!(first_stats.tick_timestamp, 43.0);
+    assert_eq!(second_stats.tick_timestamp, 43.0);
+    assert_eq!(first_stats.tick_interval, second_stats.tick_interval);
+    first.shutdown();
+    second.shutdown();
+}
+
+/// `spawn_rig` on an existing domain, for multi-viewport tests.
+fn spawn_rig_on(domain: &WgpuDeviceDomain) -> Rig {
+    let observed = Arc::new(Observed::default());
+    let updates = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let frame_sink: FrameSink = {
+        let observed = observed.clone();
+        Arc::new(move |frame| {
+            observed
+                .frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((frame.serial(), frame.generation()));
+        })
+    };
+    let event_sink: EventSink = {
+        let observed = observed.clone();
+        Arc::new(move |event| match event {
+            RenderEvent::Error(error) => observed
+                .errors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(error),
+            RenderEvent::Business { name, data } => observed
+                .business
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((name.to_string(), data)),
+            RenderEvent::Stats(stats) => observed
+                .stats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(stats),
+        })
+    };
+    let scene = TestScene {
+        updates: updates.clone(),
+        dropped: dropped.clone(),
+    };
+    let handle = domain.spawn(scene, frame_sink, event_sink);
+    handle.resize(PhysicalSize::new(64, 64));
+    Rig {
+        domain: domain.clone(),
+        observed,
+        updates,
+        dropped,
+        handle,
+    }
+}
+
+#[test]
+fn wake_reaches_an_invisible_worker_and_recovers_it() {
+    let rig = spawn_rig(WgpuOptions::default());
+    rig.handle.set_continuous(true);
+    settled(&rig);
+    // Ordered after `Visible(false)`: once the update is applied the
+    // worker is hidden, so no frames can arrive from here on.
+    rig.handle.set_visible(false);
+    rig.handle.update(SceneUpdate::Command {
+        name: "hidden".into(),
+        args: JsonValue::Null,
+    });
+    wait_for("the hidden state applied", || {
+        rig.updates.load(Ordering::SeqCst) == 1
+    });
+    let frozen = rig.frames().len();
+    assert!(rig.domain.force_device_lost());
+    // The hidden worker wakes, notices the loss and recovers: the cause
+    // is one error event, then deviceRecovered — and still no frames.
+    wait_for("the loss reported", || {
+        rig.errors()
+            .iter()
+            .any(|error| error.code == "ERR_NSH_RENDER_DEVICE_LOST")
+    });
+    wait_for("recovery while hidden", || !rig.recovered().is_empty());
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        rig.frames().len(),
+        frozen,
+        "a hidden viewport renders nothing"
+    );
+    // Showing again draws on the new generation at the first tick.
+    rig.handle.set_visible(true);
+    rig.tick(200.0);
+    wait_for("a frame of the new generation", || {
+        rig.frames().iter().any(|&(_, generation)| generation == 2)
+    });
+    rig.shutdown();
+}
+
+#[test]
+fn the_stall_valve_renders_a_dirty_worker_without_ticks() {
+    let rig = spawn_rig(WgpuOptions::default());
+    // No clock at all: the first (dirty) frame still renders, after
+    // about the stall deadline.
+    wait_for("the first frame without any tick", || {
+        !rig.frames().is_empty()
+    });
+    // A clean on-demand worker then sleeps: no valve, no frames.
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(rig.frames().len(), 1, "a clean worker stays asleep");
+    // A new update re-arms the valve: rendered without a tick.
+    rig.handle.update(SceneUpdate::Command {
+        name: "touch".into(),
+        args: JsonValue::Null,
+    });
+    wait_for("the valve's frame", || rig.frames().len() == 2);
+    rig.shutdown();
+}

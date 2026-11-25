@@ -12,7 +12,7 @@ use std::{
 
 use crossbeam_channel::{Sender, TrySendError};
 
-use crate::Message;
+use crate::WorkerMessage;
 use crate::device::{WgpuDeviceDomain, lock};
 
 /// Called after the highest frame-rate cap among visible viewports changes.
@@ -21,7 +21,7 @@ pub(crate) type FrameRateListener = Arc<dyn Fn() + Send + Sync>;
 /// A worker subscribed to the domain's clock.
 pub(crate) struct ClockSubscriber {
     pub(crate) token: u64,
-    pub(crate) sender: Sender<Message>,
+    pub(crate) sender: Sender<WorkerMessage>,
     /// Whether the worker's viewport is visible: an invisible one receives
     /// no ticks, so a hidden viewport costs no wakeups.
     pub(crate) visible: bool,
@@ -86,7 +86,7 @@ impl WgpuDeviceDomain {
                 if !subscriber.visible {
                     continue;
                 }
-                match subscriber.sender.try_send(Message::Tick {
+                match subscriber.sender.try_send(WorkerMessage::Tick {
                     now,
                     interval,
                     queued_at,
@@ -145,7 +145,7 @@ impl WgpuDeviceDomain {
 
     /// Subscribes a worker's channel to the clock; returns its token. The
     /// subscription starts visible with the domain-level cap.
-    pub(crate) fn clock_subscribe(&self, sender: Sender<Message>) -> u64 {
+    pub(crate) fn clock_subscribe(&self, sender: Sender<WorkerMessage>) -> u64 {
         let (token, changed) = {
             let mut clock = lock(&self.inner.clock);
             clock.next_token += 1;
@@ -208,7 +208,7 @@ impl WgpuDeviceDomain {
     pub(crate) fn wake_workers(&self) {
         let clock = lock(&self.inner.clock);
         for subscriber in &clock.subscribers {
-            if let Err(error) = subscriber.sender.try_send(Message::Wake) {
+            if let Err(error) = subscriber.sender.try_send(WorkerMessage::Wake) {
                 log::debug!(
                     "render device domain {} cannot wake a worker: {error}",
                     self.inner.id

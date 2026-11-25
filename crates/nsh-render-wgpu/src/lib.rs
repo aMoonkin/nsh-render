@@ -10,7 +10,7 @@
 //! Rendering is driven by ticks, not by a poll: the platform arms one display
 //! link per visible view and calls [`WgpuDeviceDomain::tick`] on every vsync;
 //! the domain de-duplicates callbacks of the same vsync and fans one
-//! [`WorkerMessage::Tick`] out to every visible worker. A worker blocks on its
+//! `WorkerMessage::Tick` out to every visible worker. A worker blocks on its
 //! channel between ticks: an invisible viewport receives no ticks and costs
 //! no wakeups. On-demand (the default) renders at most one frame per tick and
 //! only when dirty; continuous mode renders every tick. A tick that finds
@@ -48,7 +48,7 @@
 //! `deviceReady` from `setup` and then `deviceRecovered` from the worker; a
 //! restart that exhausts its attempts reports one terminal
 //! `ERR_NSH_RENDER_RECOVERY_EXHAUSTED` error and stops the worker. A hidden
-//! worker notices a lost or replaced device through [`WorkerMessage::Wake`], which
+//! worker notices a lost or replaced device through `WorkerMessage::Wake`, which
 //! the domain's device-lost callback and every new generation send.
 
 use std::{

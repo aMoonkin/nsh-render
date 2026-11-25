@@ -113,7 +113,7 @@ check_dependency_direction() {
 step "format" cargo fmt --all -- --check
 step "clippy" cargo clippy --workspace --all-targets -- -D warnings
 step "tests" cargo test --workspace
-step "docs" cargo doc --workspace --no-deps
+step "docs" env "RUSTDOCFLAGS=-D warnings" cargo doc --workspace --no-deps
 step "demo host check" cargo check -p nsh-dcc-demo-native
 
 if [ "$QUICK" = 0 ]; then

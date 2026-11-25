@@ -18,7 +18,7 @@ pub struct WgpuOptions {
     /// matches the enumerated adapters exactly and a missing match is an
     /// error, never a silent move to another GPU. Honored only on Windows;
     /// elsewhere a set value is logged once and ignored. The runtime pin
-    /// from [`WgpuDeviceDomain::pin_adapter`] applies when this is `None`.
+    /// from `WgpuDeviceDomain::pin_adapter` applies when this is `None`.
     pub adapter: Option<AdapterLuid>,
     /// Requested adapter power preference.
     pub power_preference: wgpu::PowerPreference,

@@ -599,3 +599,176 @@ fn the_stall_valve_renders_a_dirty_worker_without_ticks() {
     wait_for("the valve's frame", || rig.frames().len() == 2);
     rig.shutdown();
 }
+
+/// A scene whose `setup` blocks until `gate` opens, so a test can fill the
+/// bounded update channel with the worker not draining anything.
+struct GatedScene {
+    updates: Arc<AtomicUsize>,
+    dropped: Arc<AtomicBool>,
+    gate: Arc<AtomicBool>,
+    entered: Arc<AtomicBool>,
+}
+
+impl WgpuScene for GatedScene {
+    fn setup(&mut self, _cx: &WgpuContext) -> Result<(), RenderError> {
+        self.entered.store(true, Ordering::SeqCst);
+        while !self.gate.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    fn update(&mut self, _cx: &WgpuContext, _update: SceneUpdate) -> Result<(), RenderError> {
+        self.updates.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn render(
+        &mut self,
+        _cx: &WgpuContext,
+        _target: &mut WgpuTarget<'_>,
+    ) -> Result<(), RenderError> {
+        Ok(())
+    }
+}
+
+impl Drop for GatedScene {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A rig whose worker is parked in `setup`: the returned gate opens it and
+/// `entered` reports that it is parked.
+fn spawn_gated_rig(capacity: usize) -> (Rig, Arc<AtomicBool>, Arc<AtomicBool>) {
+    let domain = WgpuDeviceDomain::new(WgpuOptions {
+        allow_software_adapter: true,
+        update_capacity: capacity,
+        ..Default::default()
+    });
+    let observed = Arc::new(Observed::default());
+    let updates = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(AtomicBool::new(false));
+    let frame_sink: FrameSink = {
+        let observed = observed.clone();
+        Arc::new(move |frame| {
+            observed
+                .frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((frame.serial(), frame.generation()));
+        })
+    };
+    let event_sink: EventSink = {
+        let observed = observed.clone();
+        Arc::new(move |event| match event {
+            RenderEvent::Error(error) => observed
+                .errors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(error),
+            RenderEvent::Stats(stats) => observed
+                .stats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(stats),
+            _ => {}
+        })
+    };
+    let scene = GatedScene {
+        updates: updates.clone(),
+        dropped: dropped.clone(),
+        gate: gate.clone(),
+        entered: entered.clone(),
+    };
+    let handle = domain.spawn(scene, frame_sink, event_sink);
+    (
+        Rig {
+            domain,
+            observed,
+            updates,
+            dropped,
+            handle,
+        },
+        gate,
+        entered,
+    )
+}
+
+/// A burst of updates that fills the small channel while the worker is
+/// parked in `setup` (the first generation's wake already takes one slot).
+fn fill_channel(rig: &Rig) {
+    for _ in 0..4 {
+        rig.handle.update(SceneUpdate::Command {
+            name: "fill".into(),
+            args: JsonValue::Null,
+        });
+    }
+}
+
+#[test]
+fn shutdown_survives_a_full_update_channel() {
+    let (rig, gate, entered) = spawn_gated_rig(2);
+    wait_for("the gated setup", || entered.load(Ordering::SeqCst));
+    fill_channel(&rig);
+    // The channel is full, so the wake may not fit; the flag must still
+    // stop the worker once it leaves setup.
+    rig.handle.shutdown();
+    gate.store(true, Ordering::Release);
+    wait_for("worker shutdown with a full channel", || {
+        rig.dropped.load(Ordering::SeqCst)
+    });
+}
+
+#[test]
+fn visibility_is_shared_with_the_clock_through_a_full_channel() {
+    let (rig, gate, entered) = spawn_gated_rig(2);
+    wait_for("the gated setup", || entered.load(Ordering::SeqCst));
+    fill_channel(&rig);
+    // Control state is not a channel message: hiding now reaches the clock
+    // and the worker even though the update channel is full.
+    rig.handle.set_visible(false);
+    gate.store(true, Ordering::Release);
+    wait_for("the queued update drained", || {
+        rig.updates.load(Ordering::SeqCst) >= 1
+    });
+    let frozen = rig.frames().len();
+    rig.domain.tick(1.0, 1.0 / 120.0);
+    thread::sleep(Duration::from_millis(40));
+    assert_eq!(
+        rig.frames().len(),
+        frozen,
+        "a hidden viewport renders nothing"
+    );
+    rig.handle.set_visible(true);
+    rig.tick(2.0);
+    wait_for("the first frame after showing", || {
+        rig.frames().len() > frozen
+    });
+    rig.shutdown();
+}
+
+#[test]
+fn the_frame_rate_reaches_domain_and_worker_through_a_full_channel() {
+    let (rig, gate, entered) = spawn_gated_rig(2);
+    wait_for("the gated setup", || entered.load(Ordering::SeqCst));
+    fill_channel(&rig);
+    rig.handle.set_frame_rate(Some(42));
+    rig.handle.set_continuous(true);
+    assert_eq!(rig.domain.max_frame_rate(), Some(42));
+    gate.store(true, Ordering::Release);
+    wait_for("the queued update drained", || {
+        rig.updates.load(Ordering::SeqCst) >= 1
+    });
+    // The worker's cap is visible in its statistics: two ticks sooner than
+    // the cap render once, and a later one carries the skip count.
+    rig.tick(10.0);
+    rig.tick(10.001);
+    rig.tick(10.1);
+    wait_for("a capped tick was counted", || {
+        rig.stats().is_some_and(|stats| stats.skipped_capped >= 1)
+    });
+    rig.shutdown();
+}

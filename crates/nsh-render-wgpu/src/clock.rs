@@ -13,20 +13,19 @@ use std::{
 use crossbeam_channel::{Sender, TrySendError};
 
 use crate::WorkerMessage;
+use crate::control::ViewportControl;
 use crate::device::{WgpuDeviceDomain, lock};
 
 /// Called after the highest frame-rate cap among visible viewports changes.
 pub(crate) type FrameRateListener = Arc<dyn Fn() + Send + Sync>;
 
-/// A worker subscribed to the domain's clock.
+/// A worker subscribed to the domain's clock. The visibility and the
+/// frame-rate cap are read from the subscriber's shared control state, not
+/// copied here.
 pub(crate) struct ClockSubscriber {
     pub(crate) token: u64,
     pub(crate) sender: Sender<WorkerMessage>,
-    /// Whether the worker's viewport is visible: an invisible one receives
-    /// no ticks, so a hidden viewport costs no wakeups.
-    pub(crate) visible: bool,
-    /// The worker's effective frame-rate cap (`None`: every vsync).
-    pub(crate) frame_rate: Option<u32>,
+    pub(crate) control: Arc<ViewportControl>,
 }
 
 /// The clock state shared by every worker of the domain.
@@ -40,24 +39,28 @@ pub(crate) struct DomainClock {
     /// The aggregate last pushed to the rate listeners.
     rate: Option<u32>,
     pub(crate) next_token: u64,
+    /// Ticks the clock could not queue because a worker's channel was
+    /// full. The frame is already owed by the queued work, so this is a
+    /// diagnostic, not a loss of the last tick.
+    pub(crate) dropped_ticks: u64,
 }
 
 impl DomainClock {
     /// The highest frame-rate cap among the visible viewports (`None`: at
     /// least one is uncapped, so the display link runs at the screen's
     /// rate). No visible viewport: no link runs, the value is moot.
-    fn max_frame_rate(&self) -> Option<u32> {
+    fn max_frame_rate(&self, fallback: Option<u32>) -> Option<u32> {
         let mut max = None;
-        for subscriber in self.subscribers.iter().filter(|s| s.visible) {
-            let rate = subscriber.frame_rate?;
+        for subscriber in self.subscribers.iter().filter(|s| s.control.visible()) {
+            let rate = subscriber.control.frame_rate().or(fallback)?;
             max = Some(max.map_or(rate, |m: u32| m.max(rate)));
         }
         max
     }
 
     /// Recomputes the aggregate cap; whether it changed.
-    fn rate_changed(&mut self) -> bool {
-        let rate = self.max_frame_rate();
+    fn rate_changed(&mut self, fallback: Option<u32>) -> bool {
+        let rate = self.max_frame_rate(fallback);
         std::mem::replace(&mut self.rate, rate) != rate
     }
 }
@@ -76,14 +79,16 @@ impl WgpuDeviceDomain {
     pub fn tick(&self, now: f64, interval: f64) {
         let mut dead = Vec::new();
         let queued_at = Instant::now();
+        let fallback = self.inner.options.frame_rate;
         let changed = {
             let mut clock = lock(&self.inner.clock);
             if clock.last_tick.is_some_and(|last| now <= last) {
                 return;
             }
             clock.last_tick = Some(now);
+            let mut dropped_ticks = 0;
             for subscriber in &clock.subscribers {
-                if !subscriber.visible {
+                if !subscriber.control.visible() {
                     continue;
                 }
                 match subscriber.sender.try_send(WorkerMessage::Tick {
@@ -92,18 +97,21 @@ impl WgpuDeviceDomain {
                     queued_at,
                 }) {
                     // A full channel already holds a newer tick's work; the
-                    // worker collapses queued ticks into one frame.
-                    Ok(()) | Err(TrySendError::Full(_)) => {}
+                    // worker collapses queued ticks into one frame. The drop
+                    // is counted so the pacing line can say so.
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => dropped_ticks += 1,
                     Err(TrySendError::Disconnected(_)) => dead.push(subscriber.token),
                 }
             }
+            clock.dropped_ticks += dropped_ticks;
             if dead.is_empty() {
                 false
             } else {
                 clock
                     .subscribers
                     .retain(|subscriber| !dead.contains(&subscriber.token));
-                clock.rate_changed()
+                clock.rate_changed(fallback)
             }
         };
         if changed {
@@ -116,7 +124,7 @@ impl WgpuDeviceDomain {
     /// display's rate). The platform asks for this rate on every display
     /// link it arms; workers still skip ticks sooner than their own cap.
     pub fn max_frame_rate(&self) -> Option<u32> {
-        lock(&self.inner.clock).max_frame_rate()
+        lock(&self.inner.clock).max_frame_rate(self.inner.options.frame_rate)
     }
 
     /// Registers `listener` for changes to [`Self::max_frame_rate`];
@@ -144,8 +152,13 @@ impl WgpuDeviceDomain {
     }
 
     /// Subscribes a worker's channel to the clock; returns its token. The
-    /// subscription starts visible with the domain-level cap.
-    pub(crate) fn clock_subscribe(&self, sender: Sender<WorkerMessage>) -> u64 {
+    /// subscriber's visibility and cap are read from its shared control.
+    pub(crate) fn clock_subscribe(
+        &self,
+        sender: Sender<WorkerMessage>,
+        control: Arc<ViewportControl>,
+    ) -> u64 {
+        let fallback = self.inner.options.frame_rate;
         let (token, changed) = {
             let mut clock = lock(&self.inner.clock);
             clock.next_token += 1;
@@ -153,10 +166,9 @@ impl WgpuDeviceDomain {
             clock.subscribers.push(ClockSubscriber {
                 token,
                 sender,
-                visible: true,
-                frame_rate: self.inner.options.frame_rate,
+                control,
             });
-            (token, clock.rate_changed())
+            (token, clock.rate_changed(fallback))
         };
         if changed {
             self.notify_rate_changed();
@@ -164,39 +176,16 @@ impl WgpuDeviceDomain {
         token
     }
 
-    /// Gates a worker's ticks: while `visible` is false the worker receives
-    /// none. Sent along with the `Visible` message the worker gets itself.
-    pub(crate) fn clock_set_visible(&self, token: u64, visible: bool) {
-        let changed = {
-            let mut clock = lock(&self.inner.clock);
-            let Some(subscriber) = clock.subscribers.iter_mut().find(|s| s.token == token) else {
-                return;
-            };
-            if subscriber.visible == visible {
-                return;
-            }
-            subscriber.visible = visible;
-            clock.rate_changed()
-        };
-        if changed {
-            self.notify_rate_changed();
-        }
+    /// The total ticks the clock could not queue because a worker channel
+    /// was full (a diagnostic: the queued work already owes the frame).
+    pub(crate) fn dropped_ticks(&self) -> u64 {
+        lock(&self.inner.clock).dropped_ticks
     }
 
-    /// Records a worker's effective frame-rate cap for the aggregate the
-    /// platform asks for.
-    pub(crate) fn clock_set_frame_rate(&self, token: u64, frame_rate: Option<u32>) {
-        let changed = {
-            let mut clock = lock(&self.inner.clock);
-            let Some(subscriber) = clock.subscribers.iter_mut().find(|s| s.token == token) else {
-                return;
-            };
-            if subscriber.frame_rate == frame_rate {
-                return;
-            }
-            subscriber.frame_rate = frame_rate;
-            clock.rate_changed()
-        };
+    /// Re-derives the aggregate frame-rate cap after a viewport's shared
+    /// control changed, notifying the platform's listeners when it did.
+    pub(crate) fn control_changed(&self) {
+        let changed = lock(&self.inner.clock).rate_changed(self.inner.options.frame_rate);
         if changed {
             self.notify_rate_changed();
         }

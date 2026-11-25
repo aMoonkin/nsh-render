@@ -43,6 +43,8 @@ pub(crate) struct PacingWindow {
     pub(crate) started: Option<Instant>,
     /// The worker's `RenderStats` when this window opened.
     baseline: RenderStats,
+    /// The domain's dropped-tick count when this window opened.
+    dropped_ticks: u64,
     /// Slot visits at busy ticks: still in flight.
     pub(crate) busy_in_flight: u64,
     /// Slot visits at busy ticks: excluded as the one on screen.
@@ -133,6 +135,7 @@ impl<S> Worker<S> {
         let Some(started) = self.pacing.started else {
             self.pacing.started = Some(now);
             self.pacing.baseline = self.stats;
+            self.pacing.dropped_ticks = self.domain.dropped_ticks();
             return;
         };
         if now.duration_since(started) < Duration::from_secs(1) {
@@ -140,6 +143,10 @@ impl<S> Worker<S> {
         }
         let window = std::mem::take(&mut self.pacing);
         let deltas = WindowDeltas::between(self.stats, window.baseline);
+        let dropped_ticks = self
+            .domain
+            .dropped_ticks()
+            .saturating_sub(window.dropped_ticks);
         // A consumed window replaces the snapshot even when it was idle:
         // a second without renders zeroes the timings, as the measured
         // rate decays to zero.
@@ -166,7 +173,8 @@ impl<S> Worker<S> {
         let (present_to_free, present_to_free_max) = window.present_to_free.read();
         let (cycle, cycle_max) = (self.timings.cycle.0, self.timings.cycle.1);
         log::info!(
-            "render worker {} of domain {} pacing: {}x{}, {} ticks, {} rendered, {} displayed; \
+            "render worker {} of domain {} pacing: {}x{}, {} ticks, {} rendered, {} displayed, \
+            {} full-channel ticks dropped; \
             presenter {:?}, pool {} slots, {} in flight; \
             skips {} invisible, {} capped, {} busy (slots: {} in flight, {} shown, {} in use); \
             ms avg (max, n): update {update:.2} ({update_max:.2}), \
@@ -180,11 +188,12 @@ impl<S> Worker<S> {
             submit→free {cycle:.2} ({cycle_max:.2}, {})",
             self.id,
             self.domain.id(),
-            self.size.width,
-            self.size.height,
+            self.control.size().width,
+            self.control.size().height,
             deltas.ticks,
             deltas.rendered,
             deltas.displayed,
+            dropped_ticks,
             facts.map_or(PresentMode::default(), |facts| facts.present_mode),
             facts.map_or(0, |facts| facts.pool_slots),
             facts.map_or(0, |facts| facts.pool_in_flight),

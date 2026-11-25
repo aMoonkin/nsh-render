@@ -160,30 +160,31 @@ impl<S: WgpuScene> Worker<S> {
     /// draw (on-demand and clean) passes quietly.
     pub(crate) fn render_on_tick(&mut self, now: f64, queued_at: Instant) -> Option<RenderError> {
         let generation = self.generation.as_mut()?;
-        if !self.visible || self.size.is_empty() {
+        if !self.control.visible() || self.control.size().is_empty() {
             self.stats.skipped_invisible += 1;
             return None;
         }
         let max_size = generation.cx.capabilities().max_size;
-        if self.size.width > max_size || self.size.height > max_size {
+        if self.control.size().width > max_size || self.control.size().height > max_size {
             (self.event_sink)(RenderEvent::Error(RenderError::new(
                 codes::QUOTA_EXCEEDED,
                 format!(
                     "render target {}x{} exceeds the configured quota",
-                    self.size.width, self.size.height
+                    self.control.size().width,
+                    self.control.size().height
                 ),
             )));
             self.schedule.dirty = false;
             return None;
         }
-        if !self.size.is_empty()
-            && generation.pool.size() != self.size
+        if !self.control.size().is_empty()
+            && generation.pool.size() != self.control.size()
             && !generation.pool.any_in_flight()
         {
             let capabilities = generation.cx.capabilities();
             generation.pool = TargetPool::build(
                 &generation.cx.device,
-                self.size,
+                self.control.size(),
                 &capabilities,
                 self.presenter.allow_shared(),
             );
@@ -191,12 +192,12 @@ impl<S: WgpuScene> Worker<S> {
             self.schedule.dirty = true;
         }
 
-        if !(self.schedule.dirty || self.continuous) {
+        if !(self.schedule.dirty || self.control.continuous()) {
             return None;
         }
-        // `self.frame_rate`/`self.options` are read as fields: `generation`
+        // `self.control.frame_rate()`/`self.options` are read as fields: `generation`
         // borrows `self.generation` mutably for the rest of this method.
-        let cap = self.frame_rate.or(self.options.frame_rate);
+        let cap = self.control.frame_rate().or(self.options.frame_rate);
         if let Some(cap) = cap {
             let due = self
                 .schedule
@@ -264,7 +265,7 @@ impl<S: WgpuScene> Worker<S> {
         let mut target = WgpuTarget {
             view: &slot.view,
             encoder: &mut encoder,
-            size: self.size,
+            size: self.control.size(),
             format: generation.cx.target_format(),
             serial,
             now: Instant::now(),
@@ -293,12 +294,12 @@ impl<S: WgpuScene> Worker<S> {
                     layout: wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(*padded_bytes_per_row),
-                        rows_per_image: Some(self.size.height),
+                        rows_per_image: Some(self.control.size().height),
                     },
                 },
                 wgpu::Extent3d {
-                    width: self.size.width,
-                    height: self.size.height,
+                    width: self.control.size().width,
+                    height: self.control.size().height,
                     depth_or_array_layers: 1,
                 },
             );
@@ -326,8 +327,8 @@ impl<S: WgpuScene> Worker<S> {
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::Extent3d {
-                    width: self.size.width,
-                    height: self.size.height,
+                    width: self.control.size().width,
+                    height: self.control.size().height,
                     depth_or_array_layers: 1,
                 },
             );

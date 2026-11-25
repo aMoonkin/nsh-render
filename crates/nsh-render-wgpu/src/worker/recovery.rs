@@ -163,6 +163,10 @@ impl<S: WgpuScene> Worker<S> {
     fn wait(&mut self, duration: Duration) -> bool {
         let deadline = Instant::now() + duration;
         loop {
+            if self.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                self.running = false;
+                return false;
+            }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return true;
             };

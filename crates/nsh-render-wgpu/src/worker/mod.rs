@@ -4,7 +4,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -12,6 +12,7 @@ use std::{
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use nsh_render::{PhysicalSize, RenderError, RenderStats, UpdateQueue, protocol::codes};
 
+use crate::control::ViewportControl;
 #[cfg(target_os = "windows")]
 use crate::present::PoolDecision;
 use crate::present::TargetPool;
@@ -39,6 +40,13 @@ use schedule::RenderSchedule;
 
 /// One scene's render worker: owns the scene, the pending updates and the
 /// current device generation, and drives recovery after a failure.
+/// The handles a worker shares with its handle and its domain's clock.
+pub(crate) struct WorkerShared {
+    pub(crate) overload: Arc<OverloadLatch>,
+    pub(crate) control: Arc<ViewportControl>,
+    pub(crate) shutdown: Arc<AtomicBool>,
+}
+
 pub(crate) struct Worker<S> {
     /// The worker's id, for the pacing log.
     pub(crate) id: u64,
@@ -59,8 +67,14 @@ pub(crate) struct Worker<S> {
     /// a restart grants the same capabilities, so re-reporting would be
     /// noise.
     pub(crate) target_reported: bool,
-    /// The viewport's scale factor, re-applied to each generation's context.
-    pub(crate) scale_factor: f32,
+    /// The viewport state shared with the handle and the clock.
+    pub(crate) control: Arc<ViewportControl>,
+    /// Set by the handle before its wake; the worker's shutdown truth.
+    pub(crate) shutdown: Arc<AtomicBool>,
+    /// The visibility the worker last acted on.
+    pub(crate) was_visible: bool,
+    /// The scale factor last applied to the generation's context.
+    pub(crate) last_scale_factor: f32,
     /// Restarts since the last generation that reached `stable_for`.
     pub(crate) restart_streak: u32,
     pub(crate) updates: UpdateQueue,
@@ -68,16 +82,8 @@ pub(crate) struct Worker<S> {
     pub(crate) overload: Arc<OverloadLatch>,
     /// The worker's completed loop turns, shared with the handle.
     pub(crate) progress: Arc<AtomicU64>,
-    pub(crate) size: PhysicalSize,
-    pub(crate) continuous: bool,
     pub(crate) serial: u64,
     pub(crate) stats: RenderStats,
-    /// Whether the platform reports the viewport visible: an invisible one
-    /// receives no ticks and renders nothing.
-    pub(crate) visible: bool,
-    /// The viewport's frame-rate cap from its `frameRate` prop (`None`: the
-    /// domain-level `WgpuOptions::frame_rate` fallback).
-    pub(crate) frame_rate: Option<u32>,
     /// What is dirty, what tick is owed and the stall/rate bookkeeping.
     pub(crate) schedule: RenderSchedule,
     /// The per-second pacing diagnostics window.
@@ -121,8 +127,13 @@ impl<S: WgpuScene> Worker<S> {
         rx: Receiver<WorkerMessage>,
         frame_sink: FrameSink,
         event_sink: EventSink,
-        overload: Arc<OverloadLatch>,
+        shared: WorkerShared,
     ) -> Self {
+        let WorkerShared {
+            overload,
+            control,
+            shutdown,
+        } = shared;
         let options = domain.options().clone();
         let updates = UpdateQueue::new(options.update_capacity.max(1));
         Self {
@@ -138,19 +149,18 @@ impl<S: WgpuScene> Worker<S> {
             previous_generation: 0,
             presenter: PresenterState::default(),
             target_reported: false,
-            scale_factor: 1.0,
+            control: control.clone(),
+            shutdown,
+            was_visible: control.visible(),
+            last_scale_factor: control.scale_factor(),
             restart_streak: 0,
             updates,
             overload,
             // Replaced by `spawn` with the handle's counter.
             progress: Arc::new(AtomicU64::new(0)),
-            size: PhysicalSize::new(1, 1),
-            continuous: false,
             schedule: RenderSchedule::new(),
             serial: 0,
             stats: RenderStats::default(),
-            visible: true,
-            frame_rate: None,
             pacing: PacingWindow::default(),
             timings: Timings::default(),
             running: true,
@@ -161,7 +171,7 @@ impl<S: WgpuScene> Worker<S> {
         if let Err(cause) = self.establish() {
             self.restart(cause);
         }
-        while self.running {
+        while self.running && !self.shutdown.load(Ordering::Acquire) {
             self.iterate();
         }
         if self.generation.is_some() {
@@ -180,7 +190,9 @@ impl<S: WgpuScene> Worker<S> {
         let cx = self
             .domain
             .acquire(self.previous_generation, self.event_sink.clone())?;
-        cx.set_scale_factor(self.scale_factor);
+        let scale = self.control.scale_factor();
+        cx.set_scale_factor(scale);
+        self.last_scale_factor = scale;
         self.diagnostics.setup_calls += 1;
         if self.diagnostics.force_setup_failure_at == Some(self.diagnostics.setup_calls) {
             return Err(RenderError::new(
@@ -193,10 +205,10 @@ impl<S: WgpuScene> Worker<S> {
         self.previous_generation = cx.generation;
         let capabilities = cx.capabilities();
         // A zero-sized viewport gets no targets until it has an extent.
-        let pool_size = if self.size.is_empty() {
+        let pool_size = if self.control.size().is_empty() {
             PhysicalSize::new(1, 1)
         } else {
-            self.size
+            self.control.size()
         };
         // A fresh device generation gets fresh hands: the host may
         // consume shared textures now even if it could not before.
@@ -314,6 +326,10 @@ impl<S: WgpuScene> Worker<S> {
     }
 
     fn iterate(&mut self) {
+        if self.shutdown.load(Ordering::Acquire) {
+            self.running = false;
+            return;
+        }
         if let Some(cause) = self.collect_completed() {
             self.restart(cause);
             return;
@@ -323,6 +339,7 @@ impl<S: WgpuScene> Worker<S> {
             return;
         }
         self.maintain_shared_pool();
+        self.sync_control();
         let wake = self.wake_at();
         let message = match wake.as_ref() {
             Some(wake) => self
@@ -412,13 +429,38 @@ impl<S: WgpuScene> Worker<S> {
             return Some(Wake::Completion(Instant::now() + COMPLETION_POLL));
         }
         if self.generation.is_none()
-            || !(self.schedule.dirty || self.continuous)
-            || !self.visible
-            || self.size.is_empty()
+            || !(self.schedule.dirty || self.control.continuous())
+            || !self.control.visible()
+            || self.control.size().is_empty()
         {
             return None;
         }
         Some(Wake::Stall(self.schedule.last_tick_at + self.stall_after()))
+    }
+
+    /// Applies the shared control state the worker has not acted on yet:
+    /// a visibility transition (the first tick after showing renders) and a
+    /// scale-factor change (re-applied to the current context). The size,
+    /// continuous mode and frame-rate cap are read where they are used.
+    fn sync_control(&mut self) {
+        let visible = self.control.visible();
+        if visible != self.was_visible {
+            self.was_visible = visible;
+            if visible {
+                self.schedule.dirty = true;
+                self.schedule.last_tick_at = Instant::now();
+            } else {
+                // A hidden viewport owes no retries and never polls.
+                self.schedule.busy_deferred = false;
+            }
+        }
+        let scale = self.control.scale_factor();
+        if scale.to_bits() != self.last_scale_factor.to_bits() {
+            self.last_scale_factor = scale;
+            if let Some(generation) = self.generation.as_ref() {
+                generation.cx.set_scale_factor(scale);
+            }
+        }
     }
 
     pub(crate) fn apply_message(&mut self, message: WorkerMessage) {
@@ -454,16 +496,6 @@ impl<S: WgpuScene> Worker<S> {
                 }
                 self.schedule.dirty = true;
             }
-            WorkerMessage::Resize(next) => {
-                if self.size != next {
-                    self.size = next;
-                    self.schedule.dirty = true;
-                }
-            }
-            WorkerMessage::Continuous(next) => {
-                self.continuous = next;
-                self.schedule.dirty = true;
-            }
             WorkerMessage::Tick {
                 now,
                 interval,
@@ -491,28 +523,6 @@ impl<S: WgpuScene> Worker<S> {
                     self.emit_stats();
                 }
             }
-            WorkerMessage::Visible(visible) => {
-                if self.visible != visible {
-                    self.visible = visible;
-                    if visible {
-                        // The first tick after the viewport shows renders.
-                        self.schedule.dirty = true;
-                        self.schedule.last_tick_at = Instant::now();
-                    } else {
-                        // A hidden viewport owes no retries and never polls.
-                        self.schedule.busy_deferred = false;
-                    }
-                }
-            }
-            WorkerMessage::FrameRate(frame_rate) => {
-                self.frame_rate = frame_rate;
-            }
-            WorkerMessage::ScaleFactor(scale_factor) => {
-                self.scale_factor = scale_factor;
-                if let Some(generation) = self.generation.as_ref() {
-                    generation.cx.set_scale_factor(scale_factor);
-                }
-            }
             // A blocked worker runs one turn anyway: the housekeeping at
             // its top notices the lost or replaced device the wake
             // announces, and recovery starts while the viewport is hidden.
@@ -531,7 +541,6 @@ impl<S: WgpuScene> Worker<S> {
                 }
                 self.schedule.dirty = true;
             }
-            WorkerMessage::Shutdown => self.running = false,
         }
     }
 }

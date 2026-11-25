@@ -67,8 +67,11 @@ use nsh_render::{
 };
 use serde_json::Value as JsonValue;
 
+use control::ViewportControl;
+
 mod capabilities;
 mod clock;
+mod control;
 mod device;
 mod event;
 mod present;
@@ -339,6 +342,11 @@ impl OverloadLatch {
 pub struct WgpuHandle {
     tx: Sender<WorkerMessage>,
     event_sink: EventSink,
+    /// The viewport state shared with the worker and the clock.
+    control: Arc<ViewportControl>,
+    /// Set before the wake: the worker's shutdown truth, never a message
+    /// that a full channel could drop.
+    shutdown: Arc<AtomicBool>,
     /// The worker's subscription to the domain's clock.
     clock: (WgpuDeviceDomain, u64),
     /// The overload episode shared with the worker.
@@ -367,25 +375,24 @@ impl WgpuHandle {
 
     /// Changes the physical target size.
     pub fn resize(&self, size: PhysicalSize) {
-        self.send(WorkerMessage::Resize(size));
+        self.control.set_size(size);
     }
 
     /// Enables or disables continuous rendering.
     pub fn set_continuous(&self, continuous: bool) {
-        self.send(WorkerMessage::Continuous(continuous));
+        self.control.set_continuous(continuous);
     }
 
     /// Reports whether the viewport is visible. While it is not, the
     /// domain sends the worker no ticks: a hidden, minimized, occluded,
     /// off-screen or zero-sized viewport does not tick, render or wake.
-    /// When it shows again the worker is marked dirty, so the first tick
-    /// after that renders.
+    /// When it shows again the first tick renders.
     pub fn set_visible(&self, visible: bool) {
-        // Gate the clock first: the worker stops receiving ticks at once,
-        // and the `Visible` message (ordered before later ticks through the
-        // same channel) marks it dirty when it shows again.
-        self.clock.0.clock_set_visible(self.clock.1, visible);
-        self.send(WorkerMessage::Visible(visible));
+        self.control.set_visible(visible);
+        // The clock gates its subscribers on the same shared state; tell it
+        // to re-derive the aggregate cap (an invisible viewport no longer
+        // votes).
+        self.clock.0.control_changed();
     }
 
     /// Sets the viewport's frame-rate cap in frames per second (`None`:
@@ -394,11 +401,8 @@ impl WgpuHandle {
     /// viewports, and the worker skips a tick that arrives sooner than its
     /// own cap.
     pub fn set_frame_rate(&self, frame_rate: Option<u32>) {
-        self.clock.0.clock_set_frame_rate(
-            self.clock.1,
-            frame_rate.or(self.clock.0.options().frame_rate),
-        );
-        self.send(WorkerMessage::FrameRate(frame_rate));
+        self.control.set_frame_rate(frame_rate);
+        self.clock.0.control_changed();
     }
 
     /// Sets the viewport's scale factor: how many physical texels one
@@ -406,12 +410,15 @@ impl WgpuHandle {
     /// [`WgpuContext::scale_factor`] when it converts logical pointer
     /// positions to physical texel coordinates.
     pub fn set_scale_factor(&self, scale_factor: f32) {
-        self.send(WorkerMessage::ScaleFactor(scale_factor));
+        self.control.set_scale_factor(scale_factor);
     }
 
     /// Requests worker shutdown without joining it on the caller's thread.
+    /// The flag is the truth; the wake only shortens the wait, so a full
+    /// update channel cannot lose the shutdown.
     pub fn shutdown(&self) {
-        let _ = self.tx.try_send(WorkerMessage::Shutdown);
+        self.shutdown.store(true, Ordering::Release);
+        let _ = self.tx.try_send(WorkerMessage::Wake);
     }
 
     /// Resets the scene's CPU-side state: pending updates are dropped, any
@@ -419,8 +426,12 @@ impl WgpuHandle {
     /// runs so it can forget derived state — the application resends its
     /// props next. GPU resources are not rebuilt (rebuilding them is
     /// `teardown`/`setup`'s job, on device recovery); rendering continues.
+    ///
+    /// The reset is sent with a blocking send, so it can neither be lost to
+    /// a full channel nor overtake the updates sent before it; the call
+    /// waits for the worker to make room.
     pub fn reset(&self) {
-        self.send(WorkerMessage::Reset);
+        let _ = self.tx.send(WorkerMessage::Reset);
     }
 
     fn send(&self, message: WorkerMessage) {
@@ -458,12 +469,19 @@ pub(crate) fn spawn<S: WgpuScene>(
     event_sink: EventSink,
 ) -> WgpuHandle {
     let (tx, rx) = crossbeam_channel::bounded(domain.options().update_capacity.max(1));
-    let clock = (domain.clone(), domain.clock_subscribe(tx.clone()));
+    let control = Arc::new(ViewportControl::new());
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let clock = (
+        domain.clone(),
+        domain.clock_subscribe(tx.clone(), control.clone()),
+    );
     let worker_events = event_sink.clone();
     let overload = Arc::new(OverloadLatch::default());
     let worker_overload = overload.clone();
     let progress = Arc::new(AtomicU64::new(0));
     let worker_progress = progress.clone();
+    let worker_control = control.clone();
+    let worker_shutdown = shutdown.clone();
     let id = NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed);
     thread::Builder::new()
         .name(format!("nsh-render-wgpu-{}", domain.id()))
@@ -475,7 +493,11 @@ pub(crate) fn spawn<S: WgpuScene>(
                 rx,
                 frame_sink,
                 worker_events,
-                worker_overload,
+                WorkerShared {
+                    overload: worker_overload,
+                    control: worker_control,
+                    shutdown: worker_shutdown,
+                },
             );
             worker.progress = worker_progress;
             worker.run()
@@ -484,6 +506,8 @@ pub(crate) fn spawn<S: WgpuScene>(
     WgpuHandle {
         tx,
         event_sink,
+        control,
+        shutdown,
         clock,
         overload,
         progress,
@@ -496,5 +520,5 @@ static NEXT_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 
 mod worker;
 
-pub(crate) use worker::Worker;
 pub(crate) use worker::message::WorkerMessage;
+pub(crate) use worker::{Worker, WorkerShared};

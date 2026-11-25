@@ -54,7 +54,7 @@ impl<S> Worker<S> {
     /// completion poll's cadence, but only while the viewport can show it
     /// — a hidden or zero-sized viewport sleeps instead of polling.
     pub(crate) fn retry_due(&self) -> bool {
-        self.schedule.busy_deferred && self.visible && !self.size.is_empty()
+        self.schedule.busy_deferred && self.control.visible() && !self.control.size().is_empty()
     }
 
     /// How long a due render waits for a tick before the stall valve
@@ -98,6 +98,6 @@ impl<S> Worker<S> {
     /// The viewport's effective frame-rate cap: its own `frameRate` prop,
     /// else the domain-level fallback.
     pub(crate) fn effective_frame_rate(&self) -> Option<u32> {
-        self.frame_rate.or(self.options.frame_rate)
+        self.control.frame_rate().or(self.options.frame_rate)
     }
 }

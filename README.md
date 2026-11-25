@@ -83,14 +83,16 @@ status bar — and declares the viewport with
 `nativeComponent<Props, Events>("dcc.viewport", ...)`.
 `examples/dcc-demo/native/` is the app's Rust crate. Its root
 `native/src/lib.rs` declares `#[native_module("dcc-demo/native")]`, the
-app's UI set, which registers the `WebViewport` class the web build presents
+app's UI set, which registers the `WebHost` class the web build presents
 through (see below), and `#[native_components(macos)]`, which creates one
 `WgpuDeviceDomain` and calls `nsh_render_macos::register_wgpu(components,
-"dcc.viewport", domain, DccScene::default)`. `native/src/scene.rs` holds the
-scene both presentation paths share: the WGSL shader, the mesh and ground
-grid, the orbit camera, input handling and the render pass.
-`native/src/DccScene.rs` drives it on the macOS wgpu worker; it contains no
-layout code.
+"dcc.viewport", domain, NativeHost::default)`. `native/src/scene.rs`
+holds the scene both presentation paths share: the mesh and ground grid, the
+orbit camera, input handling and the render pass; its WGSL lives in
+`native/src/shaders/scene.wgsl`. The names the TSX side and the scene share
+(props, commands, events) live in `native/src/protocol.rs`.
+`native/src/hosts/native.rs` drives it on the native wgpu worker (macOS
+and Windows); it contains no layout code.
 
 The two halves speak the native-component protocol. The `turntable`,
 `paused`, `frameRate` and `shading` props arrive as `SceneUpdate::Prop`;
@@ -147,17 +149,18 @@ while hidden.
 
 NSH's web runtime has no native components, so
 `nativeComponent("dcc.viewport")` stays an empty box there. The web MVP
-presents the same scene through NSH's `<Image>` instead. `native/src/web.rs`
-registers a `WebViewport` class in the app's UI set; the class renders one
-offscreen frame per call with wgpu's WebGPU backend (`crates/nsh-render-web`),
-reads it back into RGBA8 pixels and answers a `data:image/png;base64,` URL.
+presents the same scene through NSH's `<Image>` instead.
+`native/src/hosts/web.rs` registers a `WebHost` class in the app's UI set;
+the class renders one offscreen frame per call with wgpu's WebGPU backend
+(`crates/nsh-render-web`), reads it back into RGBA8 pixels and answers a
+`data:image/png;base64,` URL.
 `App.tsx` keeps one instance per viewport and, once per animation frame while
 the turntable runs (or when input, layout or prop changes make the scene
 dirty), awaits `render(width, height, time)` and sets the answer as the
 image's `src`. The image view keeps showing the last decoded frame until the
 next one has decoded, so the presentation does not blank between frames. The
-scene is the shared `native/src/scene.rs` the macOS path
-compiles too, so shader, geometry, camera and shading modes match.
+scene is the shared `native/src/scene.rs`, so shader, geometry, camera
+and shading modes match the native path.
 
 This is the WebGPU-in-WebAssembly variant; the CPU rasterizer fallback was
 not needed. Headless Chrome on the development machine provides a real

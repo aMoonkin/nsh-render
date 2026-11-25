@@ -1,9 +1,9 @@
 //! The web presentation of the DCC viewport: a Rust class TSX drives once
 //! per animation frame. `nsh-render-web` owns the WebGPU device, the
-//! offscreen target and the readback; the scene is the shared
-//! `DccSceneCore`, driven with the same `SceneUpdate` values the macOS
-//! native component receives. Off WebAssembly the class registers but only
-//! reports that it renders nowhere else.
+//! offscreen target and the readback; the scene is the shared `Scene`,
+//! driven with the same `SceneUpdate` values the native host receives.
+//! Off WebAssembly the class registers but only reports that it renders
+//! nowhere else.
 
 use std::sync::Arc;
 
@@ -11,9 +11,13 @@ use nsh_core::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use nsh_render::PhysicalSize;
 use nsh_render::{Modifiers, PointerButton, PointerInput, PointerPhase, RenderInput, SceneUpdate};
-use serde_json::{Value as JsonValue, json};
+use serde_json::json;
 
-use crate::scene::DccSceneCore;
+use crate::protocol::{
+    BUTTON_MIDDLE, BUTTON_RIGHT, COMMAND_RESET_CAMERA, PHASE_DOWN, PHASE_MOVE, PROP_SHADING,
+    PROP_TURNTABLE,
+};
+use crate::scene::Scene;
 
 /// One rendered frame and the scene's status, as `<Image>`'s `src` and the
 /// panel consume them.
@@ -31,8 +35,8 @@ pub struct WebFrame {
     pub pitch: f64,
     /// The camera's distance from the cube.
     pub distance: f64,
-    /// Whether the cube is selected (a pointer down selects it through the
-    /// scene's placeholder pick on this host).
+    /// Whether the cube is selected (a click sets this host's placeholder
+    /// selection).
     pub selected: bool,
     /// The rendering backend, once the device answered (`"BrowserWebGpu"`).
     pub backend: String,
@@ -40,29 +44,29 @@ pub struct WebFrame {
     pub serial: u32,
 }
 
-/// A DCC viewport rendered by WebGPU in the web runtime. TSX keeps one per
-/// `<Canvas>` and awaits `render` once per animation frame; the pointer and
-/// property methods mirror the macOS native component's protocol.
+/// The web host: a Rust class TSX keeps one of per `<Canvas>` and drives
+/// once per animation frame. Its pointer and property methods mirror the
+/// native viewport's protocol.
 #[class]
-pub struct WebViewport {
-    core: DccSceneCore,
+pub struct WebHost {
+    scene: Scene,
     #[cfg(target_arch = "wasm32")]
     host: Option<nsh_render_web::WebRenderHost>,
-    /// Whether the cube is selected. Picking stays off on this host — the
-    /// web host has no readback service yet (a known follow-up) — so a
-    /// pointer down keeps the placeholder selection.
+    /// Whether the cube is selected. This host has no readback service yet
+    /// (a known follow-up), so a resolved click keeps the placeholder
+    /// selection instead of picking through the id texture.
     selected: bool,
     serial: u32,
     last_frame: Option<f64>,
 }
 
 #[class]
-impl WebViewport {
+impl WebHost {
     /// A viewport with the demo's default camera; the WebGPU device is
     /// requested by the first `render`.
     pub fn new() -> Self {
         Self {
-            core: DccSceneCore::new(),
+            scene: Scene::new(),
             #[cfg(target_arch = "wasm32")]
             host: None,
             selected: false,
@@ -106,13 +110,13 @@ impl WebViewport {
     /// selection, exactly what a desktop's plain left button produces.
     pub fn pointer(&mut self, phase: String, dx: f64, dy: f64, button: String) {
         let phase = match phase.as_str() {
-            "down" => PointerPhase::Down,
-            "move" => PointerPhase::Move,
+            PHASE_DOWN => PointerPhase::Down,
+            PHASE_MOVE => PointerPhase::Move,
             _ => PointerPhase::Up,
         };
         let button = match button.as_str() {
-            "right" => PointerButton::Right,
-            "middle" => PointerButton::Middle,
+            BUTTON_RIGHT => PointerButton::Right,
+            BUTTON_MIDDLE => PointerButton::Middle,
             _ => PointerButton::Left,
         };
         let mut input = PointerInput::new(phase, [0.0, 0.0]);
@@ -126,7 +130,7 @@ impl WebViewport {
         self.apply_update(SceneUpdate::Input(RenderInput::Pointer(input)));
     }
 
-    /// Zoom input, in wheel points, as the macOS path receives scrolls (a
+    /// Zoom input, in wheel points, as the native path receives scrolls (a
     /// pinch reports its ratio as wheel points).
     pub fn scroll(&mut self, dy: f64) {
         self.apply_update(SceneUpdate::Input(RenderInput::Scroll {
@@ -140,7 +144,7 @@ impl WebViewport {
     /// Starts or pauses the turntable.
     pub fn set_turntable(&mut self, on: bool) {
         self.apply_update(SceneUpdate::Prop {
-            name: Arc::from("turntable"),
+            name: Arc::from(PROP_TURNTABLE),
             value: Some(json!(on)),
         });
     }
@@ -148,39 +152,33 @@ impl WebViewport {
     /// Switches between `"material"` and `"normals"` shading.
     pub fn set_shading(&mut self, shading: String) {
         self.apply_update(SceneUpdate::Prop {
-            name: Arc::from("shading"),
+            name: Arc::from(PROP_SHADING),
             value: Some(json!(shading)),
         });
     }
 
-    /// Resets the camera to its default, as the panel's command does on
-    /// macOS.
+    /// Resets the camera to its default, as the panel's command does on the
+    /// native path.
     pub fn reset_camera(&mut self) {
         self.apply_update(SceneUpdate::Command {
-            name: Arc::from("resetCamera"),
+            name: Arc::from(COMMAND_RESET_CAMERA),
             args: json!({}),
         });
     }
 
-    // Applies one update to the scene and records the events it emits.
+    // Applies one update to the scene. A resolved click keeps the demo's
+    // placeholder selection until this host gains a readback service.
     fn apply_update(&mut self, update: SceneUpdate) {
-        let mut events = Vec::new();
-        self.core
-            .apply(&update, &mut |name, data| events.push((name, data)));
-        for (name, data) in events {
-            if name == "selectionChanged" {
-                self.selected = data
-                    .get("ids")
-                    .and_then(JsonValue::as_array)
-                    .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some("cube")));
-            }
+        self.scene.apply(&update, &mut |_, _| {});
+        if self.scene.take_click().is_some() {
+            self.selected = true;
         }
     }
 }
 
 #[cfg(target_arch = "wasm32")]
 async fn render_frame(
-    this: Instance<WebViewport>,
+    this: Instance<WebHost>,
     width: f64,
     height: f64,
     time: f64,
@@ -193,7 +191,7 @@ async fn render_frame(
             let shared = crate::scene::shared_resources(host.device(), host.target_format())
                 .map(Arc::new)
                 .map_err(|error| error.to_string())?;
-            viewport.core.attach(host.device(), shared);
+            viewport.scene.attach(host.device(), shared);
             viewport.host = Some(host);
             Ok(())
         })?;
@@ -207,12 +205,12 @@ async fn render_frame(
     let size = PhysicalSize::new(width.max(1.0) as u32, height.max(1.0) as u32);
     let pending = this
         .with_mut(|viewport| {
-            viewport.core.advance(dt);
+            viewport.scene.advance(dt);
             let viewport = &mut *viewport;
             let host = viewport.host.as_mut().unwrap();
-            let core = &mut viewport.core;
+            let scene = &mut viewport.scene;
             host.start_frame(size, |device, queue, view, encoder| {
-                core.record(device, queue, view, size, encoder)
+                scene.record(device, queue, view, size, encoder)
             })
         })
         .map_err(|error| error.to_string())?;
@@ -221,7 +219,7 @@ async fn render_frame(
         .map_err(|error| error.to_string())?;
     Ok(this.with_mut(|viewport| {
         viewport.serial += 1;
-        let (yaw, pitch, distance) = viewport.core.camera();
+        let (yaw, pitch, distance) = viewport.scene.camera();
         WebFrame {
             png,
             width: size.width,

@@ -1,0 +1,95 @@
+//! The frame and tick counters a render worker reports.
+
+use crate::frame::PhysicalSize;
+use crate::presentation::PresentMode;
+
+/// Frame and tick counters reported by the default wgpu worker.
+///
+/// The tick counters describe the worker's frame clock: `ticks` counts the
+/// vsync ticks the worker received, `rendered` the frames those ticks
+/// produced, and the `skipped_*` counters the ticks that produced none, by
+/// reason. `tick_timestamp` and `tick_interval` are the clock time (in the
+/// platform clock's seconds) and period of the last tick; `effective_rate`
+/// is the measured render rate in frames per second over the trailing
+/// second of ticks.
+///
+/// The presenter fields describe the current target pool: which path a
+/// frame takes to the screen (`present_mode` — a CPU readback is never
+/// reported as zero-copy), the device generation producing the frames, the
+/// pool's target extent and byte size, and its occupancy.
+///
+/// The `*_ms` timings are in **milliseconds** (unlike `tick_interval`,
+/// which is in seconds). They are the average and the worst case over the
+/// worker's last completed one-second diagnostic window — the same window
+/// `effective_rate` and the pacing log line describe — not per-frame
+/// values: a snapshot emitted mid-window carries the previous full window's
+/// numbers, and a window without renders reads as zero.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct RenderStats {
+    /// Frames submitted to wgpu.
+    pub submitted: u64,
+    /// Frames delivered to the presenter.
+    pub displayed: u64,
+    /// Drawing requests coalesced because a newer one superseded them.
+    pub coalesced: u64,
+    /// Vsync ticks received from the domain's clock.
+    pub ticks: u64,
+    /// Frames rendered in response to ticks.
+    pub rendered: u64,
+    /// Ticks skipped because the viewport was invisible or zero-sized.
+    pub skipped_invisible: u64,
+    /// Ticks skipped because the frame-rate cap held back a render.
+    pub skipped_capped: u64,
+    /// Ticks that found every target slot busy: the frame is owed and
+    /// retried on the completion poll's cadence, so a slow display side
+    /// defers frames instead of dropping them.
+    pub skipped_busy: u64,
+    /// The last tick's platform clock timestamp, in seconds.
+    pub tick_timestamp: f64,
+    /// The last tick's period, in seconds.
+    pub tick_interval: f64,
+    /// The measured render rate over the trailing second, in frames per
+    /// second.
+    pub effective_rate: f32,
+    /// How finished frames currently reach the screen.
+    pub present_mode: PresentMode,
+    /// The device generation producing the frames (0 before the first).
+    pub generation: u64,
+    /// The target pool's physical extent.
+    pub target: PhysicalSize,
+    /// The byte count of one pooled target: width × height × the format's
+    /// texel size.
+    pub target_bytes: u64,
+    /// The number of slots in the target pool.
+    pub pool_slots: u32,
+    /// The slots currently submitted and not yet collected.
+    pub pool_in_flight: u32,
+    /// Bytes this frame's presentation copies from the GPU to the CPU, in
+    /// bytes. Always 0 on the IOSurface path; the whole padded target on
+    /// the readback path.
+    pub readback_bytes: u64,
+    /// Average time to drain the update queue through `scene.update`, in
+    /// milliseconds, over the last completed diagnostic second.
+    pub update_ms: f64,
+    /// The worst `update_ms` sample of that window, in milliseconds.
+    pub update_ms_max: f64,
+    /// Average CPU time from `scene.render` to `encoder.finish()`, in
+    /// milliseconds, over the last completed diagnostic second.
+    pub encode_ms: f64,
+    /// The worst `encode_ms` sample of that window, in milliseconds.
+    pub encode_ms_max: f64,
+    /// Average time from submit until the presenter returned, in
+    /// milliseconds, over the last completed diagnostic second.
+    pub present_ms: f64,
+    /// The worst `present_ms` sample of that window, in milliseconds.
+    pub present_ms_max: f64,
+    /// Average time from submit until the slot was picked again for a new
+    /// frame (the whole slot cycle), in milliseconds, over the last
+    /// completed diagnostic second.
+    pub slot_cycle_ms: f64,
+    /// The worst `slot_cycle_ms` sample of that window, in milliseconds.
+    pub slot_cycle_ms_max: f64,
+}
+
+#[cfg(test)]
+mod tests;

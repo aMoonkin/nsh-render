@@ -64,6 +64,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
 use nsh_render::{
     PhysicalSize, PresentMode, ReadbackRequest, ReadbackResult, RenderError, RenderFrame,
     RenderStats, SceneUpdate, UpdateQueue,
+    protocol::{codes, events},
 };
 use serde_json::{Value as JsonValue, json};
 
@@ -429,7 +430,7 @@ impl WgpuHandle {
             Err(TrySendError::Full(_)) => {
                 if self.overload.note_drop() == 1 {
                     (self.event_sink)(RenderEvent::Error(RenderError::new(
-                        "ERR_NSH_QUOTA_EXCEEDED",
+                        codes::QUOTA_EXCEEDED,
                         "the render worker channel is full; further drops are counted, the last \
                         valid frame stays on screen, and the application should resend its state \
                         or call reset when overloadRecovered reports the total",
@@ -445,7 +446,7 @@ impl WgpuHandle {
 /// channel and the worker's update queue, are reported once.
 fn emit_overload_recovered(event_sink: &EventSink, dropped: u64) {
     (event_sink)(RenderEvent::Business {
-        name: "overloadRecovered".into(),
+        name: events::OVERLOAD_RECOVERED.into(),
         data: json!({ "dropped": dropped }),
     });
 }
@@ -1114,7 +1115,7 @@ impl<S: WgpuScene> Worker<S> {
         self.diagnostics.setup_calls += 1;
         if self.diagnostics.force_setup_failure_at == Some(self.diagnostics.setup_calls) {
             return Err(RenderError::new(
-                "ERR_NSH_RENDER_FORCED_FAILURE",
+                codes::FORCED_FAILURE,
                 "setup forced to fail by NSH_RENDER_FORCE_SETUP_FAILURE",
             ));
         }
@@ -1163,7 +1164,7 @@ impl<S: WgpuScene> Worker<S> {
             if let Some(luid) = cx.adapter_luid() {
                 ready["adapterLuid"] = json!({ "high": luid.high, "low": luid.low });
             }
-            cx.emit("deviceReady", ready);
+            cx.emit(events::DEVICE_READY, ready);
         }
         let (completed_tx, completed) = crossbeam_channel::unbounded();
         if !self.target_reported {
@@ -1171,7 +1172,7 @@ impl<S: WgpuScene> Worker<S> {
             let downgrades = self.domain.target_downgrades();
             if !downgrades.is_empty() {
                 cx.emit(
-                    "targetChanged",
+                    events::TARGET_CHANGED,
                     json!({
                         "requested": self.options.target.json(),
                         "granted": capabilities.json(),
@@ -1513,11 +1514,11 @@ impl<S: WgpuScene> Worker<S> {
                     )
                 },
             );
-            return Some(RenderError::new("ERR_NSH_RENDER_DEVICE_LOST", message));
+            return Some(RenderError::new(codes::DEVICE_LOST, message));
         }
         if self.domain.current_generation() != number {
             return Some(RenderError::new(
-                "ERR_NSH_RENDER_DEVICE_LOST",
+                codes::DEVICE_LOST,
                 "the shared device was replaced by another scene in this domain",
             ));
         }
@@ -1535,7 +1536,7 @@ impl<S: WgpuScene> Worker<S> {
         self.restart_streak = if stable { 1 } else { self.restart_streak + 1 };
         if self.restart_streak > self.options.recovery.max_attempts {
             (self.event_sink)(RenderEvent::Error(RenderError::new(
-                "ERR_NSH_RENDER_RECOVERY_EXHAUSTED",
+                codes::RECOVERY_EXHAUSTED,
                 format!(
                     "the device restarted {} times without a stable generation; giving up; last failure: {cause}",
                     self.restart_streak
@@ -1579,7 +1580,7 @@ impl<S: WgpuScene> Worker<S> {
                 Ok(()) => {
                     if restarting {
                         (self.event_sink)(RenderEvent::Business {
-                            name: "deviceRecovered".into(),
+                            name: events::DEVICE_RECOVERED.into(),
                             data: json!({
                                 "generation": self.previous_generation,
                                 "attempts": attempt,
@@ -1596,7 +1597,7 @@ impl<S: WgpuScene> Worker<S> {
                     );
                     if attempt >= recovery.max_attempts {
                         (self.event_sink)(RenderEvent::Error(RenderError::new(
-                            "ERR_NSH_RENDER_RECOVERY_EXHAUSTED",
+                            codes::RECOVERY_EXHAUSTED,
                             format!(
                                 "device recovery gave up after {attempt} attempts; last failure: {error}"
                             ),
@@ -1873,7 +1874,7 @@ impl<S: WgpuScene> Worker<S> {
                     // whole generation, slots and buffers included.
                     if cause.is_none() {
                         cause = Some(RenderError::new(
-                            "ERR_NSH_RENDER_DEVICE_LOST",
+                            codes::DEVICE_LOST,
                             format!("frame completion failed: {error}"),
                         ));
                     } else {
@@ -1905,7 +1906,7 @@ impl<S: WgpuScene> Worker<S> {
         let max_size = generation.cx.capabilities().max_size;
         if self.size.width > max_size || self.size.height > max_size {
             (self.event_sink)(RenderEvent::Error(RenderError::new(
-                "ERR_NSH_QUOTA_EXCEEDED",
+                codes::QUOTA_EXCEEDED,
                 format!(
                     "render target {}x{} exceeds the configured quota",
                     self.size.width, self.size.height
@@ -2110,7 +2111,7 @@ impl<S: WgpuScene> Worker<S> {
             pool.set_slot_value(*shared, value);
             if let Err(error) = pool.signal_produced(value) {
                 return Some(RenderError::new(
-                    "ERR_NSH_RENDER_DEVICE_LOST",
+                    codes::DEVICE_LOST,
                     format!("cannot signal the shared frame's fence: {error}"),
                 ));
             }
@@ -3375,7 +3376,8 @@ mod readback_tests {
         time::{Duration, Instant},
     };
 
-    use super::readback::{ERR_READBACK_OUT_OF_BOUNDS, ERR_READBACK_TOO_LARGE};
+    use nsh_render::protocol::codes;
+
     use super::*;
 
     /// What the worker emitted, split by kind for assertions.
@@ -3671,8 +3673,8 @@ mod readback_tests {
         wait_for("the three readback errors", || rig.errors().len() >= 3);
         let codes: Vec<&str> = rig.errors().iter().map(|error| error.code).collect();
         for expected in [
-            ERR_READBACK_TOO_LARGE,
-            ERR_READBACK_OUT_OF_BOUNDS,
+            codes::READBACK_TOO_LARGE,
+            codes::READBACK_OUT_OF_BOUNDS,
             "ERR_NSH_RENDER_INVALID_OPERATION",
         ] {
             assert!(codes.contains(&expected), "missing {expected}: {codes:?}");

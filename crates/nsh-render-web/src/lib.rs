@@ -16,7 +16,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use nsh_render::{PhysicalSize, RenderError};
+use nsh_render::{PhysicalSize, RenderError, protocol::codes};
 
 /// The offscreen target's format: RGBA8 bytes, exactly what `RenderFrame`
 /// and the PNG encoder carry. Browsers display the PNG as sRGB, as the
@@ -238,7 +238,7 @@ impl Future for PendingFrame {
         if let Err(error) = result {
             self.buffer.unmap();
             return Poll::Ready(Err(RenderError::new(
-                "ERR_NSH_RENDER_DEVICE_LOST",
+                codes::DEVICE_LOST,
                 format!("frame readback failed: {error}"),
             )));
         }

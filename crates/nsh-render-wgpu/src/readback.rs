@@ -21,17 +21,11 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use nsh_render::{MAX_READBACK_BYTES, ReadbackRequest, ReadbackResult, RenderError};
+use nsh_render::{
+    MAX_READBACK_BYTES, ReadbackRequest, ReadbackResult, RenderError, protocol::codes,
+};
 
 use crate::{EventSink, RenderEvent};
-
-/// Error code of a request whose byte payload exceeds [`MAX_READBACK_BYTES`].
-pub(crate) const ERR_READBACK_TOO_LARGE: &str = "ERR_NSH_RENDER_READBACK_TOO_LARGE";
-/// Error code of a request whose rectangle leaves the source texture.
-pub(crate) const ERR_READBACK_OUT_OF_BOUNDS: &str = "ERR_NSH_RENDER_READBACK_OUT_OF_BOUNDS";
-/// Error code of a request on a format the service cannot copy.
-pub(crate) const ERR_READBACK_UNSUPPORTED_FORMAT: &str =
-    "ERR_NSH_RENDER_READBACK_UNSUPPORTED_FORMAT";
 
 /// One in-flight readback: the copy is recorded (and, once its frame is
 /// submitted, queued for mapping); the map has not completed.
@@ -140,7 +134,7 @@ impl ReadbackService {
         let format = texture.format();
         let Some(bytes_per_texel) = copyable_bytes_per_texel(format) else {
             reject(RenderError::new(
-                ERR_READBACK_UNSUPPORTED_FORMAT,
+                codes::READBACK_UNSUPPORTED_FORMAT,
                 format!(
                     "readback request {} on a {format:?} texture: the format is not copyable per texel",
                     request.request
@@ -153,7 +147,7 @@ impl ReadbackService {
         let end_y = u64::from(request.origin[1]) + u64::from(size.height);
         if end_x > u64::from(extent.width) || end_y > u64::from(extent.height) {
             reject(RenderError::new(
-                ERR_READBACK_OUT_OF_BOUNDS,
+                codes::READBACK_OUT_OF_BOUNDS,
                 format!(
                     "readback request {} reads {}x{} at {:?} of a {}x{} texture",
                     request.request,
@@ -169,7 +163,7 @@ impl ReadbackService {
         let bytes = u64::from(size.width) * u64::from(size.height) * u64::from(bytes_per_texel);
         if bytes > u64::from(MAX_READBACK_BYTES) {
             reject(RenderError::new(
-                ERR_READBACK_TOO_LARGE,
+                codes::READBACK_TOO_LARGE,
                 format!(
                     "readback request {} asks for {bytes} bytes, over the {MAX_READBACK_BYTES} limit",
                     request.request

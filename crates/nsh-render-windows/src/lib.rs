@@ -96,12 +96,13 @@ use nsh_platform_windows::{
 };
 use nsh_render::{
     ButtonMask, FrameGate, Modifiers, PhysicalSize, PointerButton, PointerDevice, PointerId,
-    PointerInput, PointerPhase, RenderFrame, RenderInput, SceneUpdate,
+    PointerInput, PointerPhase, RenderFrame, RenderInput, SceneUpdate, error_json,
+    protocol::{events, props},
 };
 use nsh_render_wgpu::{
     AdapterLuid, RenderEvent, SharedTexturePool, WgpuDeviceDomain, WgpuFrame, WgpuHandle, WgpuScene,
 };
-use serde_json::{Value as JsonValue, json};
+use serde_json::Value as JsonValue;
 
 /// How long after the last `draw` the clock keeps ticking. A window that
 /// stops painting — minimized, covered by another window, or on a locked
@@ -231,12 +232,9 @@ impl NativeRenderComponent {
         let stats_context = context.clone();
         let event_sink = Arc::new(move |event: RenderEvent| match event {
             RenderEvent::Business { name, data } => business_context.emit(&name, data),
-            RenderEvent::Error(error) => error_context.emit(
-                "error",
-                json!({ "code": error.code, "message": error.message }),
-            ),
+            RenderEvent::Error(error) => error_context.emit(events::ERROR, error_json(&error)),
             RenderEvent::Stats(stats) => {
-                stats_context.emit("frameStats", nsh_render::stats_json(stats));
+                stats_context.emit(events::FRAME_STATS, nsh_render::stats_json(stats));
             }
             _ => {}
         });
@@ -665,11 +663,11 @@ impl NativeComponent for NativeRenderComponent {
     }
 
     fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
-        if name == "paused" {
+        if name == props::PAUSED {
             self.deliver(Pending::Continuous(
                 !value.and_then(JsonValue::as_bool).unwrap_or(false),
             ));
-        } else if name == "frameRate" {
+        } else if name == props::FRAME_RATE {
             // The viewport's frame-rate cap (`None`: the domain-level
             // `WgpuOptions::frame_rate` fallback).
             let rate = value

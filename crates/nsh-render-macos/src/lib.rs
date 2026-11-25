@@ -39,7 +39,9 @@ use nsh_platform_macos::{
 };
 use nsh_render::{
     ButtonMask, FrameGate, Key, KeyPhase, PhysicalSize, PointerButton, PointerDevice, PointerId,
-    PointerInput, PointerPhase, RenderFrame, RenderInput, SceneUpdate, stats_json,
+    PointerInput, PointerPhase, RenderFrame, RenderInput, SceneUpdate, error_json,
+    protocol::{events, props},
+    stats_json,
 };
 use nsh_render_wgpu::{
     RenderEvent, SharedIOSurface, WgpuDeviceDomain, WgpuFrame, WgpuHandle, WgpuScene,
@@ -51,7 +53,7 @@ use objc2_core_graphics::{
     kCGColorSpaceSRGB,
 };
 use objc2_quartz_core::{CALayer, kCAGravityResize};
-use serde_json::{Value as JsonValue, json};
+use serde_json::Value as JsonValue;
 
 mod clock;
 mod input;
@@ -114,11 +116,8 @@ impl NativeRenderComponent {
         let stats_context = context.clone();
         let event_sink = Arc::new(move |event: RenderEvent| match event {
             RenderEvent::Business { name, data } => business_context.emit(&name, data),
-            RenderEvent::Error(error) => error_context.emit(
-                "error",
-                json!({ "code": error.code, "message": error.message }),
-            ),
-            RenderEvent::Stats(stats) => stats_context.emit("frameStats", stats_json(stats)),
+            RenderEvent::Error(error) => error_context.emit(events::ERROR, error_json(&error)),
+            RenderEvent::Stats(stats) => stats_context.emit(events::FRAME_STATS, stats_json(stats)),
             _ => {}
         });
         let handle = domain.spawn(make_scene(), frame_sink, event_sink);
@@ -170,10 +169,10 @@ impl NativeComponent for NativeRenderComponent {
     }
 
     fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
-        if name == "paused" {
+        if name == props::PAUSED {
             self.handle
                 .set_continuous(!value.and_then(JsonValue::as_bool).unwrap_or(false));
-        } else if name == "frameRate" {
+        } else if name == props::FRAME_RATE {
             // The viewport's frame-rate cap (`None`: the domain-level
             // `WgpuOptions::frame_rate` fallback).
             let rate = value

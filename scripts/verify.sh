@@ -120,6 +120,12 @@ if [ "$QUICK" = 0 ]; then
     step "windows target check" \
         env CARGO_TARGET_DIR=target/wintgt \
         cargo check -p nsh-render-windows --target x86_64-pc-windows-msvc
+    # Cross-compiling the tests catches test-only errors for the Windows
+    # destruction-order and host suites, which run on a Windows machine.
+    step "windows test check" \
+        env CARGO_TARGET_DIR=target/wintgt \
+        cargo check -p nsh-render-wgpu -p nsh-render-host -p nsh-render-windows \
+        --tests --target x86_64-pc-windows-msvc
     step "wasm target check" \
         env CARGO_TARGET_DIR=target/wasmtgt \
         cargo check -p nsh-render-web --target wasm32-unknown-unknown

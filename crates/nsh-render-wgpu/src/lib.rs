@@ -67,21 +67,22 @@ use nsh_render::{
 };
 use serde_json::Value as JsonValue;
 
-mod domain;
+mod capabilities;
+mod clock;
+mod device;
 mod event;
 mod readback;
 mod shared;
 #[cfg(target_vendor = "apple")]
 mod surface;
-mod target;
 
-pub use domain::{AdapterLuid, RecoveryOptions, WgpuContext, WgpuDeviceDomain, WgpuOptions};
+pub use capabilities::{AlphaMode, ColorSpace, TargetCapabilities, TargetPreference};
+pub use device::{AdapterLuid, RecoveryOptions, WgpuContext, WgpuDeviceDomain, WgpuOptions};
 #[cfg(target_vendor = "apple")]
 pub use objc2_io_surface::IOSurfaceRef;
 use readback::ReadbackService;
 #[cfg(target_os = "windows")]
 pub use shared::{SharedHandles, SharedTexturePool};
-pub use target::{AlphaMode, ColorSpace, TargetCapabilities, TargetPreference};
 pub use wgpu;
 
 /// A retained IOSurface that can be handed to the main queue for display.
@@ -3880,7 +3881,7 @@ mod target_tests {
         assert_eq!(event["granted"]["copySource"], true);
         assert_eq!(
             event["granted"]["format"],
-            JsonValue::from(format!("{:?}", target::platform_format()))
+            JsonValue::from(format!("{:?}", capabilities::platform_format()))
         );
         assert_eq!(event["reasons"], json!(["msaa-not-implemented"]));
         // Frames keep flowing; the report is not repeated.

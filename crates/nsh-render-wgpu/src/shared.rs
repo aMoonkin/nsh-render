@@ -187,8 +187,8 @@ mod platform {
     use windows::core::{Interface, PCWSTR};
 
     use super::{Handshake, slot_reusable};
-    use crate::domain::AdapterLuid;
-    use crate::target::TargetCapabilities;
+    use crate::AdapterLuid;
+    use crate::capabilities::TargetCapabilities;
     use crate::{TargetBacking, TargetSlot};
 
     /// The resource flags a shared target is tried with, in order: a shared

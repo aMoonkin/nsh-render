@@ -815,6 +815,36 @@ fn target_bytes(size: PhysicalSize, format: wgpu::TextureFormat) -> u64 {
     u64::from(size.width) * u64::from(size.height) * texel
 }
 
+/// Whether the presenter still holds the Apple surface in `index`, so the
+/// worker may not render into it again: the slot on screen and a surface
+/// Core Animation reports in use are both excluded.
+#[cfg(target_vendor = "apple")]
+fn surface_slot_free(shown: Option<usize>, index: usize, in_use: bool) -> bool {
+    shown != Some(index) && !in_use
+}
+
+/// Whether one target slot can be picked for a new frame — a slot already in
+/// flight is excluded by the caller. A readback slot is free again once its
+/// completion was collected (the consumer has the CPU copy); an Apple surface
+/// must have left the screen, and a Windows shared slot must have been
+/// consumed by the host's fence.
+fn slot_available(backing: &TargetBacking, shown: Option<usize>, index: usize) -> bool {
+    #[cfg(not(target_vendor = "apple"))]
+    let _ = shown;
+    match backing {
+        TargetBacking::Readback { .. } => true,
+        #[cfg(target_vendor = "apple")]
+        TargetBacking::Surface { surface } => surface_slot_free(shown, index, surface.is_in_use()),
+        #[cfg(target_os = "windows")]
+        TargetBacking::Shared {
+            pool, slot: shared, ..
+        } => {
+            debug_assert_eq!(index, *shared, "a pool slot sits at its own index");
+            pool.slot_free(*shared)
+        }
+    }
+}
+
 fn readback_targets(
     device: &wgpu::Device,
     size: PhysicalSize,
@@ -1193,31 +1223,32 @@ impl<S: WgpuScene> Worker<S> {
             })() else {
                 return;
             };
-            let handshake = pool.handshake();
-            if matches!(
-                handshake,
-                shared::Handshake::Pending | shared::Handshake::Accepted
-            ) || in_flight
-            {
-                return;
-            }
-            let retry = matches!(handshake, shared::Handshake::Retry)
-                && self.shared_retries < MAX_SHARED_RETRIES;
-            if retry {
-                self.shared_retries += 1;
-                log::warn!(
-                    "render worker of domain {}: rebuilding the shared texture pool after the \
-                     host's device changed",
-                    self.domain.id()
-                );
-            } else {
-                self.shared_unsupported = true;
-                log::warn!(
-                    "render worker of domain {}: the host cannot consume shared textures; \
-                     presenting through CPU readback",
-                    self.domain.id()
-                );
-            }
+            let action = shared::pool_action(
+                pool.handshake(),
+                MAX_SHARED_RETRIES - self.shared_retries,
+                in_flight,
+            );
+            let retry = match action {
+                shared::PoolAction::Wait => return,
+                shared::PoolAction::Retry => {
+                    self.shared_retries += 1;
+                    log::warn!(
+                        "render worker of domain {}: rebuilding the shared texture pool after \
+                         the host's device changed",
+                        self.domain.id()
+                    );
+                    true
+                }
+                shared::PoolAction::Readback => {
+                    self.shared_unsupported = true;
+                    log::warn!(
+                        "render worker of domain {}: the host cannot consume shared textures; \
+                         presenting through CPU readback",
+                        self.domain.id()
+                    );
+                    false
+                }
+            };
             let Some(generation) = self.generation.as_mut() else {
                 return;
             };
@@ -1934,26 +1965,7 @@ impl<S: WgpuScene> Worker<S> {
             .iter()
             .enumerate()
             .position(|(index, slot)| {
-                if slot.in_flight {
-                    return false;
-                }
-                match &slot.backing {
-                    TargetBacking::Readback { .. } => true,
-                    // A shared slot is free once the host consumed the frame
-                    // it last carried: the fence says "off screen", which is
-                    // the exclusion `shown` gives the Apple presenter.
-                    #[cfg(target_os = "windows")]
-                    TargetBacking::Shared {
-                        pool, slot: shared, ..
-                    } => {
-                        debug_assert_eq!(index, *shared, "a pool slot sits at its own index");
-                        pool.slot_free(*shared)
-                    }
-                    #[cfg(target_vendor = "apple")]
-                    TargetBacking::Surface { surface } => {
-                        generation.shown != Some(index) && !surface.is_in_use()
-                    }
-                }
+                !slot.in_flight && slot_available(&slot.backing, generation.shown, index)
             });
         let Some(index) = free else {
             self.stats.skipped_busy += 1;
@@ -2272,6 +2284,167 @@ mod tests {
         let stats = stats_snapshot(base, timings, None);
         assert_eq!(stats.generation, 0);
         assert_eq!(stats.update_ms, 1.0);
+    }
+}
+
+/// Characterization tests: what the current code observably does, pinned
+/// before the refactor moves the structures that do it. The Windows-only
+/// halves (the adopted D3D12 textures' destruction, the shared-pool
+/// fallback) are pinned through the platform-neutral rules and declarations
+/// they rely on; `scripts/verify.sh` checks the Windows build, and a Windows
+/// machine runs the same tests.
+#[cfg(all(test, target_vendor = "apple"))]
+mod characterization_tests {
+    use super::*;
+
+    fn test_context() -> WgpuContext {
+        let domain = WgpuDeviceDomain::new(WgpuOptions::default());
+        let events: EventSink = Arc::new(|_| {});
+        domain.acquire(0, events).expect("Metal test device")
+    }
+
+    #[test]
+    fn an_apple_surface_is_not_reused_while_it_is_on_screen_or_in_use() {
+        // The reuse rule the worker's slot selection applies: the slot on
+        // screen and a surface the display side reports in use are held.
+        assert!(surface_slot_free(None, 0, false));
+        assert!(!surface_slot_free(Some(0), 0, false));
+        assert!(surface_slot_free(Some(1), 0, false));
+        assert!(!surface_slot_free(None, 0, true));
+        assert!(!surface_slot_free(Some(0), 0, true));
+
+        let cx = test_context();
+        let slots = surface::slots(&cx.device, PhysicalSize::new(64, 64), 1)
+            .expect("IOSurface slots on the test device");
+        assert_eq!(slots.len(), 3);
+        let addresses: Vec<*const IOSurfaceRef> = slots
+            .iter()
+            .map(|slot| match &slot.backing {
+                TargetBacking::Surface { surface } => &**surface as *const IOSurfaceRef,
+                _ => panic!("the Metal test device presents through IOSurfaces"),
+            })
+            .collect();
+        for (window, pair) in addresses.windows(2).enumerate() {
+            assert_ne!(pair[0], pair[1], "slot {} is a surface of its own", window);
+        }
+        for (index, slot) in slots.iter().enumerate() {
+            assert!(slot_available(&slot.backing, None, index));
+            assert!(
+                !slot_available(&slot.backing, Some(index), index),
+                "the slot on screen is never rendered into"
+            );
+            let other = (index + 1) % slots.len();
+            assert!(
+                slot_available(&slot.backing, Some(other), index),
+                "another slot on screen does not hold this one"
+            );
+        }
+    }
+
+    #[test]
+    fn a_readback_slot_is_free_again_as_soon_as_its_frame_was_collected() {
+        let cx = test_context();
+        let slots = readback_targets(&cx.device, PhysicalSize::new(64, 64), &cx.capabilities());
+        assert_eq!(slots.len(), 3);
+        for (index, slot) in slots.iter().enumerate() {
+            // The CPU has the frame once the completion was collected, so
+            // being the slot handed to the presenter does not hold it.
+            assert!(slot_available(&slot.backing, Some(index), index));
+        }
+    }
+
+    #[test]
+    fn the_presenter_falls_back_from_iosurfaces_to_cpu_readback() {
+        let cx = test_context();
+        let capabilities = cx.capabilities();
+        let size = PhysicalSize::new(64, 32);
+        // The Apple presenter's ladder: an IOSurface first, whether or not a
+        // shared texture was ever allowed on this platform.
+        for allow_shared in [false, true] {
+            let slots = targets(&cx.device, size, &capabilities, allow_shared);
+            assert!(
+                slots
+                    .iter()
+                    .all(|slot| matches!(slot.backing, TargetBacking::Surface { .. }))
+            );
+            assert_eq!(present_mode(&slots[0].backing), PresentMode::IoSurface);
+            assert!(zero_copy(&slots[0].backing));
+            assert_eq!(readback_bytes(&slots[0].backing, size.height), 0);
+        }
+        // A format the IOSurface path cannot present — the RGBA8 one a
+        // non-Apple device grants — settles on the CPU readback pool.
+        let mut readback_capabilities = capabilities;
+        readback_capabilities.format = wgpu::TextureFormat::Rgba8Unorm;
+        let slots = targets(&cx.device, size, &readback_capabilities, false);
+        assert!(
+            slots
+                .iter()
+                .all(|slot| matches!(slot.backing, TargetBacking::Readback { .. }))
+        );
+        assert_eq!(present_mode(&slots[0].backing), PresentMode::Readback);
+        assert!(!zero_copy(&slots[0].backing));
+        let padded_bytes_per_row =
+            (size.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        assert_eq!(
+            readback_bytes(&slots[0].backing, size.height),
+            u64::from(padded_bytes_per_row) * u64::from(size.height)
+        );
+        // The pool facts describe that same fallback.
+        let (completed_tx, completed) = crossbeam_channel::unbounded();
+        let generation = Generation {
+            cx,
+            slots,
+            target_bytes: target_bytes(size, readback_capabilities.format),
+            shown: None,
+            established: Instant::now(),
+            completed_tx,
+            completed,
+        };
+        let facts = generation.facts();
+        assert_eq!(facts.present_mode, PresentMode::Readback);
+        assert_eq!(facts.target, size);
+        assert_eq!(facts.pool_slots, 3);
+        assert_eq!(facts.pool_in_flight, 0);
+        assert_eq!(
+            facts.readback_bytes,
+            u64::from(padded_bytes_per_row) * u64::from(size.height)
+        );
+    }
+}
+
+/// The Windows half of the destruction-order characterization: a shared
+/// slot's texture is a raw D3D12 resource adopted into wgpu, so it must die
+/// before the device it was adopted on. `Generation` declares `cx` first and
+/// relies on its explicit `Drop` clearing the slots; dropping a real
+/// generation with adopted textures is the observable behavior that pins it.
+/// The test runs on a Windows machine (`scripts/verify.sh` only compiles it
+/// here).
+#[cfg(all(test, target_os = "windows"))]
+mod destruction_order_tests {
+    use super::*;
+
+    #[test]
+    fn dropping_a_generation_releases_adopted_textures_before_the_device() {
+        let domain = WgpuDeviceDomain::new(WgpuOptions::default());
+        let events: EventSink = Arc::new(|_| {});
+        let cx = domain.acquire(0, events).expect("a D3D12 test device");
+        let size = PhysicalSize::new(64, 64);
+        let capabilities = cx.capabilities();
+        let slots = shared::slots(&cx.device, size, &capabilities)
+            .expect("shared texture slots on a D3D12 test device");
+        let (completed_tx, completed) = crossbeam_channel::unbounded();
+        let generation = Generation {
+            cx,
+            slots,
+            target_bytes: target_bytes(size, capabilities.format),
+            shown: None,
+            established: Instant::now(),
+            completed_tx,
+            completed,
+        };
+        // A device destroyed under its adopted textures crashes; a clean
+        // drop here is the behavior the refactor must preserve.
+        drop(generation);
     }
 }
 

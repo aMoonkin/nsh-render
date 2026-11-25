@@ -68,6 +68,34 @@ pub(crate) fn slot_reusable(delivered: u64, consumed: u64) -> bool {
     delivered == 0 || consumed >= delivered
 }
 
+/// What the worker does about a shared pool after the host's answer.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PoolAction {
+    /// The handshake is still open or a frame of the pool is in flight:
+    /// nothing to decide yet.
+    Wait,
+    /// The host asked for a rebuild and the retry budget allows one.
+    Retry,
+    /// No shared pool can work in this generation: present through CPU
+    /// readback.
+    Readback,
+}
+
+/// The presenter fallback decision: keep waiting, rebuild the shared pool
+/// once more (the host's device was in flux), or settle on CPU readback
+/// (another adapter, no shared handles, or the retry budget spent).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn pool_action(handshake: Handshake, retries_left: u32, in_flight: bool) -> PoolAction {
+    if in_flight || matches!(handshake, Handshake::Pending | Handshake::Accepted) {
+        return PoolAction::Wait;
+    }
+    if matches!(handshake, Handshake::Retry) && retries_left > 0 {
+        return PoolAction::Retry;
+    }
+    PoolAction::Readback
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) use platform::slots;
 #[cfg(target_os = "windows")]
@@ -102,6 +130,35 @@ mod tests {
         );
         assert!(slot_reusable(4, 4), "the fence reached the frame's value");
         assert!(slot_reusable(4, 7), "a later fence value is already past");
+    }
+
+    #[test]
+    fn the_worker_waits_while_the_handshake_is_open_or_a_frame_is_in_flight() {
+        for handshake in [Handshake::Pending, Handshake::Accepted] {
+            assert_eq!(pool_action(handshake, 2, false), PoolAction::Wait);
+            assert_eq!(pool_action(handshake, 0, false), PoolAction::Wait);
+            assert_eq!(pool_action(handshake, 2, true), PoolAction::Wait);
+        }
+        // A refused pool with frames still on the queue is not rebuilt until
+        // they are collected.
+        assert_eq!(pool_action(Handshake::Retry, 2, true), PoolAction::Wait);
+        assert_eq!(
+            pool_action(Handshake::Unsupported, 2, true),
+            PoolAction::Wait
+        );
+    }
+
+    #[test]
+    fn a_retry_rebuilds_only_while_its_budget_lasts() {
+        assert_eq!(pool_action(Handshake::Retry, 1, false), PoolAction::Retry);
+        assert_eq!(
+            pool_action(Handshake::Retry, 0, false),
+            PoolAction::Readback
+        );
+        assert_eq!(
+            pool_action(Handshake::Unsupported, 2, false),
+            PoolAction::Readback
+        );
     }
 }
 

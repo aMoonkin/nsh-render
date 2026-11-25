@@ -318,3 +318,85 @@ fn copyable_bytes_per_texel(format: wgpu::TextureFormat) -> Option<u32> {
     }
     format.block_copy_size(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use nsh_render::PhysicalSize;
+
+    use super::*;
+    use crate::{EventSink, WgpuDeviceDomain, WgpuOptions};
+
+    #[test]
+    fn dropping_a_generation_discards_its_pending_readbacks_and_buffer_pool() {
+        let domain = WgpuDeviceDomain::new(WgpuOptions {
+            allow_software_adapter: true,
+            ..Default::default()
+        });
+        let events: EventSink = Arc::new(|_| {});
+        let cx = domain.acquire(0, events.clone()).expect("a test adapter");
+        let texture = cx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("readback lifecycle test"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mut service = ReadbackService::new();
+        service.set_device(cx.device.clone());
+        let request = |request| ReadbackRequest {
+            request,
+            origin: [0, 0],
+            size: PhysicalSize::new(1, 1),
+        };
+        let mut encoder = cx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("readback lifecycle test"),
+            });
+        service.record(
+            &mut encoder,
+            &texture,
+            request(1),
+            cx.generation,
+            1,
+            &events,
+        );
+        assert_eq!(service.pending.len(), 1, "the request is pending");
+
+        // A restart drops the whole generation: pending requests and the
+        // staging buffers that belong to the dead device go with it, so no
+        // result of the old generation can ever be delivered.
+        service.drop_generation(cx.generation);
+        assert!(service.pending.is_empty());
+        assert!(service.pool.is_empty());
+        assert!(service.device.is_none());
+        assert!(service.poll(&cx.device).is_empty());
+
+        // Until the worker points the service at the new generation's
+        // device, a record is dropped silently rather than using a buffer
+        // of the previous one.
+        let mut encoder = cx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("readback lifecycle test"),
+            });
+        service.record(
+            &mut encoder,
+            &texture,
+            request(2),
+            cx.generation,
+            2,
+            &events,
+        );
+        assert!(service.pending.is_empty());
+    }
+}

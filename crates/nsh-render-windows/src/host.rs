@@ -1,0 +1,579 @@
+//! The NSH native-component host: delayed worker spawn, props and the
+//! Direct2D/DirectComposition presenter wiring.
+
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
+
+use nsh_platform_windows::{
+    ComponentContext, NativeComponent, Placement, Wheel,
+    windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+};
+use nsh_render::{
+    Modifiers, PhysicalSize, RenderError, RenderInput, SceneUpdate,
+    protocol::{codes, events},
+};
+use nsh_render_host::{
+    CaptureRequest, HostProp, PointerAdapter, PreSpawnMessage, PreSpawnQueue, forward_event,
+    gated_frame_sink,
+};
+use nsh_render_wgpu::{
+    AdapterLuid, EventSink, RenderEvent, SharedTexturePool, WgpuDeviceDomain, WgpuFrame,
+    WgpuHandle, WgpuScene,
+};
+use serde_json::{Value as JsonValue, json};
+
+use crate::capture::capture_frame;
+use crate::clock::{DomainClockDriver, clock_for, release_clock};
+use crate::composed::ComposedPresenter;
+use crate::presenter::CachedBitmap;
+use crate::presenter::readback::frame_bitmap;
+use crate::presenter::shared::{host_devices, make_snapshot, open_shared_pool};
+use crate::presenter::{PresenterState, draw_bitmap};
+use nsh_platform_windows::windows::Win32::Graphics::DirectComposition::{
+    IDCompositionDesktopDevice, IDCompositionVisual2,
+};
+
+pub(crate) struct WindowsHost {
+    /// Set false before the worker shuts down: no frame callback may
+    /// invalidate the window after that.
+    alive: Arc<AtomicBool>,
+    /// The newest frame the worker's callback accepted, taken by the next
+    /// `draw`.
+    latest: Arc<Mutex<Option<WgpuFrame>>>,
+    /// `draw`'s side: the trait hands out `&self` there, so the cached
+    /// bitmap, the resize bookkeeping and the capture request live in a
+    /// cell, touched from the window's thread only.
+    state: RefCell<PresenterState>,
+    /// The domain's clock (one thread per domain, shared by its viewports)
+    /// and the id `Drop` releases it by.
+    clock: Arc<DomainClockDriver>,
+    domain_id: u64,
+    /// The mouse the window's views forwarded, as the scene hears it.
+    pointer: RefCell<PointerAdapter>,
+    /// Whether the window composes the viewport instead of drawing it into
+    /// its own surface. `NSH_RENDER_NO_COMPOSE` keeps the drawn path.
+    compose: bool,
+    /// The viewport's content when it is composed, made by the first
+    /// placement: the visuals the window stacks and the surface they show.
+    composed: RefCell<Option<ComposedPresenter>>,
+    /// The domain this viewport's worker belongs to, kept so the first
+    /// `draw` can pin it to the host's adapter before any device exists.
+    domain: WgpuDeviceDomain,
+    /// Everything needed to spawn the worker, taken by the first `draw`:
+    /// the host adapter's LUID is only knowable from a live device context,
+    /// so the worker — and with it the domain's device — starts on the
+    /// first paint, not at registration.
+    spawn: RefCell<Option<Box<dyn FnOnce() -> WgpuHandle>>>,
+    /// The worker, once the first `draw` spawned it.
+    handle: RefCell<Option<WgpuHandle>>,
+    /// Worker-bound messages received before the worker existed, replayed
+    /// in order right after the spawn.
+    pending: RefCell<PreSpawnQueue>,
+    /// Set once the pending queue overflow was reported.
+    pending_overflow_warned: bool,
+    /// The host's event sink, used to report a pre-spawn overflow with the
+    /// same protocol events as the worker.
+    events: EventSink,
+}
+
+impl WindowsHost {
+    pub(crate) fn new<S: WgpuScene>(
+        context: ComponentContext,
+        domain: WgpuDeviceDomain,
+        make_scene: &dyn Fn() -> S,
+    ) -> Self {
+        let alive = Arc::new(AtomicBool::new(true));
+        let latest: Arc<Mutex<Option<WgpuFrame>>> = Arc::new(Mutex::new(None));
+        let frame_sink = gated_frame_sink(alive.clone(), {
+            let context = context.clone();
+            let latest = latest.clone();
+            move |frame: WgpuFrame| {
+                *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
+                context.redraw();
+            }
+        });
+        let event_sink = forward_event({
+            let context = context.clone();
+            move |name, data| context.emit(name, data)
+        });
+        let events = event_sink.clone();
+        let spawn = {
+            let domain = domain.clone();
+            let scene = make_scene();
+            move || domain.spawn(scene, frame_sink, event_sink)
+        };
+        // One clock per device domain: every viewport of a domain must feed
+        // the workers the same time base, or the rate window and the tick
+        // interval of one viewport would see another's epochs. The thread
+        // stops with the last viewport of the domain and is never joined,
+        // so dropping a viewport never blocks the window.
+        let domain_id = domain.id();
+        let clock = clock_for(&domain);
+        // `NSH_RENDER_CAPTURE` writes one presented frame as a PNG: with no
+        // desktop session it is the only way to verify a real run.
+        // `NSH_RENDER_CAPTURE_AFTER=<serial>` delays the capture past the
+        // first frames (default 8), so a run can capture a settled or a
+        // recovered viewport instead of the startup one.
+        let capture = CaptureRequest::from_env();
+        let pending_capacity = domain.update_capacity();
+        Self {
+            alive,
+            latest,
+            clock,
+            domain_id,
+            pointer: RefCell::new(PointerAdapter::new()),
+            compose: std::env::var_os("NSH_RENDER_NO_COMPOSE").is_none(),
+            composed: RefCell::new(None),
+            state: RefCell::new(PresenterState {
+                capture,
+                ..PresenterState::default()
+            }),
+            domain,
+            spawn: RefCell::new(Some(Box::new(spawn))),
+            handle: RefCell::new(None),
+            pending: RefCell::new(PreSpawnQueue::new(pending_capacity)),
+            pending_overflow_warned: false,
+            events,
+        }
+    }
+
+    /// Spawns the worker on the first `draw`: the host adapter's LUID is
+    /// only knowable from the live device context, and the domain must be
+    /// pinned to it before the worker creates the device. A pin that
+    /// disagrees with an earlier viewport's keeps the device where it is;
+    /// this viewport's frames then take the readback path (a shared texture
+    /// cannot cross adapters).
+    pub(crate) fn ensure_worker(&self, dc: &ID2D1DeviceContext) {
+        if self.handle.borrow().is_some() {
+            return;
+        }
+        let Some(spawn) = self.spawn.borrow_mut().take() else {
+            return;
+        };
+        match host_adapter_luid(dc) {
+            Some(luid) => {
+                let pinned = self.domain.pin_adapter(luid);
+                if pinned != luid {
+                    log::warn!(
+                        "nsh-render-windows: the host adapter {luid:?} differs from the domain's \
+                         pinned adapter {pinned:?}; this viewport presents through CPU readback"
+                    );
+                }
+            }
+            None => log::warn!(
+                "nsh-render-windows: cannot read the host adapter's LUID; shared-texture \
+                 presentation stays disabled for this viewport"
+            ),
+        }
+        let handle = spawn();
+        let (pending, dropped) = {
+            let mut queue = self.pending.borrow_mut();
+            let messages = queue.drain();
+            (messages, queue.dropped())
+        };
+        for message in pending {
+            match message {
+                PreSpawnMessage::Update(update) => handle.update(update),
+                PreSpawnMessage::Continuous(continuous) => handle.set_continuous(continuous),
+                PreSpawnMessage::FrameRate(rate) => handle.set_frame_rate(rate),
+            }
+        }
+        if dropped > 0 {
+            // The window never painted while the queue filled: report the
+            // episode once, with the same event the worker's latch uses.
+            (self.events)(RenderEvent::Business {
+                name: events::OVERLOAD_RECOVERED.into(),
+                data: json!({ "dropped": dropped }),
+            });
+        }
+        *self.handle.borrow_mut() = Some(handle);
+    }
+
+    /// Delivers a worker-bound message, or queues it for the spawn replay
+    /// when the first `draw` has not spawned the worker yet.
+    fn deliver(&mut self, message: PreSpawnMessage) {
+        match self.handle.get_mut() {
+            Some(handle) => match message {
+                PreSpawnMessage::Update(update) => handle.update(update),
+                PreSpawnMessage::Continuous(continuous) => handle.set_continuous(continuous),
+                PreSpawnMessage::FrameRate(rate) => handle.set_frame_rate(rate),
+            },
+            None => {
+                if !self.pending.borrow_mut().push(message) && !self.pending_overflow_warned {
+                    self.pending_overflow_warned = true;
+                    let capacity = self.domain.update_capacity();
+                    log::warn!(
+                        "nsh-render-windows: the window never painted and {capacity} messages \
+                         are queued; dropping further ones until the first draw"
+                    );
+                    (self.events)(RenderEvent::Error(RenderError::new(
+                        codes::QUOTA_EXCEEDED,
+                        format!(
+                            "the pre-spawn render queue is full ({capacity}); further messages \
+                             are dropped until the first draw"
+                        ),
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Keeps `state.host` on the window's current D3D11 device set. NSH
+    /// recreates its devices after a device loss, and a pool opened on the old
+    /// one cannot be drawn through the new one: a replacement asks the worker
+    /// for a fresh pool and drops the readback bitmap that device made.
+    fn track_host(&self, dc: &ID2D1DeviceContext, state: &mut PresenterState) {
+        let Some(fresh) = host_devices(dc) else {
+            if !state.host_warned {
+                state.host_warned = true;
+                log::warn!(
+                    "nsh-render-windows: cannot reach the window's D3D11 device; a shared \
+                     texture cannot be presented here"
+                );
+            }
+            if let Some(open) = state.shared.take() {
+                open.pool.reject(true);
+            }
+            state.host = None;
+            return;
+        };
+        let replaced = state
+            .host
+            .as_ref()
+            .is_some_and(|old| old.identity != fresh.identity);
+        if replaced {
+            if let Some(open) = state.shared.take() {
+                open.pool.reject(true);
+            }
+            state.bitmap = None;
+            log::warn!(
+                "nsh-render-windows: the window's D3D11 device was replaced; re-handshaking the \
+                 shared texture pool"
+            );
+        }
+        state.host = Some(fresh);
+    }
+
+    /// Adopts one arriving shared frame: opens its pool when new, copies the
+    /// frame into the window's own snapshot and releases the worker's slot in
+    /// the same submission.
+    ///
+    /// The copy is what makes the release early. The shared texture is read by
+    /// that copy alone, so the worker may render into it again from its next
+    /// tick; holding the slot until a newer frame replaced it cost about three
+    /// vsyncs of turnaround, which three slots could not cover — the viewport
+    /// rendered 53 frames a second instead of 60.
+    fn prepare_shared(
+        &self,
+        dc: &ID2D1DeviceContext,
+        state: &mut PresenterState,
+        pool: &Arc<SharedTexturePool>,
+        slot: usize,
+        value: u64,
+        size: PhysicalSize,
+        scale: f32,
+    ) {
+        let Some(host) = state.host.as_ref() else {
+            // No device to open, copy or draw on: the pool cannot be consumed
+            // here, so the worker should rebuild one once the device is back.
+            pool.reject(true);
+            return;
+        };
+        if state
+            .shared
+            .as_ref()
+            .is_none_or(|open| !Arc::ptr_eq(&open.pool, pool))
+        {
+            state.shared = open_shared_pool(host, pool);
+        }
+        let Some(open) = state.shared.as_mut() else {
+            return;
+        };
+        if !Arc::ptr_eq(&open.pool, pool) {
+            // A pool the window already refused: its late frames are dropped.
+            return;
+        }
+        let current = open
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.size == size && snapshot.scale == scale);
+        if !current {
+            open.snapshot = make_snapshot(host, dc, size, scale);
+            if open.snapshot.is_none() {
+                // Without a snapshot the frame cannot be shown at all: a fresh
+                // pool ends in CPU readback if the window still cannot make
+                // one.
+                pool.reject(true);
+                return;
+            }
+        }
+        let Some(snapshot) = &open.snapshot else {
+            return;
+        };
+        let Some(source) = open.textures.get(slot) else {
+            return;
+        };
+        // The copy must see the worker's writes: a GPU-side wait on the
+        // frame's fence, already signalled by the time the frame is delivered.
+        if let Err(error) = unsafe { host.ctx4.Wait(&open.produced, value) } {
+            log::warn!("nsh-render-windows: cannot wait for a shared frame: {error}");
+            pool.reject(true);
+            return;
+        }
+        // SAFETY: two live RGBA8 textures of the frame's size on the window's
+        // device; the shared one is only read here. The copy reports failures
+        // on the device's remove reason, which the identity check picks up.
+        unsafe { host.imm.CopyResource(&snapshot.texture, source) };
+        // The signal follows the copy in the same submission, so the worker
+        // cannot render into the slot before this window stopped reading it.
+        if let Err(error) = unsafe { host.ctx4.Signal(&open.consumed, value) } {
+            log::warn!("nsh-render-windows: cannot release a shared frame: {error}");
+        }
+    }
+
+    /// Takes the newest delivered frame as `state`'s content at `physical`
+    /// pixels and `scale`: the readback bitmap, or the worker's shared frame
+    /// copied into the window's own snapshot, which releases the slot.
+    pub(crate) fn consume(
+        &self,
+        dc: &ID2D1DeviceContext,
+        state: &mut PresenterState,
+        physical: PhysicalSize,
+        scale: f32,
+    ) {
+        let resized = (physical, scale.to_bits());
+        if state.resized != Some(resized) {
+            if let Some(handle) = self.handle.borrow().as_ref() {
+                handle.set_scale_factor(scale);
+                handle.resize(physical);
+            }
+            state.resized = Some(resized);
+        }
+        self.track_host(dc, state);
+        // The newest delivered frame becomes what the next frame shows. A
+        // device restart changes the generation: the old generation's content
+        // is dropped first, so a failed hand-over never shows it.
+        let frame = self.latest.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(frame) = frame else {
+            return;
+        };
+        match frame {
+            WgpuFrame::Readback(frame) => {
+                if state
+                    .bitmap
+                    .as_ref()
+                    .is_some_and(|cached| cached.generation != frame.generation)
+                {
+                    state.bitmap = None;
+                }
+                // A readback frame means the worker presents through the CPU: a
+                // pool opened earlier is dead (the worker rebuilt it) and must
+                // not be redrawn.
+                state.shared = None;
+                if let Some(bitmap) = frame_bitmap(dc, &frame, scale) {
+                    state.bitmap = Some(CachedBitmap {
+                        bitmap,
+                        generation: frame.generation,
+                    });
+                }
+                let capture = state.capture.take_if(|capture| capture.wants(frame.serial));
+                if let Some(capture) = capture {
+                    capture_frame(capture.path(), &frame);
+                }
+            }
+            WgpuFrame::Shared {
+                pool,
+                slot,
+                value,
+                size: frame_size,
+                ..
+            } => {
+                // A capture needs pixels and a shared frame has none: a capture
+                // run presents through readback instead, so the frame can be
+                // dumped. One pool rebuild, once.
+                if state.capture.is_some() {
+                    if !state.capture_shared_warned {
+                        state.capture_shared_warned = true;
+                        log::warn!(
+                            "nsh-render-windows: a capture needs pixels, so this viewport \
+                             presents through CPU readback"
+                        );
+                    }
+                    pool.reject(false);
+                } else {
+                    // The previous generation's readback bitmap is stale once a
+                    // shared frame arrives.
+                    state.bitmap = None;
+                    self.prepare_shared(dc, state, &pool, slot, value, frame_size, scale);
+                }
+            }
+        }
+    }
+
+    /// Draws the content `state` holds across `size` points: the readback
+    /// bitmap, or the shared snapshot behind the frame on screen.
+    pub(crate) fn paint(&self, dc: &ID2D1DeviceContext, state: &PresenterState, size: (f32, f32)) {
+        if let Some(cached) = &state.bitmap {
+            draw_bitmap(dc, &cached.bitmap, size);
+            return;
+        }
+        if let Some(snapshot) = state
+            .shared
+            .as_ref()
+            .and_then(|open| open.snapshot.as_ref())
+        {
+            draw_bitmap(dc, &snapshot.bitmap, size);
+        }
+    }
+}
+
+/// The window's scale, in pixels per point.
+///
+/// The host's [`Placement`] is in window pixels, so a composed viewport cannot
+/// read the scale from it, and the ambient `pixel_ratio` belongs to the engine
+/// thread and panics here: this process's own visible window answers instead.
+/// A component is made for one window, which the host makes on this thread.
+pub(crate) fn host_adapter_luid(dc: &ID2D1DeviceContext) -> Option<AdapterLuid> {
+    host_devices(dc).map(|host| host.luid)
+}
+
+impl Drop for WindowsHost {
+    fn drop(&mut self) {
+        // No frame callback may invalidate the window after this.
+        self.alive.store(false, Ordering::Release);
+        release_clock(self.domain_id, &self.clock);
+        // A worker that was never spawned (the window never painted) has
+        // nothing to shut down.
+        if let Some(handle) = self.handle.get_mut().take() {
+            handle.shutdown();
+        }
+    }
+}
+
+impl NativeComponent for WindowsHost {
+    fn composed(&self) -> bool {
+        self.compose
+    }
+
+    fn visual(&mut self, device: &IDCompositionDesktopDevice) -> Option<IDCompositionVisual2> {
+        let capture = self.state.borrow().capture.clone();
+        let composed = ComposedPresenter::new(device, capture)?;
+        let visual = composed.outer.clone();
+        *self.composed.borrow_mut() = Some(composed);
+        Some(visual)
+    }
+
+    fn placed(&mut self, at: Option<Placement>) {
+        // The window is presenting this viewport: the clock keeps ticking.
+        *self
+            .clock
+            .last_draw
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        let mut slot = self.composed.borrow_mut();
+        let Some(composed) = slot.as_mut() else {
+            return;
+        };
+        match at {
+            Some(at) => composed.present(self, &at),
+            None => composed.hide(),
+        }
+    }
+
+    fn draw(&self, dc: &ID2D1DeviceContext, size: (f32, f32)) {
+        // The window is painting: the domain's clock keeps ticking for
+        // [`IDLE`].
+        *self
+            .clock
+            .last_draw
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        self.ensure_worker(dc);
+        let mut state = self.state.borrow_mut();
+        // The context's DPI names the window's scale: 96 DPI is scale 1.
+        let mut dpi_x = 0.0;
+        let mut dpi_y = 0.0;
+        // SAFETY: a COM call on the live context through valid out pointers.
+        unsafe { dc.GetDpi(&mut dpi_x, &mut dpi_y) };
+        let scale = match dpi_x / 96.0 {
+            scale if scale.is_finite() && scale > 0.0 => scale,
+            _ => 1.0,
+        };
+        let physical = PhysicalSize::new(
+            (size.0 * scale).round().max(0.0) as u32,
+            (size.1 * scale).round().max(0.0) as u32,
+        );
+        self.consume(dc, &mut state, physical, scale);
+        self.paint(dc, &state, size);
+    }
+
+    fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
+        match HostProp::parse(name, value) {
+            HostProp::Paused(paused) => self.deliver(PreSpawnMessage::Continuous(!paused)),
+            HostProp::FrameRate(rate) => self.deliver(PreSpawnMessage::FrameRate(rate)),
+            HostProp::Unknown => {}
+        }
+        self.deliver(PreSpawnMessage::Update(SceneUpdate::Prop {
+            name: name.into(),
+            value: value.cloned(),
+        }));
+    }
+
+    fn command(&mut self, name: &str, args: &JsonValue) {
+        // The host's mouse events reach the view tree, not a native
+        // component (`ComponentItem::hit` leaves them to the view), so the
+        // TSX side forwards them back as one `pointer` command per event
+        // and this converts them into the scene's input protocol.
+        if name == "pointer" {
+            let updates = self.pointer.borrow_mut().updates(args);
+            for input in updates {
+                self.deliver(PreSpawnMessage::Update(SceneUpdate::Input(
+                    RenderInput::Pointer(input),
+                )));
+            }
+            return;
+        }
+        self.deliver(PreSpawnMessage::Update(SceneUpdate::Command {
+            name: name.into(),
+            args: args.clone(),
+        }));
+    }
+
+    fn set_animated_number(&mut self, name: &str, value: f64) {
+        self.deliver(PreSpawnMessage::Update(SceneUpdate::AnimatedNumber {
+            name: name.into(),
+            value,
+        }));
+    }
+
+    fn set_animated_color(&mut self, name: &str, value: u32) {
+        self.deliver(PreSpawnMessage::Update(SceneUpdate::AnimatedColor {
+            name: name.into(),
+            value,
+        }));
+    }
+
+    fn wheel(&mut self, event: &Wheel) -> bool {
+        self.deliver(PreSpawnMessage::Update(SceneUpdate::Input(
+            RenderInput::Scroll {
+                position: [event.x, event.y],
+                delta: [event.dx, event.dy],
+                precise: event.precise,
+                modifiers: Modifiers {
+                    shift: event.shift,
+                    control: event.ctrl,
+                    alt: event.alt,
+                    // The wheel event carries no meta bit.
+                    meta: false,
+                },
+            },
+        )));
+        true
+    }
+}

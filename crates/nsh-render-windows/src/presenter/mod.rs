@@ -1,0 +1,62 @@
+//! The presenter state and the drawing primitives.
+
+use nsh_platform_windows::windows::Win32::Graphics::Direct2D::{
+    Common::D2D_RECT_F, D2D1_INTERPOLATION_MODE_LINEAR, ID2D1Bitmap1, ID2D1DeviceContext,
+};
+use nsh_render::PhysicalSize;
+use nsh_render_host::CaptureRequest;
+
+pub(crate) use shared::{HostDevices, HostPool};
+
+pub(crate) mod readback;
+pub(crate) mod shared;
+
+#[derive(Default)]
+pub(crate) struct PresenterState {
+    /// The physical size and scale (in bits) last sent to the worker.
+    pub(crate) resized: Option<(PhysicalSize, u32)>,
+    /// The cached frame bitmap of the readback path.
+    pub(crate) bitmap: Option<CachedBitmap>,
+    /// The capture request, taken by the first frame it matches.
+    pub(crate) capture: Option<CaptureRequest>,
+    /// The window's D3D11 device set, re-derived from the draw context: a
+    /// device NSH replaced is a different one, and the pool opened on the old
+    /// one goes with it.
+    pub(crate) host: Option<HostDevices>,
+    /// The shared pool currently open on the host, if shared frames flow.
+    pub(crate) shared: Option<HostPool>,
+    /// Warn-once latches.
+    pub(crate) host_warned: bool,
+    pub(crate) capture_shared_warned: bool,
+}
+
+pub(crate) struct CachedBitmap {
+    pub(crate) bitmap: ID2D1Bitmap1,
+    /// The device generation that produced the frame the bitmap holds.
+    pub(crate) generation: u64,
+}
+
+/// The window's D3D11 device set, derived from the Direct2D device context it
+/// draws with: the device that must sit on the worker's adapter, the
+/// interfaces that open and synchronize shared resources on it, and its
+/// identity, which tells a replaced device from the same one.
+
+pub(crate) fn draw_bitmap(dc: &ID2D1DeviceContext, bitmap: &ID2D1Bitmap1, size: (f32, f32)) {
+    let dest = D2D_RECT_F {
+        left: 0.0,
+        top: 0.0,
+        right: size.0,
+        bottom: size.1,
+    };
+    // SAFETY: a COM call on the live context with a live bitmap.
+    unsafe {
+        dc.DrawBitmap(
+            bitmap,
+            Some(&dest),
+            1.0,
+            D2D1_INTERPOLATION_MODE_LINEAR,
+            None,
+            None,
+        );
+    }
+}

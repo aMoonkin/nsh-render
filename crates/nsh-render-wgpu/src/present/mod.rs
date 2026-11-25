@@ -258,7 +258,6 @@ impl TargetPool {
     }
 
     /// Whether slot `index` can carry a new frame right now.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn slot_available(&self, index: usize, shown: Option<usize>) -> bool {
         self.slots
             .get(index)
@@ -269,9 +268,7 @@ impl TargetPool {
     /// held by the presenter (the slot `shown` on screen or a surface the
     /// display side still uses).
     pub(crate) fn free_slot(&self, shown: Option<usize>) -> Option<usize> {
-        self.slots.iter().enumerate().position(|(index, slot)| {
-            !slot.in_flight && slot_available(&slot.backing, shown, index)
-        })
+        (0..self.slots.len()).find(|&index| self.slot_available(index, shown))
     }
 
     /// The shared pool the slots belong to, on the Windows path.

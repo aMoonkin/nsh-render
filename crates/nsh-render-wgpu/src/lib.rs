@@ -337,7 +337,9 @@ impl OverloadLatch {
     }
 }
 
-/// A running scene. Methods are cheap, non-blocking channel operations.
+/// A running scene. The control setters write shared state and return at
+/// once; `update` is a bounded, non-blocking channel send; only `reset`
+/// waits for room, so it can be neither lost nor reordered.
 #[derive(Clone)]
 pub struct WgpuHandle {
     tx: Sender<WorkerMessage>,

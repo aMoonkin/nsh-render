@@ -53,7 +53,7 @@ use nsh_platform_macos::{
 use nsh_render_wgpu::{WgpuDeviceDomain, WgpuHandle};
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 
-use crate::NativeRenderView;
+use crate::view::NativeRenderView;
 
 thread_local! {
     /// The live clocks of this (main) thread, by id: the display link's

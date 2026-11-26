@@ -118,7 +118,7 @@ dependency is the `nsh-render` facade. Its root `native/src/lib.rs`
 declares `#[native_module("dcc-demo/native")]`, the app's UI set, which
 registers the `WebHost` class the web build presents through (see below),
 and `#[native_components(macos)]`, which creates one `WgpuDeviceDomain` and
-calls `nsh_render::register_wgpu(components, "dcc.viewport",
+calls `nsh_render::register_component(components, "dcc.viewport",
 domain, NativeHost::default)`. The facade is the one crate that pairs a
 backend with a platform: the platform crates depend only on the
 `nsh-render-core` contract, and the wgpu backend implements that contract,

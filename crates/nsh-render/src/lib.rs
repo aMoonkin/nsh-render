@@ -34,13 +34,14 @@ pub use nsh_render_windows as native;
 #[cfg(target_arch = "wasm32")]
 pub use nsh_render_web as web;
 
-/// Registers a wgpu scene as an NSH native component on this platform.
+/// Registers `name` as an NSH native component whose views render `scene`.
 ///
-/// The scene type is the application's; the backend and the platform's
-/// presenter are paired here, in the one crate that knows both. On a target
-/// without a native presenter (WebAssembly) this entry point does not exist.
+/// The scene type and the device options are the application's; the backend
+/// and the platform's presenter are paired here, in the one crate that knows
+/// both. On a target without a native presenter (WebAssembly) this entry
+/// point does not exist.
 #[cfg(all(feature = "wgpu", any(target_os = "macos", target_os = "windows")))]
-pub fn register_wgpu<S, F>(
+pub fn register_component<S, F>(
     components: &native::Components,
     name: &'static str,
     domain: nsh_render_wgpu::WgpuDeviceDomain,

@@ -63,7 +63,7 @@ wgpu 后端实现该契约，两者互不相识。
 它的根 `native/src/lib.rs` 声明 `#[native_module("dcc-demo/native")]`，即应用的 UI set
 （其中注册了 web 构建用来呈现的 `WebHost` class，见下文），以及
 `#[native_components(macos)]`，后者创建一个 `WgpuDeviceDomain` 并调用
-`nsh_render::register_wgpu(components, "dcc.viewport", domain,
+`nsh_render::register_component(components, "dcc.viewport", domain,
 NativeHost::default)`。`native/src/scene.rs` 存放两条呈现路径共用的场景：mesh 与地面网格、orbit 相机、
 输入处理和 render pass；WGSL 在 `native/src/shaders/scene.wgsl`。TSX 与场景共享的协议名
 （props、commands、events）在 `native/src/protocol.rs`。`native/src/hosts/native.rs`

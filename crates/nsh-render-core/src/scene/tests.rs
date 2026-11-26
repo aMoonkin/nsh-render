@@ -89,3 +89,52 @@ fn frame_state_and_draws_are_kept_in_call_order() {
         Draw::Lines { .. } => panic!("the third draw is a mesh"),
     }
 }
+
+#[test]
+fn draw_hands_out_dense_ids_in_draw_order_and_lines_take_none() {
+    let mut frame = Frame::new();
+    let mesh = Mesh::new(&[[0.0; 3]; 3], &[], &[0, 1, 2]);
+    let material = Material {
+        base_color: [1.0, 1.0, 1.0, 1.0],
+        shading: Shading::Flat,
+    };
+    let model = identity();
+    let lines = Lines::new(&[[0.0; 3], [1.0; 3]]);
+
+    let first = frame.draw(&mesh, &material, model);
+    frame.draw_lines(&lines, [1.0; 4], model);
+    let second = frame.draw(&mesh, &material, model);
+    let third = frame.draw(&mesh, &material, model);
+
+    assert_eq!((first, second, third), (DrawId(0), DrawId(1), DrawId(2)));
+    let ids: Vec<DrawId> = frame
+        .draws()
+        .iter()
+        .filter_map(|draw| match draw {
+            Draw::Mesh { id, .. } => Some(*id),
+            Draw::Lines { .. } => None,
+        })
+        .collect();
+    assert_eq!(ids, [first, second, third], "each mesh carries its id");
+}
+
+#[test]
+fn picks_round_trip_in_request_order() {
+    let mut frame = Frame::new();
+    assert!(frame.picks().is_empty());
+    frame.pick(7, [10.0, 20.0]);
+    frame.pick(9, [30.0, 40.0]);
+    assert_eq!(
+        frame.picks(),
+        [
+            Pick {
+                request_id: 7,
+                position: [10.0, 20.0],
+            },
+            Pick {
+                request_id: 9,
+                position: [30.0, 40.0],
+            },
+        ]
+    );
+}

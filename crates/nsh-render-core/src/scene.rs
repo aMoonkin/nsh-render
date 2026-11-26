@@ -36,6 +36,24 @@ pub trait Scene: 'static {
     /// worker alive: the error is reported to the application and the next
     /// frame asks again.
     fn frame(&mut self, view: &View, frame: &mut Frame) -> Result<(), RenderError>;
+
+    /// Delivers the runtime's answer to a pick recorded with
+    /// [`Frame::pick`].
+    ///
+    /// Called on the render worker, exactly once per request. The answer is
+    /// dropped instead of delivered when the view's device generation
+    /// changed since the frame that owed it — the same staleness rule the
+    /// presenter applies to frames — so a result always names a draw of a
+    /// frame this scene still describes.
+    ///
+    /// There is deliberately no `RenderEvent` variant for this: the scene
+    /// is the consumer of a pick, and turning it into a wire event would
+    /// change the host protocol. A scene that wants to tell its application
+    /// about the selection queues a business event as it always has.
+    /// The default ignores the answer.
+    fn picked(&mut self, result: PickResult) {
+        let _ = result;
+    }
 }
 
 /// The view a frame is drawn for.
@@ -52,6 +70,42 @@ impl View {
     pub fn new(size: PhysicalSize, scale: f32) -> Self {
         Self { size, scale }
     }
+}
+
+/// One draw in a frame's draw list. Ids are dense, from 0, and valid for
+/// that frame only.
+///
+/// [`Frame::draw`] assigns the id; [`Frame::draw_lines`] does not, because
+/// line segments are not pickable. A scene that wants to pick an object
+/// remembers the id the frame handed it and compares it with the
+/// [`PickResult`] it receives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DrawId(pub u32);
+
+/// A pick the frame owes, in logical points of the view.
+///
+/// A scene records one with [`Frame::pick`]; the runtime answers it once on
+/// the render worker through [`Scene::picked`]. `position` is in the same
+/// logical points [`View`] reports, so a backend converts it with the view's
+/// [`View::scale`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pick {
+    /// A caller-chosen identifier, echoed back in the [`PickResult`].
+    pub request_id: u64,
+    /// The position in logical points of the view.
+    pub position: [f32; 2],
+}
+
+/// What the runtime found under a pick's position.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PickResult {
+    /// The request identifier, echoed unchanged.
+    pub request_id: u64,
+    /// The position the pick asked about, in logical points.
+    pub position: [f32; 2],
+    /// `None`: nothing under the position, or the view could not draw a
+    /// frame.
+    pub draw: Option<DrawId>,
 }
 
 /// A triangle mesh: positions, optional normals and indices.
@@ -171,6 +225,8 @@ impl Lines {
 pub enum Draw {
     /// A triangle mesh with a material.
     Mesh {
+        /// The id [`Frame::draw`] assigned to this mesh.
+        id: DrawId,
         /// The geometry.
         mesh: Mesh,
         /// The surface description.
@@ -192,15 +248,22 @@ pub enum Draw {
 /// The draw list one frame describes.
 ///
 /// A backend hands the scene an empty frame, then reads back the clear
-/// color, camera, light and draws. Meshes are drawn in call order; line
-/// segments are drawn after every mesh, in call order, whatever order the
-/// calls were made in. The backend resolves depth per pixel.
+/// color, camera, light, draws and picks. Meshes are drawn in call order;
+/// line segments are drawn after every mesh, in call order, whatever order
+/// the calls were made in. The backend resolves depth per pixel.
+///
+/// [`Frame::draw`] returns the mesh's [`DrawId`], dense from 0 in draw
+/// order. [`Frame::pick`] records a pick this frame owes; the backend
+/// answers it through [`Scene::picked`] once the frame is rendered, and
+/// renders an id pass only for a frame that owes at least one pick.
 #[derive(Debug, Clone)]
 pub struct Frame {
     clear: [f32; 4],
     camera: [[f32; 4]; 4],
     light: Light,
     draws: Vec<Draw>,
+    next_draw_id: u32,
+    picks: Vec<Pick>,
 }
 
 impl Default for Frame {
@@ -215,6 +278,8 @@ impl Default for Frame {
             ],
             light: Light::default(),
             draws: Vec::new(),
+            next_draw_id: 0,
+            picks: Vec::new(),
         }
     }
 }
@@ -247,22 +312,47 @@ impl Frame {
         };
     }
 
-    /// A triangle mesh with a flat or lambert material.
-    pub fn draw(&mut self, mesh: &Mesh, material: &Material, model: [[f32; 4]; 4]) {
+    /// A triangle mesh with a flat or lambert material. Returns the
+    /// [`DrawId`] assigned to it: dense from 0 in draw order, valid for this
+    /// frame only.
+    pub fn draw(&mut self, mesh: &Mesh, material: &Material, model: [[f32; 4]; 4]) -> DrawId {
+        let id = DrawId(self.next_draw_id);
+        self.next_draw_id += 1;
         self.draws.push(Draw::Mesh {
+            id,
             mesh: mesh.clone(),
             material: *material,
             model,
         });
+        id
     }
 
-    /// Line segments (the ground grid); drawn after the meshes.
+    /// Line segments (the ground grid); drawn after the meshes. Lines are
+    /// not pickable, so they take no [`DrawId`].
     pub fn draw_lines(&mut self, lines: &Lines, color: [f32; 4], model: [[f32; 4]; 4]) {
         self.draws.push(Draw::Lines {
             lines: lines.clone(),
             color,
             model,
         });
+    }
+
+    /// Records a pick this frame owes: which draw is under `position`, in
+    /// logical points of the view.
+    ///
+    /// The runtime answers every recorded pick exactly once through
+    /// [`Scene::picked`], on the render worker. A frame that records no
+    /// pick renders no id pass.
+    pub fn pick(&mut self, request_id: u64, position: [f32; 2]) {
+        self.picks.push(Pick {
+            request_id,
+            position,
+        });
+    }
+
+    /// The picks this frame owes, in the order they were recorded.
+    pub fn picks(&self) -> &[Pick] {
+        &self.picks
     }
 
     /// The clear color.

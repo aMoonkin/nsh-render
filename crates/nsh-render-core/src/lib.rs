@@ -45,7 +45,9 @@ pub use presenter::{AdapterLuid, Frame, TARGET_SLOTS};
 pub use presenter::{SharedFrame, SharedHandles, TexturePool};
 pub use readback::{MAX_READBACK_BYTES, ReadbackRequest, ReadbackResult};
 pub use scene::Frame as DrawFrame;
-pub use scene::{Draw, Light, Lines, Material, Mesh, Scene, Shading, View};
+pub use scene::{
+    Draw, DrawId, Light, Lines, Material, Mesh, Pick, PickResult, Scene, Shading, View,
+};
 pub use stats::RenderStats;
 pub use update::{SceneUpdate, UpdateQueue};
 

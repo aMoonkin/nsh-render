@@ -44,10 +44,10 @@ requirements differ; no global singletons.
 holds one shared `Device`/`Queue`, initializes lazily on the first scene
 worker (the UI thread never blocks on device creation) and offers a
 type-checked resource cache through `WgpuContext::shared_resource`. The
-demo creates one domain per AppView whose two viewports share its pipeline
-and mesh buffers (`examples/dcc-demo/native/src/lib.rs`,
-`examples/dcc-demo/native/src/hosts/native.rs`), while each viewport
-still resizes, pauses and shuts down on its own worker.
+demo creates one domain per AppView whose two viewports share its
+Device/Queue (`examples/dcc-demo/native/src/lib.rs`), while each viewport's
+`NeutralScene` owns its own pipelines and mesh cache and still resizes,
+pauses and shuts down on its own worker.
 
 **Remaining.** Per-scene feature and limit negotiation — a domain takes one
 `WgpuOptions` today and has no way to refuse or group scenes whose
@@ -310,7 +310,7 @@ events forward identically (`stats_json` is shared with macOS in
 dropped at the sink (`FrameGate`), and
 `NSH_RENDER_CAPTURE`/`NSH_RENDER_CAPTURE_AFTER` write one presented frame as
 a PNG — the only verification without a desktop session. The demo registers
-the same `NativeHost` as `dcc.viewport` through
+the same neutral scene as `dcc.viewport` through
 `#[native_components(windows)]`; the wgpu backend's Windows default is
 `wgpu::Backends::DX12` (only a D3D12 device can share textures with the
 D3D11/D2D host, and `WgpuOptions::backends` stays the escape hatch), and
@@ -403,22 +403,19 @@ frames later, tagged with the requesting frame's `(generation, serial)`
 (`ReadbackRequest`/`ReadbackResult`/`MAX_READBACK_BYTES` in
 `crates/nsh-render-core/src/readback.rs`). An invalid request is one error event,
 never a device restart; a restart drops every pending request and the
-whole buffer pool, so a stale result is never delivered. The demo renders
-an id pass (an `R32Uint` texture cleared to 0, one document id per
-fragment, the same depth test as the color pass) after its color pass in
-the same encoder; a pointer down records a 1×1 request at the physical
-texel under the cursor (logical points convert through
-`WgpuContext::scale_factor`), keeps only the latest request and emits
-`selectionChanged` from the delivered id — clicking empty space clears the
-selection. `NSH_RENDER_PICK_AT=x,y` picks one normalized position on the
-first frame and logs it, for unattended verification. The web host has no
-readback service yet and keeps the placeholder selection.
+whole buffer pool, so a stale result is never delivered. The demo no
+longer uses that service for picking: a click is a CPU ray-versus-cube
+test in the application scene (`examples/dcc-demo/native/src/scene.rs`),
+using the last frame's view, and the scene queues `selectionChanged`
+directly — no id pass, no readback, and no picking API in the neutral
+vocabulary. `NSH_RENDER_PICK_AT=x,y` runs the same ray test on the first
+frame and logs the id, for unattended verification. The web host's pointer
+protocol carries deltas rather than positions, so it keeps the placeholder
+selection.
 
 **Remaining.** Hover pick, box select, the normal/depth/UV buffers and
 their asynchronous queries, and selection arbitration across several
-viewports. The id pass renders every frame; it should render only while a
-pick is pending — in a real scene it is a full second pass over the
-geometry. A delivered readback result and an applied business update each
+viewports. A delivered readback result and an applied business update each
 mark the worker dirty, so both already draw a frame on their own; if a
 scene ever needs to repaint without one — a persistent hover highlight,
 say — an explicit repaint request can be introduced then.

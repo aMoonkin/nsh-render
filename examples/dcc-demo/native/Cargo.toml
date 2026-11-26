@@ -1,6 +1,6 @@
 [package]
 name = "nsh-dcc-demo-native"
-description = "The native wgpu scene for the TSX nsh-render DCC example."
+description = "The neutral scene for the TSX nsh-render DCC example."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,7 +12,6 @@ path = "src/lib.rs"
 # One render dependency: `nsh-render` re-exports the contract and picks the
 # backend and presenter for the target.
 [dependencies]
-bytemuck.workspace = true
 glam.workspace = true
 log.workspace = true
 nsh-core.workspace = true

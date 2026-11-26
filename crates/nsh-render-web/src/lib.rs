@@ -4,11 +4,11 @@
 //! are no threads and no render worker: WebAssembly has neither here, and
 //! the engine's tasks drive the readback future.
 //!
-//! [`WebRenderHost::render_scene`] draws the backend-neutral scene
-//! vocabulary with the same [`nsh_render_scene_wgpu::SceneRenderer`] the
-//! native backend uses; [`WebRenderHost::start_frame`] stays the raw escape
-//! hatch for a caller that records its own passes. The renderer is created
-//! once per host and rebuilt only when the host is replaced.
+//! `WebRenderHost::render_scene` draws the backend-neutral scene vocabulary
+//! with the same `nsh_render_scene_wgpu::SceneRenderer` the native backend
+//! uses; `WebRenderHost::start_frame` stays the raw escape hatch for a
+//! caller that records its own passes. The renderer is created once per
+//! host and rebuilt only when the host is replaced.
 //!
 //! Empty off WebAssembly, like NSH's other platform crates off their targets.
 

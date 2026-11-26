@@ -1,5 +1,5 @@
 //! Native registration for the TSX DCC example. Layout and controls live in
-//! `App.tsx`; this crate owns only scenes and rendering resources.
+//! `App.tsx`; this crate owns the neutral scene and the web host.
 
 mod hosts;
 mod protocol;
@@ -13,14 +13,15 @@ use nsh_render::RenderOptions;
 /// native platforms it registers nothing to render: the viewport is
 /// declared with `nativeComponent("dcc.viewport")` below. On the web there
 /// are no native components, so the set exports the `WebHost` class, which
-/// renders the same scene through WebGPU and `<Canvas>`.
+/// renders the same neutral scene through WebGPU and `<Canvas>`.
 #[native_module("dcc-demo/native")]
 fn native(registry: &mut Registry) {
     registry.class::<hosts::WebHost>();
 }
 
 /// Registers the viewport on every generated macOS AppView. Both viewport
-/// elements share this domain's Device/Queue and typed GPU resource cache.
+/// elements share this domain's Device/Queue, and the facade wraps the
+/// neutral scene in the wgpu backend's `NeutralScene`.
 #[native_components(macos)]
 fn components(components: &nsh_platform_macos::Components) {
     // Requesting 4x MSAA exercises the negotiation path in a real app: MSAA
@@ -28,12 +29,7 @@ fn components(components: &nsh_platform_macos::Components) {
     // reports the downgrade once as `targetChanged` (shown in STATUS).
     let mut options = RenderOptions::default();
     options.sample_count = 4;
-    nsh_render::register_component(
-        components,
-        protocol::COMPONENT,
-        options,
-        hosts::NativeHost::default,
-    );
+    nsh_render::register_component(components, protocol::COMPONENT, options, scene::Scene::new);
 }
 
 /// Registers the viewport on every generated Windows AppView: the same
@@ -47,10 +43,5 @@ fn components(components: &nsh_platform_windows::Components) {
     // once per viewport as `targetChanged`.
     let mut options = RenderOptions::default();
     options.sample_count = 4;
-    nsh_render::register_component(
-        components,
-        protocol::COMPONENT,
-        options,
-        hosts::NativeHost::default,
-    );
+    nsh_render::register_component(components, protocol::COMPONENT, options, scene::Scene::new);
 }

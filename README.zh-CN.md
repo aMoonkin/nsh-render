@@ -79,18 +79,23 @@ ray casting 或 BVH。
 wgpu 后端实现该契约，两者互不相识。
 它的根 `native/src/lib.rs` 声明 `#[native_module("dcc-demo/native")]`，即应用的 UI set
 （其中注册了 web 构建用来呈现的 `WebHost` class，见下文），以及
-`#[native_components(macos)]`，后者用与后端无关的 `RenderOptions` 调用
+`#[native_components(macos)]`，后者用与后端无关的 `RenderOptions` 和中性的场景调用
 `nsh_render::register_component(components, "dcc.viewport", options,
-NativeHost::default)`，由门面构建视口共享的 device domain。`native/src/scene.rs` 存放两条呈现路径共用的场景：mesh 与地面网格、orbit 相机、
-输入处理和 render pass；WGSL 在 `native/src/shaders/scene.wgsl`。TSX 与场景共享的协议名
-（props、commands、events）在 `native/src/protocol.rs`。`native/src/hosts/native.rs`
-在 native（macOS/Windows）的 wgpu worker 上驱动它；其中没有布局代码。
+scene::Scene::new)`，由门面构建视口共享的 device domain 并把场景包装成
+`NeutralScene`。`native/src/scene.rs` 存放两条呈现路径共用的场景：cube 与地面网格、
+orbit 相机、输入处理、CPU 射线拾取和一帧的绘制列表。它不持有 GPU 资源，也没有 shader；
+适配器的 `SceneEvents` 实现转发场景排队的事件。TSX 与场景共享的协议名
+（props、commands、events）在 `native/src/protocol.rs`。`native/src/hosts/web.rs` 通过
+`WebRenderHost::render_scene` 渲染同一场景；native 路径不再需要应用侧 host 模块，由门面的
+注册直接驱动中性场景。点击在 CPU 上对 cube 做射线测试，因此拾取不需要 id pass、readback，
+也不需要场景词汇里的拾取 API。
 
 两半之间使用原生组件协议。`turntable`、`paused`、`frameRate` 和 `shading` 这些 prop 以
 `SceneUpdate::Prop` 到达；`paused` 同时停止视图的连续重绘，因此暂停的视口只呈现其更新导致的
 帧，而 `frameRate` 为本视口的帧率设上限（覆盖域级的 `WgpuOptions::frame_rate` 兜底）。
 `ref.command("resetCamera")` 以 `SceneUpdate::Command` 到达。指针与滚轮输入以
-`SceneUpdate::Input` 到达，不经过 JavaScript 往返。结果通过 `cx.emit` 回传：`deviceReady`
+`SceneUpdate::Input` 到达，不经过 JavaScript 往返。场景把 `selectionChanged` 和
+`cameraChange` 排入队列，由适配器通过 host 的 sink 转发。结果通过 `cx.emit` 回传：`deviceReady`
 （domain id、backend 和设备代际）、`deviceRecovered`（重启后的代际、尝试次数和原因）、
 `overloadRecovered`（一个过载 episode 丢弃了多少更新）、`selectionChanged`、`cameraChange`、
 `frameStats`（submitted/displayed/coalesced/rendered

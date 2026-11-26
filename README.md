@@ -144,17 +144,21 @@ declares `#[native_module("dcc-demo/native")]`, the app's UI set, which
 registers the `WebHost` class the web build presents through (see below),
 and `#[native_components(macos)]`, which calls
 `nsh_render::register_component(components, "dcc.viewport", options,
-NativeHost::default)` with backend-neutral `RenderOptions`; the facade builds
-the device domain the views share. The facade is the one crate that pairs a
-backend with a platform: the platform crates depend only on the
-`nsh-render-core` contract, and the wgpu backend implements that contract,
-so neither knows the other. `native/src/scene.rs`
-holds the scene both presentation paths share: the mesh and ground grid, the
-orbit camera, input handling and the render pass; its WGSL lives in
-`native/src/shaders/scene.wgsl`. The names the TSX side and the scene share
-(props, commands, events) live in `native/src/protocol.rs`.
-`native/src/hosts/native.rs` drives it on the native wgpu worker (macOS
-and Windows); it contains no layout code.
+scene::Scene::new)` with backend-neutral `RenderOptions` and the neutral
+scene; the facade builds the device domain the views share and wraps the
+scene in `NeutralScene`. The facade is the one crate that pairs a backend
+with a platform: the platform crates depend only on the `nsh-render-core`
+contract, and the wgpu backend implements that contract, so neither knows
+the other. `native/src/scene.rs` holds the scene both presentation paths
+share: the cube and ground grid, the orbit camera, input handling, the CPU
+ray pick and the frame's draw list. It owns no GPU resources and has no
+shader; the adapter's `SceneEvents` implementation forwards the events the
+scene queues. The names the TSX side and the scene share (props, commands,
+events) live in `native/src/protocol.rs`. `native/src/hosts/web.rs` renders
+the same scene through `WebRenderHost::render_scene`; the native path needs
+no app host module, because the facade's registration drives the neutral
+scene directly. A click ray-tests the cube on the CPU, so picking needs no
+id pass, no readback and no scene-vocabulary picking API.
 
 The two halves speak the native-component protocol. The `turntable`,
 `paused`, `frameRate` and `shading` props arrive as `SceneUpdate::Prop`;
@@ -163,7 +167,9 @@ presents only the frames its updates cause, and `frameRate` caps this
 viewport's frame rate (overriding the domain's `WgpuOptions::frame_rate`
 fallback). `ref.command("resetCamera")` arrives as `SceneUpdate::Command`.
 Pointer and wheel input arrive as `SceneUpdate::Input` without a JavaScript
-round trip. Results go back with `cx.emit`: `deviceReady` (domain id,
+round trip. The scene queues `selectionChanged` and `cameraChange`; the
+adapter drains them through the host's sink. Results go back with `cx.emit`:
+`deviceReady` (domain id,
 backend and device generation), `deviceRecovered` (generation, attempts
 and cause, after a restart), `overloadRecovered` (how many updates an
 overload episode dropped), `selectionChanged`, `cameraChange`,

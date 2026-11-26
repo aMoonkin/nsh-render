@@ -584,7 +584,7 @@ function App() {
           <SectionTitle>SCENE</SectionTitle>
           <View style={{ gap: 6 }}>
             <Text style={{ color: "#e2e8f0", fontSize: 16, fontWeight: "600" }}>Cube</Text>
-            <Text style={{ color: "#7d8ba1", fontSize: 12 }}>Mesh · PBR material</Text>
+            <Text style={{ color: "#7d8ba1", fontSize: 12 }}>Mesh · Lambert material</Text>
             <Text style={{ color: "#f39a54", fontSize: 12 }}>{selection()}</Text>
           </View>
 

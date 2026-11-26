@@ -1451,7 +1451,6 @@ dependencies = [
 name = "nsh-dcc-demo-native"
 version = "0.1.0"
 dependencies = [
- "bytemuck",
  "glam",
  "log",
  "nsh-core",

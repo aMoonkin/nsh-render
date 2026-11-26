@@ -11,8 +11,8 @@ use std::{
 };
 
 use nsh_render_core::{
-    EventSink, Frame, FrameSink, PhysicalSize, RenderError, RenderEvent, RenderFrame,
-    RenderOptions, Runtime, SceneUpdate, ViewHandle,
+    DrawId, EventSink, Frame, FrameSink, PhysicalSize, Pick, PickResult, RenderError, RenderEvent,
+    RenderFrame, RenderOptions, Runtime, SceneUpdate, ViewHandle,
     protocol::codes,
     scene::{Frame as DrawFrame, Scene, View},
 };
@@ -434,6 +434,12 @@ impl<S: Scene> Worker<S> {
             }
             if let Some(now) = tick {
                 self.render(now);
+            } else if self.dirty.load(Ordering::Acquire) && !self.drawable() {
+                // A hidden or zero-sized view receives no tick, but an
+                // update may have asked the scene for a pick. Ask it for
+                // one frame here so the pick is answered `None` instead of
+                // waiting for a view that may never be drawable.
+                self.service_picks();
             }
         }
     }
@@ -451,11 +457,21 @@ impl<S: Scene> Worker<S> {
         }
     }
 
-    /// Renders one frame for the tick at `now`, if the viewport is visible,
-    /// has an extent, is dirty or continuous, and its frame-rate cap allows
-    /// it.
+    /// Whether the view can deliver pixels: visible and not zero-sized.
+    fn drawable(&self) -> bool {
+        self.control.visible() && !self.control.size().is_empty()
+    }
+
+    /// Renders one frame for the tick at `now`, if the viewport is drawable,
+    /// dirty or continuous, and its frame-rate cap allows it.
+    ///
+    /// A zero-sized view still asks the scene for one frame when dirty so
+    /// every pick it records is answered `None`, then delivers no pixels.
     fn render(&mut self, now: f64) {
-        if !self.control.visible() {
+        if !self.drawable() {
+            if self.dirty.load(Ordering::Acquire) {
+                self.service_picks();
+            }
             return;
         }
         if !(self.dirty.load(Ordering::Acquire) || self.control.continuous()) {
@@ -475,9 +491,6 @@ impl<S: Scene> Worker<S> {
         // landed before is covered by the size read below.
         self.dirty.store(false, Ordering::Release);
         let size = self.control.size();
-        if size.is_empty() {
-            return;
-        }
         let view = View::new(size, self.control.scale_factor());
         let mut frame = DrawFrame::new();
         if let Err(error) = self.scene.frame(&view, &mut frame) {
@@ -487,6 +500,12 @@ impl<S: Scene> Worker<S> {
         }
         self.serial += 1;
         let pixels = raster::rasterize(&frame, size);
+        if !frame.picks().is_empty() {
+            // The id buffer exists only for a frame that owes a pick, and
+            // the colour pass above is the only other rasterisation.
+            let ids = raster::rasterize_ids(&frame, size);
+            self.answer_picks(&frame, &view, Some(&ids));
+        }
         (self.frames)(Frame::Readback(RenderFrame {
             pixels,
             size,
@@ -495,4 +514,56 @@ impl<S: Scene> Worker<S> {
         }));
         self.last_render_now = Some(now);
     }
+
+    /// Asks the scene for one frame a non-drawable view cannot render and
+    /// answers every pick it records with `None`. No pixels are delivered.
+    fn service_picks(&mut self) {
+        self.dirty.store(false, Ordering::Release);
+        let size = self.control.size();
+        let view = View::new(size, self.control.scale_factor());
+        let mut frame = DrawFrame::new();
+        if let Err(error) = self.scene.frame(&view, &mut frame) {
+            (self.events)(RenderEvent::Error(error));
+            self.dirty.store(true, Ordering::Release);
+            return;
+        }
+        self.answer_picks(&frame, &view, None);
+    }
+
+    /// Answers every pick the frame recorded, on the worker and before the
+    /// frame is delivered. `ids` is the frame's id buffer, or `None` when
+    /// the view could not draw one: every answer is then `None`.
+    fn answer_picks(&mut self, frame: &DrawFrame, view: &View, ids: Option<&[u32]>) {
+        for pick in frame.picks() {
+            let draw = ids.and_then(|ids| sample(ids, view.size, view.scale, pick));
+            self.scene.picked(PickResult {
+                request_id: pick.request_id,
+                position: pick.position,
+                draw,
+            });
+        }
+    }
 }
+
+/// The draw under a pick's logical position in an id buffer, or `None` when
+/// the position is outside the view or nothing was drawn there.
+fn sample(ids: &[u32], size: PhysicalSize, scale: f32, pick: &Pick) -> Option<DrawId> {
+    if size.is_empty() {
+        return None;
+    }
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let x = (pick.position[0] * scale).floor();
+    let y = (pick.position[1] * scale).floor();
+    if !(x >= 0.0 && y >= 0.0 && x < size.width as f32 && y < size.height as f32) {
+        return None;
+    }
+    let index = y as usize * size.width as usize + x as usize;
+    match ids.get(index).copied() {
+        // 0 is "nothing here"; a draw id of 0 is stored as 1.
+        Some(0) | None => None,
+        Some(id) => Some(DrawId(id - 1)),
+    }
+}
+
+#[cfg(test)]
+mod tests;

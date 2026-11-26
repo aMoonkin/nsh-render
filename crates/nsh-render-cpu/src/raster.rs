@@ -9,7 +9,7 @@
 
 use nsh_render_core::{
     PhysicalSize,
-    scene::{Draw, Frame, Light, Material, Mesh, Shading},
+    scene::{Draw, DrawId, Frame, Light, Material, Mesh, Shading},
 };
 
 type Mat4 = [[f32; 4]; 4];
@@ -22,15 +22,10 @@ const NEAR_W: f32 = 1.0e-5;
 pub(crate) fn rasterize(frame: &Frame, size: PhysicalSize) -> Vec<u8> {
     let width = size.width as usize;
     let height = size.height as usize;
-    let mut raster = Raster {
-        width,
-        height,
-        pixels: vec![0; width * height * 4],
-        depth: vec![1.0; width * height],
-    };
+    let mut raster = Raster::new(size, Output::Color(vec![0; width * height * 4]));
     raster.clear(frame.clear_color());
     if width == 0 || height == 0 {
-        return raster.pixels;
+        return raster.into_color();
     }
     let camera = frame.camera();
     let light = frame.light();
@@ -39,9 +34,10 @@ pub(crate) fn rasterize(frame: &Frame, size: PhysicalSize) -> Vec<u8> {
             mesh,
             material,
             model,
+            ..
         } = draw
         {
-            raster.mesh(mesh, *material, model, &camera, light);
+            raster.mesh(mesh, *material, model, &camera, light, None);
         }
     }
     for draw in frame.draws() {
@@ -54,28 +50,116 @@ pub(crate) fn rasterize(frame: &Frame, size: PhysicalSize) -> Vec<u8> {
             raster.lines(&lines.positions, *color, model, &camera);
         }
     }
-    raster.pixels
+    raster.into_color()
+}
+
+/// Rasterises the draw list's meshes a second time into a draw-id buffer:
+/// one `u32` per texel, holding [`DrawId`] + 1, and 0 where nothing was
+/// drawn. The same triangle rasteriser and strict depth test as
+/// [`rasterize`], so the id under a position is the surface the colour pass
+/// kept there. Lines are not pickable and are never rasterised here.
+pub(crate) fn rasterize_ids(frame: &Frame, size: PhysicalSize) -> Vec<u32> {
+    let width = size.width as usize;
+    let height = size.height as usize;
+    let mut raster = Raster::new(size, Output::Ids(vec![0; width * height]));
+    raster.clear(frame.clear_color());
+    if width == 0 || height == 0 {
+        return raster.into_ids();
+    }
+    let camera = frame.camera();
+    let light = frame.light();
+    for draw in frame.draws() {
+        if let Draw::Mesh {
+            id,
+            mesh,
+            material,
+            model,
+        } = draw
+        {
+            raster.mesh(mesh, *material, model, &camera, light, Some(*id));
+        }
+    }
+    // Lines take no id, but they take depth exactly as in the colour pass.
+    // The wgpu backend tests the id pass against the colour pass's depth
+    // buffer, where a nearer line already hides the mesh behind it; the
+    // software id pass mirrors that so both answer the same way.
+    for draw in frame.draws() {
+        if let Draw::Lines {
+            lines,
+            color,
+            model,
+        } = draw
+        {
+            raster.lines(&lines.positions, *color, model, &camera);
+        }
+    }
+    raster.into_ids()
+}
+
+/// What one rasteriser pass fills.
+enum Output {
+    /// Premultiplied RGBA8, tightly packed.
+    Color(Vec<u8>),
+    /// One draw id + 1 per texel; 0 means nothing was drawn.
+    Ids(Vec<u32>),
 }
 
 struct Raster {
     width: usize,
     height: usize,
-    /// Premultiplied RGBA8, tightly packed.
-    pixels: Vec<u8>,
+    output: Output,
     /// Clip-space depth divided by `w`: 0 at the near plane, 1 at the far.
     depth: Vec<f32>,
 }
 
 impl Raster {
+    fn new(size: PhysicalSize, output: Output) -> Self {
+        let width = size.width as usize;
+        let height = size.height as usize;
+        Self {
+            width,
+            height,
+            output,
+            depth: vec![1.0; width * height],
+        }
+    }
+
+    fn into_color(self) -> Vec<u8> {
+        match self.output {
+            Output::Color(pixels) => pixels,
+            Output::Ids(_) => Vec::new(),
+        }
+    }
+
+    fn into_ids(self) -> Vec<u32> {
+        match self.output {
+            Output::Ids(ids) => ids,
+            Output::Color(_) => Vec::new(),
+        }
+    }
+
     fn clear(&mut self, color: [f32; 4]) {
-        let stored = store(color);
-        for pixel in self.pixels.as_chunks_mut::<4>().0 {
-            pixel.copy_from_slice(&stored);
+        match &mut self.output {
+            Output::Color(pixels) => {
+                let stored = store(color);
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    pixel.copy_from_slice(&stored);
+                }
+            }
+            Output::Ids(ids) => ids.fill(0),
         }
         self.depth.fill(1.0);
     }
 
-    fn mesh(&mut self, mesh: &Mesh, material: Material, model: &Mat4, camera: &Mat4, light: Light) {
+    fn mesh(
+        &mut self,
+        mesh: &Mesh,
+        material: Material,
+        model: &Mat4,
+        camera: &Mat4,
+        light: Light,
+        id: Option<DrawId>,
+    ) {
         let positions = mesh.positions();
         let normals = mesh.normals();
         let indices = mesh.indices();
@@ -92,10 +176,12 @@ impl Raster {
             let mut polygon = Vec::with_capacity(3);
             for (index, position) in corners.into_iter().zip([p0, p1, p2]) {
                 let world = transform_point(model, position);
+                // The id pass shades nothing, so only the colour pass has a
+                // use for the transformed normal.
                 let normal = match normals.get(index as usize) {
-                    Some(normal) => normalize(transform_direction(model, *normal)),
+                    Some(normal) if id.is_none() => normalize(transform_direction(model, *normal)),
                     // Filled per triangle below from its winding.
-                    None => [0.0; 3],
+                    _ => [0.0; 3],
                 };
                 polygon.push(ClipVertex {
                     clip: transform_point4(camera, world),
@@ -107,29 +193,25 @@ impl Raster {
             if polygon.len() < 3 {
                 continue;
             }
-            let has_normals = !normals.is_empty();
+            let surface = Surface {
+                material,
+                light,
+                has_normals: !normals.is_empty(),
+                id,
+            };
             for i in 1..polygon.len() - 1 {
-                self.triangle(
-                    &polygon[0],
-                    &polygon[i],
-                    &polygon[i + 1],
-                    material,
-                    light,
-                    has_normals,
-                );
+                self.triangle(&polygon[0], &polygon[i], &polygon[i + 1], surface);
             }
         }
     }
 
-    fn triangle(
-        &mut self,
-        a: &ClipVertex,
-        b: &ClipVertex,
-        c: &ClipVertex,
-        material: Material,
-        light: Light,
-        has_normals: bool,
-    ) {
+    fn triangle(&mut self, a: &ClipVertex, b: &ClipVertex, c: &ClipVertex, surface: Surface) {
+        let Surface {
+            material,
+            light,
+            has_normals,
+            id,
+        } = surface;
         let (Some(a), Some(b), Some(c)) = (self.project(a), self.project(b), self.project(c))
         else {
             return;
@@ -162,6 +244,11 @@ impl Raster {
                 if depth.partial_cmp(&self.depth[index]) != Some(std::cmp::Ordering::Less) {
                     continue;
                 }
+                self.depth[index] = depth;
+                if let Some(id) = id {
+                    self.write_id(index, id);
+                    continue;
+                }
                 let normal = if has_normals {
                     let one_over_w = wa * a.inv_w + wb * b.inv_w + wc * c.inv_w;
                     if one_over_w.abs() < f32::EPSILON {
@@ -184,10 +271,21 @@ impl Raster {
                 } else {
                     geometric
                 };
-                self.depth[index] = depth;
-                let stored = store(shade(material, normal, light));
-                self.pixels[index * 4..index * 4 + 4].copy_from_slice(&stored);
+                self.write_color(index, store(shade(material, normal, light)));
             }
+        }
+    }
+
+    fn write_color(&mut self, index: usize, stored: [u8; 4]) {
+        if let Output::Color(pixels) = &mut self.output {
+            pixels[index * 4..index * 4 + 4].copy_from_slice(&stored);
+        }
+    }
+
+    fn write_id(&mut self, index: usize, id: DrawId) {
+        if let Output::Ids(ids) = &mut self.output {
+            // 0 means "nothing here", so a draw id of 0 is stored as 1.
+            ids[index] = id.0 + 1;
         }
     }
 
@@ -214,6 +312,9 @@ impl Raster {
     }
 
     fn lines(&mut self, positions: &[[f32; 3]], color: [f32; 4], model: &Mat4, camera: &Mat4) {
+        // Lines are not pickable, so the id pass leaves the id buffer alone;
+        // it still writes their depth, as the colour pass's depth buffer
+        // does, so a line in front of a mesh hides it from a pick.
         let stored = store(color);
         for pair in positions.as_chunks::<2>().0 {
             let a = transform_point4(camera, transform_point(model, pair[0]));
@@ -245,11 +346,21 @@ impl Raster {
                 let index = y as usize * self.width + x as usize;
                 if depth < self.depth[index] {
                     self.depth[index] = depth;
-                    self.pixels[index * 4..index * 4 + 4].copy_from_slice(&stored);
+                    self.write_color(index, stored);
                 }
             }
         }
     }
+}
+
+/// What a mesh's fragments produce: shaded colour, or the draw's id.
+#[derive(Clone, Copy)]
+struct Surface {
+    material: Material,
+    light: Light,
+    has_normals: bool,
+    /// `Some` in the id pass; `None` in the colour pass.
+    id: Option<DrawId>,
 }
 
 #[derive(Clone, Copy)]

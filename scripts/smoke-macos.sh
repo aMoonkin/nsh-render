@@ -68,6 +68,26 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# `nsh dev --server-only` serves hosts but builds none, so a checkout that
+# never ran a host has no binary. `nsh dev` builds it before it launches:
+# start it once and stop as soon as the binary appears.
+if [ ! -x "$HOST" ]; then
+    echo "smoke-macos: building the dev host (first run)"
+    "$NSH" dev --port "$((PORT + 1))" "$DEMO" >>"$LOG" 2>&1 &
+    BUILD_PID=$!
+    deadline=$((SECONDS + DEV_TIMEOUT))
+    while [ "$SECONDS" -lt "$deadline" ] && [ ! -x "$HOST" ]; do
+        if ! kill -0 "$BUILD_PID" 2>/dev/null; then
+            break
+        fi
+        sleep 1
+    done
+    kill "$BUILD_PID" 2>/dev/null
+    pkill -f "nsh dev --port $((PORT + 1))" 2>/dev/null
+    pkill -f "$HOST" 2>/dev/null
+    sleep 2
+fi
+
 echo "smoke-macos: starting the dev server on port $PORT"
 "$NSH" dev --server-only --port "$PORT" "$DEMO" >>"$LOG" 2>&1 &
 DEV_PID=$!

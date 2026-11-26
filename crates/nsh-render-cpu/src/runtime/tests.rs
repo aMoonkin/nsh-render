@@ -7,8 +7,8 @@ use std::{
 };
 
 use nsh_render_core::{
-    DrawId, EventSink, FrameSink, PhysicalSize, PickResult, RenderError, RenderOptions,
-    Runtime as _, SceneUpdate, ViewHandle,
+    DrawId, EventSink, FrameOutlet, FrameSink, PhysicalSize, PickResult, RenderError,
+    RenderOptions, Runtime as _, SceneUpdate, ViewHandle,
     scene::{Frame as DrawFrame, Material, Mesh, Scene, Shading, View},
 };
 
@@ -129,7 +129,7 @@ impl Rig {
                 mesh,
                 picks,
             },
-            frames,
+            FrameOutlet::new(frames),
             events,
         );
         handle.resize(SIZE);

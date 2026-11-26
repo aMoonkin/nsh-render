@@ -18,7 +18,7 @@ use std::{
 };
 
 use nsh_render_core::{
-    DrawId, EventSink, FrameSink, PickResult, RenderError, RenderEvent, RenderOptions,
+    DrawId, EventSink, FrameOutlet, FrameSink, PickResult, RenderError, RenderEvent, RenderOptions,
     Runtime as _, ViewHandle,
     scene::{Frame as SceneFrame, Scene, View},
 };
@@ -121,7 +121,7 @@ fn pick_on_wgpu() -> Vec<PickResult> {
     };
     let handle = runtime.spawn(
         NeutralScene::new(PickProbe::new(results.clone())),
-        frames,
+        FrameOutlet::new(frames),
         events,
     );
     handle.resize(SIZE);
@@ -150,7 +150,11 @@ fn pick_on_cpu() -> Vec<PickResult> {
     let results = Arc::new(Mutex::new(Vec::new()));
     let frames: FrameSink = Arc::new(|_| {});
     let events: EventSink = Arc::new(|_| {});
-    let handle = runtime.spawn(PickProbe::new(results.clone()), frames, events);
+    let handle = runtime.spawn(
+        PickProbe::new(results.clone()),
+        FrameOutlet::new(frames),
+        events,
+    );
     handle.resize(SIZE);
     handle.set_scale_factor(1.0);
     let deadline = Instant::now() + Duration::from_secs(20);

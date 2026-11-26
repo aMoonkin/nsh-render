@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-use nsh_render_core::{EventSink, FrameSink, RenderOptions, Runtime as _, ViewHandle};
+use nsh_render_core::{EventSink, FrameOutlet, FrameSink, RenderOptions, Runtime as _, ViewHandle};
 
 use nsh_render_cpu::CpuRuntime;
 
@@ -112,19 +112,19 @@ fn render(scene: CubeOnGrid) -> Vec<u8> {
     let runtime = CpuRuntime::new(RenderOptions::default());
     assert_eq!(runtime.granted_sample_count(), 1);
     let (tx, rx) = mpsc::channel();
-    let frames: FrameSink = Arc::new(move |frame| {
-        let _ = tx.send(frame);
+    let frames: FrameSink = Arc::new(move |delivery| {
+        let _ = tx.send(delivery);
     });
     let events: EventSink = Arc::new(|_| {});
-    let handle = runtime.spawn(scene, frames, events);
+    let handle = runtime.spawn(scene, FrameOutlet::new(frames), events);
     handle.resize(SIZE);
     handle.set_scale_factor(1.0);
     runtime.tick(0.0, 1.0 / 60.0);
-    let frame = rx
+    let delivery = rx
         .recv_timeout(Duration::from_secs(5))
         .expect("the CPU worker delivers a frame");
     handle.shutdown();
-    let frame = match frame {
+    let frame = match delivery.frame {
         nsh_render_core::Frame::Readback(frame) => frame,
         _ => panic!("the software backend delivers readback frames"),
     };

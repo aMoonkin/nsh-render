@@ -3,7 +3,7 @@
 
 use std::{marker::PhantomData, sync::Arc};
 
-use nsh_render_core::{EventSink, FrameSink, PhysicalSize, Runtime, SceneUpdate, ViewHandle};
+use nsh_render_core::{EventSink, FrameOutlet, PhysicalSize, Runtime, SceneUpdate, ViewHandle};
 
 use crate::{WgpuDeviceDomain, WgpuHandle, WgpuScene};
 
@@ -46,8 +46,8 @@ impl<S: WgpuScene> Runtime for WgpuRuntime<S> {
     type Scene = S;
     type Handle = WgpuHandle;
 
-    fn spawn(&self, scene: S, frames: FrameSink, events: EventSink) -> WgpuHandle {
-        self.domain.spawn(scene, frames, events)
+    fn spawn(&self, scene: S, outlet: FrameOutlet, events: EventSink) -> WgpuHandle {
+        self.domain.spawn(scene, outlet, events)
     }
 
     fn id(&self) -> u64 {

@@ -6,7 +6,7 @@ use std::sync::{
 };
 
 use nsh_platform_macos::objc2::{DefinedClass, rc::Retained, runtime::AnyObject};
-use nsh_render_core::{Frame, RenderFrame, SharedSurface};
+use nsh_render_core::{Frame, FrameDelivery, RenderFrame, SharedSurface};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetBytesPerRow,
     CGBitmapContextGetData, CGColorSpace, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
@@ -30,7 +30,7 @@ impl MainThreadPresenter {
         }
     }
 
-    pub(crate) fn present(self, frame: Frame) {
+    pub(crate) fn present(self, delivery: FrameDelivery) {
         // The frame sink already gated the generation; a queued hop can
         // still outlive the component, so the liveness check stays.
         if !self.alive.load(Ordering::Acquire) {
@@ -40,7 +40,7 @@ impl MainThreadPresenter {
         // the view until its Drop sets `alive` false on that same thread, so a
         // queued presentation can never dereference the view after teardown.
         let view = unsafe { &*(self.address as *const NativeRenderView) };
-        present(view, frame);
+        present(view, delivery);
     }
 }
 
@@ -50,11 +50,14 @@ unsafe impl Send for MainThreadPresenter {}
 // SAFETY: the same main-queue-only dereference rule permits sharing the value.
 unsafe impl Sync for MainThreadPresenter {}
 
-fn present(view: &NativeRenderView, frame: Frame) {
-    let serial = frame.serial();
-    match frame {
-        Frame::Readback(frame) => present_readback(view, &frame),
-        Frame::Surface(surface) => present_surface(view, &surface),
+fn present(view: &NativeRenderView, delivery: FrameDelivery) {
+    let serial = delivery.serial();
+    // The delivery is borrowed here and dropped at the end of the call:
+    // that drop is the release a frame source's backpressure waits on,
+    // after the layer took the frame's contents.
+    match &delivery.frame {
+        Frame::Readback(frame) => present_readback(view, frame),
+        Frame::Surface(surface) => present_surface(view, surface),
         _ => {}
     }
     let capture = view

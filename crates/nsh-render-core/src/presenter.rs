@@ -1,17 +1,30 @@
-//! The frames a platform presenter receives and the Windows shared-texture
-//! handshake.
+//! The frames a platform presenter receives, their delivery channel and the
+//! Windows shared-texture handshake.
 //!
 //! A renderer never hands a platform its GPU objects directly: a frame is
 //! either CPU pixels, an opaque Apple IOSurface valid for the present call,
 //! or a Windows shared D3D12 texture the presenter opens through the pool's
 //! NT handles.
+//!
+//! A frame never travels alone: the [`FrameOutlet`] a host hands a source
+//! wraps every [`Frame`] in a [`FrameDelivery`] carrying the [`FrameLease`]
+//! that reports when the host dropped the delivery. That release is the
+//! backpressure a pushing source respects: it takes a lease with
+//! [`FrameOutlet::acquire`] before producing a frame and is never more than
+//! [`TARGET_SLOTS`] frames ahead of the presenter. A source with its own
+//! target pool — the contract's driven model, whose pool slots already
+//! bound production — presents through [`FrameOutlet::present`], and the
+//! lease still reports the host's hold.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 #[cfg(any(target_vendor = "apple", target_os = "windows"))]
 use std::ffi::c_void;
 #[cfg(target_vendor = "apple")]
 use std::ptr::NonNull;
-#[cfg(target_os = "windows")]
-use std::sync::Arc;
 
 use crate::{PhysicalSize, RenderFrame};
 
@@ -296,6 +309,149 @@ impl Frame {
     }
 }
 
+/// A thread-safe destination for completed frames.
+pub type FrameSink = Arc<dyn Fn(FrameDelivery) + Send + Sync + 'static>;
+
+/// How many deliveries a host holds before a pushing source waits.
+#[derive(Default)]
+struct ReleaseLedger {
+    held: AtomicUsize,
+}
+
+/// One frame's hold on the presenter: dropping it reports the release of
+/// the delivery that carried it.
+///
+/// A lease is never handed out bare — it reaches the host inside the
+/// [`FrameDelivery`] it belongs to, so the release is always "the host
+/// dropped the delivery". A pushing source holds one briefly between
+/// [`FrameOutlet::acquire`] and [`FrameOutlet::deliver`].
+pub struct FrameLease {
+    ledger: Arc<ReleaseLedger>,
+}
+
+impl Drop for FrameLease {
+    fn drop(&mut self) {
+        self.ledger.held.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// One frame on its way to a platform presenter.
+///
+/// The delivery owns the [`FrameLease`] that reports the host's release:
+/// the lease is declared after the frame so it is dropped after it, and a
+/// host that stores the delivery (a presenter holding the newest frame)
+/// holds the lease with it. Dropping the delivery — replaced by a newer
+/// one, consumed into the presenter's own resource, or torn down with the
+/// host — is the release signal a pushing source waits on.
+pub struct FrameDelivery {
+    /// The frame itself.
+    pub frame: Frame,
+    /// Held for its drop, declared after the frame so the release follows
+    /// the frame's own teardown; never read.
+    _lease: FrameLease,
+}
+
+impl FrameDelivery {
+    fn new(frame: Frame, lease: FrameLease) -> Self {
+        Self {
+            frame,
+            _lease: lease,
+        }
+    }
+
+    /// The frame serial regardless of its presentation representation.
+    pub fn serial(&self) -> u64 {
+        self.frame.serial()
+    }
+
+    /// The device generation that produced the frame.
+    pub fn generation(&self) -> u64 {
+        self.frame.generation()
+    }
+
+    /// The frame's physical extent.
+    pub fn size(&self) -> PhysicalSize {
+        self.frame.size()
+    }
+}
+
+/// Where a frame source hands its frames to a host.
+///
+/// The outlet wraps the presenter's [`FrameSink`] with the ledger that
+/// counts the deliveries the host still holds. Two delivery styles share
+/// it, one per clock mode:
+///
+/// - A **driven** source renders into its own target pool, whose slot
+///   rules already bound production to what the presenter released (the
+///   model the contract names: the Windows consumed fence, the Apple
+///   surface's in-use flag, the readback completion). It hands frames to
+///   [`Self::present`], which attaches a lease without a credit check.
+/// - A **pushing** source owns its render loop and must never produce a
+///   frame the presenter has not released: it takes a lease with
+///   [`Self::acquire`] *before* producing and hands both to
+///   [`Self::deliver`]. When `acquire` returns `None` the presenter holds
+///   [`TARGET_SLOTS`] deliveries and the source must skip, coalesce or
+///   wait — it must not produce anyway.
+pub struct FrameOutlet {
+    sink: FrameSink,
+    ledger: Arc<ReleaseLedger>,
+}
+
+impl FrameOutlet {
+    /// Wraps the host's frame sink: one outlet per attached view.
+    pub fn new(sink: FrameSink) -> Self {
+        Self {
+            sink,
+            ledger: Arc::new(ReleaseLedger::default()),
+        }
+    }
+
+    /// The deliveries a pushing source may have in flight at once: the same
+    /// [`TARGET_SLOTS`] the presenters' own pools use.
+    pub fn credits(&self) -> usize {
+        TARGET_SLOTS
+    }
+
+    /// The deliveries the host has not dropped yet.
+    pub fn in_flight(&self) -> usize {
+        self.ledger.held.load(Ordering::Acquire)
+    }
+
+    /// Takes one credit for a frame a pushing source is about to produce,
+    /// or returns `None` while the presenter still holds all of them.
+    pub fn acquire(&self) -> Option<FrameLease> {
+        self.ledger
+            .held
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                (held < TARGET_SLOTS).then_some(held + 1)
+            })
+            .ok()
+            .map(|_| FrameLease {
+                ledger: self.ledger.clone(),
+            })
+    }
+
+    /// Hands `frame` to the presenter under `lease`; the lease — and with
+    /// it the credit — returns when the host drops the delivery.
+    pub fn deliver(&self, lease: FrameLease, frame: Frame) {
+        (self.sink)(FrameDelivery::new(frame, lease));
+    }
+
+    /// Hands `frame` to the presenter with a lease that is not drawn from
+    /// the credits: a source whose own target pool bounds production (the
+    /// driven model) presents through here, and the lease still reports
+    /// the host's hold in [`Self::in_flight`].
+    pub fn present(&self, frame: Frame) {
+        self.ledger.held.fetch_add(1, Ordering::AcqRel);
+        self.deliver(
+            FrameLease {
+                ledger: self.ledger.clone(),
+            },
+            frame,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +483,94 @@ mod tests {
         assert_eq!(frame.generation(), 4);
         assert_eq!(frame.size(), PhysicalSize::new(4, 5));
         assert_eq!(surface.as_ptr(), ptr);
+    }
+
+    fn frame(serial: u64) -> Frame {
+        Frame::Readback(RenderFrame {
+            pixels: vec![0; 4],
+            size: PhysicalSize::new(1, 1),
+            serial,
+            generation: 1,
+        })
+    }
+
+    fn holding_sink() -> (FrameSink, Arc<std::sync::Mutex<Vec<FrameDelivery>>>) {
+        let held = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink: FrameSink = Arc::new({
+            let held = held.clone();
+            move |delivery| {
+                held.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(delivery)
+            }
+        });
+        (sink, held)
+    }
+
+    #[test]
+    fn a_delivery_passes_its_frames_facts_through() {
+        let serials = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink: FrameSink = Arc::new({
+            let serials = serials.clone();
+            move |delivery| {
+                serials.lock().unwrap_or_else(|e| e.into_inner()).push((
+                    delivery.serial(),
+                    delivery.generation(),
+                    delivery.size(),
+                ));
+            }
+        });
+        let outlet = FrameOutlet::new(sink);
+        outlet.present(frame(9));
+        assert_eq!(
+            *serials.lock().unwrap_or_else(|e| e.into_inner()),
+            [(9, 1, PhysicalSize::new(1, 1))]
+        );
+    }
+
+    #[test]
+    fn a_held_delivery_counts_until_the_host_drops_it() {
+        let (sink, held) = holding_sink();
+        let outlet = FrameOutlet::new(sink);
+        assert_eq!(outlet.in_flight(), 0);
+        outlet.present(frame(1));
+        outlet.present(frame(2));
+        assert_eq!(outlet.in_flight(), 2);
+        held.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        assert_eq!(outlet.in_flight(), 1);
+        held.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        assert_eq!(outlet.in_flight(), 0);
+    }
+
+    #[test]
+    fn a_pushing_source_runs_out_of_credits_until_the_presenter_releases() {
+        let (sink, held) = holding_sink();
+        let outlet = FrameOutlet::new(sink);
+        assert_eq!(outlet.credits(), TARGET_SLOTS);
+        let mut serial = 0;
+        while let Some(lease) = outlet.acquire() {
+            serial += 1;
+            outlet.deliver(lease, frame(serial));
+        }
+        assert_eq!(serial, TARGET_SLOTS as u64);
+        assert_eq!(outlet.in_flight(), TARGET_SLOTS);
+        // The presenter releases one: exactly one more credit exists.
+        held.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let lease = outlet.acquire().expect("a released credit is available");
+        assert!(outlet.acquire().is_none());
+        outlet.deliver(lease, frame(serial + 1));
+        assert_eq!(outlet.in_flight(), TARGET_SLOTS);
+    }
+
+    #[test]
+    fn present_attaches_a_lease_without_drawing_a_credit() {
+        // The driven style never fails, and the ledger still reports the
+        // host's hold.
+        let (sink, held) = holding_sink();
+        let outlet = FrameOutlet::new(sink);
+        outlet.present(frame(1));
+        assert_eq!(outlet.in_flight(), 1);
+        held.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        assert_eq!(outlet.in_flight(), 0);
     }
 }

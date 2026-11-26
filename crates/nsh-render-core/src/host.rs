@@ -1,23 +1,40 @@
-//! The seam between a platform host and a rendering runtime.
+//! The scene-driven runtime above the frame-source seam.
 //!
-//! A platform crate drives a [`Runtime`]: it spawns one [`ViewHandle`] per
-//! view, ticks the runtime's shared clock and hands every frame to the
-//! application-provided sinks. The scene type is opaque here — the platform
-//! never calls into it.
+//! [`crate::FrameSource`] is the display half of the contract: anything that
+//! can produce frames for a view. This module is the layer above it — a
+//! [`Runtime`] is a renderer of its own: it owns a device domain, spawns one
+//! worker per view and consumes the scene vocabulary (updates, input,
+//! picking) a bare frame source never sees. A platform host drives a
+//! [`FrameSource`], never a `Runtime` directly; [`crate::RuntimeSource`]
+//! adapts any `Runtime` and its scene factory into one.
+//!
+//! A runtime spawns one [`ViewHandle`] per view, ticks the runtime's shared
+//! clock and hands every frame to the application-provided sinks. The scene
+//! type is opaque here — the platform never calls into it.
 
 use std::sync::Arc;
 
 use serde_json::Value as JsonValue;
 
-use crate::{Frame, PhysicalSize, RenderError, RenderStats, SceneUpdate};
+use crate::{FrameOutlet, PhysicalSize, RenderError, RenderStats, SceneUpdate};
 
 #[cfg(target_os = "windows")]
 use crate::AdapterLuid;
 
-/// A thread-safe destination for completed frames.
-pub type FrameSink = Arc<dyn Fn(Frame) + Send + Sync + 'static>;
 /// A thread-safe destination for render events.
 pub type EventSink = Arc<dyn Fn(RenderEvent) + Send + Sync + 'static>;
+
+/// A thread-safe destination for a scene's business updates and input.
+///
+/// This is the scene layer's channel: a bare frame source has no use for it
+/// and its [`crate::AttachedView::updates`] is `None`.
+pub type UpdateSink = Arc<dyn Fn(SceneUpdate) + Send + Sync + 'static>;
+
+/// The bound a bare frame source reports for [`FrameSource::update_capacity`]
+/// — the same default the backends' workers use.
+///
+/// [`FrameSource::update_capacity`]: crate::FrameSource::update_capacity
+pub const DEFAULT_UPDATE_CAPACITY: usize = 4096;
 
 /// A message emitted by a scene or the render host.
 #[derive(Debug, Clone)]
@@ -47,8 +64,9 @@ pub trait Runtime: Clone + Send + Sync + 'static {
     /// One view's worker.
     type Handle: ViewHandle;
 
-    /// Starts a scene that shares this runtime's domain.
-    fn spawn(&self, scene: Self::Scene, frames: FrameSink, events: EventSink) -> Self::Handle;
+    /// Starts a scene that shares this runtime's domain. The outlet is the
+    /// view's end of the frame-source seam: the worker presents through it.
+    fn spawn(&self, scene: Self::Scene, outlet: FrameOutlet, events: EventSink) -> Self::Handle;
 
     /// A process-unique identifier useful for diagnostics and cache scoping.
     fn id(&self) -> u64;

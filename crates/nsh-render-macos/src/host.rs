@@ -12,7 +12,7 @@ use nsh_platform_macos::{
     objc2_app_kit::NSView,
 };
 use nsh_render_component::{CaptureRequest, HostProp, forward_event, gated_frame_sink};
-use nsh_render_core::{Frame, Runtime, SceneUpdate, ViewHandle};
+use nsh_render_core::{FrameDelivery, FrameOutlet, Runtime, SceneUpdate, ViewHandle};
 use objc2_core_foundation::CGRect;
 use objc2_quartz_core::kCAGravityResize;
 use serde_json::Value as JsonValue;
@@ -47,16 +47,16 @@ impl<R: Runtime> MacHost<R> {
         let presenter = MainThreadPresenter::new(&view);
         let frame_sink = gated_frame_sink(presenter.alive.clone(), {
             let presenter = presenter.clone();
-            move |frame: Frame| {
+            move |delivery: FrameDelivery| {
                 let presenter = presenter.clone();
-                DispatchQueue::main().exec_sync(move || presenter.present(frame));
+                DispatchQueue::main().exec_sync(move || presenter.present(delivery));
             }
         });
         let event_sink = forward_event({
             let context = context.clone();
             move |name, data| context.emit(name, data)
         });
-        let handle = runtime.spawn(make_scene(), frame_sink, event_sink);
+        let handle = runtime.spawn(make_scene(), FrameOutlet::new(frame_sink), event_sink);
         let erased: Arc<dyn crate::view::ErasedViewHandle> = Arc::new(handle.clone());
         view.ivars().handle.replace(Some(erased));
         view.ivars()

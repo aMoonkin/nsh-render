@@ -19,8 +19,8 @@ use nsh_render_component::{
     gated_frame_sink,
 };
 use nsh_render_core::{
-    AdapterLuid, EventSink, Frame, Modifiers, PhysicalSize, RenderError, RenderEvent, RenderInput,
-    Runtime, SceneUpdate, SharedFrame, TexturePool, ViewHandle,
+    AdapterLuid, EventSink, Frame, FrameDelivery, FrameOutlet, Modifiers, PhysicalSize,
+    RenderError, RenderEvent, RenderInput, Runtime, SceneUpdate, TexturePool, ViewHandle,
     protocol::{codes, events},
 };
 use serde_json::{Value as JsonValue, json};
@@ -40,9 +40,10 @@ pub(crate) struct WindowsHost<R: Runtime> {
     /// Set false before the worker shuts down: no frame callback may
     /// invalidate the window after that.
     alive: Arc<AtomicBool>,
-    /// The newest frame the worker's callback accepted, taken by the next
-    /// `draw`.
-    latest: Arc<Mutex<Option<Frame>>>,
+    /// The newest delivery the worker's callback accepted, taken by the
+    /// next `draw`. Holding the delivery holds the frame's release lease;
+    /// replacing or consuming it is the release the source waits on.
+    latest: Arc<Mutex<Option<FrameDelivery>>>,
     /// `draw`'s side: the trait hands out `&self` there, so the cached
     /// bitmap, the resize bookkeeping and the capture request live in a
     /// cell, touched from the window's thread only.
@@ -86,12 +87,12 @@ impl<R: Runtime> WindowsHost<R> {
         make_scene: &dyn Fn() -> R::Scene,
     ) -> Self {
         let alive = Arc::new(AtomicBool::new(true));
-        let latest: Arc<Mutex<Option<Frame>>> = Arc::new(Mutex::new(None));
+        let latest: Arc<Mutex<Option<FrameDelivery>>> = Arc::new(Mutex::new(None));
         let frame_sink = gated_frame_sink(alive.clone(), {
             let context = context.clone();
             let latest = latest.clone();
-            move |frame: Frame| {
-                *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
+            move |delivery: FrameDelivery| {
+                *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(delivery);
                 context.redraw();
             }
         });
@@ -103,7 +104,7 @@ impl<R: Runtime> WindowsHost<R> {
         let spawn = {
             let runtime = runtime.clone();
             let scene = make_scene();
-            move || runtime.spawn(scene, frame_sink, event_sink)
+            move || runtime.spawn(scene, FrameOutlet::new(frame_sink), event_sink)
         };
         // One clock per device runtime: every viewport of a runtime must feed
         // the workers the same time base, or the rate window and the tick
@@ -355,12 +356,14 @@ impl<R: Runtime> WindowsHost<R> {
         self.track_host(dc, state);
         // The newest delivered frame becomes what the next frame shows. A
         // device restart changes the generation: the old generation's content
-        // is dropped first, so a failed hand-over never shows it.
-        let frame = self.latest.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let Some(frame) = frame else {
+        // is dropped first, so a failed hand-over never shows it. The
+        // delivery is dropped at the end of this call: that drop is the
+        // release a frame source's backpressure waits on.
+        let delivery = self.latest.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(delivery) = delivery else {
             return;
         };
-        match frame {
+        match &delivery.frame {
             Frame::Readback(frame) => {
                 if state
                     .bitmap
@@ -373,7 +376,7 @@ impl<R: Runtime> WindowsHost<R> {
                 // pool opened earlier is dead (the worker rebuilt it) and must
                 // not be redrawn.
                 state.shared = None;
-                if let Some(bitmap) = frame_bitmap(dc, &frame, scale) {
+                if let Some(bitmap) = frame_bitmap(dc, frame, scale) {
                     state.bitmap = Some(CachedBitmap {
                         bitmap,
                         generation: frame.generation,
@@ -381,16 +384,10 @@ impl<R: Runtime> WindowsHost<R> {
                 }
                 let capture = state.capture.take_if(|capture| capture.wants(frame.serial));
                 if let Some(capture) = capture {
-                    capture_frame(capture.path(), &frame);
+                    capture_frame(capture.path(), frame);
                 }
             }
-            Frame::Shared(SharedFrame {
-                pool,
-                slot,
-                value,
-                size: frame_size,
-                ..
-            }) => {
+            Frame::Shared(shared) => {
                 // A capture needs pixels and a shared frame has none: a capture
                 // run presents through readback instead, so the frame can be
                 // dumped. One pool rebuild, once.
@@ -402,12 +399,20 @@ impl<R: Runtime> WindowsHost<R> {
                              presents through CPU readback"
                         );
                     }
-                    pool.reject(false);
+                    shared.pool.reject(false);
                 } else {
                     // The previous generation's readback bitmap is stale once a
                     // shared frame arrives.
                     state.bitmap = None;
-                    self.prepare_shared(dc, state, &pool, slot, value, frame_size, scale);
+                    self.prepare_shared(
+                        dc,
+                        state,
+                        &shared.pool,
+                        shared.slot,
+                        shared.value,
+                        shared.size,
+                        scale,
+                    );
                 }
             }
             _ => {}

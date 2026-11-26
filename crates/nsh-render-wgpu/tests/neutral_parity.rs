@@ -12,7 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsh_render_core::{EventSink, FrameSink, RenderEvent, RenderOptions, Runtime as _, ViewHandle};
+use nsh_render_core::{
+    EventSink, FrameOutlet, FrameSink, RenderEvent, RenderOptions, Runtime as _, ViewHandle,
+};
 use nsh_render_cpu::CpuRuntime;
 use nsh_render_wgpu::{NeutralScene, SceneEvents, WgpuDeviceDomain, WgpuOptions, WgpuRuntime};
 
@@ -96,8 +98,8 @@ fn render_on_wgpu() -> Vec<u8> {
     });
     let runtime = WgpuRuntime::<NeutralScene<CubeOnGrid>>::neutral(domain.clone());
     let (tx, rx) = mpsc::channel();
-    let frames: FrameSink = Arc::new(move |frame| {
-        let _ = tx.send(read_pixels(frame));
+    let frames: FrameSink = Arc::new(move |delivery| {
+        let _ = tx.send(read_pixels(delivery));
     });
     let errors = Arc::new(Mutex::new(Vec::new()));
     let events: EventSink = {
@@ -111,7 +113,11 @@ fn render_on_wgpu() -> Vec<u8> {
             }
         })
     };
-    let handle = runtime.spawn(NeutralScene::new(CubeOnGrid::new()), frames, events);
+    let handle = runtime.spawn(
+        NeutralScene::new(CubeOnGrid::new()),
+        FrameOutlet::new(frames),
+        events,
+    );
     handle.resize(SIZE);
     handle.set_scale_factor(1.0);
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -143,11 +149,11 @@ fn render_on_wgpu() -> Vec<u8> {
 fn render_on_cpu() -> Vec<u8> {
     let runtime = CpuRuntime::new(RenderOptions::default());
     let (tx, rx) = mpsc::channel();
-    let frames: FrameSink = Arc::new(move |frame| {
-        let _ = tx.send(read_pixels(frame));
+    let frames: FrameSink = Arc::new(move |delivery| {
+        let _ = tx.send(read_pixels(delivery));
     });
     let events: EventSink = Arc::new(|_| {});
-    let handle = runtime.spawn(CubeOnGrid::new(), frames, events);
+    let handle = runtime.spawn(CubeOnGrid::new(), FrameOutlet::new(frames), events);
     handle.resize(SIZE);
     handle.set_scale_factor(1.0);
     runtime.tick(0.0, 1.0 / 60.0);
@@ -159,8 +165,8 @@ fn render_on_cpu() -> Vec<u8> {
     pixels
 }
 
-fn read_pixels(frame: nsh_render_core::Frame) -> Result<Vec<u8>, String> {
-    match frame {
+fn read_pixels(delivery: nsh_render_core::FrameDelivery) -> Result<Vec<u8>, String> {
+    match delivery.frame {
         nsh_render_core::Frame::Readback(frame) => Ok(frame.pixels),
         #[cfg(target_vendor = "apple")]
         nsh_render_core::Frame::Surface(surface) => Ok(copy_iosurface(&surface)),

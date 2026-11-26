@@ -84,7 +84,7 @@ mod texel_readback;
 pub use capabilities::{AlphaMode, ColorSpace, TargetCapabilities, TargetPreference};
 pub use device::{AdapterLuid, RecoveryOptions, WgpuContext, WgpuDeviceDomain, WgpuOptions};
 pub use neutral::{NeutralScene, SceneEvents};
-pub use nsh_render_core::{EventSink, Frame, FrameSink, RenderEvent, TARGET_SLOTS};
+pub use nsh_render_core::{EventSink, Frame, FrameOutlet, FrameSink, RenderEvent, TARGET_SLOTS};
 #[cfg(target_os = "windows")]
 pub use nsh_render_core::{SharedHandles, TexturePool};
 #[cfg(target_os = "windows")]
@@ -363,7 +363,7 @@ fn emit_overload_recovered(event_sink: &EventSink, dropped: u64) {
 pub(crate) fn spawn<S: WgpuScene>(
     domain: WgpuDeviceDomain,
     scene: S,
-    frame_sink: FrameSink,
+    outlet: FrameOutlet,
     event_sink: EventSink,
 ) -> WgpuHandle {
     let (tx, rx) = crossbeam_channel::bounded(domain.options().update_capacity.max(1));
@@ -389,7 +389,7 @@ pub(crate) fn spawn<S: WgpuScene>(
                 scene,
                 domain,
                 rx,
-                frame_sink,
+                outlet,
                 worker_events,
                 WorkerShared {
                     overload: worker_overload,

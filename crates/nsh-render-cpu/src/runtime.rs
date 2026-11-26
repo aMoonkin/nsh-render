@@ -11,8 +11,8 @@ use std::{
 };
 
 use nsh_render_core::{
-    DrawId, EventSink, Frame, FrameSink, PhysicalSize, Pick, PickResult, RenderError, RenderEvent,
-    RenderFrame, RenderOptions, Runtime, SceneUpdate, ViewHandle,
+    DrawId, EventSink, Frame, FrameOutlet, PhysicalSize, Pick, PickResult, RenderError,
+    RenderEvent, RenderFrame, RenderOptions, Runtime, SceneUpdate, ViewHandle,
     protocol::codes,
     scene::{Frame as DrawFrame, Scene, View},
 };
@@ -128,7 +128,7 @@ impl<S: Scene + Send> Runtime for CpuRuntime<S> {
     type Scene = S;
     type Handle = CpuHandle;
 
-    fn spawn(&self, scene: S, frames: FrameSink, events: EventSink) -> CpuHandle {
+    fn spawn(&self, scene: S, frames: FrameOutlet, events: EventSink) -> CpuHandle {
         let (tx, rx) = mpsc::sync_channel(UPDATE_CAPACITY);
         let control = Arc::new(ViewControl::new());
         control.set_channel(tx);
@@ -403,7 +403,7 @@ enum WorkerMessage {
 struct Worker<S> {
     scene: S,
     rx: Receiver<WorkerMessage>,
-    frames: FrameSink,
+    frames: FrameOutlet,
     events: EventSink,
     control: Arc<ViewControl>,
     shutdown: Arc<AtomicBool>,
@@ -506,7 +506,7 @@ impl<S: Scene> Worker<S> {
             let ids = raster::rasterize_ids(&frame, size);
             self.answer_picks(&frame, &view, Some(&ids));
         }
-        (self.frames)(Frame::Readback(RenderFrame {
+        self.frames.present(Frame::Readback(RenderFrame {
             pixels,
             size,
             serial: self.serial,

@@ -85,7 +85,7 @@ type ViewportEvents = {
   error: { code: string; message: string };
 };
 
-/** The wgpu scene implemented in native/src/hosts/native.rs. */
+/** The viewport component; its scene is native/src/scene.rs. */
 const Viewport = nativeComponent<ViewportProps, ViewportEvents>("dcc.viewport", {
   props: ["turntable", "paused", "shading", "frameRate"],
   events: [
@@ -636,7 +636,7 @@ function App() {
         <Text style={{ color: "#64748b", fontSize: 11 }}>
           {web
             ? "App.tsx · native/hosts/web.rs · WebGPU · PNG · Image"
-            : `App.tsx · native/hosts/native.rs · Shared device domain · ${presentation()}`}
+            : `App.tsx · native/scene.rs · Shared device domain · ${presentation()}`}
         </Text>
       </View>
     </View>

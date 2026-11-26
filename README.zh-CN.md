@@ -2,8 +2,9 @@
 
 # nsh-render
 
-一个进行中的原生渲染扩展，为 [Native Shell](vendor/nsh) 提供原生渲染能力。它让应用实现
-自己的 Rust `WgpuScene`，而原生组件、渲染 worker、目标池、输入传输和呈现都由 NSH 负责。
+一个进行中的原生渲染扩展，为 [Native Shell](vendor/nsh) 提供原生渲染能力。它让应用用
+与后端无关的 `Scene` 描述一帧（或实现自己的 Rust `WgpuScene`），而原生组件、渲染 worker、
+目标池、输入传输和呈现都由 NSH 负责。
 
 ## 当前垂直切片
 
@@ -12,12 +13,16 @@
   flat 或 lambert 材质的 mesh、线段、相机、光源与清屏色——全部使用普通数组，不提及任何
   渲染 API。`nsh-render-cpu` 是同一套 seam 的确定性软件实现：每个视图一个 worker 线程，
   带深度测试地光栅化为预乘 RGBA8，并用一张提交到仓库的黄金图测试证明该词汇无需 GPU
-  后端也能正确渲染。同一场景也能通过 `NeutralScene` 在 wgpu 上运行（每种着色模式一个
-  pipeline、深度缓冲、无 MSAA、mesh buffer 按设备代际缓存）；另一个测试在两种后端上渲染
-  它并在容差内比较像素。
+  后端也能正确渲染。同一场景也能通过 `NeutralScene` 在 wgpu 上运行；渲染器
+  `nsh-render-scene-wgpu` 持有每种着色模式一个 pipeline、一条线段 pipeline、深度缓冲、
+  每次绘制的 uniform 槽和 mesh 缓存，只接收原始 wgpu 句柄，可在 wasm32 与 Windows 上
+  构建，由 native worker 和 web presenter 共用。另一个测试在两种后端上渲染它并在容差内
+  比较像素。
 - 与后端无关的 `RenderOptions`（请求的采样数与 adapter 偏好），由 `register_component`
-  转换成后端的设备选项，应用注册视口时不再需要命名 device domain。`register_wgpu` 仍是
-  后端相关的逃生通道。在 Windows 上 wgpu 后端默认使用 D3D12，因为合成 presenter 通过
+  转换成后端的设备选项，应用注册视口时不再需要命名 device domain；`register_component`
+  接收中性的 `scene::Scene` 并在内部包装成 `NeutralScene`。需要业务事件（例如点击选中
+  物体）的场景在 `Scene` 旁实现 `SceneEvents`。`register_wgpu` 仍是自定义 `WgpuScene`
+  的后端相关逃生通道。在 Windows 上 wgpu 后端默认使用 D3D12，因为合成 presenter 通过
   自己的 D3D11/D2D 设备打开渲染器共享的纹理；`WgpuOptions::backends` 可覆盖该策略。
 - 以 AppView 为作用域的 `WgpuDeviceDomain`：在场景 worker 上懒初始化，共享 Device/Queue，
   并提供带类型检查的资源缓存，用于 pipeline、buffer 及其他应用资源。

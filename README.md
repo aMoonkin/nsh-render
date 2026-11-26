@@ -3,8 +3,9 @@
 # nsh-render
 
 A work-in-progress native rendering extension for [Native Shell](vendor/nsh). It
-lets an application implement a Rust `WgpuScene` while NSH owns the native
-component, render worker, target pool, input transport and presentation.
+lets an application describe one frame as a backend-neutral `Scene` — or
+implement a Rust `WgpuScene` — while NSH owns the native component, render
+worker, target pool, input transport and presentation.
 
 ## Current vertical slice
 
@@ -16,14 +17,19 @@ component, render worker, target pool, input transport and presentation.
   software implementation of the same seam: one worker thread per view,
   depth-tested rasterisation into premultiplied RGBA8, and a committed
   golden-image test proving the vocabulary renders without a GPU backend.
-  The same scene also runs on wgpu through `NeutralScene` (one pipeline per
-  shading mode, a depth buffer, no MSAA, mesh buffers cached per device
-  generation); a test renders it on both backends and compares the pixels
-  within a tolerance.
+  The same scene also runs on wgpu through `NeutralScene`. Its renderer,
+  `nsh-render-scene-wgpu`, owns one pipeline per shading mode, a line
+  pipeline, a depth buffer, the per-draw uniform slot and the mesh cache,
+  takes only raw wgpu handles, and builds on wasm32 and Windows; the native
+  worker and the web presenter share it. A test renders the scene on both
+  backends and compares the pixels within a tolerance.
 - Backend-neutral `RenderOptions` (requested sample count and adapter
   preference) that `register_component` turns into the backend's device
   options, so an application registers a viewport without naming a device
-  domain. `register_wgpu` stays the backend-specific escape hatch. On
+  domain; `register_component` takes a neutral `scene::Scene` and wraps it in
+  `NeutralScene` internally. A scene with business events (a click selects an
+  object) implements `SceneEvents` next to `Scene`. `register_wgpu` stays the
+  backend-specific escape hatch for a custom `WgpuScene`. On
   Windows the wgpu backend defaults to D3D12 because the composition
   presenter opens the renderer's shared textures through its D3D11/D2D
   device; `WgpuOptions::backends` overrides that policy.

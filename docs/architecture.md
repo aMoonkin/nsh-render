@@ -19,10 +19,12 @@ vendor/nsh  (read-only upstream)
   └─ nsh-platform-macos / nsh-platform-windows
         └─ nsh-render-macos / nsh-render-windows
 
-nsh-render-wgpu ──> nsh-render-core
-nsh-render-cpu  ──> nsh-render-core
+nsh-render-scene-wgpu ──> nsh-render-core
+nsh-render-wgpu  ──> nsh-render-core, nsh-render-scene-wgpu
+nsh-render-cpu   ──> nsh-render-core
 nsh-render-component / nsh-render-macos / nsh-render-windows /
-nsh-render-web ──> nsh-render-core only
+nsh-render-web ──> nsh-render-core only (and, on wasm32,
+                  nsh-render-scene-wgpu)
 ```
 
 - **`nsh-render`** is the user-facing facade and the only crate an
@@ -30,10 +32,11 @@ nsh-render-web ──> nsh-render-core only
   enabled pieces under modules (`core`, `backend`, `wgpu`, `component`,
   `native`, `web`). It is the only crate that pairs a backend with a
   platform: `register_component` is the application-facing entry, takes
-  backend-neutral `RenderOptions`, builds the backend's device domain and
-  forwards to `register_wgpu`; that backend-specific entry wraps a
-  `WgpuDeviceDomain` in a `WgpuRuntime<S>` and hands it to the platform's
-  generic `register`.
+  backend-neutral `RenderOptions` and a neutral `scene::Scene`, builds the
+  backend's device domain, wraps the scene in `NeutralScene` and hands a
+  `WgpuRuntime<NeutralScene<S>>` to the platform's generic `register`;
+  `register_wgpu` is the backend-typed escape hatch for a custom
+  `WgpuScene`.
 - **`nsh-render-core`** is the backend-neutral contract and the wire
   vocabulary. It depends only on `serde_json`; it does not depend on wgpu,
   NSH or a platform. Besides updates, input, frames, device options
@@ -46,10 +49,17 @@ nsh-render-web ──> nsh-render-core only
   seams: `WgpuRuntime<S>` is a `Runtime`, `WgpuHandle` is a `ViewHandle`
   and (on Windows) `SharedTexturePool` is a `TexturePool`; workers emit
   `nsh_render_core::Frame` directly. `NeutralScene<S>` implements
-  `WgpuScene` for any backend-neutral `scene::Scene`: one pipeline per
-  shading mode, a line pipeline, a depth buffer, no MSAA, and mesh buffers
-  cached per device generation. The test-only parity check renders the
-  same scene on wgpu and `nsh-render-cpu` and compares the pixels.
+  `WgpuScene` for any backend-neutral `scene::Scene`; it drives
+  `nsh-render-scene-wgpu::SceneRenderer` and drains the scene's
+  `SceneEvents` queue through the worker's sink. The test-only parity check
+  renders the same scene on wgpu and `nsh-render-cpu` and compares the
+  pixels.
+- **`nsh-render-scene-wgpu`** is the neutral draw vocabulary on wgpu:
+  one pipeline per shading mode, a line pipeline, a depth buffer, a
+  per-draw uniform slot and the per-device-generation mesh cache. It takes
+  raw wgpu handles and depends only on the contract and wgpu, so it builds
+  on wasm32 and Windows and is shared by the native worker and the web
+  presenter; it never depends on `nsh-render-wgpu` or a platform crate.
 - **`nsh-render-cpu`** is the deterministic software backend. It
   implements the same host seam with one worker thread per view, consumes
   the backend-neutral `scene::Frame` draw list, rasterises it into
@@ -67,12 +77,17 @@ nsh-render-web ──> nsh-render-core only
   native view/window, the display side of the presenter, the platform clock
   and input mapping. Both are generic over `R: Runtime` and register any
   runtime; they depend on the contract only, never on a backend.
-- **`nsh-render-web`** is the independent WebGPU offscreen presenter.
+- **`nsh-render-web`** is the independent WebGPU offscreen presenter. It
+  renders the neutral `scene::Scene` with the same `SceneRenderer` as the
+  native backend through `WebRenderHost::render_scene`, then reads the
+  offscreen target back as RGBA8 and encodes a PNG data URL.
 
 The dependency direction is checked by `scripts/verify.sh`:
 `nsh-render-core` depends only on `serde_json`; the backends, component and
 platform crates depend on `nsh-render-core` and never on the facade;
-`nsh-render-cpu` must not depend on `nsh-render-wgpu`; the component and
+`nsh-render-cpu` must not depend on `nsh-render-wgpu`;
+`nsh-render-scene-wgpu` may depend only on `nsh-render-core` and `wgpu`,
+never on `nsh-render-wgpu` or a platform crate; the component and
 both platform crates must not depend on `nsh-render-wgpu`; and
 `nsh-render-component` must not depend on NSH, a platform crate or an
 Objective-C/Win32 binding. Only `nsh-render` depends on all of them: it is
@@ -106,6 +121,11 @@ crates/nsh-render-cpu/src/
   runtime.rs          CpuRuntime/CpuHandle: Runtime and ViewHandle, worker
   raster.rs           the software rasteriser (meshes, shading, lines)
 
+crates/nsh-render-scene-wgpu/src/
+  lib.rs              SceneRenderer: pipelines, depth, per-draw uniforms,
+                      per-generation mesh cache; raw wgpu handles only
+  neutral.wgsl        one vertex path per primitive and shading entry per mode
+
 crates/nsh-render-wgpu/src/
   lib.rs              public backend contract (handle, scene traits) and spawn
   runtime.rs          WgpuRuntime: Runtime and ViewHandle implementations
@@ -113,8 +133,7 @@ crates/nsh-render-wgpu/src/
   clock.rs            DomainClock: vsync de-duplication, fan-out, rate aggregate
   device/             domain, adapter, context, options, cache, loss
   capabilities.rs     target capability preference/grant/negotiation
-  neutral.rs          NeutralScene: the neutral draw vocabulary on wgpu
-  neutral.wgsl        its one vertex path per primitive and shading entries
+  neutral.rs          NeutralScene: scene::Scene + SceneEvents as a WgpuScene
   present/            TargetPool, TargetSlot, TargetBacking, PresenterFacts,
                       PoolPlan/PoolDecision, readback/iosurface/shared_texture
   texel_readback.rs   one generation's staging buffers and pending readbacks
@@ -133,7 +152,8 @@ crates/nsh-render-component/src/
 crates/nsh-render-macos/src/    lib.rs, host.rs, view.rs, presenter.rs, capture.rs, input.rs, clock.rs
 crates/nsh-render-windows/src/  lib.rs, host.rs, presenter/{mod,shared,readback}.rs,
                                 composed.rs, clock.rs, capture.rs
-crates/nsh-render-web/src/      lib.rs (WebGPU offscreen presenter)
+crates/nsh-render-web/src/      lib.rs (WebGPU offscreen presenter: start_frame,
+                                render_scene, readback, png_data_url)
 ```
 
 ## Native host seam
@@ -304,7 +324,7 @@ The web presenter is verified with `nsh run --target web` (wasm target,
 - `nsh-render-core/src/scene.rs` describes what to draw, never how: it must
   not mention wgpu, a platform, a GPU, pipelines, buffers or passes, and
   math crosses the seam as plain `[[f32; 4]; 4]` / `[f32; 3]` arrays.
-  Clipping, rasterisation and shading belong to `nsh-render-wgpu` and
+  Clipping, rasterisation and shading belong to `nsh-render-scene-wgpu` and
   `nsh-render-cpu`. The two backends must agree on the semantics the
   vocabulary promises: premultiplied output, depth-tested meshes, lines
   after meshes, no back-face culling.

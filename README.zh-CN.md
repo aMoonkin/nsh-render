@@ -63,9 +63,10 @@
 Linux、移动端与直接原生后端是后续工作。Windows presenter 已经与窗口的 D3D11 设备共享
 D3D12 纹理，并经 DirectComposition visual 上屏，帧不再经过 CPU 拷贝；CPU 回读仅作回退。这些 crate 处于 0.1：公开 Rust API 在同一 minor 版本内只做增量变更；
 任何破坏性变更都会单列并给出迁移路径。TSX wire 协议（prop、command、event 的名字与 payload）
-是活契约，不会静默变更。示例的
-点击选中会渲染一个 id pass，并异步读回光标下的 texel——这是真实的 GPU 拾取，但仍然没有
-ray casting 或 BVH。
+是活契约，不会静默变更。示例 native 路径的
+点击选中是运行时拾取：场景在下一帧记录点击，后端只为该帧渲染 id pass 并异步读回所需的
+那个 texel——这是真实的 GPU 拾取，但仍然没有 ray casting 或 BVH。场景保留 CPU 射线
+测试，作为 web host 使用的兜底。
 
 从当前切片到可靠渲染组件的工程路线图记录在 [docs/roadmap.md](docs/roadmap.md)。
 
@@ -81,14 +82,16 @@ wgpu 后端实现该契约，两者互不相识。
 （其中注册了 web 构建用来呈现的 `WebHost` class，见下文），以及
 `#[native_components(macos)]`，后者用与后端无关的 `RenderOptions` 和中性的场景调用
 `nsh_render::register_component(components, "dcc.viewport", options,
-scene::Scene::new)`，由门面构建视口共享的 device domain 并把场景包装成
-`NeutralScene`。`native/src/scene.rs` 存放两条呈现路径共用的场景：cube 与地面网格、
-orbit 相机、输入处理、CPU 射线拾取和一帧的绘制列表。它不持有 GPU 资源，也没有 shader；
-适配器的 `SceneEvents` 实现转发场景排队的事件。TSX 与场景共享的协议名
+|| scene::Scene::new(scene::Picking::Runtime))`，由门面构建视口共享的 device domain
+并把场景包装成 `NeutralScene`。`native/src/scene.rs` 存放两条呈现路径共用的场景：cube
+与地面网格、orbit 相机、输入处理、拾取模式和一帧的绘制列表。它不持有 GPU 资源，也没有
+shader；适配器的 `SceneEvents` 实现转发场景排队的事件。TSX 与场景共享的协议名
 （props、commands、events）在 `native/src/protocol.rs`。`native/src/hosts/web.rs` 通过
 `WebRenderHost::render_scene` 渲染同一场景；native 路径不再需要应用侧 host 模块，由门面的
-注册直接驱动中性场景。点击在 CPU 上对 cube 做射线测试，因此拾取不需要 id pass、readback，
-也不需要场景词汇里的拾取 API。
+注册直接驱动中性场景。native 视口通过运行时拾取（`Picking::Runtime`）：场景用
+`Frame::pick` 记录点击，后端只为该帧渲染 id pass 并异步读回一个 texel，`Scene::picked`
+把 `DrawId` 映射回 cube。web host 使用场景自身的 CPU 射线兜底（`Picking::Local`），
+因为它的指针协议只携带增量而不是位置；`NSH_RENDER_PICK_AT` 也走这条兜底路径。
 
 两半之间使用原生组件协议。`turntable`、`paused`、`frameRate` 和 `shading` 这些 prop 以
 `SceneUpdate::Prop` 到达；`paused` 同时停止视图的连续重绘，因此暂停的视口只呈现其更新导致的
@@ -261,8 +264,8 @@ NSH_RENDER_FORCE_HIDDEN=180,destroy nsh run -v examples/dcc-demo
 第四个开关用于无人值守地验证点击拾取（不需要真的点击）：
 
 ```sh
-# 在记录的第一帧对归一化位置 (0.5, 0.45) 请求一次拾取，并打出读回的
-# id（形如 `NSH_RENDER_PICK_AT picked id 1 at [x, y] ...`，1 是 cube，
-# 0 是空白）。
+# 在记录的第一帧对归一化位置 (0.5, 0.45) 运行场景自身的本地 CPU 射线
+# 拾取，并打出 id（形如 `NSH_RENDER_PICK_AT picked id 1 at [x, y] ...`，
+# 1 是 cube，0 是空白）。这是场景层的兜底路径，与运行时拾取相互独立。
 NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo
 ```

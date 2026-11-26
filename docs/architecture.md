@@ -56,14 +56,16 @@ nsh-render-web ──> nsh-render-core only (and, on wasm32,
   pixels.
 - **`nsh-render-scene-wgpu`** is the neutral draw vocabulary on wgpu:
   one pipeline per shading mode, a line pipeline, a depth buffer, a
-  per-draw uniform slot and the per-device-generation mesh cache. It takes
-  raw wgpu handles and depends only on the contract and wgpu, so it builds
-  on wasm32 and Windows and is shared by the native worker and the web
-  presenter; it never depends on `nsh-render-wgpu` or a platform crate.
+  per-draw uniform slot, an on-demand `R32Uint` id target and the
+  per-device-generation mesh cache. It takes raw wgpu handles and depends
+  only on the contract and wgpu, so it builds on wasm32 and Windows and is
+  shared by the native worker and the web presenter; it never depends on
+  `nsh-render-wgpu` or a platform crate.
 - **`nsh-render-cpu`** is the deterministic software backend. It
   implements the same host seam with one worker thread per view, consumes
   the backend-neutral `scene::Frame` draw list, rasterises it into
-  premultiplied RGBA8 with a depth buffer, and delivers
+  premultiplied RGBA8 with a depth buffer, answers picks from a second
+  rasterisation into a `u32` id buffer, and delivers
   `nsh_render_core::Frame::Readback`. It depends only on the contract and
   never on `nsh-render-wgpu`; it grants a sample count of 1 only and
   documents that there is no neutral capability negotiation yet.
@@ -109,7 +111,7 @@ crates/nsh-render-core/src/
   host.rs             Runtime, ViewHandle, FrameSink, EventSink, RenderEvent
   options.rs          RenderOptions, AdapterPreference
   scene.rs            Scene, View, Frame (draw list), Mesh, Material,
-                      Shading, Lines, Light, Draw
+                      Shading, Lines, Light, Draw, DrawId, Pick, PickResult
   presentation.rs     PresentMode (wire values unchanged)
   stats.rs            RenderStats
   readback.rs         ReadbackRequest/Result, MAX_READBACK_BYTES
@@ -118,13 +120,15 @@ crates/nsh-render-core/src/
 
 crates/nsh-render-cpu/src/
   lib.rs              crate documentation and exports
-  runtime.rs          CpuRuntime/CpuHandle: Runtime and ViewHandle, worker
-  raster.rs           the software rasteriser (meshes, shading, lines)
+  runtime.rs          CpuRuntime/CpuHandle: Runtime and ViewHandle, worker,
+                      pick answers
+  raster.rs           the software rasteriser (meshes, shading, lines, ids)
 
 crates/nsh-render-scene-wgpu/src/
   lib.rs              SceneRenderer: pipelines, depth, per-draw uniforms,
-                      per-generation mesh cache; raw wgpu handles only
-  neutral.wgsl        one vertex path per primitive and shading entry per mode
+                      on-demand id target, per-generation mesh cache; raw
+                      wgpu handles only
+  neutral.wgsl        one vertex path per primitive, shading and id entries
 
 crates/nsh-render-wgpu/src/
   lib.rs              public backend contract (handle, scene traits) and spawn
@@ -193,13 +197,53 @@ into `Frame::Readback`. Both agree on the semantics the vocabulary
 promises: premultiplied output, a depth-tested mesh pass, lines after
 meshes, no back-face culling. `nsh_render_wgpu::NeutralScene` adapts any
 `Scene` to the wgpu worker, and the facade's `register_component` wraps an
-application scene in it; a scene with business events (a click selects an
-object) implements `SceneEvents` next to `Scene`.
+application scene in it; a scene with business events (a click selects a
+draw) implements `SceneEvents` next to `Scene`.
 
-Deliberately absent: custom shaders, textures, MSAA, blending, several
-passes per frame and per-object picking. These are rendering features, not
-seam concerns: roadmap items 8-10 own the ones already planned (capability
-negotiation, picking, the input model), and custom shaders stay the escape
+### Picking
+
+A scene draws, and asks the frame which draw is under a position.
+`Frame::draw` returns the mesh's `DrawId` — dense from 0 in draw order and
+valid for that frame only; `draw_lines` returns none because line segments
+are not pickable. `Frame::pick(request_id, position)` records a pick in
+logical points of the view, and the runtime answers it exactly once by
+calling `Scene::picked(PickResult)` on the render worker. The scene is the
+consumer of a pick, so there is deliberately no `RenderEvent` variant: a
+JS-facing event would change the host wire protocol, and a scene that wants
+to tell its application about a selection queues a business event as it
+always has.
+
+`PickResult::draw` is `None` when nothing is under the position, when the
+position is outside the view, and when the view could not draw a frame
+(hidden or zero-sized) — a backend that cannot build its id buffer still
+answers `None`, and a software view that cannot draw still asks the scene
+for the one frame that records the pick. An answer is dropped, not
+delivered, when the view's device generation changed since the frame that
+owed it, the same staleness rule `FrameGate` applies to frames.
+
+The id pass runs only for a frame that owes at least one pick.
+`nsh-render-cpu` rasterises the draw list a second time into a `u32` id
+buffer with the same triangle rasteriser and strict depth test, samples the
+requested texels, and allocates that buffer only when the frame owes a
+pick. `nsh-render-scene-wgpu` renders an `R32Uint` id target, created on
+demand, depth-tested against the colour pass's depth buffer with `Equal`
+and no depth writes, so exactly the surface the colour pass kept writes an
+id; `nsh-render-wgpu` copies the one texel each pick needs through the
+existing `TexelReadbackService` (`WgpuTarget::readback`) and delivers the
+result from the worker's per-turn device poll. The id target requests
+`COPY_SRC` because it is read back. An IOSurface target and a shared
+texture (the destination the host shows) do not request it, because
+nothing copies them; the CPU-readback presenter's targets do, because the
+presenter copies every frame, and so does the private render texture of a
+copy-mode shared frame, which is copied into the shared texture in the
+frame's own submission. `copy_source` stays a truthful capability
+statement: the platform can copy, and each pool asks for the usage it
+actually needs.
+
+Deliberately absent: custom shaders, textures, MSAA, blending and several
+passes per frame. These are rendering features, not seam concerns: roadmap
+items 8-10 own the ones already planned (capability negotiation, hover
+pick/box select and the input model), and custom shaders stay the escape
 hatch's job. An application that needs them today writes a `WgpuScene` and
 registers it with `register_wgpu`.
 
@@ -361,7 +405,10 @@ The web presenter is verified with `nsh run --target web` (wasm target,
   Clipping, rasterisation and shading belong to `nsh-render-scene-wgpu` and
   `nsh-render-cpu`. The two backends must agree on the semantics the
   vocabulary promises: premultiplied output, depth-tested meshes, lines
-  after meshes, no back-face culling.
+  after meshes, no back-face culling, and a pick answered exactly once
+  (or dropped when the generation changed) from a `DrawId` of the frame
+  that owed it. An id pass belongs to a frame that owes a pick and to no
+  other.
 - The control plane is lossless; the update plane is bounded and may drop
   (with the overload episode reported once).
 - `DeviceGeneration` owns the pool, the texel readback service and the

@@ -363,11 +363,13 @@ count) in `WgpuOptions::target`, and the domain resolves it once at creation int
 the `TargetCapabilities` it actually grants — queryable as
 `WgpuDeviceDomain::capabilities` and `WgpuContext::capabilities`, with
 `target_format()` reading the granted format as the single source of
-truth. The granted format is always the platform's presentation format
-and `copy_source` is always true because the CPU-readback presenter
-copies every frame from it (the IOSurface presenter hands the surface to
-Core Animation instead; picking reads the scene's own id texture, and
-capture snapshots the window). The target pool, its resize rebuild and the
+truth. The granted format is always the platform's presentation format,
+and `copy_source` is always true as a capability; each pool requests
+`COPY_SRC` only when it actually copies — the CPU-readback presenter does
+every frame, the IOSurface and shared-texture presenters do not (they hand
+the surface or the shared texture to the display side), and picking reads
+the scene renderer's own on-demand id target, not this one. Capture
+snapshots the window. The target pool, its resize rebuild and the
 maximum-side quota read the granted capabilities. A preference the
 platform cannot grant is downgraded with a spelled-out reason in a
 stable order and reported once per worker as a `targetChanged` event
@@ -382,8 +384,9 @@ line.
 transparent windows and alpha composition, and render scale are reported
 as downgrades today rather than probed or granted. So is per-platform
 capability detection (the D3D shared-texture format set, DMA-BUF
-modifiers), and `COPY_SRC` on the final target only while a readback is
-pending instead of always.
+modifiers). The final target's `COPY_SRC` is now requested only by a
+presenter that copies; the on-demand id target of item 9 is a separate
+texture with its own usage.
 
 ### 9. Picking and asynchronous queries — partial
 
@@ -391,45 +394,43 @@ pending instead of always.
 readback, request ids matched to results with the camera and viewport
 generation, stale results dropped, box select, hover pick and per-viewport
 picking. Calls must not block the UI or the render thread: a
-`pick(request_id, x, y)` that answers later as an event with the request id
-and the generation.
+`pick(request_id, x, y)` that answers later on the render worker with the
+request id, against the generation that owed it.
 
-**Today.** The asynchronous readback service exists
-(`crates/nsh-render-wgpu/src/texel_readback.rs`): `WgpuTarget::readback` records
-a rectangle copy into the frame's own submission (so the bytes are exactly
-what that frame contained), the pooled staging buffers are mapped after
-the submit, and the tightly packed result is delivered to
-`WgpuScene::readback` from the worker's per-turn device poll, one to three
-frames later, tagged with the requesting frame's `(generation, serial)`
-(`ReadbackRequest`/`ReadbackResult`/`MAX_READBACK_BYTES` in
-`crates/nsh-render-core/src/readback.rs`). An invalid request is one error event,
-never a device restart; a restart drops every pending request and the
-whole buffer pool, so a stale result is never delivered. The demo no
-longer uses that service for picking: a click is a CPU ray-versus-cube
-test in the application scene (`examples/dcc-demo/native/src/scene.rs`),
-using the last frame's view, and the scene queues `selectionChanged`
-directly — no id pass, no readback, and no picking API in the neutral
-vocabulary. `NSH_RENDER_PICK_AT=x,y` runs the same ray test on the first
-frame and logs the id, for unattended verification. The web host's pointer
-protocol carries deltas rather than positions, so it keeps the placeholder
-selection.
-
-**Under the neutral scene.** A pickable object starts at the draw list:
-`Frame::draw` returns a `DrawId`, the runtime keeps the frame's draw list,
-and the seam answers a `pick(position)` with the `DrawId` under it as a
-`RenderEvent` carrying the frame's `(generation, serial)` so a stale answer
-is dropped like a stale readback. The backend renders the id target only
-for a frame that owes a pick, and asks for a copyable target only then.
-`nsh-render-cpu` answers by rasterising ids; the wgpu backends reuse the
-readback service. The demo returns to GPU picking once this exists; its
-ray test stays as the fallback a scene can always implement itself.
+**Today.** Picking is a runtime service on the neutral vocabulary.
+`Frame::draw` returns a `DrawId` (dense from 0 in draw order, valid for
+that frame only; lines are not pickable), `Frame::pick(request_id,
+position)` records a pick in logical points, and the backend answers it
+exactly once through `Scene::picked(PickResult)` on the render worker —
+there is no wire event, because the scene is the consumer of a pick. The
+id pass runs only for a frame that owes one. `nsh-render-cpu` rasterises
+the draw list a second time into a `u32` id buffer with the same triangle
+rasteriser and depth test, and allocates it only when a pick is owed; a
+hidden or zero-sized software view still asks the scene for the one frame
+that records a pick and answers `None`. `nsh-render-scene-wgpu` renders an
+on-demand `R32Uint` id target depth-tested against the colour pass's depth
+(`Equal`, no depth writes), and `nsh-render-wgpu` copies the one texel each
+pick needs through the existing asynchronous readback service
+(`crates/nsh-render-wgpu/src/texel_readback.rs`) and drops a result whose
+generation is no longer current. The id target asks for `COPY_SRC`; an
+IOSurface target and the shared texture the host shows no longer do,
+because nothing copies them, while the CPU-readback presenter's target
+does every frame (as does a copy-mode shared frame's private render
+texture, which is copied into the shared texture). The asynchronous
+readback service itself is unchanged and stays available to custom
+`WgpuScene`s. The demo's native viewports pick through the runtime
+(`Picking::Runtime`); the web host keeps the scene's CPU ray-versus-cube
+fallback (`Picking::Local`) because its pointer protocol carries deltas
+rather than positions, and `NSH_RENDER_PICK_AT=x,y` still runs that ray
+test on the first frame and logs the id for unattended verification.
 
 **Remaining.** Hover pick, box select, the normal/depth/UV buffers and
 their asynchronous queries, and selection arbitration across several
-viewports. A delivered readback result and an applied business update each
-mark the worker dirty, so both already draw a frame on their own; if a
-scene ever needs to repaint without one — a persistent hover highlight,
-say — an explicit repaint request can be introduced then.
+viewports. The web runtime has no picking service (its pointer protocol
+carries deltas, not positions). A delivered readback result and an applied
+business update each mark the worker dirty, so both already draw a frame on
+their own; if a scene ever needs to repaint without one — a persistent
+hover highlight, say — an explicit repaint request can be introduced then.
 
 ### 10. A complete input model — partial
 

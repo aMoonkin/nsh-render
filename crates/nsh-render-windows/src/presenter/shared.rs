@@ -1,0 +1,303 @@
+//! Opening the worker's shared texture pool on the window's device.
+
+use std::sync::Arc;
+
+use nsh_platform_windows::windows::Win32::Foundation::{CloseHandle, HANDLE};
+use nsh_platform_windows::windows::Win32::Graphics::{
+    Direct2D::{
+        Common::{D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT},
+        D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, ID2D1Bitmap1, ID2D1Device2,
+        ID2D1DeviceContext,
+    },
+    Direct3D11::{
+        D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
+        ID3D11Device1, ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence,
+        ID3D11Texture2D,
+    },
+    Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC},
+    Dxgi::{IDXGIDevice, IDXGISurface},
+};
+use nsh_platform_windows::windows::core::{IUnknown, Interface};
+use nsh_render_core::{AdapterLuid, PhysicalSize, TARGET_SLOTS, TexturePool};
+
+pub(crate) struct HostDevices {
+    /// The D3D11 device's `IUnknown` pointer: COM identity compares equal only
+    /// for the same object, so a device NSH replaced reads as a different one
+    /// (an address reused by a new object is theoretically possible, and would
+    /// only defer one re-handshake).
+    pub(crate) identity: *mut std::ffi::c_void,
+    /// The interfaces the shared path uses, before the device they came from:
+    /// they must not outlive it.
+    pub(crate) d3d1: ID3D11Device1,
+    pub(crate) d3d5: ID3D11Device5,
+    pub(crate) ctx4: ID3D11DeviceContext4,
+    pub(crate) imm: ID3D11DeviceContext,
+    /// The adapter both devices must share.
+    pub(crate) luid: AdapterLuid,
+    /// The device itself, which makes the window's frame snapshots and keeps
+    /// the interfaces above alive.
+    pub(crate) device: ID3D11Device,
+}
+
+/// One shared pool opened on the window's device.
+pub(crate) struct HostPool {
+    pub(crate) pool: Arc<dyn TexturePool>,
+    /// The opened textures, one per worker slot.
+    pub(crate) textures: [ID3D11Texture2D; TARGET_SLOTS],
+    /// The worker signals this fence once a frame's writes are submitted.
+    pub(crate) produced: ID3D11Fence,
+    /// The host signals this one once a drawn frame left the shared texture.
+    pub(crate) consumed: ID3D11Fence,
+    /// The window's own copy of the newest frame, which is what later paints
+    /// redraw: the shared slot behind it is free again as soon as the copy is
+    /// submitted.
+    pub(crate) snapshot: Option<Snapshot>,
+}
+
+/// The window's own copy of one shared frame and its Direct2D wrapper.
+pub(crate) struct Snapshot {
+    pub(crate) texture: ID3D11Texture2D,
+    pub(crate) bitmap: ID2D1Bitmap1,
+    pub(crate) size: PhysicalSize,
+    /// The scale the wrapper's DPI was made with.
+    pub(crate) scale: f32,
+}
+
+/// The window's D3D11 device set, derived from the context it draws with:
+/// `dc` → its `ID2D1Device` → the DXGI device (which is the D3D11 device) →
+/// the adapter both devices must sit on.
+pub(crate) fn host_devices(dc: &ID2D1DeviceContext) -> Option<HostDevices> {
+    // SAFETY: COM calls on the live context the window is drawing with.
+    let device = unsafe { dc.GetDevice() }.ok()?;
+    let device2: ID2D1Device2 = device.cast().ok()?;
+    // SAFETY: a COM call on the live device.
+    let dxgi = unsafe { device2.GetDxgiDevice() }.ok()?;
+    let d3d: ID3D11Device = dxgi.cast().ok()?;
+    let identity = d3d.cast::<IUnknown>().ok()?.as_raw();
+    // SAFETY: a COM call on the live DXGI device.
+    let adapter = unsafe { dxgi.GetAdapter() }.ok()?;
+    // SAFETY: a COM call on the live adapter.
+    let desc = unsafe { adapter.GetDesc() }.ok()?;
+    let luid = AdapterLuid::new(desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart);
+    // SAFETY: a COM call on the live device.
+    let imm = unsafe { d3d.GetImmediateContext() }.ok()?;
+    let ctx4: ID3D11DeviceContext4 = imm.cast().ok()?;
+    let d3d1: ID3D11Device1 = d3d.cast().ok()?;
+    let d3d5: ID3D11Device5 = d3d.cast().ok()?;
+    Some(HostDevices {
+        identity,
+        d3d1,
+        d3d5,
+        ctx4,
+        imm,
+        luid,
+        device: d3d,
+    })
+}
+
+impl HostDevices {
+    /// The set around a device the presenter made itself.
+    pub(crate) fn of(device: ID3D11Device) -> Option<Self> {
+        let identity = device.cast::<IUnknown>().ok()?.as_raw();
+        let dxgi: IDXGIDevice = device.cast().ok()?;
+        // SAFETY: COM calls on the live device.
+        let adapter = unsafe { dxgi.GetAdapter() }.ok()?;
+        let desc = unsafe { adapter.GetDesc() }.ok()?;
+        let luid = AdapterLuid::new(desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart);
+        let imm = unsafe { device.GetImmediateContext() }.ok()?;
+        let ctx4: ID3D11DeviceContext4 = imm.cast().ok()?;
+        let d3d1: ID3D11Device1 = device.cast().ok()?;
+        let d3d5: ID3D11Device5 = device.cast().ok()?;
+        Some(Self {
+            identity,
+            d3d1,
+            d3d5,
+            ctx4,
+            imm,
+            luid,
+            device,
+        })
+    }
+}
+
+/// Opens a worker pool on the window's device: the three textures and the two
+/// fences, through the pool's NT handles.
+///
+/// A pool the window cannot open is rejected — `retry` when its own device is
+/// plausibly in flux, so the worker rebuilds once more, and `false` when the
+/// devices can never meet (another adapter) — and `None` comes back; the
+/// worker then presents through CPU readback.
+pub(crate) fn open_shared_pool(
+    host: &HostDevices,
+    pool: &Arc<dyn TexturePool>,
+) -> Option<HostPool> {
+    if pool.adapter_luid() != host.luid {
+        log::warn!(
+            "nsh-render-windows: the worker renders on adapter {:?}, the window on {:?}; \
+             presenting through CPU readback",
+            pool.adapter_luid(),
+            host.luid
+        );
+        pool.reject(false);
+        return None;
+    }
+    let Some(mut handles) = pool.take_handles() else {
+        // The handles were taken once already: an earlier attempt opened the
+        // pool or refused it, and this frame is late.
+        return None;
+    };
+    let produced = match open_fence(host, HANDLE(handles.take_produced())) {
+        Some(fence) => fence,
+        None => {
+            pool.reject(true);
+            return None;
+        }
+    };
+    let consumed = match open_fence(host, HANDLE(handles.take_consumed())) {
+        Some(fence) => fence,
+        None => {
+            pool.reject(true);
+            return None;
+        }
+    };
+    let mut textures = Vec::with_capacity(TARGET_SLOTS);
+    for index in 0..TARGET_SLOTS {
+        let handle = HANDLE(handles.take_texture(index));
+        // SAFETY: `handle` is one of the pool's live shared-texture handles and
+        // the device sits on the adapter that created it; a failed open does
+        // not consume the handle, which is closed either way.
+        let opened = unsafe { host.d3d1.OpenSharedResource1::<ID3D11Texture2D>(handle) };
+        // SAFETY: a handle this call owns, closed once.
+        unsafe { close_handle(handle) };
+        match opened {
+            Ok(texture) => textures.push(texture),
+            Err(error) => {
+                log::warn!(
+                    "nsh-render-windows: cannot open a shared texture on the window's device: \
+                     {error}; presenting through CPU readback"
+                );
+                pool.reject(true);
+                return None;
+            }
+        }
+    }
+    let Ok(textures) = <[ID3D11Texture2D; TARGET_SLOTS]>::try_from(textures) else {
+        return None;
+    };
+    pool.mark_accepted();
+    log::info!(
+        "nsh-render-windows: presenting {}x{} through a shared D3D12 texture",
+        pool.size().width,
+        pool.size().height
+    );
+    Some(HostPool {
+        pool: pool.clone(),
+        textures,
+        produced,
+        consumed,
+        snapshot: None,
+    })
+}
+
+/// Opens one of the pool's shared fences on the window's device.
+pub(crate) fn open_fence(host: &HostDevices, handle: HANDLE) -> Option<ID3D11Fence> {
+    let mut fence: Option<ID3D11Fence> = None;
+    // SAFETY: the handle is a live shared-fence handle of the pool and the
+    // device sits on the adapter that created it; a failed open does not
+    // consume the handle, which is closed either way.
+    let opened = unsafe { host.d3d5.OpenSharedFence(handle, &mut fence) };
+    // SAFETY: a handle this call owns, closed once.
+    unsafe { close_handle(handle) };
+    match opened {
+        Ok(()) => fence,
+        Err(error) => {
+            log::warn!("nsh-render-windows: cannot open a shared frame fence: {error}");
+            None
+        }
+    }
+}
+
+/// Closes one NT handle this component owns.
+///
+/// SAFETY: `handle` must be a live handle nobody closed yet — the pool's
+/// export, or one taken from its handle record.
+pub(crate) unsafe fn close_handle(handle: HANDLE) {
+    if !handle.is_invalid() {
+        let _ = unsafe { CloseHandle(handle) };
+    }
+}
+
+/// Creates the window's own copy of a shared frame and its Direct2D wrapper.
+///
+/// The copy is what lets the worker reuse a slot at its next tick: nothing in
+/// this window reads the shared texture after it, and a later paint redraws
+/// this copy instead. One per frame size and scale, kept until either changes.
+pub(crate) fn make_snapshot(
+    host: &HostDevices,
+    dc: &ID2D1DeviceContext,
+    size: PhysicalSize,
+    scale: f32,
+) -> Option<Snapshot> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: size.width.max(1),
+        Height: size.height.max(1),
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        // The Direct2D wrapper reads it.
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut texture = None;
+    // SAFETY: a valid descriptor and an out pointer to a local.
+    if let Err(error) = unsafe { host.device.CreateTexture2D(&desc, None, Some(&mut texture)) } {
+        log::warn!("nsh-render-windows: cannot create the frame snapshot: {error}");
+        return None;
+    }
+    let texture = texture?;
+    let bitmap = bitmap_from_texture(dc, &texture, scale)?;
+    Some(Snapshot {
+        texture,
+        bitmap,
+        size,
+        scale,
+    })
+}
+
+/// Wraps one of the window's textures as a Direct2D draw source.
+///
+/// A bitmap made from a DXGI surface cannot be a Direct2D render target, and
+/// the window only draws it, so `D2D1_BITMAP_OPTIONS_NONE` applies; its DPI is
+/// the window's, so the physical-pixel texture covers `size` points.
+pub(crate) fn bitmap_from_texture(
+    dc: &ID2D1DeviceContext,
+    texture: &ID3D11Texture2D,
+    scale: f32,
+) -> Option<ID2D1Bitmap1> {
+    let surface: IDXGISurface = texture.cast().ok()?;
+    let properties = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+        },
+        dpiX: 96.0 * scale,
+        dpiY: 96.0 * scale,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+        colorContext: std::mem::ManuallyDrop::new(None),
+    };
+    // SAFETY: a COM call on the live context with a live surface and a
+    // properties record it reads.
+    match unsafe { dc.CreateBitmapFromDxgiSurface(&surface, Some(&properties)) } {
+        Ok(bitmap) => Some(bitmap),
+        Err(error) => {
+            log::warn!("nsh-render-windows: cannot wrap a frame texture: {error}");
+            None
+        }
+    }
+}

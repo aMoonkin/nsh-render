@@ -4,6 +4,12 @@
 //! are no threads and no render worker: WebAssembly has neither here, and
 //! the engine's tasks drive the readback future.
 //!
+//! `WebRenderHost::render_scene` draws the backend-neutral scene vocabulary
+//! with the same `nsh_render_scene_wgpu::SceneRenderer` the native backend
+//! uses; `WebRenderHost::start_frame` stays the raw escape hatch for a
+//! caller that records its own passes. The renderer is created once per
+//! host and rebuilt only when the host is replaced.
+//!
 //! Empty off WebAssembly, like NSH's other platform crates off their targets.
 
 #![cfg(target_arch = "wasm32")]
@@ -16,7 +22,12 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use nsh_render::{PhysicalSize, RenderError};
+use nsh_render_core::{
+    PhysicalSize, RenderError,
+    protocol::codes,
+    scene::{self, Frame as SceneFrame},
+};
+use nsh_render_scene_wgpu::SceneRenderer;
 
 /// The offscreen target's format: RGBA8 bytes, exactly what `RenderFrame`
 /// and the PNG encoder carry. Browsers display the PNG as sRGB, as the
@@ -30,6 +41,9 @@ pub struct WebRenderHost {
     adapter: wgpu::AdapterInfo,
     target: Option<(wgpu::Texture, wgpu::TextureView, PhysicalSize)>,
     readback: Option<(wgpu::Buffer, u32)>,
+    /// The neutral scene renderer, created with the first scene frame and
+    /// kept for the host's lifetime (it owns the pipelines and mesh cache).
+    scene_renderer: Option<SceneRenderer>,
 }
 
 impl WebRenderHost {
@@ -69,6 +83,7 @@ impl WebRenderHost {
             adapter: info,
             target: None,
             readback: None,
+            scene_renderer: None,
         })
     }
 
@@ -150,6 +165,34 @@ impl WebRenderHost {
             size,
             *padded_bytes_per_row,
         ))
+    }
+
+    /// Asks `scene` for one frame of `size` and records it with the neutral
+    /// scene vocabulary, then starts the frame's asynchronous readback.
+    ///
+    /// This is the shared implementation the native worker also drives: the
+    /// same [`SceneRenderer`] draws meshes, lines, the camera and the clear
+    /// color. The view is reported at a scale factor of 1: the web pointer
+    /// protocol carries deltas, not absolute positions, so the demo's
+    /// selection stays a host-side placeholder on this path.
+    pub fn render_scene(
+        &mut self,
+        size: PhysicalSize,
+        scene: &mut impl scene::Scene,
+    ) -> Result<PendingFrame, RenderError> {
+        let view = scene::View::new(size, 1.0);
+        let mut frame = SceneFrame::new();
+        scene.frame(&view, &mut frame)?;
+        let mut renderer = self
+            .scene_renderer
+            .take()
+            .unwrap_or_else(|| SceneRenderer::new(&self.device, TARGET_FORMAT));
+        let pending = self.start_frame(size, |device, queue, view, encoder| {
+            renderer.render(device, queue, encoder, view, size, &frame);
+            Ok(())
+        });
+        self.scene_renderer = Some(renderer);
+        pending
     }
 
     /// Recreates the color target and readback buffer when the size changed.
@@ -238,7 +281,7 @@ impl Future for PendingFrame {
         if let Err(error) = result {
             self.buffer.unmap();
             return Poll::Ready(Err(RenderError::new(
-                "ERR_NSH_RENDER_DEVICE_LOST",
+                codes::DEVICE_LOST,
                 format!("frame readback failed: {error}"),
             )));
         }

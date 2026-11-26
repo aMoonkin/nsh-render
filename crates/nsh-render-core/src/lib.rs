@@ -1,0 +1,52 @@
+//! Backend-neutral contracts for application-controlled native render views.
+//!
+//! The crate deliberately knows nothing about wgpu, a window system or NSH's
+//! engine. Rendering backends and platform presenters build on these types.
+//!
+//! Each role lives in its own module: `update` (business updates and their
+//! queue), `input` (native input), `frame` (CPU frames and the presenter
+//! gate), `presenter` (the frames a platform presenter receives and the
+//! Windows shared-texture handshake), `host` (the runtime seam a platform
+//! host drives), `options` (backend-neutral device options), `scene` (the
+//! backend-neutral draw vocabulary), `presentation` (how frames reach the
+//! screen), `stats` (what a worker reports), `readback` (texel readback
+//! requests), `error` (the error type) and [`protocol`] (the wire names,
+//! error codes and payload constructors). The crate root re-exports every
+//! public item, so callers keep using `nsh_render_core::…` paths; the one
+//! exception is the draw list, re-exported as [`DrawFrame`] so it does not
+//! shadow the presenter's [`Frame`].
+
+mod error;
+mod frame;
+mod host;
+mod input;
+mod options;
+mod presentation;
+mod presenter;
+pub mod protocol;
+mod readback;
+pub mod scene;
+mod stats;
+mod update;
+
+pub use error::RenderError;
+pub use frame::{FrameGate, PhysicalSize, RenderFrame};
+pub use host::{EventSink, FrameSink, RenderEvent, Runtime, ViewHandle};
+pub use input::{
+    ButtonMask, GesturePhase, Key, KeyPhase, Modifiers, PointerButton, PointerDevice, PointerId,
+    PointerInput, PointerPhase, RenderInput,
+};
+pub use options::{AdapterPreference, RenderOptions};
+pub use presentation::PresentMode;
+#[cfg(target_vendor = "apple")]
+pub use presenter::SharedSurface;
+pub use presenter::{AdapterLuid, Frame, TARGET_SLOTS};
+#[cfg(target_os = "windows")]
+pub use presenter::{SharedFrame, SharedHandles, TexturePool};
+pub use readback::{MAX_READBACK_BYTES, ReadbackRequest, ReadbackResult};
+pub use scene::Frame as DrawFrame;
+pub use scene::{Draw, Light, Lines, Material, Mesh, Scene, Shading, View};
+pub use stats::RenderStats;
+pub use update::{SceneUpdate, UpdateQueue};
+
+pub use protocol::{error_json, stats_json};

@@ -1,10 +1,7 @@
-//! The scene's runtime hosts: `NativeHost` on the native wgpu render worker
-//! and `WebHost` in the web runtime. Both drive the shared `Scene`.
+//! The scene's web host. The native path no longer needs a host module: the
+//! facade's `register_component` drives the neutral scene directly through
+//! the wgpu backend.
 
-#[cfg(not(target_arch = "wasm32"))]
-mod native;
 mod web;
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use native::NativeHost;
 pub(crate) use web::WebHost;

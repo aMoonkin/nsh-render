@@ -1,0 +1,147 @@
+//! One device generation's owned GPU state and the presenter facts it
+//! reports.
+
+use std::time::Instant;
+
+use crossbeam_channel::{Receiver, Sender};
+use nsh_render_core::RenderStats;
+
+use super::pacing::Timings;
+use crate::WgpuContext;
+use crate::present::{PoolDecision, PoolPlan, PresenterFacts, TargetPool};
+use crate::texel_readback::TexelReadbackService;
+
+/// Builds the stats snapshot to emit: the counters, the last completed
+/// diagnostic second's timings and the live pool's presenter facts. The
+/// presenter fields stay at their defaults before the first generation.
+pub(crate) fn stats_snapshot(
+    base: RenderStats,
+    timings: Timings,
+    live: Option<(u64, PresenterFacts)>,
+) -> RenderStats {
+    let mut stats = base;
+    (stats.update_ms, stats.update_ms_max) = timings.update;
+    (stats.encode_ms, stats.encode_ms_max) = timings.encode;
+    (stats.present_ms, stats.present_ms_max) = timings.present;
+    (stats.slot_cycle_ms, stats.slot_cycle_ms_max) = timings.cycle;
+    if let Some((generation, facts)) = live {
+        stats.generation = generation;
+        stats.present_mode = facts.present_mode;
+        stats.target = facts.target;
+        stats.target_bytes = facts.target_bytes;
+        stats.pool_slots = facts.pool_slots;
+        stats.pool_in_flight = facts.pool_in_flight;
+        stats.readback_bytes = facts.readback_bytes;
+    }
+    stats
+}
+
+/// One frame completion of the current generation: slot index, frame serial,
+/// when the completion callback fired, and the map/submission result.
+pub(crate) type Completion = (usize, u64, Instant, Result<(), String>);
+
+/// Everything derived from one device generation: the target pool, the
+/// generation's texel readback service and the shared context, plus the
+/// completion channel.
+///
+/// Field order is the ownership contract: `pool` (whose Windows slots hold
+/// adopted D3D12 textures) and `readback` (whose staging buffers belong to
+/// the device) come before `cx`. Fields drop in declaration order, so those
+/// resources die before the device they belong to — the spike crashed when
+/// an adopted texture outlived its device. A restart drops the whole value;
+/// late completion callbacks then fail to send on the dropped channel, so
+/// no stale frame can be delivered.
+pub(crate) struct DeviceGeneration {
+    pub(crate) pool: TargetPool,
+    pub(crate) readback: TexelReadbackService,
+    pub(crate) cx: WgpuContext,
+    pub(crate) shown: Option<usize>,
+    pub(crate) established: Instant,
+    pub(crate) completed_tx: Sender<Completion>,
+    pub(crate) completed: Receiver<Completion>,
+}
+
+impl DeviceGeneration {
+    /// The generation and the presenter facts a stats snapshot reports.
+    pub(crate) fn live_facts(&self) -> (u64, PresenterFacts) {
+        (self.cx.generation, self.pool.facts())
+    }
+}
+
+/// How many times one device generation rebuilds its shared pool after the
+/// host reported its device replaced, before it settles on CPU readback.
+#[cfg(target_os = "windows")]
+pub(crate) const MAX_SHARED_RETRIES: u32 = 2;
+
+/// The shared-pool retry budget of a fresh generation (zero where the
+/// shared path does not exist).
+pub(crate) fn shared_retry_budget() -> u32 {
+    #[cfg(target_os = "windows")]
+    {
+        MAX_SHARED_RETRIES
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        0
+    }
+}
+
+/// The presenter fallback state of one worker generation: whether a shared
+/// pool may still be tried and how many rebuilds are left.
+pub(crate) struct PresenterState {
+    /// Shared-pool rebuilds left in this generation.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) shared_retries_left: u32,
+    /// The host said shared textures can never work here.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) shared_unsupported: bool,
+}
+
+impl Default for PresenterState {
+    fn default() -> Self {
+        Self {
+            shared_retries_left: shared_retry_budget(),
+            shared_unsupported: false,
+        }
+    }
+}
+
+impl PresenterState {
+    /// Whether a new pool may try the shared-texture path.
+    pub(crate) fn allow_shared(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            !self.shared_unsupported
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    /// Applies the pure presenter decision, consuming a retry when the pool
+    /// is rebuilt and settling on readback when the host refuses the path.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn decide(
+        &mut self,
+        plan: PoolPlan,
+        handshake: crate::present::Handshake,
+        in_flight: bool,
+    ) -> PoolDecision {
+        let decision = crate::present::decide(plan, handshake, self.shared_retries_left, in_flight);
+        match decision {
+            PoolDecision::Keep => {}
+            PoolDecision::Rebuild(_) => {
+                self.shared_retries_left = self.shared_retries_left.saturating_sub(1);
+            }
+            PoolDecision::Fallback(_) => self.shared_unsupported = true,
+        }
+        decision
+    }
+
+    /// A fresh device generation gets fresh hands.
+    pub(crate) fn reset(&mut self) {
+        self.shared_retries_left = shared_retry_budget();
+        self.shared_unsupported = false;
+    }
+}

@@ -1,16 +1,19 @@
 //! The web presentation of the DCC viewport: a Rust class TSX drives once
 //! per animation frame. `nsh-render-web` owns the WebGPU device, the
-//! offscreen target and the readback; the scene is the shared `Scene`,
-//! driven with the same `SceneUpdate` values the native host receives.
-//! Off WebAssembly the class registers but only reports that it renders
-//! nowhere else.
+//! offscreen target and the readback; the scene is the same neutral
+//! `scene::Scene` the native path registers, drawn through
+//! `WebRenderHost::render_scene`. Off WebAssembly the class registers but
+//! only reports that it renders nowhere else.
 
 use std::sync::Arc;
 
 use nsh_core::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use nsh_render::PhysicalSize;
-use nsh_render::{Modifiers, PointerButton, PointerInput, PointerPhase, RenderInput, SceneUpdate};
+use nsh_render::{
+    Modifiers, PointerButton, PointerInput, PointerPhase, RenderInput, SceneUpdate,
+    scene::Scene as _,
+};
 use serde_json::json;
 
 use crate::protocol::{
@@ -51,10 +54,10 @@ pub struct WebFrame {
 pub struct WebHost {
     scene: Scene,
     #[cfg(target_arch = "wasm32")]
-    host: Option<nsh_render_web::WebRenderHost>,
-    /// Whether the cube is selected. This host has no readback service yet
-    /// (a known follow-up), so a resolved click keeps the placeholder
-    /// selection instead of picking through the id texture.
+    host: Option<nsh_render::web::WebRenderHost>,
+    /// Whether the cube is selected. The web pointer protocol carries
+    /// deltas rather than absolute positions, so this host keeps the
+    /// demo's placeholder selection instead of ray-testing the scene.
     selected: bool,
     serial: u32,
     last_frame: Option<f64>,
@@ -166,13 +169,19 @@ impl WebHost {
         });
     }
 
-    // Applies one update to the scene. A resolved click keeps the demo's
-    // placeholder selection until this host gains a readback service.
+    // Applies one update to the scene. The web pointer protocol reports no
+    // absolute position, so a resolved click keeps the placeholder
+    // selection instead of picking through the scene.
     fn apply_update(&mut self, update: SceneUpdate) {
-        self.scene.apply(&update, &mut |_, _| {});
+        if let Err(error) = self.scene.update(update) {
+            log::warn!("the scene rejected an update: {error}");
+        }
         if self.scene.take_click().is_some() {
             self.selected = true;
         }
+        // The web status reads the camera from the scene; the events
+        // themselves are for a host with an event sink.
+        let _ = self.scene.take_events();
     }
 }
 
@@ -184,17 +193,10 @@ async fn render_frame(
     time: f64,
 ) -> Result<WebFrame, String> {
     if this.with(|viewport| viewport.host.is_none()) {
-        let host = nsh_render_web::WebRenderHost::request()
+        let host = nsh_render::web::WebRenderHost::request()
             .await
             .map_err(|error| error.to_string())?;
-        this.with_mut(|viewport| -> Result<(), String> {
-            let shared = crate::scene::shared_resources(host.device(), host.target_format())
-                .map(Arc::new)
-                .map_err(|error| error.to_string())?;
-            viewport.scene.attach(host.device(), shared);
-            viewport.host = Some(host);
-            Ok(())
-        })?;
+        this.with_mut(|viewport| viewport.host = Some(host));
     }
     let dt = this.with_mut(|viewport| {
         viewport
@@ -206,16 +208,19 @@ async fn render_frame(
     let pending = this
         .with_mut(|viewport| {
             viewport.scene.advance(dt);
-            let viewport = &mut *viewport;
-            let host = viewport.host.as_mut().unwrap();
-            let scene = &mut viewport.scene;
-            host.start_frame(size, |device, queue, view, encoder| {
-                scene.record(device, queue, view, size, encoder)
-            })
+            let host = viewport
+                .host
+                .as_mut()
+                .expect("the host was requested above");
+            let pending = host.render_scene(size, &mut viewport.scene);
+            // The status reads the camera; the queued events belong to a
+            // host with an event sink.
+            let _ = viewport.scene.take_events();
+            pending
         })
         .map_err(|error| error.to_string())?;
     let pixels = pending.await.map_err(|error| error.to_string())?;
-    let png = nsh_render_web::png_data_url(size.width, size.height, &pixels)
+    let png = nsh_render::web::png_data_url(size.width, size.height, &pixels)
         .map_err(|error| error.to_string())?;
     Ok(this.with_mut(|viewport| {
         viewport.serial += 1;

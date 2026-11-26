@@ -2,12 +2,28 @@
 
 # nsh-render
 
-一个进行中的原生渲染扩展，为 [Native Shell](vendor/nsh) 提供原生渲染能力。它让应用实现
-自己的 Rust `WgpuScene`，而原生组件、渲染 worker、目标池、输入传输和呈现都由 NSH 负责。
+一个进行中的原生渲染扩展，为 [Native Shell](vendor/nsh) 提供原生渲染能力。它让应用用
+与后端无关的 `Scene` 描述一帧（或实现自己的 Rust `WgpuScene`），而原生组件、渲染 worker、
+目标池、输入传输和呈现都由 NSH 负责。
 
 ## 当前垂直切片
 
 - 与后端无关的 `SceneUpdate`、原生输入、有界更新队列与帧。
+- 与后端无关的场景词汇（`nsh_render_core::scene`）：`Scene` 用绘制列表描述一帧——带
+  flat 或 lambert 材质的 mesh、线段、相机、光源与清屏色——全部使用普通数组，不提及任何
+  渲染 API。`nsh-render-cpu` 是同一套 seam 的确定性软件实现：每个视图一个 worker 线程，
+  带深度测试地光栅化为预乘 RGBA8，并用一张提交到仓库的黄金图测试证明该词汇无需 GPU
+  后端也能正确渲染。同一场景也能通过 `NeutralScene` 在 wgpu 上运行；渲染器
+  `nsh-render-scene-wgpu` 持有每种着色模式一个 pipeline、一条线段 pipeline、深度缓冲、
+  每次绘制的 uniform 槽和 mesh 缓存，只接收原始 wgpu 句柄，可在 wasm32 与 Windows 上
+  构建，由 native worker 和 web presenter 共用。另一个测试在两种后端上渲染它并在容差内
+  比较像素。
+- 与后端无关的 `RenderOptions`（请求的采样数与 adapter 偏好），由 `register_component`
+  转换成后端的设备选项，应用注册视口时不再需要命名 device domain；`register_component`
+  接收中性的 `scene::Scene` 并在内部包装成 `NeutralScene`。需要业务事件（例如点击选中
+  物体）的场景在 `Scene` 旁实现 `SceneEvents`。`register_wgpu` 仍是自定义 `WgpuScene`
+  的后端相关逃生通道。在 Windows 上 wgpu 后端默认使用 D3D12，因为合成 presenter 通过
+  自己的 D3D11/D2D 设备打开渲染器共享的纹理；`WgpuOptions::backends` 可覆盖该策略。
 - 以 AppView 为作用域的 `WgpuDeviceDomain`：在场景 worker 上懒初始化，共享 Device/Queue，
   并提供带类型检查的资源缓存，用于 pipeline、buffer 及其他应用资源。
 - 每个视图一个 wgpu worker：有序的场景更新、三个渲染/回读目标、背压与帧统计。
@@ -35,7 +51,8 @@
 - 最终渲染目标的能力可协商、可查询：应用声明 `TargetPreference`，domain 一次性解析出实际
   授予的 `TargetCapabilities`（`WgpuContext::capabilities`）；请求与授予之间的任何落差都会
   由每个视口以一次 `targetChanged` 事件上报——携带请求值、授予的能力和原因——绝不静默替换。
-  示例请求了尚未实现的 4× MSAA，其状态栏显示实际授予的 1×。
+  示例通过 `RenderOptions`（`sample_count`）请求了尚未实现的 4× MSAA，其状态栏显示实际
+  授予的 1×。
 - `frameStats` 携带运行时事实：当前实际生效的 presenter（`iosurface`、`sharedTexture`、
   `dmaBuf` 或 `readback`）、目标尺寸与字节数、目标池占用，以及每秒的 update / encode /
   present 耗时——回退到 CPU 回读不会被误认成零拷贝路径。
@@ -44,7 +61,9 @@
   和渲染目标。
 
 Linux、移动端与直接原生后端是后续工作。Windows presenter 已经与窗口的 D3D11 设备共享
-D3D12 纹理，并经 DirectComposition visual 上屏，帧不再经过 CPU 拷贝；CPU 回读仅作回退。公共 API 尚不稳定。示例的
+D3D12 纹理，并经 DirectComposition visual 上屏，帧不再经过 CPU 拷贝；CPU 回读仅作回退。这些 crate 处于 0.1：公开 Rust API 在同一 minor 版本内只做增量变更；
+任何破坏性变更都会单列并给出迁移路径。TSX wire 协议（prop、command、event 的名字与 payload）
+是活契约，不会静默变更。示例的
 点击选中会渲染一个 id pass，并异步读回光标下的 texel——这是真实的 GPU 拾取，但仍然没有
 ray casting 或 BVH。
 
@@ -55,20 +74,28 @@ ray casting 或 BVH。
 示例遵循标准 NSH 应用结构。`examples/dcc-demo/App.tsx` 构建工作区——顶栏、上下两个视口、
 右侧带按钮的属性与显示面板，以及状态栏——并用
 `nativeComponent<Props, Events>("dcc.viewport", ...)` 声明视口。
-`examples/dcc-demo/native/` 是应用的 Rust crate。它的根 `native/src/lib.rs` 声明
-`#[native_module("dcc-demo/native")]`，即应用的 UI set（其中注册了 web 构建用来呈现的
-`WebHost` class，见下文），以及 `#[native_components(macos)]`，后者创建一个
-`WgpuDeviceDomain` 并调用 `nsh_render_macos::register_wgpu(components, "dcc.viewport",
-domain, NativeHost::default)`。`native/src/scene.rs` 存放两条呈现路径共用的场景：mesh 与地面网格、orbit 相机、
-输入处理和 render pass；WGSL 在 `native/src/shaders/scene.wgsl`。TSX 与场景共享的协议名
-（props、commands、events）在 `native/src/protocol.rs`。`native/src/hosts/native.rs`
-在 native（macOS/Windows）的 wgpu worker 上驱动它；其中没有布局代码。
+`examples/dcc-demo/native/` 是应用的 Rust crate，它唯一的渲染依赖是 `nsh-render` 门面。
+门面是唯一把后端与平台配对的 crate：平台 crate 只依赖 `nsh-render-core` 契约，
+wgpu 后端实现该契约，两者互不相识。
+它的根 `native/src/lib.rs` 声明 `#[native_module("dcc-demo/native")]`，即应用的 UI set
+（其中注册了 web 构建用来呈现的 `WebHost` class，见下文），以及
+`#[native_components(macos)]`，后者用与后端无关的 `RenderOptions` 和中性的场景调用
+`nsh_render::register_component(components, "dcc.viewport", options,
+scene::Scene::new)`，由门面构建视口共享的 device domain 并把场景包装成
+`NeutralScene`。`native/src/scene.rs` 存放两条呈现路径共用的场景：cube 与地面网格、
+orbit 相机、输入处理、CPU 射线拾取和一帧的绘制列表。它不持有 GPU 资源，也没有 shader；
+适配器的 `SceneEvents` 实现转发场景排队的事件。TSX 与场景共享的协议名
+（props、commands、events）在 `native/src/protocol.rs`。`native/src/hosts/web.rs` 通过
+`WebRenderHost::render_scene` 渲染同一场景；native 路径不再需要应用侧 host 模块，由门面的
+注册直接驱动中性场景。点击在 CPU 上对 cube 做射线测试，因此拾取不需要 id pass、readback，
+也不需要场景词汇里的拾取 API。
 
 两半之间使用原生组件协议。`turntable`、`paused`、`frameRate` 和 `shading` 这些 prop 以
 `SceneUpdate::Prop` 到达；`paused` 同时停止视图的连续重绘，因此暂停的视口只呈现其更新导致的
 帧，而 `frameRate` 为本视口的帧率设上限（覆盖域级的 `WgpuOptions::frame_rate` 兜底）。
 `ref.command("resetCamera")` 以 `SceneUpdate::Command` 到达。指针与滚轮输入以
-`SceneUpdate::Input` 到达，不经过 JavaScript 往返。结果通过 `cx.emit` 回传：`deviceReady`
+`SceneUpdate::Input` 到达，不经过 JavaScript 往返。场景把 `selectionChanged` 和
+`cameraChange` 排入队列，由适配器通过 host 的 sink 转发。结果通过 `cx.emit` 回传：`deviceReady`
 （domain id、backend 和设备代际）、`deviceRecovered`（重启后的代际、尝试次数和原因）、
 `overloadRecovered`（一个过载 episode 丢弃了多少更新）、`selectionChanged`、`cameraChange`、
 `frameStats`（submitted/displayed/coalesced/rendered
@@ -76,6 +103,13 @@ domain, NativeHost::default)`。`native/src/scene.rs` 存放两条呈现路径�
 `error`。像素从不经过 JavaScript；由 presenter 呈现。在示例日志中，两个视口报告相同的
 device domain id 和 Metal backend，并且都打出 "render target presentation: IOSurface
 (BGRA8Unorm)"。
+
+## Windows 可见性
+
+macOS 会逐视图报告可见性，因此隐藏或被遮挡的视口不会收到 tick，也不做任何工作。NSH 的 Windows
+host 没有逐视图的可见性回调，所以 Windows 的时钟是 **domain 级的 paint gate**：每个设备域一个
+时钟线程，只要该域的任一视口在最近 500 ms 内绘制过就持续发 tick。一个正在绘制的域里被遮挡的视口
+仍可能收到 tick；逐视图可见性需要 host 提供回调，属于后续工作。
 
 ## 帧时钟与可见性（macOS）
 
@@ -107,8 +141,8 @@ UI set 中注册一个 `WebHost` class；该 class 每次调用用 wgpu 的 WebG
 `data:image/png;base64,` URL。`App.tsx` 每个视口保留一个实例，在 turntable 运行时（或输入、
 布局、prop 变化使场景 dirty 时）每个动画帧 await 一次 `render(width, height, time)`，把结果
 设为 image 的 `src`。image 视图会一直显示最后解码完成的帧，直到下一帧解码完成，因此呈现不会
-在帧之间变黑。场景就是与 native 路径共享的 `native/src/scene.rs`，所以 shader、
-几何、相机和着色模式都一致。
+在帧之间变黑。场景就是与 native 路径共享的 `native/src/scene.rs`，web 呈现用与 native worker
+相同的 `SceneRenderer` 绘制它，所以几何、相机和着色模式都一致。
 
 这是 WebGPU-in-WebAssembly 变体；CPU 光栅化回退没有用上。开发机器上的 headless Chrome 提供了
 真实的、由 Metal 支撑的 WebGPU adapter。
@@ -178,9 +212,18 @@ cargo run --manifest-path vendor/nsh/Cargo.toml -p nsh-cli -- run "$PWD/examples
 ## 测试
 
 ```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets
+scripts/verify.sh          # 完整本地验证；任何一步失败就以非零退出
+scripts/verify.sh --quick  # 仅宿主机：fmt、clippy、测试、文档
 ```
+
+`scripts/verify.sh` 依次运行格式化、`-D warnings` 的 clippy、workspace 测试、文档、
+demo host 检查、Windows/wasm 交叉检查、demo 的 wasm 检查以及依赖方向检查（包括
+`nsh-render-cpu` 只依赖契约、不依赖 `nsh-render-wgpu`）；每一步的日志在
+`target/verify/`。软件后端的黄金图测试会在容差内比较
+`crates/nsh-render-cpu/tests/golden/cube_on_grid_320x200.png`；只有在有意的渲染变更后
+才用 `NSH_RENDER_CPU_UPDATE_GOLDEN=1 cargo test -p nsh-render-cpu --test golden` 重新
+生成。在未锁屏的 GUI 会话里，`scripts/smoke-macos.sh` 会把 demo host 包进临时
+`.app` 启动并把窗口截图写入 `target/verify/smoke-macos.png`；锁屏时它以 SKIP（退出码 2）结束。
 
 要通过与 NSH 原生测试相同的 `cacheDisplayInRect:` 机制运行真实的 AppKit 渲染器并抓取窗口：
 

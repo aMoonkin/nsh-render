@@ -85,7 +85,7 @@ type ViewportEvents = {
   error: { code: string; message: string };
 };
 
-/** The wgpu scene implemented in native/src/hosts/native.rs. */
+/** The viewport component; its scene is native/src/scene.rs. */
 const Viewport = nativeComponent<ViewportProps, ViewportEvents>("dcc.viewport", {
   props: ["turntable", "paused", "shading", "frameRate"],
   events: [
@@ -584,7 +584,7 @@ function App() {
           <SectionTitle>SCENE</SectionTitle>
           <View style={{ gap: 6 }}>
             <Text style={{ color: "#e2e8f0", fontSize: 16, fontWeight: "600" }}>Cube</Text>
-            <Text style={{ color: "#7d8ba1", fontSize: 12 }}>Mesh · PBR material</Text>
+            <Text style={{ color: "#7d8ba1", fontSize: 12 }}>Mesh · Lambert material</Text>
             <Text style={{ color: "#f39a54", fontSize: 12 }}>{selection()}</Text>
           </View>
 
@@ -605,7 +605,7 @@ function App() {
               onPress={() => turntable.set(!turntable())}
             />
             <Button
-              title={shading() === "normals" ? "Material colors" : "Normal colors"}
+              title={shading() === "normals" ? "Material colors" : "Flat shading"}
               onPress={() =>
                 shading.set(shading() === "normals" ? "material" : "normals")
               }
@@ -636,7 +636,7 @@ function App() {
         <Text style={{ color: "#64748b", fontSize: 11 }}>
           {web
             ? "App.tsx · native/hosts/web.rs · WebGPU · PNG · Image"
-            : `App.tsx · native/hosts/native.rs · Shared device domain · ${presentation()}`}
+            : `App.tsx · native/scene.rs · Shared device domain · ${presentation()}`}
         </Text>
       </View>
     </View>

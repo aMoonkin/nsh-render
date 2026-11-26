@@ -1,0 +1,211 @@
+//! The neutral scene vocabulary renders the same picture on wgpu and on the
+//! software backend.
+//!
+//! Both runtimes drive the exact same `nsh_render_core::scene` draw list
+//! (the phase-B cube-on-a-grid fixture, shared by path with the software
+//! golden test) through their real host seam. The images are compared per
+//! pixel within a tolerance: the two rasterisers differ at triangle edges
+//! and on line coverage, so this is not a hash equality test.
+
+use std::{
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant},
+};
+
+use nsh_render_core::{EventSink, FrameSink, RenderEvent, RenderOptions, Runtime as _, ViewHandle};
+use nsh_render_cpu::CpuRuntime;
+use nsh_render_wgpu::{NeutralScene, SceneEvents, WgpuDeviceDomain, WgpuOptions, WgpuRuntime};
+
+#[path = "../../nsh-render-cpu/tests/support/scene.rs"]
+mod fixture;
+
+use fixture::{CubeOnGrid, SIZE};
+
+/// The fixture draws only; the neutral adapter's event hook stays empty.
+impl SceneEvents for CubeOnGrid {}
+
+/// The per-channel tolerance between the two rasterisers.
+const TOLERANCE: u8 = 24;
+
+/// The fraction of pixels that must be within tolerance.
+const REQUIRED_COVERAGE: f64 = 0.90;
+
+#[test]
+fn the_neutral_scene_renders_the_same_on_both_backends() {
+    let software = render_on_cpu();
+    let wgpu = render_on_wgpu();
+    assert_eq!(
+        software.len(),
+        (SIZE.width * SIZE.height * 4) as usize,
+        "the software frame is complete"
+    );
+    assert_eq!(
+        wgpu.len(),
+        software.len(),
+        "both backends deliver the same extent"
+    );
+
+    let total = software.len() / 4;
+    let mut within = 0_usize;
+    let mut difference_sum = 0_u64;
+    let mut worst = 0_u8;
+    let mut worst_at = (0_usize, 0_usize);
+    for (index, (software, wgpu)) in software
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(wgpu.as_chunks::<4>().0)
+        .enumerate()
+    {
+        let difference = (0..4)
+            .map(|channel| software[channel].abs_diff(wgpu[channel]))
+            .max()
+            .unwrap_or(0);
+        if difference <= TOLERANCE {
+            within += 1;
+        }
+        if difference > worst {
+            worst = difference;
+            worst_at = (index % SIZE.width as usize, index / SIZE.width as usize);
+        }
+        difference_sum += u64::from(difference);
+    }
+    let coverage = within as f64 / total as f64;
+    let mean = difference_sum as f64 / total as f64;
+    eprintln!(
+        "parity: {:.2}% of pixels within {TOLERANCE}, mean {mean:.3}, worst {worst} at {worst_at:?}",
+        coverage * 100.0,
+    );
+    assert!(
+        coverage >= REQUIRED_COVERAGE,
+        "only {coverage:.4} of pixels agree within {TOLERANCE} (mean {mean:.3}, \
+         worst {worst} at {worst_at:?})",
+    );
+    assert!(
+        mean <= 8.0,
+        "the backends differ by {mean:.3} on average (worst {worst} at {worst_at:?})"
+    );
+}
+
+/// Renders the fixture through the real wgpu runtime and reads the pixels
+/// of the presented frame.
+fn render_on_wgpu() -> Vec<u8> {
+    let domain = WgpuDeviceDomain::new(WgpuOptions {
+        allow_software_adapter: true,
+        ..Default::default()
+    });
+    let runtime = WgpuRuntime::<NeutralScene<CubeOnGrid>>::neutral(domain.clone());
+    let (tx, rx) = mpsc::channel();
+    let frames: FrameSink = Arc::new(move |frame| {
+        let _ = tx.send(read_pixels(frame));
+    });
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let events: EventSink = {
+        let errors = errors.clone();
+        Arc::new(move |event| {
+            if let RenderEvent::Error(error) = event {
+                errors
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .push(error);
+            }
+        })
+    };
+    let handle = runtime.spawn(NeutralScene::new(CubeOnGrid::new()), frames, events);
+    handle.resize(SIZE);
+    handle.set_scale_factor(1.0);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut now = 0.0_f64;
+    let pixels = loop {
+        now += 1.0 / 60.0;
+        domain.tick(now, 1.0 / 60.0);
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Ok(pixels)) => break pixels,
+            Ok(Err(error)) => panic!("the wgpu backend delivered no usable frame: {error}"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if Instant::now() >= deadline {
+                    let errors = errors.lock().unwrap_or_else(|poison| poison.into_inner());
+                    panic!("no wgpu frame within 20 s; errors: {errors:?}");
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the wgpu worker stopped without a frame")
+            }
+        }
+    };
+    handle.shutdown();
+    let errors = errors.lock().unwrap_or_else(|poison| poison.into_inner());
+    assert!(errors.is_empty(), "the wgpu worker reported {errors:?}");
+    pixels
+}
+
+/// Renders the fixture through the software runtime.
+fn render_on_cpu() -> Vec<u8> {
+    let runtime = CpuRuntime::new(RenderOptions::default());
+    let (tx, rx) = mpsc::channel();
+    let frames: FrameSink = Arc::new(move |frame| {
+        let _ = tx.send(read_pixels(frame));
+    });
+    let events: EventSink = Arc::new(|_| {});
+    let handle = runtime.spawn(CubeOnGrid::new(), frames, events);
+    handle.resize(SIZE);
+    handle.set_scale_factor(1.0);
+    runtime.tick(0.0, 1.0 / 60.0);
+    let pixels = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the CPU worker delivers a frame")
+        .expect("the CPU worker delivers readback pixels");
+    handle.shutdown();
+    pixels
+}
+
+fn read_pixels(frame: nsh_render_core::Frame) -> Result<Vec<u8>, String> {
+    match frame {
+        nsh_render_core::Frame::Readback(frame) => Ok(frame.pixels),
+        #[cfg(target_vendor = "apple")]
+        nsh_render_core::Frame::Surface(surface) => Ok(copy_iosurface(&surface)),
+        _ => Err("the worker delivered a frame without CPU-readable pixels".to_owned()),
+    }
+}
+
+/// Copies a presented IOSurface frame into RGBA8. The frame is only alive
+/// for the present call, so this runs inside the frame sink.
+#[cfg(target_vendor = "apple")]
+fn copy_iosurface(surface: &nsh_render_core::SharedSurface) -> Vec<u8> {
+    use objc2_io_surface::{IOSurfaceLockOptions, IOSurfaceRef};
+
+    // SAFETY: the renderer keeps the surface alive across the present call
+    // the sink runs in.
+    let surface = unsafe { surface.as_ptr().cast::<IOSurfaceRef>().as_ref() };
+    let options = IOSurfaceLockOptions::ReadOnly;
+    let mut seed = 0_u32;
+    // SAFETY: a live surface, locked read-only for the copy.
+    let locked = unsafe { surface.lock(options, &mut seed) };
+    assert_eq!(locked, 0, "IOSurface lock failed with {locked}");
+    let row = surface.bytes_per_row();
+    let base = surface.base_address().as_ptr().cast::<u8>();
+    let width = surface.width();
+    let height = surface.height();
+    let mut pixels = vec![0_u8; width * height * 4];
+    for y in 0..height {
+        // SAFETY: the lock guarantees `row` readable bytes per row.
+        let source = unsafe { std::slice::from_raw_parts(base.add(y * row), width * 4) };
+        let target = &mut pixels[y * width * 4..(y + 1) * width * 4];
+        for (source, target) in source
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(target.as_chunks_mut::<4>().0)
+        {
+            // The surface is BGRA8Unorm; the vocabulary's frames are RGBA8.
+            target[0] = source[2];
+            target[1] = source[1];
+            target[2] = source[0];
+            target[3] = source[3];
+        }
+    }
+    // SAFETY: matching unlock of the lock taken above.
+    let unlocked = unsafe { surface.unlock(options, &mut seed) };
+    assert_eq!(unlocked, 0, "IOSurface unlock failed with {unlocked}");
+    pixels
+}

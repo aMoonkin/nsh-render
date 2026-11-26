@@ -1,0 +1,498 @@
+//! The software runtime, its per-view worker and the shared viewport state.
+
+use std::{
+    marker::PhantomData,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        mpsc::{self, Receiver, SyncSender, TrySendError},
+    },
+    thread,
+};
+
+use nsh_render_core::{
+    EventSink, Frame, FrameSink, PhysicalSize, RenderError, RenderEvent, RenderFrame,
+    RenderOptions, Runtime, SceneUpdate, ViewHandle,
+    protocol::codes,
+    scene::{Frame as DrawFrame, Scene, View},
+};
+
+use crate::raster;
+
+/// The generation every software frame reports. The backend owns no device
+/// that could be lost or replaced, so the generation never changes.
+const GENERATION: u64 = 1;
+
+/// The bound on one view's pending updates, the same default the wgpu
+/// backend's `WgpuOptions` uses.
+const UPDATE_CAPACITY: usize = 4096;
+
+/// A software render runtime: one worker thread per view, rasterising the
+/// backend-neutral scene into CPU pixels.
+///
+/// The runtime is `Send + Sync` and clones share their domain identity and
+/// their view list, so several views can be spawned from one runtime.
+pub struct CpuRuntime<S> {
+    inner: Arc<DomainInner>,
+    /// The scene type only names what [`Runtime::spawn`] accepts; it is not
+    /// stored, so the runtime stays `Send + Sync` for every scene.
+    scene: PhantomData<fn() -> S>,
+}
+
+impl<S> Clone for CpuRuntime<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            scene: PhantomData,
+        }
+    }
+}
+
+impl<S> CpuRuntime<S> {
+    /// Creates a runtime. The application's [`RenderOptions`] are accepted
+    /// for interface parity with other backends; the software rasteriser
+    /// always grants a sample count of 1
+    /// (see [`Self::granted_sample_count`]).
+    pub fn new(options: RenderOptions) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        Self {
+            inner: Arc::new(DomainInner {
+                id,
+                options,
+                views: Mutex::new(Vec::new()),
+                rate_listeners: Mutex::new(Vec::new()),
+            }),
+            scene: PhantomData,
+        }
+    }
+
+    /// The options the application requested.
+    pub fn options(&self) -> RenderOptions {
+        self.inner.options
+    }
+
+    /// The sample count this backend grants: always 1. A larger requested
+    /// count is downgraded, because the software rasteriser has no
+    /// multisampling and the contract has no backend-neutral capability
+    /// negotiation yet.
+    pub fn granted_sample_count(&self) -> u32 {
+        1
+    }
+}
+
+type FrameRateListener = Arc<dyn Fn() + Send + Sync>;
+
+struct DomainInner {
+    id: u64,
+    options: RenderOptions,
+    /// The views spawned from this runtime, weakly held: a dropped worker
+    /// is not kept alive by the domain's clock.
+    views: Mutex<Vec<std::sync::Weak<ViewControl>>>,
+    rate_listeners: Mutex<Vec<(u64, FrameRateListener)>>,
+}
+
+impl DomainInner {
+    fn notify_rate_changed(&self) {
+        let listeners = self
+            .rate_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (_, listener) in listeners.iter() {
+            listener();
+        }
+    }
+
+    /// The highest frame-rate cap among the visible views (`None`: one is
+    /// uncapped or none is visible).
+    fn max_frame_rate(&self) -> Option<u32> {
+        let views = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        let mut max = None;
+        for control in views.iter().filter_map(std::sync::Weak::upgrade) {
+            let rate = control.frame_rate()?;
+            max = Some(max.map_or(rate, |current: u32| current.max(rate)));
+        }
+        max
+    }
+
+    /// Notifies the listeners when the aggregate cap moved away from
+    /// `before`.
+    fn rate_changed(&self, before: Option<u32>) {
+        if self.max_frame_rate() != before {
+            self.notify_rate_changed();
+        }
+    }
+}
+
+impl<S: Scene + Send> Runtime for CpuRuntime<S> {
+    type Scene = S;
+    type Handle = CpuHandle;
+
+    fn spawn(&self, scene: S, frames: FrameSink, events: EventSink) -> CpuHandle {
+        let (tx, rx) = mpsc::sync_channel(UPDATE_CAPACITY);
+        let control = Arc::new(ViewControl::new());
+        control.set_channel(tx);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let dirty = Arc::new(AtomicBool::new(true));
+        let worker_control = control.clone();
+        let worker_shutdown = shutdown.clone();
+        let worker_dirty = dirty.clone();
+        let worker_events = events.clone();
+        let domain_id = self.inner.id;
+        thread::Builder::new()
+            .name(format!("nsh-render-cpu-{domain_id}"))
+            .spawn(move || {
+                Worker {
+                    scene,
+                    rx,
+                    frames,
+                    events: worker_events,
+                    control: worker_control,
+                    shutdown: worker_shutdown,
+                    dirty: worker_dirty,
+                    serial: 0,
+                    last_render_now: None,
+                }
+                .run()
+            })
+            .expect("create the CPU render worker");
+        {
+            let mut views = self.inner.views.lock().unwrap_or_else(|e| e.into_inner());
+            views.retain(|view| view.strong_count() > 0);
+            views.push(Arc::downgrade(&control));
+        }
+        CpuHandle {
+            control,
+            shutdown,
+            dirty,
+            overloaded: Arc::new(AtomicBool::new(false)),
+            events,
+            inner: self.inner.clone(),
+        }
+    }
+
+    fn id(&self) -> u64 {
+        self.inner.id
+    }
+
+    fn tick(&self, now: f64, _interval: f64) {
+        let views = self.inner.views.lock().unwrap_or_else(|e| e.into_inner());
+        for control in views.iter().filter_map(std::sync::Weak::upgrade) {
+            if control.visible() {
+                control.send(WorkerMessage::Tick { now });
+            }
+        }
+    }
+
+    fn update_capacity(&self) -> usize {
+        UPDATE_CAPACITY
+    }
+
+    fn max_frame_rate(&self) -> Option<u32> {
+        self.inner.max_frame_rate()
+    }
+
+    fn add_frame_rate_listener(&self, listener: Arc<dyn Fn() + Send + Sync>) -> u64 {
+        static NEXT_LISTENER: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_LISTENER.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .rate_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, listener));
+        id
+    }
+
+    fn remove_frame_rate_listener(&self, id: u64) {
+        self.inner
+            .rate_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(listener, _)| *listener != id);
+    }
+
+    fn force_device_lost(&self) -> bool {
+        // There is no device to lose.
+        false
+    }
+
+    #[cfg(target_os = "windows")]
+    fn pin_adapter(&self, luid: nsh_render_core::AdapterLuid) -> nsh_render_core::AdapterLuid {
+        // Software rendering runs on no adapter; report the pin unchanged
+        // so the caller's comparison sees nothing to degrade.
+        luid
+    }
+}
+
+/// One view's worker handle.
+#[derive(Clone)]
+pub struct CpuHandle {
+    control: Arc<ViewControl>,
+    shutdown: Arc<AtomicBool>,
+    dirty: Arc<AtomicBool>,
+    /// Whether the current channel-full episode already reported its one
+    /// error.
+    overloaded: Arc<AtomicBool>,
+    events: EventSink,
+    inner: Arc<DomainInner>,
+}
+
+impl CpuHandle {
+    fn send(&self, message: WorkerMessage) {
+        match self.control.try_send(message) {
+            Ok(()) => self.overloaded.store(false, Ordering::Relaxed),
+            Err(TrySendError::Full(_)) => {
+                if !self.overloaded.swap(true, Ordering::Relaxed) {
+                    (self.events)(RenderEvent::Error(RenderError::new(
+                        codes::QUOTA_EXCEEDED,
+                        "the CPU render worker channel is full; the update was dropped",
+                    )));
+                }
+            }
+            // The worker is gone: nothing left to report to.
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+}
+
+impl ViewHandle for CpuHandle {
+    fn update(&self, update: SceneUpdate) {
+        self.send(WorkerMessage::Update(update));
+    }
+
+    fn set_visible(&self, visible: bool) {
+        let before = self.inner.max_frame_rate();
+        self.control.set_visible(visible);
+        if visible {
+            self.dirty.store(true, Ordering::Release);
+        }
+        self.inner.rate_changed(before);
+    }
+
+    fn set_continuous(&self, continuous: bool) {
+        self.control.set_continuous(continuous);
+        if continuous {
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    fn set_frame_rate(&self, rate: Option<u32>) {
+        let before = self.inner.max_frame_rate();
+        self.control.set_frame_rate(rate);
+        self.inner.rate_changed(before);
+    }
+
+    fn set_scale_factor(&self, scale: f32) {
+        self.control.set_scale_factor(scale);
+        // The scene sees the scale through `View`, so a change needs a
+        // fresh frame just like a resize does.
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    fn resize(&self, size: PhysicalSize) {
+        self.control.set_size(size);
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        // The flag is the truth; the wake only shortens a blocked wait.
+        let _ = self.control.try_send(WorkerMessage::Wake);
+    }
+}
+
+/// The viewport state shared by the handle and the worker.
+///
+/// Visibility, continuous mode, the frame-rate cap, the size and the scale
+/// are state, not messages: the handle writes them and the worker (and the
+/// domain's rate aggregate) read the same values.
+pub(crate) struct ViewControl {
+    visible: AtomicBool,
+    continuous: AtomicBool,
+    /// Frames per second; 0 is `None` (uncapped).
+    frame_rate: AtomicU32,
+    size: Mutex<PhysicalSize>,
+    /// The logical-to-physical scale, as `f32` bits.
+    scale_factor: AtomicU32,
+    /// The worker's channel, so the domain can deliver ticks.
+    tx: Mutex<Option<SyncSender<WorkerMessage>>>,
+}
+
+impl ViewControl {
+    fn new() -> Self {
+        Self {
+            visible: AtomicBool::new(true),
+            continuous: AtomicBool::new(false),
+            frame_rate: AtomicU32::new(0),
+            size: Mutex::new(PhysicalSize::new(1, 1)),
+            scale_factor: AtomicU32::new(1.0_f32.to_bits()),
+            tx: Mutex::new(None),
+        }
+    }
+
+    fn set_channel(&self, tx: SyncSender<WorkerMessage>) {
+        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    }
+
+    fn try_send(&self, message: WorkerMessage) -> Result<(), TrySendError<WorkerMessage>> {
+        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        match tx.as_ref() {
+            Some(tx) => tx.try_send(message),
+            None => Err(TrySendError::Disconnected(message)),
+        }
+    }
+
+    fn send(&self, message: WorkerMessage) {
+        let _ = self.try_send(message);
+    }
+
+    fn visible(&self) -> bool {
+        self.visible.load(Ordering::Acquire)
+    }
+
+    fn set_visible(&self, visible: bool) {
+        self.visible.store(visible, Ordering::Release);
+    }
+
+    fn continuous(&self) -> bool {
+        self.continuous.load(Ordering::Acquire)
+    }
+
+    fn set_continuous(&self, continuous: bool) {
+        self.continuous.store(continuous, Ordering::Release);
+    }
+
+    fn frame_rate(&self) -> Option<u32> {
+        match self.frame_rate.load(Ordering::Acquire) {
+            0 => None,
+            rate => Some(rate),
+        }
+    }
+
+    fn set_frame_rate(&self, rate: Option<u32>) {
+        self.frame_rate.store(rate.unwrap_or(0), Ordering::Release);
+    }
+
+    fn size(&self) -> PhysicalSize {
+        *self.size.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_size(&self, size: PhysicalSize) {
+        *self.size.lock().unwrap_or_else(|e| e.into_inner()) = size;
+    }
+
+    fn scale_factor(&self) -> f32 {
+        f32::from_bits(self.scale_factor.load(Ordering::Relaxed))
+    }
+
+    fn set_scale_factor(&self, scale_factor: f32) {
+        self.scale_factor
+            .store(scale_factor.to_bits(), Ordering::Relaxed);
+    }
+}
+
+enum WorkerMessage {
+    Update(SceneUpdate),
+    Tick {
+        now: f64,
+    },
+    /// Wakes a blocked worker so it can notice the shutdown flag.
+    Wake,
+}
+
+struct Worker<S> {
+    scene: S,
+    rx: Receiver<WorkerMessage>,
+    frames: FrameSink,
+    events: EventSink,
+    control: Arc<ViewControl>,
+    shutdown: Arc<AtomicBool>,
+    dirty: Arc<AtomicBool>,
+    serial: u64,
+    last_render_now: Option<f64>,
+}
+
+impl<S: Scene> Worker<S> {
+    fn run(&mut self) {
+        loop {
+            if self.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let Ok(message) = self.rx.recv() else {
+                return;
+            };
+            let mut tick = None;
+            self.apply(message, &mut tick);
+            while let Ok(message) = self.rx.try_recv() {
+                self.apply(message, &mut tick);
+                if self.shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+            }
+            if self.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some(now) = tick {
+                self.render(now);
+            }
+        }
+    }
+
+    fn apply(&mut self, message: WorkerMessage, tick: &mut Option<f64>) {
+        match message {
+            WorkerMessage::Update(update) => {
+                if let Err(error) = self.scene.update(update) {
+                    (self.events)(RenderEvent::Error(error));
+                }
+                self.dirty.store(true, Ordering::Release);
+            }
+            WorkerMessage::Tick { now } => *tick = Some(now),
+            WorkerMessage::Wake => {}
+        }
+    }
+
+    /// Renders one frame for the tick at `now`, if the viewport is visible,
+    /// has an extent, is dirty or continuous, and its frame-rate cap allows
+    /// it.
+    fn render(&mut self, now: f64) {
+        if !self.control.visible() {
+            return;
+        }
+        if !(self.dirty.load(Ordering::Acquire) || self.control.continuous()) {
+            return;
+        }
+        if let Some(rate) = self.control.frame_rate() {
+            let period = 1.0 / f64::from(rate);
+            if self
+                .last_render_now
+                .is_some_and(|last| now + 1.0e-6 < last + period)
+            {
+                return;
+            }
+        }
+        // Clear the flag before reading the size: a resize that lands after
+        // this point sets it again and gets its own frame, while one that
+        // landed before is covered by the size read below.
+        self.dirty.store(false, Ordering::Release);
+        let size = self.control.size();
+        if size.is_empty() {
+            return;
+        }
+        let view = View::new(size, self.control.scale_factor());
+        let mut frame = DrawFrame::new();
+        if let Err(error) = self.scene.frame(&view, &mut frame) {
+            (self.events)(RenderEvent::Error(error));
+            self.dirty.store(true, Ordering::Release);
+            return;
+        }
+        self.serial += 1;
+        let pixels = raster::rasterize(&frame, size);
+        (self.frames)(Frame::Readback(RenderFrame {
+            pixels,
+            size,
+            serial: self.serial,
+            generation: GENERATION,
+        }));
+        self.last_render_now = Some(now);
+    }
+}

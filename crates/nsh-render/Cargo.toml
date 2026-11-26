@@ -1,10 +1,27 @@
 [package]
 name = "nsh-render"
-description = "Backend-neutral scene updates and frames for native render views."
+description = "One dependency for applications that embed a Native Shell render view."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-serde_json.workspace = true
+nsh-render-core = { path = "../nsh-render-core" }
+nsh-render-wgpu = { path = "../nsh-render-wgpu", optional = true }
+nsh-render-component = { path = "../nsh-render-component", optional = true }
+
+# Re-exported for scene code: the one wgpu version the backend uses.
+wgpu.workspace = true
+
+# The platform crates already compile as empty crates on other targets (all
+# their dependencies are target-gated), so they are unconditional
+# dependencies here and platforms need no features.
+nsh-render-macos = { path = "../nsh-render-macos" }
+nsh-render-windows = { path = "../nsh-render-windows" }
+nsh-render-web = { path = "../nsh-render-web" }
+
+[features]
+default = ["wgpu", "component"]
+wgpu = ["dep:nsh-render-wgpu"]
+component = ["dep:nsh-render-component"]

@@ -1,11 +1,18 @@
-//! Unit tests for the scene's private state machines. They are included as
-//! `scene::tests` (see `src/scene.rs`) so they can reach the private
-//! camera and shading types that an integration test in `tests/` could not.
+//! Unit tests for the scene's private state machines and picking. They are
+//! included as `scene::tests` (see `src/scene.rs`) so they can reach the
+//! private camera, gesture and shading types.
 
-use nsh_render::{PointerButton, PointerInput, PointerPhase};
+use nsh_render::{
+    Modifiers, PhysicalSize, PointerButton, PointerInput, PointerPhase, RenderInput, SceneUpdate,
+    scene::{Frame as DrawFrame, Scene as _, Shading as SceneShading, View},
+};
+use serde_json::{Value as JsonValue, json};
 
-use super::{Camera, PointerGesture, Shading};
-use crate::protocol::{SHADING_MATERIAL, SHADING_NORMALS};
+use super::{Camera, PointerGesture, Scene, Shading};
+use crate::protocol::{
+    COMMAND_RESET_CAMERA, CUBE, EVENT_CAMERA_CHANGE, EVENT_SELECTION_CHANGED, FIELD_IDS,
+    SHADING_MATERIAL, SHADING_NORMALS,
+};
 
 fn press(button: PointerButton, position: [f32; 2]) -> PointerInput {
     let mut pointer = PointerInput::new(PointerPhase::Down, position);
@@ -13,16 +20,51 @@ fn press(button: PointerButton, position: [f32; 2]) -> PointerInput {
     pointer
 }
 
+/// A scene that has described one frame, so it knows the view clicks use.
+fn ready_scene() -> (Scene, View) {
+    let mut scene = Scene::new();
+    let view = View::new(PhysicalSize::new(320, 240), 1.0);
+    let mut frame = DrawFrame::new();
+    scene
+        .frame(&view, &mut frame)
+        .expect("the scene describes a frame");
+    (scene, view)
+}
+
+/// Applies one click: a plain left press and release at `position`.
+fn click(scene: &mut Scene, position: [f32; 2]) {
+    let mut down = press(PointerButton::Left, position);
+    down.buttons.insert(PointerButton::Left);
+    scene
+        .update(SceneUpdate::Input(RenderInput::Pointer(down)))
+        .expect("a pointer down applies");
+    let mut up = PointerInput::new(PointerPhase::Up, position);
+    up.button = Some(PointerButton::Left);
+    scene
+        .update(SceneUpdate::Input(RenderInput::Pointer(up)))
+        .expect("a pointer up applies");
+}
+
+/// The latest `selectionChanged` ids, if one was emitted.
+fn selection(scene: &mut Scene) -> Option<JsonValue> {
+    scene
+        .take_events()
+        .into_iter()
+        .rev()
+        .find(|(name, _)| &**name == EVENT_SELECTION_CHANGED)
+        .map(|(_, data)| data[FIELD_IDS].clone())
+}
+
 #[test]
-fn shading_parses_its_prop_values_and_maps_to_the_shader() {
+fn shading_parses_its_prop_values_and_maps_to_the_vocabulary() {
     assert_eq!(
         Shading::from_name(SHADING_MATERIAL),
         Some(Shading::Material)
     );
     assert_eq!(Shading::from_name(SHADING_NORMALS), Some(Shading::Normals));
     assert_eq!(Shading::from_name("wireframe"), None);
-    assert_eq!(Shading::Material.shader_param(), 0.0);
-    assert_eq!(Shading::Normals.shader_param(), 1.0);
+    assert_eq!(Shading::Material.neutral(), SceneShading::Lambert);
+    assert_eq!(Shading::Normals.neutral(), SceneShading::Flat);
 }
 
 #[test]
@@ -87,4 +129,239 @@ fn a_cancel_ends_the_interaction() {
     camera.cancel();
     assert_eq!(camera.gesture, PointerGesture::Idle);
     assert_eq!(camera.release(), None);
+}
+
+#[test]
+fn clicking_the_cube_selects_it_with_a_cpu_ray() {
+    let (mut scene, _) = ready_scene();
+    click(&mut scene, [160.0, 120.0]);
+    assert!(scene.selected);
+    assert_eq!(selection(&mut scene), Some(json!([CUBE])));
+}
+
+#[test]
+fn clicking_empty_space_clears_the_selection() {
+    let (mut scene, _) = ready_scene();
+    click(&mut scene, [4.0, 4.0]);
+    assert!(!scene.selected);
+    assert_eq!(selection(&mut scene), Some(json!([])));
+}
+
+#[test]
+fn a_click_is_held_until_the_first_view_is_known() {
+    let mut scene = Scene::new();
+    click(&mut scene, [160.0, 120.0]);
+    assert!(selection(&mut scene).is_none(), "no view was known yet");
+
+    let view = View::new(PhysicalSize::new(320, 240), 1.0);
+    let mut frame = DrawFrame::new();
+    scene.frame(&view, &mut frame).expect("a frame applies");
+    assert!(scene.selected);
+    assert_eq!(selection(&mut scene), Some(json!([CUBE])));
+}
+
+#[test]
+fn the_ray_uses_the_current_camera() {
+    let (mut scene, _) = ready_scene();
+    // Pan the camera target far above the cube: the centre ray now passes
+    // over it even though the click position did not change.
+    scene.camera.target.y += 50.0;
+    scene.camera.update();
+    click(&mut scene, [160.0, 120.0]);
+    assert!(!scene.selected, "the cube left the view with the camera");
+}
+
+#[test]
+fn resetting_the_camera_emits_camera_change() {
+    let (mut scene, _) = ready_scene();
+    scene
+        .update(SceneUpdate::Command {
+            name: std::sync::Arc::from(COMMAND_RESET_CAMERA),
+            args: json!({}),
+        })
+        .expect("a command applies");
+    let events = scene.take_events();
+    assert!(
+        events
+            .iter()
+            .any(|(name, _)| &**name == EVENT_CAMERA_CHANGE)
+    );
+}
+
+#[test]
+fn scrolling_zooms_and_emits_camera_change() {
+    let (mut scene, _) = ready_scene();
+    let distance = scene.camera.distance;
+    scene
+        .update(SceneUpdate::Input(RenderInput::Scroll {
+            position: [160.0, 120.0],
+            delta: [0.0, 10.0],
+            precise: true,
+            modifiers: Modifiers::default(),
+        }))
+        .expect("a scroll applies");
+    assert!(
+        scene.camera.distance < distance,
+        "a positive wheel delta zooms in"
+    );
+    let events = scene.take_events();
+    assert!(
+        events
+            .iter()
+            .any(|(name, _)| &**name == EVENT_CAMERA_CHANGE)
+    );
+}
+
+/// A headless wgpu worker over the demo scene: the same adapter and worker a
+/// native viewport drives, on a device domain with no window. It exercises
+/// the ray pick and the event drain end to end.
+#[cfg(not(target_arch = "wasm32"))]
+mod worker {
+    use std::{
+        sync::{Arc, Mutex},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use nsh_render::{
+        EventSink, FrameSink, PhysicalSize, PointerButton, PointerInput, PointerPhase, RenderEvent,
+        RenderInput, Runtime as _, SceneUpdate,
+        backend::{NeutralScene, WgpuDeviceDomain, WgpuHandle, WgpuOptions, WgpuRuntime},
+    };
+    use serde_json::Value as JsonValue;
+
+    use super::Scene;
+    use crate::protocol::{CUBE, EVENT_CAMERA_CHANGE, EVENT_SELECTION_CHANGED, FIELD_IDS};
+
+    struct Rig {
+        runtime: WgpuRuntime<NeutralScene<Scene>>,
+        events: Arc<Mutex<Vec<(String, JsonValue)>>>,
+        handle: WgpuHandle,
+    }
+
+    impl Rig {
+        fn spawn() -> Self {
+            let domain = WgpuDeviceDomain::new(WgpuOptions {
+                allow_software_adapter: true,
+                ..Default::default()
+            });
+            let runtime = WgpuRuntime::neutral(domain);
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let frame_sink: FrameSink = Arc::new(|_| {});
+            let event_sink: EventSink = {
+                let events = events.clone();
+                Arc::new(move |event| {
+                    if let RenderEvent::Business { name, data } = event {
+                        events
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .push((name.to_string(), data));
+                    }
+                })
+            };
+            let handle = runtime.spawn(NeutralScene::new(Scene::new()), frame_sink, event_sink);
+            handle.resize(PhysicalSize::new(320, 240));
+            handle.set_scale_factor(1.0);
+            Self {
+                runtime,
+                events,
+                handle,
+            }
+        }
+
+        /// The latest event with `name`, if one arrived.
+        fn event(&self, name: &str) -> Option<JsonValue> {
+            self.events
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+                .rev()
+                .find(|(event, _)| event == name)
+                .map(|(_, data)| data.clone())
+        }
+
+        /// Sends updates and ticks the worker until `expect` holds.
+        fn until(&self, updates: &[SceneUpdate], expect: impl Fn(&Rig) -> bool, what: &str) {
+            for update in updates {
+                self.handle.update(update.clone());
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut now = 0.0_f64;
+            while Instant::now() < deadline {
+                now += 1.0 / 60.0;
+                self.runtime.tick(now, 1.0 / 60.0);
+                thread::sleep(Duration::from_millis(8));
+                if expect(self) {
+                    return;
+                }
+            }
+            panic!("no {what} within 5 s");
+        }
+
+        fn click(&self, position: [f32; 2]) -> JsonValue {
+            let mut down = PointerInput::new(PointerPhase::Down, position);
+            down.button = Some(PointerButton::Left);
+            down.buttons.insert(PointerButton::Left);
+            let mut up = PointerInput::new(PointerPhase::Up, position);
+            up.button = Some(PointerButton::Left);
+            self.until(
+                &[
+                    SceneUpdate::Input(RenderInput::Pointer(down)),
+                    SceneUpdate::Input(RenderInput::Pointer(up)),
+                ],
+                |rig| rig.event(EVENT_SELECTION_CHANGED).is_some(),
+                &format!("{EVENT_SELECTION_CHANGED} for a click at {position:?}"),
+            );
+            self.event(EVENT_SELECTION_CHANGED)
+                .expect("the selection event arrived")[FIELD_IDS]
+                .clone()
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            self.handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn clicking_the_cube_selects_it_with_the_cpu_ray() {
+        let rig = Rig::spawn();
+        let ids = rig.click([160.0, 120.0]);
+        assert_eq!(
+            ids,
+            JsonValue::from(vec![CUBE]),
+            "the viewport centre is the cube"
+        );
+    }
+
+    #[test]
+    fn clicking_empty_space_clears_the_selection() {
+        let rig = Rig::spawn();
+        let ids = rig.click([4.0, 4.0]);
+        assert_eq!(
+            ids,
+            JsonValue::from(Vec::<String>::new()),
+            "the corner is background"
+        );
+    }
+
+    #[test]
+    fn middle_drag_pans_and_emits_camera_change() {
+        let rig = Rig::spawn();
+        let mut down = PointerInput::new(PointerPhase::Down, [160.0, 120.0]);
+        down.button = Some(PointerButton::Middle);
+        down.buttons.insert(PointerButton::Middle);
+        let mut drag = PointerInput::new(PointerPhase::Move, [200.0, 120.0]);
+        drag.delta = [40.0, 0.0];
+        drag.buttons.insert(PointerButton::Middle);
+        rig.until(
+            &[
+                SceneUpdate::Input(RenderInput::Pointer(down)),
+                SceneUpdate::Input(RenderInput::Pointer(drag)),
+            ],
+            |rig| rig.event(EVENT_CAMERA_CHANGE).is_some(),
+            &format!("{EVENT_CAMERA_CHANGE} for a middle drag"),
+        );
+    }
 }

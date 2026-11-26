@@ -1,0 +1,303 @@
+use serde_json::Value as JsonValue;
+
+use super::*;
+use crate::input::{
+    ButtonMask, Key, KeyPhase, Modifiers, PointerButton, PointerDevice, PointerId, PointerInput,
+    RenderInput,
+};
+
+fn pointer(phase: PointerPhase, x: f32, dx: f32) -> SceneUpdate {
+    let mut input = PointerInput::new(phase, [x, 20.0]);
+    input.delta = [dx, 1.0];
+    SceneUpdate::Input(RenderInput::Pointer(input))
+}
+
+fn held(button: PointerButton) -> ButtonMask {
+    let mut mask = ButtonMask::NONE;
+    mask.insert(button);
+    mask
+}
+
+fn pointer_with(
+    button: Option<PointerButton>,
+    buttons: ButtonMask,
+    modifiers: Modifiers,
+    pointer: PointerId,
+    device: PointerDevice,
+) -> SceneUpdate {
+    SceneUpdate::Input(RenderInput::Pointer(PointerInput {
+        phase: PointerPhase::Move,
+        position: [10.0, 20.0],
+        delta: [2.0, 1.0],
+        button,
+        buttons,
+        modifiers,
+        pointer,
+        device,
+        pressure: 0.0,
+        tilt: [0.0, 0.0],
+    }))
+}
+
+fn alt() -> Modifiers {
+    Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    }
+}
+
+#[test]
+fn adjacent_pointer_moves_coalesce_without_losing_distance() {
+    let mut queue = UpdateQueue::default();
+    queue.push(pointer(PointerPhase::Move, 10.0, 2.0)).unwrap();
+    queue.push(pointer(PointerPhase::Move, 14.0, 4.0)).unwrap();
+    assert_eq!(queue.len(), 1);
+    let drained = queue.drain();
+    let [SceneUpdate::Input(RenderInput::Pointer(input))] = drained.as_slice() else {
+        panic!("one pointer move remains");
+    };
+    assert_eq!(input.position, [14.0, 20.0]);
+    assert_eq!(input.delta, [6.0, 2.0]);
+}
+
+#[test]
+fn moves_of_one_drag_coalesce_and_take_the_latest_pressure() {
+    let mut queue = UpdateQueue::default();
+    queue
+        .push(pointer_with(
+            None,
+            held(PointerButton::Left),
+            Modifiers::default(),
+            PointerId(0),
+            PointerDevice::Mouse,
+        ))
+        .unwrap();
+    let mut latest = PointerInput::new(PointerPhase::Move, [16.0, 24.0]);
+    latest.delta = [4.0, 2.0];
+    latest.buttons = held(PointerButton::Left);
+    latest.pressure = 0.5;
+    latest.tilt = [0.25, -0.5];
+    queue
+        .push(SceneUpdate::Input(RenderInput::Pointer(latest)))
+        .unwrap();
+    assert_eq!(queue.len(), 1);
+    let drained = queue.drain();
+    let [SceneUpdate::Input(RenderInput::Pointer(input))] = drained.as_slice() else {
+        panic!("one pointer move remains");
+    };
+    assert_eq!(input.position, [16.0, 24.0]);
+    assert_eq!(input.delta, [6.0, 3.0]);
+    assert_eq!(input.pressure, 0.5);
+    assert_eq!(input.tilt, [0.25, -0.5]);
+}
+
+#[test]
+fn moves_with_different_held_buttons_do_not_coalesce() {
+    let mut queue = UpdateQueue::default();
+    queue
+        .push(pointer_with(
+            None,
+            held(PointerButton::Left),
+            Modifiers::default(),
+            PointerId(0),
+            PointerDevice::Mouse,
+        ))
+        .unwrap();
+    queue
+        .push(pointer_with(
+            None,
+            held(PointerButton::Right),
+            Modifiers::default(),
+            PointerId(0),
+            PointerDevice::Mouse,
+        ))
+        .unwrap();
+    assert_eq!(queue.len(), 2);
+}
+
+#[test]
+fn moves_with_different_modifiers_do_not_coalesce() {
+    let mut queue = UpdateQueue::default();
+    queue
+        .push(pointer_with(
+            None,
+            held(PointerButton::Left),
+            Modifiers::default(),
+            PointerId(0),
+            PointerDevice::Mouse,
+        ))
+        .unwrap();
+    queue
+        .push(pointer_with(
+            None,
+            held(PointerButton::Left),
+            alt(),
+            PointerId(0),
+            PointerDevice::Mouse,
+        ))
+        .unwrap();
+    assert_eq!(queue.len(), 2);
+}
+
+#[test]
+fn moves_of_different_pointers_or_devices_do_not_coalesce() {
+    let mut queue = UpdateQueue::default();
+    queue
+        .push(pointer_with(
+            None,
+            ButtonMask::NONE,
+            Modifiers::default(),
+            PointerId(0),
+            PointerDevice::Mouse,
+        ))
+        .unwrap();
+    queue
+        .push(pointer_with(
+            None,
+            ButtonMask::NONE,
+            Modifiers::default(),
+            PointerId(1),
+            PointerDevice::Touch,
+        ))
+        .unwrap();
+    queue
+        .push(pointer_with(
+            None,
+            ButtonMask::NONE,
+            Modifiers::default(),
+            PointerId(1),
+            PointerDevice::Pen,
+        ))
+        .unwrap();
+    assert_eq!(queue.len(), 3);
+}
+
+#[test]
+fn keys_focus_and_gestures_are_barriers_to_coalescing() {
+    use crate::input::{GesturePhase, RenderInput};
+    for barrier in [
+        SceneUpdate::Input(RenderInput::Key {
+            phase: KeyPhase::Down,
+            key: Key::Space,
+            modifiers: Modifiers::default(),
+        }),
+        SceneUpdate::Input(RenderInput::Focus { focused: true }),
+        SceneUpdate::Input(RenderInput::Pinch {
+            phase: GesturePhase::Change,
+            position: [0.0, 0.0],
+            magnification: 0.1,
+            rotation: 0.0,
+        }),
+    ] {
+        let mut queue = UpdateQueue::default();
+        queue.push(pointer(PointerPhase::Move, 10.0, 2.0)).unwrap();
+        queue.push(barrier).unwrap();
+        queue.push(pointer(PointerPhase::Move, 14.0, 4.0)).unwrap();
+        assert_eq!(queue.len(), 3, "a barrier stops coalescing");
+    }
+}
+
+#[test]
+fn commands_are_barriers_to_coalescing() {
+    let mut queue = UpdateQueue::default();
+    queue.push(pointer(PointerPhase::Move, 10.0, 2.0)).unwrap();
+    queue
+        .push(SceneUpdate::Command {
+            name: "select".into(),
+            args: JsonValue::Null,
+        })
+        .unwrap();
+    queue.push(pointer(PointerPhase::Move, 14.0, 4.0)).unwrap();
+    assert_eq!(queue.len(), 3);
+}
+
+#[test]
+fn adjacent_props_of_one_name_coalesce_to_the_latest_value() {
+    let mut queue = UpdateQueue::default();
+    let prop = |value: Option<&str>| SceneUpdate::Prop {
+        name: "shading".into(),
+        value: value.map(JsonValue::from),
+    };
+    queue.push(prop(Some("material"))).unwrap();
+    queue.push(prop(Some("normals"))).unwrap();
+    assert_eq!(queue.len(), 1);
+    // A removal (`None`) is the latest write and wins too.
+    queue.push(prop(None)).unwrap();
+    assert_eq!(queue.len(), 1);
+    let drained = queue.drain();
+    let [SceneUpdate::Prop { name, value }] = drained.as_slice() else {
+        panic!("one prop remains");
+    };
+    assert_eq!(&**name, "shading");
+    assert_eq!(value, &None);
+    // Different names are different state: no coalescing.
+    queue.push(prop(Some("material"))).unwrap();
+    queue
+        .push(SceneUpdate::Prop {
+            name: "frameRate".into(),
+            value: Some(JsonValue::from(60)),
+        })
+        .unwrap();
+    assert_eq!(queue.len(), 2);
+    // A command between two same-name props is a barrier.
+    queue
+        .push(SceneUpdate::Command {
+            name: "select".into(),
+            args: JsonValue::Null,
+        })
+        .unwrap();
+    queue.push(prop(Some("normals"))).unwrap();
+    assert_eq!(queue.len(), 4);
+}
+
+#[test]
+fn animated_values_coalesce_per_name() {
+    let mut queue = UpdateQueue::default();
+    let number = |name: &str, value: f64| SceneUpdate::AnimatedNumber {
+        name: name.into(),
+        value,
+    };
+    let color = |name: &str, value: u32| SceneUpdate::AnimatedColor {
+        name: name.into(),
+        value,
+    };
+    queue.push(number("spin", 1.0)).unwrap();
+    queue.push(number("spin", 2.5)).unwrap();
+    queue.push(color("tint", 0xFF0000FF)).unwrap();
+    queue.push(color("tint", 0xFF00FF00)).unwrap();
+    // One name across different kinds is not one state: no coalescing.
+    queue.push(number("tint", 1.0)).unwrap();
+    // Different names do not coalesce either.
+    queue.push(number("other", 2.0)).unwrap();
+    assert_eq!(queue.len(), 4);
+    let drained = queue.drain();
+    let [first, second, third, fourth] = drained.as_slice() else {
+        panic!("four updates remain: {drained:?}");
+    };
+    let SceneUpdate::AnimatedNumber { name, value } = first else {
+        panic!("a number: {first:?}");
+    };
+    assert_eq!((&**name, *value), ("spin", 2.5));
+    let SceneUpdate::AnimatedColor { name, value } = second else {
+        panic!("a color: {second:?}");
+    };
+    assert_eq!((&**name, *value), ("tint", 0xFF00FF00));
+    let SceneUpdate::AnimatedNumber { name, value } = third else {
+        panic!("a number: {third:?}");
+    };
+    assert_eq!((&**name, *value), ("tint", 1.0));
+    let SceneUpdate::AnimatedNumber { name, value } = fourth else {
+        panic!("a number: {fourth:?}");
+    };
+    assert_eq!((&**name, *value), ("other", 2.0));
+}
+
+#[test]
+fn overflow_is_an_error_not_a_dropped_update() {
+    let mut queue = UpdateQueue::new(1);
+    queue.push(pointer(PointerPhase::Down, 0.0, 0.0)).unwrap();
+    let error = queue.push(pointer(PointerPhase::Up, 1.0, 1.0)).unwrap_err();
+    assert_eq!(error.code, crate::protocol::codes::QUOTA_EXCEEDED);
+    assert_eq!(error.code, "ERR_NSH_QUOTA_EXCEEDED");
+    assert_eq!(queue.len(), 1);
+}

@@ -45,7 +45,11 @@ nsh-render-web ──> nsh-render-core only
   GPU-side target pool and texel readback. It implements the contract's
   seams: `WgpuRuntime<S>` is a `Runtime`, `WgpuHandle` is a `ViewHandle`
   and (on Windows) `SharedTexturePool` is a `TexturePool`; workers emit
-  `nsh_render_core::Frame` directly.
+  `nsh_render_core::Frame` directly. `NeutralScene<S>` implements
+  `WgpuScene` for any backend-neutral `scene::Scene`: one pipeline per
+  shading mode, a line pipeline, a depth buffer, no MSAA, and mesh buffers
+  cached per device generation. The test-only parity check renders the
+  same scene on wgpu and `nsh-render-cpu` and compares the pixels.
 - **`nsh-render-cpu`** is the deterministic software backend. It
   implements the same host seam with one worker thread per view, consumes
   the backend-neutral `scene::Frame` draw list, rasterises it into
@@ -109,6 +113,8 @@ crates/nsh-render-wgpu/src/
   clock.rs            DomainClock: vsync de-duplication, fan-out, rate aggregate
   device/             domain, adapter, context, options, cache, loss
   capabilities.rs     target capability preference/grant/negotiation
+  neutral.rs          NeutralScene: the neutral draw vocabulary on wgpu
+  neutral.wgsl        its one vertex path per primitive and shading entries
   present/            TargetPool, TargetSlot, TargetBacking, PresenterFacts,
                       PoolPlan/PoolDecision, readback/iosurface/shared_texture
   texel_readback.rs   one generation's staging buffers and pending readbacks
@@ -299,7 +305,9 @@ The web presenter is verified with `nsh run --target web` (wasm target,
   not mention wgpu, a platform, a GPU, pipelines, buffers or passes, and
   math crosses the seam as plain `[[f32; 4]; 4]` / `[f32; 3]` arrays.
   Clipping, rasterisation and shading belong to `nsh-render-wgpu` and
-  `nsh-render-cpu`.
+  `nsh-render-cpu`. The two backends must agree on the semantics the
+  vocabulary promises: premultiplied output, depth-tested meshes, lines
+  after meshes, no back-face culling.
 - The control plane is lossless; the update plane is bounded and may drop
   (with the overload episode reported once).
 - `DeviceGeneration` owns the pool, the texel readback service and the

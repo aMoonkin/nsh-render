@@ -1634,6 +1634,7 @@ dependencies = [
  "crossbeam-channel",
  "log",
  "nsh-render-core",
+ "nsh-render-cpu",
  "objc2-core-foundation",
  "objc2-io-surface",
  "objc2-metal",

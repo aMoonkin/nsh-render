@@ -177,10 +177,9 @@ mod tests {
         assert_eq!(options.backends, wgpu::Backends::DX12);
         assert_eq!(options.adapter, None);
         let luid = AdapterLuid::new(1, 2);
-        let requested = RenderOptions {
-            adapter: AdapterPreference::Luid(luid),
-            ..RenderOptions::default()
-        };
+        // `RenderOptions` is non-exhaustive: fields are set on a default.
+        let mut requested = RenderOptions::default();
+        requested.adapter = AdapterPreference::Luid(luid);
         assert_eq!(WgpuOptions::from(requested).adapter, Some(luid));
     }
 

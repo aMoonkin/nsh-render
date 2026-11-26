@@ -12,7 +12,9 @@
   flat 或 lambert 材质的 mesh、线段、相机、光源与清屏色——全部使用普通数组，不提及任何
   渲染 API。`nsh-render-cpu` 是同一套 seam 的确定性软件实现：每个视图一个 worker 线程，
   带深度测试地光栅化为预乘 RGBA8，并用一张提交到仓库的黄金图测试证明该词汇无需 GPU
-  后端也能正确渲染。
+  后端也能正确渲染。同一场景也能通过 `NeutralScene` 在 wgpu 上运行（每种着色模式一个
+  pipeline、深度缓冲、无 MSAA、mesh buffer 按设备代际缓存）；另一个测试在两种后端上渲染
+  它并在容差内比较像素。
 - 与后端无关的 `RenderOptions`（请求的采样数与 adapter 偏好），由 `register_component`
   转换成后端的设备选项，应用注册视口时不再需要命名 device domain。`register_wgpu` 仍是
   后端相关的逃生通道。在 Windows 上 wgpu 后端默认使用 D3D12，因为合成 presenter 通过

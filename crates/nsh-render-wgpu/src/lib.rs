@@ -76,12 +76,14 @@ mod clock;
 mod control;
 mod device;
 mod event;
+mod neutral;
 mod present;
 mod runtime;
 mod texel_readback;
 
 pub use capabilities::{AlphaMode, ColorSpace, TargetCapabilities, TargetPreference};
 pub use device::{AdapterLuid, RecoveryOptions, WgpuContext, WgpuDeviceDomain, WgpuOptions};
+pub use neutral::NeutralScene;
 pub use nsh_render_core::{EventSink, Frame, FrameSink, RenderEvent, TARGET_SLOTS};
 #[cfg(target_os = "windows")]
 pub use nsh_render_core::{SharedHandles, TexturePool};

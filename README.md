@@ -16,6 +16,10 @@ component, render worker, target pool, input transport and presentation.
   software implementation of the same seam: one worker thread per view,
   depth-tested rasterisation into premultiplied RGBA8, and a committed
   golden-image test proving the vocabulary renders without a GPU backend.
+  The same scene also runs on wgpu through `NeutralScene` (one pipeline per
+  shading mode, a depth buffer, no MSAA, mesh buffers cached per device
+  generation); a test renders it on both backends and compares the pixels
+  within a tolerance.
 - Backend-neutral `RenderOptions` (requested sample count and adapter
   preference) that `register_component` turns into the backend's device
   options, so an application registers a viewport without naming a device

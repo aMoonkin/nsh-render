@@ -9,7 +9,7 @@ use objc2_metal::{
     MTLDevice, MTLPixelFormat, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
 };
 
-use nsh_render::PhysicalSize;
+use nsh_render_core::PhysicalSize;
 
 use super::{TargetBacking, TargetSlot};
 use crate::TARGET_SLOTS;

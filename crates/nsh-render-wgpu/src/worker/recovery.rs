@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::RecvTimeoutError;
 
-use nsh_render::RenderError;
+use nsh_render_core::RenderError;
 
 use super::Worker;
 use crate::{RenderEvent, WgpuScene, codes, event};

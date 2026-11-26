@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use nsh_render::{PresentMode, RenderStats};
+use nsh_render_core::{PresentMode, RenderStats};
 
 use super::Worker;
 

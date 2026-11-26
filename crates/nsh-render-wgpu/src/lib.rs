@@ -61,7 +61,7 @@ use std::{
 };
 
 use crossbeam_channel::{Sender, TrySendError};
-use nsh_render::{
+use nsh_render_core::{
     PhysicalSize, ReadbackRequest, ReadbackResult, RenderError, RenderFrame, RenderStats,
     SceneUpdate, protocol::codes,
 };

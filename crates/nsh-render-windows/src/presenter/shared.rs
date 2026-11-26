@@ -18,7 +18,7 @@ use nsh_platform_windows::windows::Win32::Graphics::{
     Dxgi::{IDXGIDevice, IDXGISurface},
 };
 use nsh_platform_windows::windows::core::{IUnknown, Interface};
-use nsh_render::PhysicalSize;
+use nsh_render_core::PhysicalSize;
 use nsh_render_wgpu::{AdapterLuid, SharedTexturePool, TARGET_SLOTS};
 
 pub(crate) struct HostDevices {

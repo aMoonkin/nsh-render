@@ -1,7 +1,7 @@
 //! The portable CPU-copy target slots: a render texture and the staging
 //! buffer every presented frame is copied into.
 
-use nsh_render::PhysicalSize;
+use nsh_render_core::PhysicalSize;
 
 use super::{TargetBacking, TargetSlot};
 use crate::TARGET_SLOTS;

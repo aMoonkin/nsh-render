@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use nsh_render::SceneUpdate;
+use nsh_render_core::SceneUpdate;
 
 /// A worker-bound message received before the worker existed.
 #[derive(Debug)]
@@ -69,7 +69,7 @@ impl PreSpawnQueue {
 
 #[cfg(test)]
 mod tests {
-    use nsh_render::SceneUpdate;
+    use nsh_render_core::SceneUpdate;
     use serde_json::Value as JsonValue;
 
     use super::*;

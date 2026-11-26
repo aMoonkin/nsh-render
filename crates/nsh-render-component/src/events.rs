@@ -2,14 +2,14 @@
 
 use std::sync::Arc;
 
-use nsh_render::protocol::events;
-use nsh_render::{error_json, stats_json};
+use nsh_render_core::protocol::events;
+use nsh_render_core::{error_json, stats_json};
 use nsh_render_wgpu::{EventSink, RenderEvent};
 use serde_json::Value as JsonValue;
 
 /// Builds the event sink of a native component. Business events keep their
 /// name and payload; an error and the frame statistics are serialized by
-/// [`nsh_render::error_json`] and [`nsh_render::stats_json`], so both hosts
+/// [`nsh_render_core::error_json`] and [`nsh_render_core::stats_json`], so both hosts
 /// emit exactly the same keys.
 pub fn forward_event(emit: impl Fn(&str, JsonValue) + Send + Sync + 'static) -> EventSink {
     let emit = Arc::new(emit);
@@ -25,8 +25,8 @@ pub fn forward_event(emit: impl Fn(&str, JsonValue) + Send + Sync + 'static) -> 
 mod tests {
     use std::sync::Mutex;
 
-    use nsh_render::protocol::codes;
-    use nsh_render::{RenderError, RenderStats};
+    use nsh_render_core::protocol::codes;
+    use nsh_render_core::{RenderError, RenderStats};
     use serde_json::json;
 
     use super::*;

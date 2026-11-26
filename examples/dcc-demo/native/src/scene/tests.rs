@@ -2,7 +2,7 @@
 //! `scene::tests` (see `src/scene.rs`) so they can reach the private
 //! camera and shading types that an integration test in `tests/` could not.
 
-use nsh_render::{PointerButton, PointerInput, PointerPhase};
+use nsh_render_core::{PointerButton, PointerInput, PointerPhase};
 
 use super::{Camera, PointerGesture, Shading};
 use crate::protocol::{SHADING_MATERIAL, SHADING_NORMALS};

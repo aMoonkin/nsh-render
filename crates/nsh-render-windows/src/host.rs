@@ -14,13 +14,13 @@ use nsh_platform_windows::{
     ComponentContext, NativeComponent, Placement, Wheel,
     windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
 };
-use nsh_render::{
-    Modifiers, PhysicalSize, RenderError, RenderInput, SceneUpdate,
-    protocol::{codes, events},
-};
-use nsh_render_host::{
+use nsh_render_component::{
     CaptureRequest, HostProp, PointerAdapter, PreSpawnMessage, PreSpawnQueue, forward_event,
     gated_frame_sink,
+};
+use nsh_render_core::{
+    Modifiers, PhysicalSize, RenderError, RenderInput, SceneUpdate,
+    protocol::{codes, events},
 };
 use nsh_render_wgpu::{
     AdapterLuid, EventSink, RenderEvent, SharedTexturePool, WgpuDeviceDomain, WgpuFrame,

@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender};
-use nsh_render::RenderStats;
+use nsh_render_core::RenderStats;
 
 use super::pacing::Timings;
 use crate::WgpuContext;

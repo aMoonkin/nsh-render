@@ -7,7 +7,7 @@ use nsh_platform_windows::windows::Win32::Graphics::{
     },
     Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
 };
-use nsh_render::RenderFrame;
+use nsh_render_core::RenderFrame;
 
 pub(crate) fn frame_bitmap(
     dc: &ID2D1DeviceContext,

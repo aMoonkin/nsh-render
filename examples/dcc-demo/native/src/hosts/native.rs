@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Instant};
 
-use nsh_render::{ReadbackResult, RenderError, SceneUpdate};
+use nsh_render_core::{ReadbackResult, RenderError, SceneUpdate};
 use nsh_render_wgpu::{WgpuContext, WgpuScene, WgpuTarget};
 
 use crate::scene::{self, Scene, SharedDccResources};

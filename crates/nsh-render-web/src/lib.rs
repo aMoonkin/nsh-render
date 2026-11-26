@@ -16,7 +16,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use nsh_render::{PhysicalSize, RenderError, protocol::codes};
+use nsh_render_core::{PhysicalSize, RenderError, protocol::codes};
 
 /// The offscreen target's format: RGBA8 bytes, exactly what `RenderFrame`
 /// and the PNG encoder carry. Browsers display the PNG as sRGB, as the

@@ -11,8 +11,8 @@ use nsh_platform_macos::{
     },
     objc2_app_kit::NSView,
 };
-use nsh_render::SceneUpdate;
-use nsh_render_host::{CaptureRequest, HostProp, forward_event, gated_frame_sink};
+use nsh_render_component::{CaptureRequest, HostProp, forward_event, gated_frame_sink};
+use nsh_render_core::SceneUpdate;
 use nsh_render_wgpu::{WgpuDeviceDomain, WgpuFrame, WgpuHandle, WgpuScene};
 use objc2_core_foundation::CGRect;
 use objc2_quartz_core::kCAGravityResize;

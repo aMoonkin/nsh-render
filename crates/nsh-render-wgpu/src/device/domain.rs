@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use nsh_render::RenderError;
+use nsh_render_core::RenderError;
 
 use crate::capabilities::{self, TargetCapabilities};
 use crate::clock::{DomainClock, FrameRateListener};

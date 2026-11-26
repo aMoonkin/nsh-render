@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use nsh_render::protocol::codes;
+use nsh_render_core::protocol::codes;
 
 use crate::*;
 

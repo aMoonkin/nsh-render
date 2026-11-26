@@ -1,8 +1,8 @@
 [workspace]
 members = [
-    "crates/nsh-render",
+    "crates/nsh-render-core",
     "crates/nsh-render-wgpu",
-    "crates/nsh-render-host",
+    "crates/nsh-render-component",
     "crates/nsh-render-macos",
     "crates/nsh-render-web",
     "crates/nsh-render-windows",
@@ -32,9 +32,9 @@ nsh-core = { path = "vendor/nsh/crates/nsh-core" }
 nsh-base = { path = "vendor/nsh/crates/nsh-base" }
 nsh-platform-macos = { path = "vendor/nsh/crates/nsh-platform-macos", default-features = false }
 nsh-platform-windows = { path = "vendor/nsh/crates/nsh-platform-windows", default-features = false }
-nsh-render = { path = "crates/nsh-render" }
+nsh-render-core = { path = "crates/nsh-render-core" }
 nsh-render-wgpu = { path = "crates/nsh-render-wgpu" }
-nsh-render-host = { path = "crates/nsh-render-host" }
+nsh-render-component = { path = "crates/nsh-render-component" }
 nsh-render-macos = { path = "crates/nsh-render-macos" }
 nsh-render-web = { path = "crates/nsh-render-web" }
 nsh-render-windows = { path = "crates/nsh-render-windows" }

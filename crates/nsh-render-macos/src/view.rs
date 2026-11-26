@@ -15,11 +15,11 @@ use nsh_platform_macos::{
     },
     objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol, NSRect, NSSize},
 };
-use nsh_render::{
+use nsh_render_component::CaptureRequest;
+use nsh_render_core::{
     ButtonMask, Key, KeyPhase, PhysicalSize, PointerButton, PointerDevice, PointerId, PointerInput,
     PointerPhase, RenderInput, SceneUpdate,
 };
-use nsh_render_host::CaptureRequest;
 use nsh_render_wgpu::WgpuHandle;
 
 use crate::{clock, input};

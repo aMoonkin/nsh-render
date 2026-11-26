@@ -1,6 +1,6 @@
 //! The characterization worker tests.
 
-use nsh_render::PresentMode;
+use nsh_render_core::PresentMode;
 
 use crate::present::{PoolPlan, TargetBacking, TargetPool};
 use crate::*;

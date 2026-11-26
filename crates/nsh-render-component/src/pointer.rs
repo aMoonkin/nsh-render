@@ -11,7 +11,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use nsh_render::{
+use nsh_render_core::{
     ButtonMask, Modifiers, PointerButton, PointerDevice, PointerId, PointerInput, PointerPhase,
 };
 use serde_json::Value as JsonValue;

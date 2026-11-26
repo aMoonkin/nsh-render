@@ -1,6 +1,6 @@
 //! The presenter worker tests.
 
-use nsh_render::PresentMode;
+use nsh_render_core::PresentMode;
 
 use crate::present::{PoolPlan, PresenterFacts, TargetBacking, TargetPool};
 use crate::worker::generation::stats_snapshot;

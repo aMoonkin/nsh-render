@@ -9,7 +9,7 @@ license.workspace = true
 [dependencies]
 crossbeam-channel.workspace = true
 log.workspace = true
-nsh-render.workspace = true
+nsh-render-core.workspace = true
 pollster.workspace = true
 serde_json.workspace = true
 wgpu.workspace = true

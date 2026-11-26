@@ -85,20 +85,20 @@ deps_of() {
 check_dependency_direction() {
     local violations=0
     # The contract crate must stay backend- and platform-neutral.
-    for dep in $(deps_of nsh-render); do
+    for dep in $(deps_of nsh-render-core); do
         case "$dep" in
             wgpu|nsh-platform-*|nsh-core|nsh-base|objc2-*|windows)
-                echo "nsh-render depends on $dep"
+                echo "nsh-render-core depends on $dep"
                 violations=1
                 ;;
         esac
     done
-    # The shared host glue must not reach into the engine or a platform.
-    if has_package nsh-render-host; then
-        for dep in $(deps_of nsh-render-host); do
+    # The component host rules must not reach into the engine or a platform.
+    if has_package nsh-render-component; then
+        for dep in $(deps_of nsh-render-component); do
             case "$dep" in
                 nsh-platform-*|nsh-core|nsh-base|objc2-*|windows)
-                    echo "nsh-render-host depends on $dep"
+                    echo "nsh-render-component depends on $dep"
                     violations=1
                     ;;
             esac
@@ -124,7 +124,7 @@ if [ "$QUICK" = 0 ]; then
     # destruction-order and host suites, which run on a Windows machine.
     step "windows test check" \
         env CARGO_TARGET_DIR=target/wintgt \
-        cargo check -p nsh-render-wgpu -p nsh-render-host -p nsh-render-windows \
+        cargo check -p nsh-render-wgpu -p nsh-render-component -p nsh-render-windows \
         --tests --target x86_64-pc-windows-msvc
     step "wasm target check" \
         env CARGO_TARGET_DIR=target/wasmtgt \

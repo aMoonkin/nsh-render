@@ -36,8 +36,8 @@ use nsh_platform_windows::{
     },
     windows::core::{BOOL, Interface},
 };
-use nsh_render::PhysicalSize;
-use nsh_render_host::CaptureRequest;
+use nsh_render_component::CaptureRequest;
+use nsh_render_core::PhysicalSize;
 
 use crate::presenter::PresenterState;
 use crate::presenter::shared::HostDevices;

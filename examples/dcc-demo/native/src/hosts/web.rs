@@ -9,8 +9,10 @@ use std::sync::Arc;
 
 use nsh_core::prelude::*;
 #[cfg(target_arch = "wasm32")]
-use nsh_render::PhysicalSize;
-use nsh_render::{Modifiers, PointerButton, PointerInput, PointerPhase, RenderInput, SceneUpdate};
+use nsh_render_core::PhysicalSize;
+use nsh_render_core::{
+    Modifiers, PointerButton, PointerInput, PointerPhase, RenderInput, SceneUpdate,
+};
 use serde_json::json;
 
 use crate::protocol::{
@@ -93,7 +95,7 @@ impl WebHost {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = (this, width, height, time);
-            Err(nsh_render::RenderError::unavailable(
+            Err(nsh_render_core::RenderError::unavailable(
                 "the web viewport renders only in the web runtime",
             )
             .to_string())

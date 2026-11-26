@@ -12,7 +12,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
-use nsh_render::PhysicalSize;
+use nsh_render_core::PhysicalSize;
 
 pub(crate) struct ViewportControl {
     visible: AtomicBool,

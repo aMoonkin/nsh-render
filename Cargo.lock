@@ -1457,7 +1457,7 @@ dependencies = [
  "nsh-core",
  "nsh-platform-macos",
  "nsh-platform-windows",
- "nsh-render",
+ "nsh-render-core",
  "nsh-render-macos",
  "nsh-render-web",
  "nsh-render-wgpu",
@@ -1566,19 +1566,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "nsh-render"
+name = "nsh-render-component"
 version = "0.1.0"
 dependencies = [
+ "log",
+ "nsh-render-core",
+ "nsh-render-wgpu",
  "serde_json",
 ]
 
 [[package]]
-name = "nsh-render-host"
+name = "nsh-render-core"
 version = "0.1.0"
 dependencies = [
- "log",
- "nsh-render",
- "nsh-render-wgpu",
  "serde_json",
 ]
 
@@ -1590,8 +1590,8 @@ dependencies = [
  "dispatch2",
  "log",
  "nsh-platform-macos",
- "nsh-render",
- "nsh-render-host",
+ "nsh-render-component",
+ "nsh-render-core",
  "nsh-render-wgpu",
  "objc2",
  "objc2-app-kit",
@@ -1607,7 +1607,7 @@ name = "nsh-render-web"
 version = "0.1.0"
 dependencies = [
  "nsh-core",
- "nsh-render",
+ "nsh-render-core",
  "png",
  "wgpu",
 ]
@@ -1619,7 +1619,7 @@ dependencies = [
  "block2",
  "crossbeam-channel",
  "log",
- "nsh-render",
+ "nsh-render-core",
  "objc2-core-foundation",
  "objc2-io-surface",
  "objc2-metal",
@@ -1636,8 +1636,8 @@ version = "0.1.0"
 dependencies = [
  "log",
  "nsh-platform-windows",
- "nsh-render",
- "nsh-render-host",
+ "nsh-render-component",
+ "nsh-render-core",
  "nsh-render-wgpu",
  "png",
  "serde_json",

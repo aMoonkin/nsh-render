@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
-use nsh_render::{
+use nsh_render_core::{
     PhysicalSize, PointerButton, PointerInput, PointerPhase, ReadbackRequest, ReadbackResult,
     RenderError, SceneUpdate,
 };
@@ -596,15 +596,15 @@ impl Scene {
                 self.camera.reset();
                 emit(EVENT_CAMERA_CHANGE, self.camera.event());
             }
-            SceneUpdate::Input(nsh_render::RenderInput::Pointer(pointer)) => {
+            SceneUpdate::Input(nsh_render_core::RenderInput::Pointer(pointer)) => {
                 self.on_pointer(pointer, emit);
             }
-            SceneUpdate::Input(nsh_render::RenderInput::Scroll { delta, .. }) => {
+            SceneUpdate::Input(nsh_render_core::RenderInput::Scroll { delta, .. }) => {
                 self.camera.distance *= (-delta[1] * 0.012).exp();
                 self.camera.update();
                 emit(EVENT_CAMERA_CHANGE, self.camera.event());
             }
-            SceneUpdate::Input(nsh_render::RenderInput::Pinch { magnification, .. }) => {
+            SceneUpdate::Input(nsh_render_core::RenderInput::Pinch { magnification, .. }) => {
                 // A pinch zooms like a precise scroll: the magnification
                 // ratio maps to an exponential distance change.
                 self.camera.distance *= (-magnification * 4.0).exp();

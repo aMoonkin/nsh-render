@@ -1,5 +1,5 @@
 [package]
-name = "nsh-render"
+name = "nsh-render-core"
 description = "Backend-neutral scene updates and frames for native render views."
 version.workspace = true
 edition.workspace = true

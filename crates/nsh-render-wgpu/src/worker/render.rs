@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use nsh_render::{RenderError, RenderFrame, protocol::codes};
+use nsh_render_core::{RenderError, RenderFrame, protocol::codes};
 
 use super::Worker;
 use super::generation::stats_snapshot;

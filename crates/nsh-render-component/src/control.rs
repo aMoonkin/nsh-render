@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use nsh_render::protocol::props;
+use nsh_render_core::protocol::props;
 use serde_json::Value as JsonValue;
 
 /// What a native-component prop means to the render host.

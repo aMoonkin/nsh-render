@@ -9,7 +9,7 @@
 //! worker reports), `readback` (texel readback requests), `error` (the
 //! error type) and [`protocol`] (the wire names, error codes and payload
 //! constructors). The crate root re-exports every public item, so callers
-//! keep using `nsh_render::…` paths.
+//! keep using `nsh_render_core::…` paths.
 
 mod error;
 mod frame;

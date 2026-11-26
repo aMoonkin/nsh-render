@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use nsh_render::FrameGate;
+use nsh_render_core::FrameGate;
 use nsh_render_wgpu::{FrameSink, WgpuFrame};
 
 /// Wraps a presenter in the host's liveness check and the frame gate: a
@@ -36,7 +36,7 @@ pub fn gated_frame_sink(
 mod tests {
     use std::sync::Mutex;
 
-    use nsh_render::{PhysicalSize, RenderFrame};
+    use nsh_render_core::{PhysicalSize, RenderFrame};
     use nsh_render_wgpu::WgpuFrame;
 
     use super::*;

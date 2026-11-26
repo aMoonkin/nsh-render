@@ -25,7 +25,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use nsh_render::{
+use nsh_render_core::{
     MAX_READBACK_BYTES, ReadbackRequest, ReadbackResult, RenderError, protocol::codes,
 };
 
@@ -312,7 +312,7 @@ fn copyable_bytes_per_texel(format: wgpu::TextureFormat) -> Option<u32> {
 mod tests {
     use std::sync::Arc;
 
-    use nsh_render::PhysicalSize;
+    use nsh_render_core::PhysicalSize;
 
     use super::*;
     use crate::{EventSink, WgpuDeviceDomain, WgpuOptions};

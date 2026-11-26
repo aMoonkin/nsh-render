@@ -1,6 +1,6 @@
 //! The NSH_RENDER_CAPTURE frame dump.
 
-use nsh_render::RenderFrame;
+use nsh_render_core::RenderFrame;
 
 pub(crate) fn capture_frame(path: &std::path::Path, frame: &RenderFrame) {
     let width = frame.size.width as usize;

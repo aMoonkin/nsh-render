@@ -1,13 +1,12 @@
-//! Shared glue for NSH native-component render hosts.
+//! The NSH native-component host rules shared by the platform hosts.
 //!
 //! The macOS and Windows presenters interpret the same component protocol:
 //! the `paused` and `frameRate` props, the capture environment variables,
 //! the `error`/`frameStats` event forwarding, the frame gate and the JS
 //! pointer command. This crate owns those rules once, as pure Rust over
-//! `nsh-render`/`nsh-render-wgpu` types, so a host only supplies the
-//! platform side (a window, a presenter, a clock) and the same logic can be
-//! tested on any machine. It deliberately has no vendor or platform
-//! dependency.
+//! `nsh-render-core` types, so a host only supplies the platform side (a
+//! window, a presenter, a clock) and the same logic can be tested on any
+//! machine. It deliberately has no vendor or platform dependency.
 
 pub mod capture;
 pub mod control;

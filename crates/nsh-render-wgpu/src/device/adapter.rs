@@ -1,6 +1,6 @@
 //! Adapter identity, selection and device creation.
 
-use nsh_render::RenderError;
+use nsh_render_core::RenderError;
 
 use crate::device::SharedDevice;
 use crate::device::options::WgpuOptions;

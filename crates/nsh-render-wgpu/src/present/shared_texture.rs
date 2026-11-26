@@ -115,7 +115,7 @@ mod platform {
         },
     };
 
-    use nsh_render::PhysicalSize;
+    use nsh_render_core::PhysicalSize;
     use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_FENCE_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED,

@@ -1,6 +1,6 @@
 //! The messages a worker's channel carries.
 
-use nsh_render::SceneUpdate;
+use nsh_render_core::SceneUpdate;
 use std::time::Instant;
 
 /// What a worker's channel carries. `Tick` and `Wake` are the clock's and

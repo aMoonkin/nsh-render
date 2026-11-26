@@ -3,8 +3,8 @@
 use nsh_platform_windows::windows::Win32::Graphics::Direct2D::{
     Common::D2D_RECT_F, D2D1_INTERPOLATION_MODE_LINEAR, ID2D1Bitmap1, ID2D1DeviceContext,
 };
-use nsh_render::PhysicalSize;
-use nsh_render_host::CaptureRequest;
+use nsh_render_component::CaptureRequest;
+use nsh_render_core::PhysicalSize;
 
 pub(crate) use shared::{HostDevices, HostPool};
 

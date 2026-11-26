@@ -10,7 +10,7 @@ use std::{
 };
 
 use crossbeam_channel::{Receiver, RecvTimeoutError};
-use nsh_render::{PhysicalSize, RenderError, RenderStats, UpdateQueue, protocol::codes};
+use nsh_render_core::{PhysicalSize, RenderError, RenderStats, UpdateQueue, protocol::codes};
 
 use crate::control::ViewportControl;
 #[cfg(target_os = "windows")]

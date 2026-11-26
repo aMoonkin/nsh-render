@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsh_render::{
+use nsh_render_core::{
     PhysicalSize, PointerButton, PointerInput, PointerPhase, RenderInput, SceneUpdate,
 };
 use nsh_render_wgpu::{

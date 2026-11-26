@@ -1,6 +1,6 @@
 //! The clock worker tests.
 
-use nsh_render::PresentMode;
+use nsh_render_core::PresentMode;
 
 use super::support::wait_for;
 

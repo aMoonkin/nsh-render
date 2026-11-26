@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use nsh_render::RenderError;
+use nsh_render_core::RenderError;
 
 use super::*;
 use crate::EventSink;

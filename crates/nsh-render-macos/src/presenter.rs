@@ -6,7 +6,7 @@ use std::sync::{
 };
 
 use nsh_platform_macos::objc2::{DefinedClass, rc::Retained, runtime::AnyObject};
-use nsh_render::RenderFrame;
+use nsh_render_core::RenderFrame;
 use nsh_render_wgpu::{SharedIOSurface, WgpuFrame};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetBytesPerRow,

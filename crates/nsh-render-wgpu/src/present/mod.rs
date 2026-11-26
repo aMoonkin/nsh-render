@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use nsh_render::{PhysicalSize, PresentMode};
+use nsh_render_core::{PhysicalSize, PresentMode};
 
 use crate::capabilities::TargetCapabilities;
 #[cfg(target_os = "windows")]

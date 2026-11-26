@@ -2,7 +2,7 @@
 //! so they are unit-testable headless.
 
 use nsh_platform_macos::objc2_app_kit::{NSEventModifierFlags, NSEventPhase};
-use nsh_render::{GesturePhase, Key, Modifiers, PointerButton};
+use nsh_render_core::{GesturePhase, Key, Modifiers, PointerButton};
 
 /// AppKit's modifier flags → [`Modifiers`], reduced to the
 /// device-independent bits so per-device flags never leak through.

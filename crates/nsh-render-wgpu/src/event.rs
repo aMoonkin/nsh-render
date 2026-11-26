@@ -3,11 +3,11 @@
 //!
 //! `RenderEvent` stays as it is (`Business` carries these system events
 //! too, for compatibility), but every payload is constructed in one place,
-//! and the event name comes from [`nsh_render::protocol::events`]. A field
+//! and the event name comes from [`nsh_render_core::protocol::events`]. A field
 //! name can therefore only change here, and the golden tests below pin each
 //! name and key set the TypeScript side sees.
 
-use nsh_render::protocol::events;
+use nsh_render_core::protocol::events;
 use serde_json::{Value as JsonValue, json};
 
 use crate::{AdapterLuid, EventSink, RenderEvent, TargetCapabilities, TargetPreference};
@@ -112,7 +112,7 @@ impl WireEvent for OverloadRecovered {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nsh_render::protocol::codes;
+    use nsh_render_core::protocol::codes;
 
     /// The payload's keys, sorted, for an exact key-set assertion.
     fn keys(payload: &JsonValue) -> Vec<&str> {

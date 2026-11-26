@@ -2,7 +2,7 @@
 
 use std::{any::Any, collections::HashMap, sync::Arc};
 
-use nsh_render::RenderError;
+use nsh_render_core::RenderError;
 
 use crate::device::{WgpuContext, lock};
 

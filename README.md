@@ -118,8 +118,11 @@ dependency is the `nsh-render` facade. Its root `native/src/lib.rs`
 declares `#[native_module("dcc-demo/native")]`, the app's UI set, which
 registers the `WebHost` class the web build presents through (see below),
 and `#[native_components(macos)]`, which creates one `WgpuDeviceDomain` and
-calls `nsh_render::native::register_wgpu(components, "dcc.viewport",
-domain, NativeHost::default)`. `native/src/scene.rs`
+calls `nsh_render::register_wgpu(components, "dcc.viewport",
+domain, NativeHost::default)`. The facade is the one crate that pairs a
+backend with a platform: the platform crates depend only on the
+`nsh-render-core` contract, and the wgpu backend implements that contract,
+so neither knows the other. `native/src/scene.rs`
 holds the scene both presentation paths share: the mesh and ground grid, the
 orbit camera, input handling and the render pass; its WGSL lives in
 `native/src/shaders/scene.wgsl`. The names the TSX side and the scene share

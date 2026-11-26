@@ -19,34 +19,46 @@ vendor/nsh  (read-only upstream)
   └─ nsh-platform-macos / nsh-platform-windows
         └─ nsh-render-macos / nsh-render-windows
 
-nsh-render-macos / nsh-render-windows ──> nsh-render-component, nsh-render-wgpu
-nsh-render-wgpu / nsh-render-component / nsh-render-macos /
-nsh-render-windows / nsh-render-web ──> nsh-render-core
+nsh-render-wgpu ──> nsh-render-core
+nsh-render-component / nsh-render-macos / nsh-render-windows /
+nsh-render-web ──> nsh-render-core only
 ```
 
 - **`nsh-render`** is the user-facing facade and the only crate an
   application depends on. It re-exports the contract at its root and the
   enabled pieces under modules (`core`, `backend`, `wgpu`, `component`,
-  `native`, `web`). It is the only crate that pairs a backend with a platform.
+  `native`, `web`). It is the only crate that pairs a backend with a
+  platform: `register_wgpu` wraps a `WgpuDeviceDomain` in a
+  `WgpuRuntime<S>` and hands it to the platform's generic `register`.
 - **`nsh-render-core`** is the backend-neutral contract and the wire
   vocabulary. It depends only on `serde_json`; it does not depend on wgpu,
-  NSH or a platform.
+  NSH or a platform. Besides updates, input, frames and the wire protocol,
+  it owns the presenter seam (`Frame`, `SharedSurface`, `SharedFrame`,
+  `TexturePool`, `AdapterLuid`, `SharedHandles`, `TARGET_SLOTS`) and the
+  host seam (`Runtime`, `ViewHandle`, `FrameSink`, `EventSink`,
+  `RenderEvent`).
 - **`nsh-render-wgpu`** owns the wgpu device domain, the scene worker, the
-  GPU-side target pool and texel readback.
+  GPU-side target pool and texel readback. It implements the contract's
+  seams: `WgpuRuntime<S>` is a `Runtime`, `WgpuHandle` is a `ViewHandle`
+  and (on Windows) `SharedTexturePool` is a `TexturePool`; workers emit
+  `nsh_render_core::Frame` directly.
 - **`nsh-render-component`** owns the native-component host rules shared by
   the platform presenters: host props, capture environment variables,
   event forwarding, the frame gate, the JS pointer state machine and the
-  pre-spawn queue. It has no vendor or platform dependency, so its logic
-  is testable on any machine.
+  pre-spawn queue. It takes `Frame` and `EventSink` from the contract,
+  has no vendor, backend or platform dependency, so its logic is testable
+  on any machine.
 - **`nsh-render-macos` / `nsh-render-windows`** own the NSH component, the
   native view/window, the display side of the presenter, the platform clock
-  and input mapping.
+  and input mapping. Both are generic over `R: Runtime` and register any
+  runtime; they depend on the contract only, never on a backend.
 - **`nsh-render-web`** is the independent WebGPU offscreen presenter.
 
 The dependency direction is checked by `scripts/verify.sh`:
 `nsh-render-core` depends only on `serde_json`; the backend, component and
-platform crates depend on `nsh-render-core` and never on the facade; and
-`nsh-render-component` must not depend on NSH, a platform crate or an
+platform crates depend on `nsh-render-core` and never on the facade; the
+component and both platform crates must not depend on `nsh-render-wgpu`;
+and `nsh-render-component` must not depend on NSH, a platform crate or an
 Objective-C/Win32 binding. Only `nsh-render` depends on all of them: it is
 the single place that knows a backend × platform pair.
 
@@ -61,6 +73,9 @@ crates/nsh-render-core/src/
   update.rs           SceneUpdate, UpdateQueue (coalescing)
   input.rs            RenderInput, PointerInput, Key, Modifiers, ButtonMask
   frame.rs            PhysicalSize, RenderFrame, FrameGate
+  presenter.rs        Frame, SharedSurface, SharedFrame, TexturePool,
+                      AdapterLuid, SharedHandles, TARGET_SLOTS
+  host.rs             Runtime, ViewHandle, FrameSink, EventSink, RenderEvent
   presentation.rs     PresentMode (wire values unchanged)
   stats.rs            RenderStats
   readback.rs         ReadbackRequest/Result, MAX_READBACK_BYTES
@@ -68,7 +83,8 @@ crates/nsh-render-core/src/
   protocol.rs         events/props/codes, stats_json, error_json
 
 crates/nsh-render-wgpu/src/
-  lib.rs              public contract (handle, frame, scene traits) and spawn
+  lib.rs              public backend contract (handle, scene traits) and spawn
+  runtime.rs          WgpuRuntime: Runtime and ViewHandle implementations
   control.rs          ViewportControl: the one visible/continuous/rate/size/scale state
   clock.rs            DomainClock: vsync de-duplication, fan-out, rate aggregate
   device/             domain, adapter, context, options, cache, loss
@@ -93,6 +109,26 @@ crates/nsh-render-windows/src/  lib.rs, host.rs, presenter/{mod,shared,readback}
                                 composed.rs, clock.rs, capture.rs
 crates/nsh-render-web/src/      lib.rs (WebGPU offscreen presenter)
 ```
+
+## Native host seam
+
+A platform crate never names a backend type. It drives a
+`nsh_render_core::Runtime`: `spawn` creates one `ViewHandle` per view,
+`tick` drives the runtime's shared clock and the frame/event sinks carry
+`nsh_render_core::Frame` and `RenderEvent`. The scene type is opaque to the
+platform, so `register<R: Runtime>` and the host structs are generic.
+
+`nsh-render-wgpu` implements the seam: `WgpuRuntime<S>` is the `Runtime`,
+`WgpuHandle` the `ViewHandle` and `SharedTexturePool` (Windows) the
+`TexturePool` the presenter handshakes with. `Frame` has one variant per
+presentation path: CPU pixels (`Readback`), an opaque Apple `SharedSurface`
+valid for the present call, or a Windows `SharedFrame` carrying the pool,
+slot and produced-fence value.
+
+The Objective-C view class cannot be generic (`define_class!` does not
+support generic types), so `NativeRenderView` holds a type-erased
+`ErasedViewHandle` and an erased `ClockControl`; `MacHost<R>` and
+`Clock<R>` themselves are generic over `R`.
 
 ## GPU lifetime and ownership
 
@@ -196,8 +232,9 @@ or `readback`.
 Run `scripts/verify.sh` for the full local matrix (format, clippy with
 `-D warnings`, workspace tests, docs, the demo host, the facade feature
 matrix, Windows and wasm cross-checks, the demo wasm check and the
-dependency-direction check). Every step logs under `target/verify/` and any
-failure exits non-zero.
+dependency-direction check, which also enforces that no platform or
+component crate depends on `nsh-render-wgpu`). Every step logs under
+`target/verify/` and any failure exits non-zero.
 `scripts/verify.sh --quick` runs the host-only subset.
 
 On a Windows machine:
@@ -228,6 +265,9 @@ The web presenter is verified with `nsh run --target web` (wasm target,
   platform host.
 - Protocol strings live only in `nsh-render-core/src/protocol.rs` or
   `nsh-render-component`; other crates use the constants.
+- Platform and component crates speak the contract only: a backend type
+  (`WgpuDeviceDomain`, `WgpuHandle`, `SharedTexturePool`) must not appear
+  there. The facade is the one place that pairs them.
 - The control plane is lossless; the update plane is bounded and may drop
   (with the overload episode reported once).
 - `DeviceGeneration` owns the pool, the texel readback service and the

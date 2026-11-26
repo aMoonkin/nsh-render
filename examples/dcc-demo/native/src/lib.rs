@@ -29,7 +29,9 @@ fn components(components: &nsh_platform_macos::Components) {
     // reports the downgrade once as `targetChanged` (shown in STATUS).
     let mut options = RenderOptions::default();
     options.sample_count = 4;
-    nsh_render::register_component(components, protocol::COMPONENT, options, scene::Scene::new);
+    nsh_render::register_component(components, protocol::COMPONENT, options, || {
+        scene::Scene::new(scene::Picking::Runtime)
+    });
 }
 
 /// Registers the viewport on every generated Windows AppView: the same
@@ -43,5 +45,7 @@ fn components(components: &nsh_platform_windows::Components) {
     // once per viewport as `targetChanged`.
     let mut options = RenderOptions::default();
     options.sample_count = 4;
-    nsh_render::register_component(components, protocol::COMPONENT, options, scene::Scene::new);
+    nsh_render::register_component(components, protocol::COMPONENT, options, || {
+        scene::Scene::new(scene::Picking::Runtime)
+    });
 }

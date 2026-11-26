@@ -3,12 +3,13 @@
 //! private camera, gesture and shading types.
 
 use nsh_render::{
-    Modifiers, PhysicalSize, PointerButton, PointerInput, PointerPhase, RenderInput, SceneUpdate,
+    Modifiers, PhysicalSize, PickResult, PointerButton, PointerInput, PointerPhase, RenderInput,
+    SceneUpdate,
     scene::{Frame as DrawFrame, Scene as _, Shading as SceneShading, View},
 };
 use serde_json::{Value as JsonValue, json};
 
-use super::{Camera, PointerGesture, Scene, Shading};
+use super::{Camera, Picking, PointerGesture, Scene, Shading};
 use crate::protocol::{
     COMMAND_RESET_CAMERA, CUBE, EVENT_CAMERA_CHANGE, EVENT_SELECTION_CHANGED, FIELD_IDS,
     SHADING_MATERIAL, SHADING_NORMALS,
@@ -22,7 +23,11 @@ fn press(button: PointerButton, position: [f32; 2]) -> PointerInput {
 
 /// A scene that has described one frame, so it knows the view clicks use.
 fn ready_scene() -> (Scene, View) {
-    let mut scene = Scene::new();
+    ready_scene_with(Picking::Local)
+}
+
+fn ready_scene_with(picking: Picking) -> (Scene, View) {
+    let mut scene = Scene::new(picking);
     let view = View::new(PhysicalSize::new(320, 240), 1.0);
     let mut frame = DrawFrame::new();
     scene
@@ -149,7 +154,7 @@ fn clicking_empty_space_clears_the_selection() {
 
 #[test]
 fn a_click_is_held_until_the_first_view_is_known() {
-    let mut scene = Scene::new();
+    let mut scene = Scene::new(Picking::Local);
     click(&mut scene, [160.0, 120.0]);
     assert!(selection(&mut scene).is_none(), "no view was known yet");
 
@@ -158,6 +163,48 @@ fn a_click_is_held_until_the_first_view_is_known() {
     scene.frame(&view, &mut frame).expect("a frame applies");
     assert!(scene.selected);
     assert_eq!(selection(&mut scene), Some(json!([CUBE])));
+}
+
+#[test]
+fn a_runtime_click_is_recorded_as_a_pick_on_the_next_frame() {
+    let (mut scene, view) = ready_scene_with(Picking::Runtime);
+    click(&mut scene, [160.0, 120.0]);
+    assert!(
+        selection(&mut scene).is_none(),
+        "the runtime has not answered yet"
+    );
+
+    let mut frame = DrawFrame::new();
+    scene.frame(&view, &mut frame).expect("a frame applies");
+    let picks = frame.picks();
+    assert_eq!(picks.len(), 1, "the click became one pick");
+    assert_eq!(picks[0].position, [160.0, 120.0]);
+    let cube = scene.cube_draw.expect("the frame drew the cube");
+
+    scene.picked(PickResult {
+        request_id: picks[0].request_id,
+        position: picks[0].position,
+        draw: Some(cube),
+    });
+    assert!(scene.selected);
+    assert_eq!(selection(&mut scene), Some(json!([CUBE])));
+}
+
+#[test]
+fn a_runtime_answer_off_the_cube_clears_the_selection() {
+    let (mut scene, view) = ready_scene_with(Picking::Runtime);
+    click(&mut scene, [4.0, 4.0]);
+    let mut frame = DrawFrame::new();
+    scene.frame(&view, &mut frame).expect("a frame applies");
+    let pick = frame.picks()[0];
+
+    scene.picked(PickResult {
+        request_id: pick.request_id,
+        position: pick.position,
+        draw: None,
+    });
+    assert!(!scene.selected);
+    assert_eq!(selection(&mut scene), Some(json!([])));
 }
 
 #[test]
@@ -214,7 +261,8 @@ fn scrolling_zooms_and_emits_camera_change() {
 
 /// A headless wgpu worker over the demo scene: the same adapter and worker a
 /// native viewport drives, on a device domain with no window. It exercises
-/// the ray pick and the event drain end to end.
+/// runtime picking (the id pass and its asynchronous texel readback) and the
+/// event drain end to end.
 #[cfg(not(target_arch = "wasm32"))]
 mod worker {
     use std::{
@@ -230,7 +278,7 @@ mod worker {
     };
     use serde_json::Value as JsonValue;
 
-    use super::Scene;
+    use super::{Picking, Scene};
     use crate::protocol::{CUBE, EVENT_CAMERA_CHANGE, EVENT_SELECTION_CHANGED, FIELD_IDS};
 
     struct Rig {
@@ -259,7 +307,11 @@ mod worker {
                     }
                 })
             };
-            let handle = runtime.spawn(NeutralScene::new(Scene::new()), frame_sink, event_sink);
+            let handle = runtime.spawn(
+                NeutralScene::new(Scene::new(Picking::Runtime)),
+                frame_sink,
+                event_sink,
+            );
             handle.resize(PhysicalSize::new(320, 240));
             handle.set_scale_factor(1.0);
             Self {
@@ -325,7 +377,7 @@ mod worker {
     }
 
     #[test]
-    fn clicking_the_cube_selects_it_with_the_cpu_ray() {
+    fn clicking_the_cube_selects_it_through_the_runtime() {
         let rig = Rig::spawn();
         let ids = rig.click([160.0, 120.0]);
         assert_eq!(

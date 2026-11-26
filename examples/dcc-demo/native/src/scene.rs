@@ -4,10 +4,13 @@
 //!
 //! [`Scene`] implements [`nsh_render::scene::Scene`], so the native render
 //! worker and the web presenter draw exactly the same draw list. Picking is
-//! application state, not a drawing capability: a click is a CPU
-//! ray-versus-cube test against the current camera, and the resulting
-//! `selectionChanged` event is queued for the host. There is no shader, no
-//! id pass and no readback.
+//! a mode chosen at construction: [`Picking::Runtime`] records the click on
+//! the next frame and maps the runtime's [`PickResult`] back to the cube,
+//! while [`Picking::Local`] keeps the CPU ray-versus-cube test a scene can
+//! always implement itself. The native viewports use the runtime id pass;
+//! the web host, whose pointer protocol carries deltas rather than
+//! positions, uses the local fallback. Both queue the same
+//! `selectionChanged` event.
 
 use std::sync::Arc;
 
@@ -16,7 +19,8 @@ use std::time::Instant;
 
 use glam::{Mat4, Vec3, Vec4};
 use nsh_render::{
-    PhysicalSize, PointerButton, PointerInput, PointerPhase, RenderError, RenderInput, SceneUpdate,
+    DrawId, PhysicalSize, PickResult, PointerButton, PointerInput, PointerPhase, RenderError,
+    RenderInput, SceneUpdate,
     scene::{self, Frame as DrawFrame, Lines, Material, Mesh, Shading as SceneShading, View},
 };
 use serde_json::{Value as JsonValue, json};
@@ -284,19 +288,45 @@ impl Default for ViewSettings {
     }
 }
 
+/// How the scene turns a click into a selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Picking {
+    /// Record a pick on the next frame and map the runtime's answer to the
+    /// cube: the backend renders an id pass and reads one texel back.
+    Runtime,
+    /// Ray-test the cube on the CPU with the last frame's view. The
+    /// fallback a scene can always implement itself, and the only one the
+    /// web host can use: its pointer protocol carries deltas, not
+    /// positions.
+    Local,
+}
+
+impl Picking {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Runtime => "runtime (GPU id pass)",
+            Self::Local => "local (CPU ray test)",
+        }
+    }
+}
+
 /// The scene: its CPU state and the draw list it describes each frame.
 ///
-/// It owns the camera, view settings, input semantics, the CPU pick, the
-/// diagnostic probe and the events the host forwards. All of it survives a
-/// device restart; there are no GPU resources here, because the neutral
-/// vocabulary's renderer belongs to the backend.
+/// It owns the camera, view settings, input semantics, the picking mode,
+/// the diagnostic probe and the events the host forwards. All of it
+/// survives a device restart; there are no GPU resources here, because the
+/// neutral vocabulary's renderer belongs to the backend.
 pub(crate) struct Scene {
     camera: Camera,
     view: ViewSettings,
+    picking: Picking,
     cube: Mesh,
     grid_minor: Lines,
     grid_major: Lines,
-    /// The view of the last frame, in which pointer positions are resolved.
+    /// The id the latest frame handed the cube, valid for that frame only.
+    cube_draw: Option<DrawId>,
+    /// The view of the last frame, in which local pointer positions are
+    /// resolved.
     last_view: Option<View>,
     /// Frame-to-frame time for the turntable; native only, because
     /// `std::time::Instant` has no implementation on wasm32 and the web
@@ -308,8 +338,15 @@ pub(crate) struct Scene {
     /// The latest resolved click in logical points, for a host without a
     /// ray test of its own (the web placeholder selection).
     click: Option<[f32; 2]>,
-    /// A click waiting for a view to test against.
+    /// A local-mode click waiting for a view to test against.
     pending_pick: Option<[f32; 2]>,
+    /// Runtime-mode clicks waiting for the next frame to record them.
+    pending_runtime_picks: Vec<[f32; 2]>,
+    /// The runtime picks waiting for an answer: the request id and the cube
+    /// id of the frame that recorded the request.
+    awaiting_runtime: Vec<(u64, Option<DrawId>)>,
+    /// The next runtime request id.
+    next_request_id: u64,
     /// The `NSH_RENDER_PICK_AT` position waiting for the first frame.
     pick_at: Option<[f32; 2]>,
     /// Business events waiting for the host, in order.
@@ -317,19 +354,25 @@ pub(crate) struct Scene {
 }
 
 impl Scene {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(picking: Picking) -> Self {
+        log::info!("dcc viewport: {} picking", picking.label());
         Self {
             camera: Camera::default(),
             view: ViewSettings::default(),
+            picking,
             cube: cube_mesh(),
             grid_minor: grid_lines(false),
             grid_major: grid_lines(true),
+            cube_draw: None,
             last_view: None,
             #[cfg(not(target_arch = "wasm32"))]
             last_frame: None,
             selected: false,
             click: None,
             pending_pick: None,
+            pending_runtime_picks: Vec::new(),
+            awaiting_runtime: Vec::new(),
+            next_request_id: 0,
             pick_at: pick_at_from_env(),
             events: Vec::new(),
         }
@@ -416,7 +459,10 @@ impl Scene {
             PointerPhase::Up => {
                 if let Some(position) = self.camera.release() {
                     self.click = Some(position);
-                    self.pending_pick = Some(position);
+                    match self.picking {
+                        Picking::Runtime => self.pending_runtime_picks.push(position),
+                        Picking::Local => self.pending_pick = Some(position),
+                    }
                 }
             }
             PointerPhase::Cancel => self.camera.cancel(),
@@ -435,6 +481,37 @@ impl Scene {
             return;
         };
         self.selected = self.ray_hits_cube(&view, position);
+        self.emit_selection();
+    }
+
+    /// Records every waiting runtime click as a pick on this frame, which
+    /// is also the frame whose cube id an answer is compared with.
+    fn record_runtime_picks(&mut self, frame: &mut DrawFrame) {
+        for position in std::mem::take(&mut self.pending_runtime_picks) {
+            let request_id = self.next_request_id;
+            self.next_request_id += 1;
+            frame.pick(request_id, position);
+            self.awaiting_runtime.push((request_id, self.cube_draw));
+        }
+    }
+
+    /// Maps the runtime's answer to the selection: a pick on the cube id of
+    /// the frame that owed it selects the cube, anything else clears the
+    /// selection.
+    fn apply_pick_result(&mut self, result: PickResult) {
+        let Some(index) = self
+            .awaiting_runtime
+            .iter()
+            .position(|(request_id, _)| *request_id == result.request_id)
+        else {
+            return;
+        };
+        let (_, cube) = self.awaiting_runtime.remove(index);
+        self.selected = result.draw.is_some() && result.draw == cube;
+        self.emit_selection();
+    }
+
+    fn emit_selection(&mut self) {
         let ids: &[&str] = if self.selected { &[CUBE] } else { &[] };
         self.emit(EVENT_SELECTION_CHANGED, json!({ (FIELD_IDS): ids }));
     }
@@ -460,7 +537,8 @@ impl Scene {
     }
 
     /// Whether the camera ray through a logical viewport position hits the
-    /// cube. This is the CPU pick that replaces the id pass and readback.
+    /// cube. This is the local picking mode: the fallback the web host uses
+    /// and the `NSH_RENDER_PICK_AT` diagnostic exercises.
     fn ray_hits_cube(&self, view: &View, position: [f32; 2]) -> bool {
         let [width, height] = logical_size(*view);
         if width <= 0.0 || height <= 0.0 {
@@ -488,7 +566,7 @@ impl Scene {
 
 impl Default for Scene {
     fn default() -> Self {
-        Self::new()
+        Self::new(Picking::Local)
     }
 }
 
@@ -514,19 +592,28 @@ impl scene::Scene for Scene {
         frame.set_camera(self.camera.view_projection(view.size).to_cols_array_2d());
         frame.set_light(LIGHT_DIRECTION, LIGHT_COLOR, AMBIENT);
         let model = Mat4::IDENTITY.to_cols_array_2d();
-        frame.draw(
+        // Remember this frame's id: it is what a runtime answer compares
+        // against, and it is only valid for this frame.
+        self.cube_draw = Some(frame.draw(
             &self.cube,
             &Material {
                 base_color: CUBE_COLOR,
                 shading: self.view.shading.neutral(),
             },
             model,
-        );
+        ));
         frame.draw_lines(&self.grid_minor, GRID_MINOR_COLOR, model);
         frame.draw_lines(&self.grid_major, GRID_MAJOR_COLOR, model);
-        self.resolve_pending_pick();
+        match self.picking {
+            Picking::Runtime => self.record_runtime_picks(frame),
+            Picking::Local => self.resolve_pending_pick(),
+        }
         self.run_pick_at();
         Ok(())
+    }
+
+    fn picked(&mut self, result: PickResult) {
+        self.apply_pick_result(result);
     }
 }
 

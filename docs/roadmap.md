@@ -413,6 +413,16 @@ frame and logs the id, for unattended verification. The web host's pointer
 protocol carries deltas rather than positions, so it keeps the placeholder
 selection.
 
+**Under the neutral scene.** A pickable object starts at the draw list:
+`Frame::draw` returns a `DrawId`, the runtime keeps the frame's draw list,
+and the seam answers a `pick(position)` with the `DrawId` under it as a
+`RenderEvent` carrying the frame's `(generation, serial)` so a stale answer
+is dropped like a stale readback. The backend renders the id target only
+for a frame that owes a pick, and asks for a copyable target only then.
+`nsh-render-cpu` answers by rasterising ids; the wgpu backends reuse the
+readback service. The demo returns to GPU picking once this exists; its
+ray test stays as the fallback a scene can always implement itself.
+
 **Remaining.** Hover pick, box select, the normal/depth/UV buffers and
 their asynchronous queries, and selection arbitration across several
 viewports. A delivered readback result and an applied business update each

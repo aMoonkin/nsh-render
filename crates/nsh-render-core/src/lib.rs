@@ -5,16 +5,20 @@
 //!
 //! Each role lives in its own module: `update` (business updates and their
 //! queue), `input` (native input), `frame` (CPU frames and the presenter
-//! gate), `presentation` (how frames reach the screen), `stats` (what a
-//! worker reports), `readback` (texel readback requests), `error` (the
-//! error type) and [`protocol`] (the wire names, error codes and payload
-//! constructors). The crate root re-exports every public item, so callers
-//! keep using `nsh_render_core::…` paths.
+//! gate), `presenter` (the frames a platform presenter receives and the
+//! Windows shared-texture handshake), `host` (the runtime seam a platform
+//! host drives), `presentation` (how frames reach the screen), `stats`
+//! (what a worker reports), `readback` (texel readback requests), `error`
+//! (the error type) and [`protocol`] (the wire names, error codes and
+//! payload constructors). The crate root re-exports every public item, so
+//! callers keep using `nsh_render_core::…` paths.
 
 mod error;
 mod frame;
+mod host;
 mod input;
 mod presentation;
+mod presenter;
 pub mod protocol;
 mod readback;
 mod stats;
@@ -22,11 +26,17 @@ mod update;
 
 pub use error::RenderError;
 pub use frame::{FrameGate, PhysicalSize, RenderFrame};
+pub use host::{EventSink, FrameSink, RenderEvent, Runtime, ViewHandle};
 pub use input::{
     ButtonMask, GesturePhase, Key, KeyPhase, Modifiers, PointerButton, PointerDevice, PointerId,
     PointerInput, PointerPhase, RenderInput,
 };
 pub use presentation::PresentMode;
+#[cfg(target_vendor = "apple")]
+pub use presenter::SharedSurface;
+pub use presenter::{AdapterLuid, Frame, TARGET_SLOTS};
+#[cfg(target_os = "windows")]
+pub use presenter::{SharedFrame, SharedHandles, TexturePool};
 pub use readback::{MAX_READBACK_BYTES, ReadbackRequest, ReadbackResult};
 pub use stats::RenderStats;
 pub use update::{SceneUpdate, UpdateQueue};

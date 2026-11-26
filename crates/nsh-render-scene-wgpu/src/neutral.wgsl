@@ -29,7 +29,9 @@ struct VertexInput {
 };
 
 struct VertexOutput {
-    @builtin(position) position: vec4f,
+    // `@invariant` makes the id pass's `Equal` depth test see exactly the
+    // depth the colour pass wrote, as Metal (and other drivers) require.
+    @invariant @builtin(position) position: vec4f,
     @location(0) normal: vec3f,
 };
 

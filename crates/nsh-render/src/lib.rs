@@ -36,12 +36,34 @@ pub use nsh_render_web as web;
 
 /// Registers `name` as an NSH native component whose views render `scene`.
 ///
-/// The scene type and the device options are the application's; the backend
-/// and the platform's presenter are paired here, in the one crate that knows
-/// both. On a target without a native presenter (WebAssembly) this entry
-/// point does not exist.
+/// The name an application writes. The backend behind it is the one the
+/// facade enabled, so a second backend changes this function rather than the
+/// call sites. Today's single backend still takes its device domain
+/// explicitly: that parameter is the first thing a second backend replaces.
+///
+/// On a target without a native presenter (WebAssembly) this entry point
+/// does not exist.
 #[cfg(all(feature = "wgpu", any(target_os = "macos", target_os = "windows")))]
 pub fn register_component<S, F>(
+    components: &native::Components,
+    name: &'static str,
+    domain: nsh_render_wgpu::WgpuDeviceDomain,
+    make_scene: F,
+) where
+    S: nsh_render_wgpu::WgpuScene,
+    F: Fn() -> S + 'static,
+{
+    register_wgpu(components, name, domain, make_scene);
+}
+
+/// Registers `name` on the wgpu backend.
+///
+/// The backend-specific entry point: a wgpu scene plus the device domain its
+/// views share. The backend and the platform's presenter are paired here, in
+/// the one crate that knows both; [`register_component`] is the
+/// application-facing name.
+#[cfg(all(feature = "wgpu", any(target_os = "macos", target_os = "windows")))]
+pub fn register_wgpu<S, F>(
     components: &native::Components,
     name: &'static str,
     domain: nsh_render_wgpu::WgpuDeviceDomain,

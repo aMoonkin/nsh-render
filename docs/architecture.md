@@ -28,7 +28,8 @@ nsh-render-web ──> nsh-render-core only
   application depends on. It re-exports the contract at its root and the
   enabled pieces under modules (`core`, `backend`, `wgpu`, `component`,
   `native`, `web`). It is the only crate that pairs a backend with a
-  platform: `register_component` wraps a `WgpuDeviceDomain` in a
+  platform: `register_component` is the application-facing entry and
+  forwards to `register_wgpu`, which wraps a `WgpuDeviceDomain` in a
   `WgpuRuntime<S>` and hands it to the platform's generic `register`.
 - **`nsh-render-core`** is the backend-neutral contract and the wire
   vocabulary. It depends only on `serde_json`; it does not depend on wgpu,

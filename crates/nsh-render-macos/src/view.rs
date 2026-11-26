@@ -1,6 +1,6 @@
 //! The AppKit view: input forwarding, tracking and window lifecycle.
 
-use std::{cell::RefCell, ptr::NonNull};
+use std::{cell::RefCell, ptr::NonNull, sync::Arc};
 
 use block2::RcBlock;
 use nsh_platform_macos::{
@@ -18,16 +18,39 @@ use nsh_platform_macos::{
 use nsh_render_component::CaptureRequest;
 use nsh_render_core::{
     ButtonMask, Key, KeyPhase, PhysicalSize, PointerButton, PointerDevice, PointerId, PointerInput,
-    PointerPhase, RenderInput, SceneUpdate,
+    PointerPhase, RenderInput, SceneUpdate, ViewHandle,
 };
-use nsh_render_wgpu::WgpuHandle;
 
-use crate::{clock, input};
+use crate::clock::ClockControl;
+use crate::input;
+
+/// The object-safe subset of [`ViewHandle`] the view's callbacks call.
+/// `ViewHandle` requires `Clone`, so it cannot be used behind `dyn`; the
+/// view stores this adapter instead.
+pub(crate) trait ErasedViewHandle: Send + Sync + 'static {
+    fn update(&self, update: SceneUpdate);
+    fn set_scale_factor(&self, scale: f32);
+    fn resize(&self, size: PhysicalSize);
+}
+
+impl<H: ViewHandle> ErasedViewHandle for H {
+    fn update(&self, update: SceneUpdate) {
+        ViewHandle::update(self, update);
+    }
+
+    fn set_scale_factor(&self, scale: f32) {
+        ViewHandle::set_scale_factor(self, scale);
+    }
+
+    fn resize(&self, size: PhysicalSize) {
+        ViewHandle::resize(self, size);
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct NativeRenderViewIvars {
-    pub(crate) handle: RefCell<Option<WgpuHandle>>,
-    pub(crate) clock: RefCell<Option<clock::Clock>>,
+    pub(crate) handle: RefCell<Option<Arc<dyn ErasedViewHandle>>>,
+    pub(crate) clock: RefCell<Option<Box<dyn ClockControl>>>,
     /// The capture request, taken by the first frame it matches.
     pub(crate) capture: RefCell<Option<CaptureRequest>>,
     /// The pointer buttons currently held, in press order: the source of

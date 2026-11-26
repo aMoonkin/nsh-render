@@ -1,6 +1,6 @@
 //! The NSH native-component host: worker, presenter and window wiring.
 
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::Ordering};
 
 use dispatch2::DispatchQueue;
 use nsh_platform_macos::{
@@ -12,8 +12,7 @@ use nsh_platform_macos::{
     objc2_app_kit::NSView,
 };
 use nsh_render_component::{CaptureRequest, HostProp, forward_event, gated_frame_sink};
-use nsh_render_core::SceneUpdate;
-use nsh_render_wgpu::{WgpuDeviceDomain, WgpuFrame, WgpuHandle, WgpuScene};
+use nsh_render_core::{Frame, Runtime, SceneUpdate, ViewHandle};
 use objc2_core_foundation::CGRect;
 use objc2_quartz_core::kCAGravityResize;
 use serde_json::Value as JsonValue;
@@ -22,17 +21,17 @@ use crate::clock;
 use crate::presenter::MainThreadPresenter;
 use crate::view::{NativeRenderView, NativeRenderViewIvars, resize};
 
-pub(crate) struct MacHost {
+pub(crate) struct MacHost<R: Runtime> {
     view: Retained<NativeRenderView>,
-    handle: WgpuHandle,
+    handle: R::Handle,
     presenter: MainThreadPresenter,
 }
 
-impl MacHost {
-    pub(crate) fn new<S: WgpuScene>(
+impl<R: Runtime> MacHost<R> {
+    pub(crate) fn new(
         context: ComponentContext,
-        domain: WgpuDeviceDomain,
-        make_scene: &dyn Fn() -> S,
+        runtime: R,
+        make_scene: &dyn Fn() -> R::Scene,
     ) -> Self {
         let mtm = MainThreadMarker::new().expect("native components mount on the main thread");
         // SAFETY: NSView's designated initializer.
@@ -48,7 +47,7 @@ impl MacHost {
         let presenter = MainThreadPresenter::new(&view);
         let frame_sink = gated_frame_sink(presenter.alive.clone(), {
             let presenter = presenter.clone();
-            move |frame: WgpuFrame| {
+            move |frame: Frame| {
                 let presenter = presenter.clone();
                 DispatchQueue::main().exec_sync(move || presenter.present(frame));
             }
@@ -57,16 +56,19 @@ impl MacHost {
             let context = context.clone();
             move |name, data| context.emit(name, data)
         });
-        let handle = domain.spawn(make_scene(), frame_sink, event_sink);
-        view.ivars().handle.replace(Some(handle.clone()));
+        let handle = runtime.spawn(make_scene(), frame_sink, event_sink);
+        let erased: Arc<dyn crate::view::ErasedViewHandle> = Arc::new(handle.clone());
+        view.ivars().handle.replace(Some(erased));
         view.ivars()
             .self_weak
             .replace(Some(Weak::from_retained(&view)));
-        // The view's display link drives the domain's clock while the
+        // The view's display link drives the runtime's clock while the
         // viewport shows; dropped before the worker shuts down.
-        view.ivars()
-            .clock
-            .replace(Some(clock::Clock::new(&view, domain, handle.clone())));
+        view.ivars().clock.replace(Some(Box::new(clock::Clock::new(
+            &view,
+            runtime,
+            handle.clone(),
+        ))));
         view.ivars().capture.replace(CaptureRequest::from_env());
         resize(&view);
         Self {
@@ -77,7 +79,7 @@ impl MacHost {
     }
 }
 
-impl Drop for MacHost {
+impl<R: Runtime> Drop for MacHost<R> {
     fn drop(&mut self) {
         self.presenter.alive.store(false, Ordering::Release);
         // The clock goes first: no link fires and no notification reaches
@@ -90,7 +92,7 @@ impl Drop for MacHost {
     }
 }
 
-impl NativeComponent for MacHost {
+impl<R: Runtime> NativeComponent for MacHost<R> {
     fn view(&self) -> Retained<NSView> {
         Retained::into_super(self.view.clone())
     }

@@ -3,13 +3,13 @@
 //!
 //! While its view shows, the link fires on every vsync of the view's
 //! screen and drives the shared logical clock of the view's device domain
-//! ([`WgpuDeviceDomain::tick`]), which de-duplicates the callbacks of one
+//! ([`Runtime::tick`]), which de-duplicates the callbacks of one
 //! vsync (every view on a display fires) and fans a single tick out to
 //! its visible workers. AppKit fires a view's link only while the view's
 //! window shows on a screen; this module also reads the window's
 //! visibility ahead of the link (ordered out, minimized, off screen,
 //! occluded, a hidden app, a hidden or zero-sized view) and reports it to
-//! the worker ([`WgpuHandle::set_visible`]), so an invisible viewport
+//! the worker ([`ViewHandle::set_visible`]), so an invisible viewport
 //! receives no ticks and costs no wakeups, no rendering and no GPU work.
 //! The link is rebuilt when the view's window or screen changes and
 //! invalidated when the view goes away.
@@ -50,23 +50,61 @@ use nsh_platform_macos::{
         NSNotification, NSNotificationCenter, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes,
     },
 };
-use nsh_render_wgpu::{WgpuDeviceDomain, WgpuHandle};
+use nsh_render_core::{Runtime, ViewHandle};
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 
 use crate::view::NativeRenderView;
 
+/// The type-erased clock operations a view's input and lifecycle callbacks
+/// need. The view is one Objective-C class, so it cannot be generic over the
+/// runtime; the clock itself is.
+pub(crate) trait ClockControl {
+    /// The view's window or superview changed.
+    fn retarget(&self);
+    /// The view's own visibility may have changed.
+    fn update_visibility(&self);
+}
+
+/// What the display link and the notification blocks need from a clock.
+/// They find it by id in the thread-local map, as blocks cannot carry the
+/// generic `Rc`.
+trait ClockWake {
+    fn ticked(&self, link: &CADisplayLink);
+    fn update_visibility(&self);
+    fn retarget(&self);
+    fn apply_rate(&self);
+}
+
+impl<R: Runtime> ClockWake for RefCell<ClockState<R>> {
+    fn ticked(&self, link: &CADisplayLink) {
+        self.borrow_mut().ticked(link);
+    }
+
+    fn update_visibility(&self) {
+        self.borrow_mut().update_visibility();
+    }
+
+    fn retarget(&self) {
+        self.borrow_mut().retarget();
+    }
+
+    fn apply_rate(&self) {
+        self.borrow_mut().apply_rate();
+    }
+}
+
 thread_local! {
     /// The live clocks of this (main) thread, by id: the display link's
     /// target and the notification blocks find one by its id, as blocks
-    /// cannot carry the `Rc`.
-    static CLOCKS: RefCell<HashMap<u64, StdWeak<RefCell<ClockState>>>> = RefCell::default();
+    /// cannot carry the generic `Rc`.
+    static CLOCKS: RefCell<HashMap<u64, StdWeak<dyn ClockWake>>> = RefCell::default();
 }
 
 static NEXT_CLOCK_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The clock with `id`, if it still exists.
-fn find(id: u64) -> Option<Rc<RefCell<ClockState>>> {
-    CLOCKS.with(|clocks| clocks.borrow().get(&id).and_then(StdWeak::upgrade))
+fn find(id: u64) -> Option<Rc<dyn ClockWake>> {
+    CLOCKS.with(|clocks| clocks.borrow().get(&id).and_then(|weak| weak.upgrade()))
 }
 
 define_class!(
@@ -83,7 +121,7 @@ define_class!(
         #[unsafe(method(tick:))]
         fn tick(&self, link: &CADisplayLink) {
             match find(*self.ivars()) {
-                Some(clock) => clock.borrow_mut().ticked(link),
+                Some(clock) => clock.ticked(link),
                 None => link.invalidate(),
             }
         }
@@ -102,10 +140,10 @@ struct ForceHidden {
 
 /// What a view's clock keeps: the link armed on it, the observation of its
 /// window, and the visibility last reported to the worker.
-struct ClockState {
+struct ClockState<R: Runtime> {
     id: u64,
-    domain: WgpuDeviceDomain,
-    handle: WgpuHandle,
+    runtime: R,
+    handle: R::Handle,
     view: Weak<NativeRenderView>,
     mtm: MainThreadMarker,
     /// The armed link, and the (aggregate rate, screen's rate) it was
@@ -130,21 +168,17 @@ struct ClockState {
 
 /// A view's frame clock. Lives on the main thread, in the view's ivars;
 /// the component drops it before the worker is shut down.
-pub(crate) struct Clock(Rc<RefCell<ClockState>>);
+pub(crate) struct Clock<R: Runtime>(Rc<RefCell<ClockState<R>>>);
 
-impl Clock {
+impl<R: Runtime> Clock<R> {
     /// Arms the frame clock of `view`'s worker: observes the view's window
     /// and runs the view's display link while the viewport shows.
-    pub(crate) fn new(
-        view: &Retained<NativeRenderView>,
-        domain: WgpuDeviceDomain,
-        handle: WgpuHandle,
-    ) -> Self {
+    pub(crate) fn new(view: &Retained<NativeRenderView>, runtime: R, handle: R::Handle) -> Self {
         let mtm = MainThreadMarker::new().expect("native components mount on the main thread");
         let id = NEXT_CLOCK_ID.fetch_add(1, Ordering::Relaxed);
         let state = Rc::new(RefCell::new(ClockState {
             id,
-            domain: domain.clone(),
+            runtime: runtime.clone(),
             handle,
             view: Weak::from_retained(view),
             mtm,
@@ -159,14 +193,15 @@ impl Clock {
             tick_count: 0,
             rate_listener: 0,
         }));
-        CLOCKS.with(|clocks| clocks.borrow_mut().insert(id, Rc::downgrade(&state)));
-        // The domain's aggregate rate can change on any thread (another
+        let wake: Rc<dyn ClockWake> = state.clone();
+        CLOCKS.with(|clocks| clocks.borrow_mut().insert(id, Rc::downgrade(&wake)));
+        // The runtime's aggregate rate can change on any thread (another
         // viewport's worker applying its prop): re-arm this link on the
         // main queue, where the link lives.
-        state.borrow_mut().rate_listener = domain.add_frame_rate_listener(Arc::new(move || {
+        state.borrow_mut().rate_listener = runtime.add_frame_rate_listener(Arc::new(move || {
             DispatchQueue::main().exec_async(move || {
                 if let Some(clock) = find(id) {
-                    clock.borrow_mut().apply_rate();
+                    clock.apply_rate();
                 }
             });
         }));
@@ -183,7 +218,7 @@ impl Clock {
             } {
                 let block = RcBlock::new(move |_: NonNull<NSNotification>| {
                     if let Some(clock) = find(id) {
-                        clock.borrow_mut().update_visibility();
+                        clock.update_visibility();
                     }
                 });
                 // SAFETY: AppKit posts these on the main thread, where the
@@ -202,31 +237,31 @@ impl Clock {
         state.borrow_mut().retarget();
         Clock(state)
     }
+}
 
-    /// The view's window or superview changed: observe the new window and
-    /// re-evaluate the visibility (the link is re-armed for a new screen).
-    pub(crate) fn retarget(&self) {
+impl<R: Runtime> ClockControl for Clock<R> {
+    fn retarget(&self) {
         self.0.borrow_mut().retarget();
     }
 
-    /// The view's own visibility may have changed (`setHidden`, a resize
-    /// to or from nothing): re-read and apply it.
-    pub(crate) fn update_visibility(&self) {
+    fn update_visibility(&self) {
         self.0.borrow_mut().update_visibility();
     }
 }
 
-impl Drop for Clock {
+impl<R: Runtime> Drop for Clock<R> {
     fn drop(&mut self) {
         let mut state = self.0.borrow_mut();
         state.invalidate_link();
         state.unobserve();
-        state.domain.remove_frame_rate_listener(state.rate_listener);
+        state
+            .runtime
+            .remove_frame_rate_listener(state.rate_listener);
         let _ = CLOCKS.try_with(|clocks| clocks.borrow_mut().remove(&state.id));
     }
 }
 
-impl ClockState {
+impl<R: Runtime> ClockState<R> {
     /// The display link fired: drive the domain's logical clock with the
     /// vsync's timestamp and period, and run the diagnostic's schedule.
     fn ticked(&mut self, link: &CADisplayLink) {
@@ -242,7 +277,7 @@ impl ClockState {
         }
         let now = link.timestamp();
         let interval = (link.targetTimestamp() - now).max(0.0);
-        self.domain.tick(now, interval);
+        self.runtime.tick(now, interval);
         self.tick_count += 1;
         self.forced_hidden_step();
     }
@@ -271,7 +306,7 @@ impl ClockState {
                 log::warn!(
                     "NSH_RENDER_FORCE_HIDDEN: destroying the device while the viewport is hidden"
                 );
-                self.domain.force_device_lost();
+                self.runtime.force_device_lost();
             }
         } else {
             log::warn!(
@@ -347,7 +382,7 @@ impl ClockState {
     /// that. macOS 14's per-view link: it fires only while the view's
     /// window shows.
     fn ensure_link(&mut self, view: &NativeRenderView) {
-        let rate = self.domain.max_frame_rate();
+        let rate = self.runtime.max_frame_rate();
         let screen = screen_max(view, self.mtm);
         if self.link.is_some() && self.armed == Some((rate, screen)) {
             return;
@@ -364,7 +399,7 @@ impl ClockState {
         unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
         log::info!(
             "frame clock armed for domain {}: rate={rate:?} screen={screen} Hz",
-            self.domain.id()
+            self.runtime.id()
         );
         self.armed = Some((rate, screen));
         self.link = Some(link);
@@ -397,12 +432,12 @@ impl ClockState {
         let id = self.id;
         let changed = RcBlock::new(move |_: NonNull<NSNotification>| {
             if let Some(clock) = find(id) {
-                clock.borrow_mut().update_visibility();
+                clock.update_visibility();
             }
         });
         let moved = RcBlock::new(move |_: NonNull<NSNotification>| {
             if let Some(clock) = find(id) {
-                clock.borrow_mut().retarget();
+                clock.retarget();
             }
         });
         // SAFETY: immutable AppKit notification-name constants.

@@ -6,8 +6,7 @@ use std::sync::{
 };
 
 use nsh_platform_macos::objc2::{DefinedClass, rc::Retained, runtime::AnyObject};
-use nsh_render_core::RenderFrame;
-use nsh_render_wgpu::{SharedIOSurface, WgpuFrame};
+use nsh_render_core::{Frame, RenderFrame, SharedSurface};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetBytesPerRow,
     CGBitmapContextGetData, CGColorSpace, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
@@ -31,7 +30,7 @@ impl MainThreadPresenter {
         }
     }
 
-    pub(crate) fn present(self, frame: WgpuFrame) {
+    pub(crate) fn present(self, frame: Frame) {
         // The frame sink already gated the generation; a queued hop can
         // still outlive the component, so the liveness check stays.
         if !self.alive.load(Ordering::Acquire) {
@@ -51,11 +50,12 @@ unsafe impl Send for MainThreadPresenter {}
 // SAFETY: the same main-queue-only dereference rule permits sharing the value.
 unsafe impl Sync for MainThreadPresenter {}
 
-fn present(view: &NativeRenderView, frame: WgpuFrame) {
+fn present(view: &NativeRenderView, frame: Frame) {
     let serial = frame.serial();
     match frame {
-        WgpuFrame::Readback(frame) => present_readback(view, &frame),
-        WgpuFrame::Surface { surface, .. } => present_surface(view, &surface),
+        Frame::Readback(frame) => present_readback(view, &frame),
+        Frame::Surface(surface) => present_surface(view, &surface),
+        _ => {}
     }
     let capture = view
         .ivars()
@@ -67,16 +67,12 @@ fn present(view: &NativeRenderView, frame: WgpuFrame) {
     }
 }
 
-fn present_surface(view: &NativeRenderView, surface: &SharedIOSurface) {
-    // SAFETY: an IOSurface is a valid CALayer contents object and is retained
-    // for this call. No pixel mapping or CPU readback occurs on this path.
-    let object = unsafe {
-        Retained::retain(
-            (surface.as_ref() as *const nsh_render_wgpu::IOSurfaceRef)
-                .cast_mut()
-                .cast::<AnyObject>(),
-        )
-    };
+fn present_surface(view: &NativeRenderView, surface: &SharedSurface) {
+    // SAFETY: the renderer keeps the IOSurface alive across this call, an
+    // IOSurface is a valid CALayer contents object, and the reference is
+    // retained for this call. No pixel mapping or CPU readback occurs on
+    // this path.
+    let object = unsafe { Retained::retain(surface.as_ptr().as_ptr().cast::<AnyObject>()) };
     if let Some(layer) = view.layer() {
         // SAFETY: `object` holds a valid IOSurface.
         unsafe { layer.setContents(object.as_deref()) };

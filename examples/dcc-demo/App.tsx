@@ -605,7 +605,7 @@ function App() {
               onPress={() => turntable.set(!turntable())}
             />
             <Button
-              title={shading() === "normals" ? "Material colors" : "Normal colors"}
+              title={shading() === "normals" ? "Material colors" : "Flat shading"}
               onPress={() =>
                 shading.set(shading() === "normals" ? "material" : "normals")
               }

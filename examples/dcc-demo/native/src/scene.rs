@@ -257,6 +257,9 @@ impl Shading {
     }
 
     /// The vocabulary's shading mode for this prop value.
+    ///
+    /// `Normals` is the historical name of the mode: the vocabulary shades a
+    /// surface from its geometry, it does not paint normal vectors.
     fn neutral(self) -> SceneShading {
         match self {
             Self::Material => SceneShading::Lambert,

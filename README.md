@@ -147,9 +147,9 @@ declares `#[native_module("dcc-demo/native")]`, the app's UI set, which
 registers the `WebHost` class the web build presents through (see below),
 and `#[native_components(macos)]`, which calls
 `nsh_render::register_component(components, "dcc.viewport", options,
-scene::Scene::new)` with backend-neutral `RenderOptions` and the neutral
-scene; the facade builds the device domain the views share and wraps the
-scene in `NeutralScene`. The facade is the one crate that pairs a backend
+|| scene::Scene::new(Picking::Runtime))` with backend-neutral
+`RenderOptions` and the neutral scene; the facade builds the device domain
+the views share and wraps the scene in `NeutralScene`. The facade is the one crate that pairs a backend
 with a platform: the platform crates depend only on the `nsh-render-core`
 contract, and the wgpu backend implements that contract, so neither knows
 the other. `native/src/scene.rs` holds the scene both presentation paths

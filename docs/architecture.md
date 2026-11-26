@@ -26,8 +26,8 @@ nsh-render-windows / nsh-render-web ──> nsh-render-core
 
 - **`nsh-render`** is the user-facing facade and the only crate an
   application depends on. It re-exports the contract at its root and the
-  enabled pieces under modules (`core`, `wgpu`, `component`, `native`,
-  `web`). It is the only crate that pairs a backend with a platform.
+  enabled pieces under modules (`core`, `backend`, `wgpu`, `component`,
+  `native`, `web`). It is the only crate that pairs a backend with a platform.
 - **`nsh-render-core`** is the backend-neutral contract and the wire
   vocabulary. It depends only on `serde_json`; it does not depend on wgpu,
   NSH or a platform.

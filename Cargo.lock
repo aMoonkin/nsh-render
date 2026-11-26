@@ -1459,7 +1459,6 @@ dependencies = [
  "nsh-platform-windows",
  "nsh-render",
  "serde_json",
- "wgpu",
 ]
 
 [[package]]
@@ -1571,6 +1570,7 @@ dependencies = [
  "nsh-render-web",
  "nsh-render-wgpu",
  "nsh-render-windows",
+ "wgpu",
 ]
 
 [[package]]

@@ -11,6 +11,9 @@ nsh-render-core = { path = "../nsh-render-core" }
 nsh-render-wgpu = { path = "../nsh-render-wgpu", optional = true }
 nsh-render-component = { path = "../nsh-render-component", optional = true }
 
+# Re-exported for scene code: the one wgpu version the backend uses.
+wgpu.workspace = true
+
 # The platform crates already compile as empty crates on other targets (all
 # their dependencies are target-gated), so they are unconditional
 # dependencies here and platforms need no features.

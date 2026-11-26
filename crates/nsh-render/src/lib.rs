@@ -15,7 +15,13 @@ pub use nsh_render_core::*;
 pub use nsh_render_core as core;
 
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
-pub use nsh_render_wgpu as wgpu;
+pub use nsh_render_wgpu as backend;
+
+/// The raw wgpu crate the backend is built against.
+///
+/// Scene code takes its GPU types from here, so it cannot pull a second,
+/// incompatible wgpu version into the build.
+pub use wgpu;
 
 #[cfg(feature = "component")]
 pub use nsh_render_component as component;
@@ -35,4 +41,20 @@ pub mod prelude {
 
     #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
     pub use nsh_render_wgpu::*;
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::prelude::*;
+
+    #[test]
+    fn the_prelude_covers_the_contract_and_the_raw_wgpu_crate() {
+        let _mode: PresentMode = PresentMode::SharedTexture;
+        let extent = crate::wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        };
+        assert_eq!(extent.width, 1);
+    }
 }

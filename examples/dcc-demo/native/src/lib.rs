@@ -7,7 +7,9 @@ mod scene;
 
 use nsh_core::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
-use nsh_render::wgpu::{TargetPreference, WgpuDeviceDomain, WgpuOptions};
+use nsh_render::backend::{TargetPreference, WgpuDeviceDomain, WgpuOptions};
+#[cfg(target_os = "windows")]
+use nsh_render::wgpu;
 
 /// The crate's UI set, which `App.tsx` imports as `dcc-demo/native`. On
 /// native platforms it registers nothing to render: the viewport is

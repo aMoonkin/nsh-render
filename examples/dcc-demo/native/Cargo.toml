@@ -18,7 +18,6 @@ log.workspace = true
 nsh-core.workspace = true
 nsh-render.workspace = true
 serde_json.workspace = true
-wgpu.workspace = true
 
 # The vendor platform crates whose `Components` types appear in the
 # `#[native_components(...)]` registrations; the render platform crates

@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
+use nsh_render::wgpu::{self, util::DeviceExt};
 use nsh_render::{
     PhysicalSize, PointerButton, PointerInput, PointerPhase, ReadbackRequest, ReadbackResult,
     RenderError, SceneUpdate,
 };
 use serde_json::{Value as JsonValue, json};
-use wgpu::util::DeviceExt;
 
 use crate::protocol::{
     COMMAND_RESET_CAMERA, CUBE, EVENT_CAMERA_CHANGE, EVENT_SELECTION_CHANGED, FIELD_DISTANCE,

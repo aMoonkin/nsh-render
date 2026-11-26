@@ -107,11 +107,11 @@ check_dependency_direction() {
             violations=1
         fi
     done
-    # The backend, the component rules and every platform crate build on
+    # The backends, the component rules and every platform crate build on
     # the contract and never on the facade.
     local package deps
-    for package in nsh-render-wgpu nsh-render-component nsh-render-macos \
-        nsh-render-windows nsh-render-web; do
+    for package in nsh-render-wgpu nsh-render-cpu nsh-render-component \
+        nsh-render-macos nsh-render-windows nsh-render-web; do
         deps=$(deps_of "$package")
         if ! printf '%s\n' "$deps" | grep -qx nsh-render-core; then
             echo "$package does not depend on nsh-render-core"
@@ -122,6 +122,11 @@ check_dependency_direction() {
             violations=1
         fi
     done
+    # The software backend is independent of the wgpu backend.
+    if printf '%s\n' "$(deps_of nsh-render-cpu)" | grep -qx nsh-render-wgpu; then
+        echo "nsh-render-cpu depends on nsh-render-wgpu"
+        violations=1
+    fi
     if ! check_platform_contract_only; then
         violations=1
     fi
@@ -156,9 +161,9 @@ check_dependency_direction() {
 # Format the workspace members only. `--all` also walks local path
 # dependencies, which includes the read-only `vendor/nsh` submodule; its
 # committed files are not ours to reformat.
-step "format" cargo fmt -p nsh-render -p nsh-render-core -p nsh-render-wgpu \
-    -p nsh-render-component -p nsh-render-macos -p nsh-render-windows \
-    -p nsh-render-web -p nsh-dcc-demo-native -- --check
+step "format" cargo fmt -p nsh-render -p nsh-render-core -p nsh-render-cpu \
+    -p nsh-render-wgpu -p nsh-render-component -p nsh-render-macos \
+    -p nsh-render-windows -p nsh-render-web -p nsh-dcc-demo-native -- --check
 step "clippy" cargo clippy --workspace --all-targets -- -D warnings
 step "tests" cargo test --workspace
 step "docs" env "RUSTDOCFLAGS=-D warnings" cargo doc --workspace --no-deps
@@ -173,16 +178,17 @@ if [ "$QUICK" = 0 ]; then
     step "windows target check" \
         env CARGO_TARGET_DIR=target/wintgt \
         cargo check -p nsh-render -p nsh-render-windows -p nsh-render-component \
-        --target x86_64-pc-windows-msvc
+        -p nsh-render-cpu --target x86_64-pc-windows-msvc
     # Cross-compiling the tests catches test-only errors for the Windows
     # destruction-order and host suites, which run on a Windows machine.
     step "windows test check" \
         env CARGO_TARGET_DIR=target/wintgt \
         cargo check -p nsh-render-wgpu -p nsh-render-component -p nsh-render-windows \
-        --tests --target x86_64-pc-windows-msvc
+        -p nsh-render-cpu --tests --target x86_64-pc-windows-msvc
     step "wasm target check" \
         env CARGO_TARGET_DIR=target/wasmtgt \
-        cargo check -p nsh-render -p nsh-render-web --target wasm32-unknown-unknown
+        cargo check -p nsh-render -p nsh-render-web -p nsh-render-cpu \
+        --target wasm32-unknown-unknown
     step "demo wasm check" \
         env CARGO_TARGET_DIR=target/wasmtgt \
         cargo check -p nsh-dcc-demo-native --target wasm32-unknown-unknown

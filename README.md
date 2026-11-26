@@ -9,6 +9,13 @@ component, render worker, target pool, input transport and presentation.
 ## Current vertical slice
 
 - Backend-neutral `SceneUpdate`, native input, bounded update queue and frames.
+- A backend-neutral scene vocabulary (`nsh_render_core::scene`): a `Scene`
+  describes one frame as a draw list — meshes with flat or lambert
+  materials, line segments, a camera, a light and a clear color — in plain
+  arrays, never a rendering API. `nsh-render-cpu` is a deterministic
+  software implementation of the same seam: one worker thread per view,
+  depth-tested rasterisation into premultiplied RGBA8, and a committed
+  golden-image test proving the vocabulary renders without a GPU backend.
 - Backend-neutral `RenderOptions` (requested sample count and adapter
   preference) that `register_component` turns into the backend's device
   options, so an application registers a viewport without naming a device
@@ -296,8 +303,13 @@ scripts/verify.sh --quick  # host-only: fmt, clippy, tests, docs
 
 `scripts/verify.sh` runs formatting, clippy with `-D warnings`, the workspace
 tests, documentation, the demo host check, the Windows and wasm cross-checks,
-the demo's wasm check and the dependency-direction check. Every step logs
-under `target/verify/`.
+the demo's wasm check and the dependency-direction check (including that
+`nsh-render-cpu` depends on the contract and not on `nsh-render-wgpu`).
+Every step logs under `target/verify/`. The software backend's golden test
+compares its pixels with
+`crates/nsh-render-cpu/tests/golden/cube_on_grid_320x200.png` within a
+tolerance; regenerate it only after an intentional rendering change with
+`NSH_RENDER_CPU_UPDATE_GOLDEN=1 cargo test -p nsh-render-cpu --test golden`.
 
 On a machine with an unlocked GUI session, `scripts/smoke-macos.sh` launches
 the demo host through a temporary `.app` and captures the window to

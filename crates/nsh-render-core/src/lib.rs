@@ -7,12 +7,14 @@
 //! queue), `input` (native input), `frame` (CPU frames and the presenter
 //! gate), `presenter` (the frames a platform presenter receives and the
 //! Windows shared-texture handshake), `host` (the runtime seam a platform
-//! host drives), `options` (backend-neutral device options),
-//! `presentation` (how frames reach the screen), `stats` (what a worker
-//! reports), `readback` (texel readback requests), `error` (the error type)
-//! and [`protocol`] (the wire names, error codes and payload constructors).
-//! The crate root re-exports every public item, so callers keep using
-//! `nsh_render_core::…` paths.
+//! host drives), `options` (backend-neutral device options), `scene` (the
+//! backend-neutral draw vocabulary), `presentation` (how frames reach the
+//! screen), `stats` (what a worker reports), `readback` (texel readback
+//! requests), `error` (the error type) and [`protocol`] (the wire names,
+//! error codes and payload constructors). The crate root re-exports every
+//! public item, so callers keep using `nsh_render_core::…` paths; the one
+//! exception is the draw list, re-exported as [`DrawFrame`] so it does not
+//! shadow the presenter's [`Frame`].
 
 mod error;
 mod frame;
@@ -23,6 +25,7 @@ mod presentation;
 mod presenter;
 pub mod protocol;
 mod readback;
+pub mod scene;
 mod stats;
 mod update;
 
@@ -41,6 +44,8 @@ pub use presenter::{AdapterLuid, Frame, TARGET_SLOTS};
 #[cfg(target_os = "windows")]
 pub use presenter::{SharedFrame, SharedHandles, TexturePool};
 pub use readback::{MAX_READBACK_BYTES, ReadbackRequest, ReadbackResult};
+pub use scene::Frame as DrawFrame;
+pub use scene::{Draw, Light, Lines, Material, Mesh, Scene, Shading, View};
 pub use stats::RenderStats;
 pub use update::{SceneUpdate, UpdateQueue};
 

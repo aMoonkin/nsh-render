@@ -20,6 +20,7 @@ vendor/nsh  (read-only upstream)
         └─ nsh-render-macos / nsh-render-windows
 
 nsh-render-wgpu ──> nsh-render-core
+nsh-render-cpu  ──> nsh-render-core
 nsh-render-component / nsh-render-macos / nsh-render-windows /
 nsh-render-web ──> nsh-render-core only
 ```
@@ -45,6 +46,13 @@ nsh-render-web ──> nsh-render-core only
   seams: `WgpuRuntime<S>` is a `Runtime`, `WgpuHandle` is a `ViewHandle`
   and (on Windows) `SharedTexturePool` is a `TexturePool`; workers emit
   `nsh_render_core::Frame` directly.
+- **`nsh-render-cpu`** is the deterministic software backend. It
+  implements the same host seam with one worker thread per view, consumes
+  the backend-neutral `scene::Frame` draw list, rasterises it into
+  premultiplied RGBA8 with a depth buffer, and delivers
+  `nsh_render_core::Frame::Readback`. It depends only on the contract and
+  never on `nsh-render-wgpu`; it grants a sample count of 1 only and
+  documents that there is no neutral capability negotiation yet.
 - **`nsh-render-component`** owns the native-component host rules shared by
   the platform presenters: host props, capture environment variables,
   event forwarding, the frame gate, the JS pointer state machine and the
@@ -58,10 +66,11 @@ nsh-render-web ──> nsh-render-core only
 - **`nsh-render-web`** is the independent WebGPU offscreen presenter.
 
 The dependency direction is checked by `scripts/verify.sh`:
-`nsh-render-core` depends only on `serde_json`; the backend, component and
-platform crates depend on `nsh-render-core` and never on the facade; the
-component and both platform crates must not depend on `nsh-render-wgpu`;
-and `nsh-render-component` must not depend on NSH, a platform crate or an
+`nsh-render-core` depends only on `serde_json`; the backends, component and
+platform crates depend on `nsh-render-core` and never on the facade;
+`nsh-render-cpu` must not depend on `nsh-render-wgpu`; the component and
+both platform crates must not depend on `nsh-render-wgpu`; and
+`nsh-render-component` must not depend on NSH, a platform crate or an
 Objective-C/Win32 binding. Only `nsh-render` depends on all of them: it is
 the single place that knows a backend × platform pair.
 
@@ -80,11 +89,18 @@ crates/nsh-render-core/src/
                       AdapterLuid, SharedHandles, TARGET_SLOTS
   host.rs             Runtime, ViewHandle, FrameSink, EventSink, RenderEvent
   options.rs          RenderOptions, AdapterPreference
+  scene.rs            Scene, View, Frame (draw list), Mesh, Material,
+                      Shading, Lines, Light, Draw
   presentation.rs     PresentMode (wire values unchanged)
   stats.rs            RenderStats
   readback.rs         ReadbackRequest/Result, MAX_READBACK_BYTES
   error.rs            RenderError
   protocol.rs         events/props/codes, stats_json, error_json
+
+crates/nsh-render-cpu/src/
+  lib.rs              crate documentation and exports
+  runtime.rs          CpuRuntime/CpuHandle: Runtime and ViewHandle, worker
+  raster.rs           the software rasteriser (meshes, shading, lines)
 
 crates/nsh-render-wgpu/src/
   lib.rs              public backend contract (handle, scene traits) and spawn
@@ -243,8 +259,9 @@ Run `scripts/verify.sh` for the full local matrix (format, clippy with
 `-D warnings`, workspace tests, docs, the demo host, the facade feature
 matrix, Windows and wasm cross-checks, the demo wasm check and the
 dependency-direction check, which also enforces that no platform or
-component crate depends on `nsh-render-wgpu`). Every step logs under
-`target/verify/` and any failure exits non-zero.
+component crate depends on `nsh-render-wgpu` and that the software backend
+does not either). Every step logs under `target/verify/` and any failure
+exits non-zero.
 `scripts/verify.sh --quick` runs the host-only subset.
 
 On a Windows machine:
@@ -278,6 +295,11 @@ The web presenter is verified with `nsh run --target web` (wasm target,
 - Platform and component crates speak the contract only: a backend type
   (`WgpuDeviceDomain`, `WgpuHandle`, `SharedTexturePool`) must not appear
   there. The facade is the one place that pairs them.
+- `nsh-render-core/src/scene.rs` describes what to draw, never how: it must
+  not mention wgpu, a platform, a GPU, pipelines, buffers or passes, and
+  math crosses the seam as plain `[[f32; 4]; 4]` / `[f32; 3]` arrays.
+  Clipping, rasterisation and shading belong to `nsh-render-wgpu` and
+  `nsh-render-cpu`.
 - The control plane is lossless; the update plane is bounded and may drop
   (with the overload episode reported once).
 - `DeviceGeneration` owns the pool, the texel readback service and the

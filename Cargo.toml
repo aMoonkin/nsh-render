@@ -2,6 +2,7 @@
 members = [
     "crates/nsh-render",
     "crates/nsh-render-core",
+    "crates/nsh-render-cpu",
     "crates/nsh-render-wgpu",
     "crates/nsh-render-component",
     "crates/nsh-render-macos",
@@ -35,6 +36,7 @@ nsh-platform-macos = { path = "vendor/nsh/crates/nsh-platform-macos", default-fe
 nsh-platform-windows = { path = "vendor/nsh/crates/nsh-platform-windows", default-features = false }
 nsh-render = { path = "crates/nsh-render" }
 nsh-render-core = { path = "crates/nsh-render-core" }
+nsh-render-cpu = { path = "crates/nsh-render-cpu" }
 nsh-render-wgpu = { path = "crates/nsh-render-wgpu" }
 nsh-render-component = { path = "crates/nsh-render-component" }
 nsh-render-macos = { path = "crates/nsh-render-macos" }

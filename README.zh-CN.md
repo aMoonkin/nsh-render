@@ -8,6 +8,11 @@
 ## 当前垂直切片
 
 - 与后端无关的 `SceneUpdate`、原生输入、有界更新队列与帧。
+- 与后端无关的场景词汇（`nsh_render_core::scene`）：`Scene` 用绘制列表描述一帧——带
+  flat 或 lambert 材质的 mesh、线段、相机、光源与清屏色——全部使用普通数组，不提及任何
+  渲染 API。`nsh-render-cpu` 是同一套 seam 的确定性软件实现：每个视图一个 worker 线程，
+  带深度测试地光栅化为预乘 RGBA8，并用一张提交到仓库的黄金图测试证明该词汇无需 GPU
+  后端也能正确渲染。
 - 与后端无关的 `RenderOptions`（请求的采样数与 adapter 偏好），由 `register_component`
   转换成后端的设备选项，应用注册视口时不再需要命名 device domain。`register_wgpu` 仍是
   后端相关的逃生通道。在 Windows 上 wgpu 后端默认使用 D3D12，因为合成 presenter 通过
@@ -200,8 +205,12 @@ scripts/verify.sh --quick  # 仅宿主机：fmt、clippy、测试、文档
 ```
 
 `scripts/verify.sh` 依次运行格式化、`-D warnings` 的 clippy、workspace 测试、文档、
-demo host 检查、Windows/wasm 交叉检查、demo 的 wasm 检查以及依赖方向检查；每一步的日志在
-`target/verify/`。在未锁屏的 GUI 会话里，`scripts/smoke-macos.sh` 会把 demo host 包进临时
+demo host 检查、Windows/wasm 交叉检查、demo 的 wasm 检查以及依赖方向检查（包括
+`nsh-render-cpu` 只依赖契约、不依赖 `nsh-render-wgpu`）；每一步的日志在
+`target/verify/`。软件后端的黄金图测试会在容差内比较
+`crates/nsh-render-cpu/tests/golden/cube_on_grid_320x200.png`；只有在有意的渲染变更后
+才用 `NSH_RENDER_CPU_UPDATE_GOLDEN=1 cargo test -p nsh-render-cpu --test golden` 重新
+生成。在未锁屏的 GUI 会话里，`scripts/smoke-macos.sh` 会把 demo host 包进临时
 `.app` 启动并把窗口截图写入 `target/verify/smoke-macos.png`；锁屏时它以 SKIP（退出码 2）结束。
 
 要通过与 NSH 原生测试相同的 `cacheDisplayInRect:` 机制运行真实的 AppKit 渲染器并抓取窗口：

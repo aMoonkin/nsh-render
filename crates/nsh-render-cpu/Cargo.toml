@@ -1,0 +1,13 @@
+[package]
+name = "nsh-render-cpu"
+description = "Deterministic software rasterizing backend for nsh-render."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nsh-render-core.workspace = true
+
+[dev-dependencies]
+png.workspace = true

@@ -11,5 +11,4 @@ license.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 log.workspace = true
 nsh-render-core.workspace = true
-nsh-render-wgpu.workspace = true
 serde_json.workspace = true

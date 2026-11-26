@@ -5,8 +5,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use nsh_render_core::FrameGate;
-use nsh_render_wgpu::{FrameSink, WgpuFrame};
+use nsh_render_core::{Frame, FrameGate, FrameSink};
 
 /// Wraps a presenter in the host's liveness check and the frame gate: a
 /// frame is dropped when the component is gone or when it belongs to a
@@ -15,10 +14,10 @@ use nsh_render_wgpu::{FrameSink, WgpuFrame};
 /// elsewhere hops there itself.
 pub fn gated_frame_sink(
     alive: Arc<AtomicBool>,
-    present: impl Fn(WgpuFrame) + Send + Sync + 'static,
+    present: impl Fn(Frame) + Send + Sync + 'static,
 ) -> FrameSink {
     let gate = Mutex::new(FrameGate::default());
-    Arc::new(move |frame: WgpuFrame| {
+    Arc::new(move |frame: Frame| {
         if !alive.load(Ordering::Acquire) {
             return;
         }
@@ -37,12 +36,11 @@ mod tests {
     use std::sync::Mutex;
 
     use nsh_render_core::{PhysicalSize, RenderFrame};
-    use nsh_render_wgpu::WgpuFrame;
 
     use super::*;
 
-    fn frame(serial: u64, generation: u64) -> WgpuFrame {
-        WgpuFrame::Readback(RenderFrame {
+    fn frame(serial: u64, generation: u64) -> Frame {
+        Frame::Readback(RenderFrame {
             pixels: vec![0; 4],
             size: PhysicalSize::new(1, 1),
             serial,

@@ -3,8 +3,7 @@
 use std::sync::Arc;
 
 use nsh_render_core::protocol::events;
-use nsh_render_core::{error_json, stats_json};
-use nsh_render_wgpu::{EventSink, RenderEvent};
+use nsh_render_core::{EventSink, RenderEvent, error_json, stats_json};
 use serde_json::Value as JsonValue;
 
 /// Builds the event sink of a native component. Business events keep their

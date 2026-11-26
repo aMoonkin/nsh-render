@@ -6,7 +6,7 @@
 //! pointer command. This crate owns those rules once, as pure Rust over
 //! `nsh-render-core` types, so a host only supplies the platform side (a
 //! window, a presenter, a clock) and the same logic can be tested on any
-//! machine. It deliberately has no vendor or platform dependency.
+//! machine. It deliberately has no vendor, backend or platform dependency.
 //!
 //! Empty off native targets (WebAssembly), like NSH's other platform crates.
 

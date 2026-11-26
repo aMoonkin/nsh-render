@@ -9,9 +9,10 @@
 #![cfg(target_os = "macos")]
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub use nsh_platform_macos::Components;
-use nsh_render_core::Runtime;
+use nsh_render_core::FrameSource;
 
 mod capture;
 mod clock;
@@ -20,16 +21,13 @@ mod input;
 mod presenter;
 mod view;
 
-/// Registers a runtime as an NSH native component: `make_scene` produces the
-/// application scene for every mounted view.
-pub fn register<R: Runtime>(
-    components: &Components,
-    name: &'static str,
-    runtime: R,
-    make_scene: impl Fn() -> R::Scene + 'static,
-) {
+/// Registers a frame source as an NSH native component: every mounted view
+/// attaches to the source through the [`FrameSource`] contract and shows
+/// the frames it produces.
+pub fn register<S: FrameSource>(components: &Components, name: &'static str, source: S) {
+    let source = Arc::new(source);
     components.register(
         name,
-        Rc::new(move |context| Box::new(host::MacHost::new(context, runtime.clone(), &make_scene))),
+        Rc::new(move |context| Box::new(host::MacHost::new(context, source.clone()))),
     );
 }

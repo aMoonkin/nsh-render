@@ -2,17 +2,18 @@
 //! frame clock.
 //!
 //! While its view shows, the link fires on every vsync of the view's
-//! screen and drives the shared logical clock of the view's device domain
-//! ([`Runtime::tick`]), which de-duplicates the callbacks of one
+//! screen and drives a driven frame source's shared logical clock
+//! ([`FrameSource::tick`]), which de-duplicates the callbacks of one
 //! vsync (every view on a display fires) and fans a single tick out to
-//! its visible workers. AppKit fires a view's link only while the view's
-//! window shows on a screen; this module also reads the window's
-//! visibility ahead of the link (ordered out, minimized, off screen,
-//! occluded, a hidden app, a hidden or zero-sized view) and reports it to
-//! the worker ([`ViewHandle::set_visible`]), so an invisible viewport
-//! receives no ticks and costs no wakeups, no rendering and no GPU work.
-//! The link is rebuilt when the view's window or screen changes and
-//! invalidated when the view goes away.
+//! its visible workers. A pushing source owns its loop instead: no link
+//! is armed for it and it is never ticked. AppKit fires a view's link
+//! only while the view's window shows on a screen; this module also reads
+//! the window's visibility ahead of the link (ordered out, minimized, off
+//! screen, occluded, a hidden app, a hidden or zero-sized view) and
+//! reports it to the source ([`SourceView::set_visible`]), so an
+//! invisible viewport receives no ticks and costs no wakeups, no
+//! rendering and no GPU work. The link is rebuilt when the view's window
+//! or screen changes and invalidated when the view goes away.
 //!
 //! `NSH_RENDER_FORCE_HIDDEN=<ticks>[,destroy]` makes a viewport report
 //! itself hidden after every `<ticks>` fired link ticks and visible again
@@ -50,14 +51,14 @@ use nsh_platform_macos::{
         NSNotification, NSNotificationCenter, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes,
     },
 };
-use nsh_render_core::{Runtime, ViewHandle};
+use nsh_render_core::{FrameClock, FrameSource, SourceView};
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 
 use crate::view::NativeRenderView;
 
 /// The type-erased clock operations a view's input and lifecycle callbacks
 /// need. The view is one Objective-C class, so it cannot be generic over the
-/// runtime; the clock itself is.
+/// frame source; the clock itself is.
 pub(crate) trait ClockControl {
     /// The view's window or superview changed.
     fn retarget(&self);
@@ -75,7 +76,7 @@ trait ClockWake {
     fn apply_rate(&self);
 }
 
-impl<R: Runtime> ClockWake for RefCell<ClockState<R>> {
+impl<S: FrameSource> ClockWake for RefCell<ClockState<S>> {
     fn ticked(&self, link: &CADisplayLink) {
         self.borrow_mut().ticked(link);
     }
@@ -139,11 +140,15 @@ struct ForceHidden {
 }
 
 /// What a view's clock keeps: the link armed on it, the observation of its
-/// window, and the visibility last reported to the worker.
-struct ClockState<R: Runtime> {
+/// window, and the visibility last reported to the source.
+struct ClockState<S: FrameSource> {
     id: u64,
-    runtime: R,
-    handle: R::Handle,
+    source: Arc<S>,
+    /// The source's control channel for this view.
+    target: Arc<dyn SourceView>,
+    /// Whether the platform ticks this source: only a driven source gets a
+    /// link, ticks and rate listeners.
+    driven: bool,
     view: Weak<NativeRenderView>,
     mtm: MainThreadMarker,
     /// The armed link, and the (aggregate rate, screen's rate) it was
@@ -156,30 +161,36 @@ struct ClockState<R: Runtime> {
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     /// What the platform reports: the view and its window are on screen.
     platform_visible: bool,
-    /// What the worker was last told (the platform's anded with the
+    /// What the source was last told (the platform's anded with the
     /// diagnostic's).
     reported: bool,
     force_hidden: Option<ForceHidden>,
     /// The link ticks fired so far (the diagnostic's clock).
     tick_count: u64,
-    /// The id of this clock's frame-rate listener on the domain.
+    /// The id of this clock's frame-rate listener on the source.
     rate_listener: u64,
 }
 
 /// A view's frame clock. Lives on the main thread, in the view's ivars;
-/// the component drops it before the worker is shut down.
-pub(crate) struct Clock<R: Runtime>(Rc<RefCell<ClockState<R>>>);
+/// the component drops it before the source's view is shut down.
+pub(crate) struct Clock<S: FrameSource>(Rc<RefCell<ClockState<S>>>);
 
-impl<R: Runtime> Clock<R> {
-    /// Arms the frame clock of `view`'s worker: observes the view's window
-    /// and runs the view's display link while the viewport shows.
-    pub(crate) fn new(view: &Retained<NativeRenderView>, runtime: R, handle: R::Handle) -> Self {
+impl<S: FrameSource> Clock<S> {
+    /// Arms the frame clock of `view`'s source: observes the view's window
+    /// and, for a driven source, runs the view's display link while the
+    /// viewport shows.
+    pub(crate) fn new(
+        view: &Retained<NativeRenderView>,
+        source: Arc<S>,
+        target: Arc<dyn SourceView>,
+    ) -> Self {
         let mtm = MainThreadMarker::new().expect("native components mount on the main thread");
         let id = NEXT_CLOCK_ID.fetch_add(1, Ordering::Relaxed);
         let state = Rc::new(RefCell::new(ClockState {
             id,
-            runtime: runtime.clone(),
-            handle,
+            driven: source.clock() == FrameClock::Driven,
+            source,
+            target,
             view: Weak::from_retained(view),
             mtm,
             link: None,
@@ -187,7 +198,7 @@ impl<R: Runtime> Clock<R> {
             window: None,
             observers: Vec::new(),
             platform_visible: false,
-            // Workers start visible: only a hide is ever reported.
+            // Sources start visible: only a hide is ever reported.
             reported: true,
             force_hidden: ForceHidden::from_env(),
             tick_count: 0,
@@ -195,16 +206,21 @@ impl<R: Runtime> Clock<R> {
         }));
         let wake: Rc<dyn ClockWake> = state.clone();
         CLOCKS.with(|clocks| clocks.borrow_mut().insert(id, Rc::downgrade(&wake)));
-        // The runtime's aggregate rate can change on any thread (another
-        // viewport's worker applying its prop): re-arm this link on the
-        // main queue, where the link lives.
-        state.borrow_mut().rate_listener = runtime.add_frame_rate_listener(Arc::new(move || {
-            DispatchQueue::main().exec_async(move || {
-                if let Some(clock) = find(id) {
-                    clock.apply_rate();
-                }
+        // The source's aggregate rate can change on any thread (another
+        // viewport applying its prop): re-arm this link on the main queue,
+        // where the link lives. A pushing source is never ticked, so it has
+        // no rate to listen to.
+        let source = state.borrow().source.clone();
+        if state.borrow().driven {
+            let listener = Arc::new(move || {
+                DispatchQueue::main().exec_async(move || {
+                    if let Some(clock) = find(id) {
+                        clock.apply_rate();
+                    }
+                });
             });
-        }));
+            state.borrow_mut().rate_listener = source.add_frame_rate_listener(listener);
+        }
         // The app hiding or showing changes every window's visibility.
         {
             let mut state = state.borrow_mut();
@@ -239,7 +255,7 @@ impl<R: Runtime> Clock<R> {
     }
 }
 
-impl<R: Runtime> ClockControl for Clock<R> {
+impl<S: FrameSource> ClockControl for Clock<S> {
     fn retarget(&self) {
         self.0.borrow_mut().retarget();
     }
@@ -249,20 +265,20 @@ impl<R: Runtime> ClockControl for Clock<R> {
     }
 }
 
-impl<R: Runtime> Drop for Clock<R> {
+impl<S: FrameSource> Drop for Clock<S> {
     fn drop(&mut self) {
         let mut state = self.0.borrow_mut();
         state.invalidate_link();
         state.unobserve();
-        state
-            .runtime
-            .remove_frame_rate_listener(state.rate_listener);
+        if state.driven {
+            state.source.remove_frame_rate_listener(state.rate_listener);
+        }
         let _ = CLOCKS.try_with(|clocks| clocks.borrow_mut().remove(&state.id));
     }
 }
 
-impl<R: Runtime> ClockState<R> {
-    /// The display link fired: drive the domain's logical clock with the
+impl<S: FrameSource> ClockState<S> {
+    /// The display link fired: drive the source's logical clock with the
     /// vsync's timestamp and period, and run the diagnostic's schedule.
     fn ticked(&mut self, link: &CADisplayLink) {
         // A replaced link (the view changed window or screen) can still
@@ -277,7 +293,7 @@ impl<R: Runtime> ClockState<R> {
         }
         let now = link.timestamp();
         let interval = (link.targetTimestamp() - now).max(0.0);
-        self.runtime.tick(now, interval);
+        self.source.tick(now, interval);
         self.tick_count += 1;
         self.forced_hidden_step();
     }
@@ -302,11 +318,11 @@ impl<R: Runtime> ClockState<R> {
                 self.tick_count
             );
             self.report();
-            if destroy && !DESTROYED.swap(true, Ordering::Relaxed) {
+            if destroy && self.driven && !DESTROYED.swap(true, Ordering::Relaxed) {
                 log::warn!(
                     "NSH_RENDER_FORCE_HIDDEN: destroying the device while the viewport is hidden"
                 );
-                self.runtime.force_device_lost();
+                self.source.force_device_lost();
             }
         } else {
             log::warn!(
@@ -317,7 +333,7 @@ impl<R: Runtime> ClockState<R> {
         }
     }
 
-    /// Tells the worker the visibility it should act on, when it changed:
+    /// Tells the source the visibility it should act on, when it changed:
     /// the platform's anded with the diagnostic's.
     fn report(&mut self) {
         let visible =
@@ -326,11 +342,11 @@ impl<R: Runtime> ClockState<R> {
             return;
         }
         self.reported = visible;
-        self.handle.set_visible(visible);
+        self.target.set_visible(visible);
     }
 
     /// Re-reads the platform's visibility of the view and applies it: arms
-    /// or invalidates the link and reports a change to the worker.
+    /// or invalidates the link and reports a change to the source.
     fn update_visibility(&mut self) {
         let Some(view) = self.view.load() else {
             return;
@@ -364,7 +380,7 @@ impl<R: Runtime> ClockState<R> {
         self.report();
     }
 
-    /// The domain's aggregate frame-rate cap changed: re-arm the running
+    /// The source's aggregate frame-rate cap changed: re-arm the running
     /// link for it. An invisible viewport's link is armed afresh when it
     /// shows, so there is nothing to do for one.
     fn apply_rate(&mut self) {
@@ -377,12 +393,15 @@ impl<R: Runtime> ClockState<R> {
         self.ensure_link(&view);
     }
 
-    /// Arms the view's display link at the aggregate rate the domain asks
+    /// Arms the view's display link at the aggregate rate the source asks
     /// for on the view's screen, unless one already runs with exactly
     /// that. macOS 14's per-view link: it fires only while the view's
-    /// window shows.
+    /// window shows. A pushing source owns its loop: no link is armed.
     fn ensure_link(&mut self, view: &NativeRenderView) {
-        let rate = self.runtime.max_frame_rate();
+        if !self.driven {
+            return;
+        }
+        let rate = self.source.max_frame_rate();
         let screen = screen_max(view, self.mtm);
         if self.link.is_some() && self.armed == Some((rate, screen)) {
             return;
@@ -398,8 +417,8 @@ impl<R: Runtime> ClockState<R> {
         // SAFETY: the main run loop exists while the app runs.
         unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
         log::info!(
-            "frame clock armed for domain {}: rate={rate:?} screen={screen} Hz",
-            self.runtime.id()
+            "frame clock armed for source {}: rate={rate:?} screen={screen} Hz",
+            self.source.id()
         );
         self.armed = Some((rate, screen));
         self.link = Some(link);

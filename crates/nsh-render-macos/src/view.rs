@@ -18,38 +18,20 @@ use nsh_platform_macos::{
 use nsh_render_component::CaptureRequest;
 use nsh_render_core::{
     ButtonMask, Key, KeyPhase, PhysicalSize, PointerButton, PointerDevice, PointerId, PointerInput,
-    PointerPhase, RenderInput, SceneUpdate, ViewHandle,
+    PointerPhase, RenderInput, SceneUpdate, SourceView, UpdateSink,
 };
 
 use crate::clock::ClockControl;
 use crate::input;
 
-/// The object-safe subset of [`ViewHandle`] the view's callbacks call.
-/// `ViewHandle` requires `Clone`, so it cannot be used behind `dyn`; the
-/// view stores this adapter instead.
-pub(crate) trait ErasedViewHandle: Send + Sync + 'static {
-    fn update(&self, update: SceneUpdate);
-    fn set_scale_factor(&self, scale: f32);
-    fn resize(&self, size: PhysicalSize);
-}
-
-impl<H: ViewHandle> ErasedViewHandle for H {
-    fn update(&self, update: SceneUpdate) {
-        ViewHandle::update(self, update);
-    }
-
-    fn set_scale_factor(&self, scale: f32) {
-        ViewHandle::set_scale_factor(self, scale);
-    }
-
-    fn resize(&self, size: PhysicalSize) {
-        ViewHandle::resize(self, size);
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct NativeRenderViewIvars {
-    pub(crate) handle: RefCell<Option<Arc<dyn ErasedViewHandle>>>,
+    /// The source's control channel for this view: size, scale and
+    /// visibility flow through it.
+    pub(crate) view: RefCell<Option<Arc<dyn SourceView>>>,
+    /// The scene layer's update channel, when the source has one: input
+    /// and business updates for the view's scene.
+    pub(crate) updates: RefCell<Option<UpdateSink>>,
     pub(crate) clock: RefCell<Option<Box<dyn ClockControl>>>,
     /// The capture request, taken by the first frame it matches.
     pub(crate) capture: RefCell<Option<CaptureRequest>>,
@@ -320,8 +302,8 @@ define_class!(
 
 impl NativeRenderView {
     fn send(&self, update: SceneUpdate) {
-        if let Some(handle) = self.ivars().handle.borrow().as_ref() {
-            handle.update(update);
+        if let Some(updates) = self.ivars().updates.borrow().as_ref() {
+            updates(update);
         }
     }
 
@@ -455,16 +437,25 @@ impl NativeRenderView {
     }
 }
 
-pub(crate) fn resize(view: &NativeRenderView) {
+/// The view's physical extent and scale, as the frame source hears them.
+pub(crate) fn extent(view: &NativeRenderView) -> (PhysicalSize, f32) {
     let scale = view
         .window()
         .map_or(1.0, |window| window.backingScaleFactor());
     let bounds = view.bounds().size;
-    if let Some(handle) = view.ivars().handle.borrow().as_ref() {
-        handle.set_scale_factor(scale as f32);
-        handle.resize(PhysicalSize::new(
+    (
+        PhysicalSize::new(
             (bounds.width * scale).round().max(0.0) as u32,
             (bounds.height * scale).round().max(0.0) as u32,
-        ));
+        ),
+        scale as f32,
+    )
+}
+
+pub(crate) fn resize(view: &NativeRenderView) {
+    let (size, scale) = extent(view);
+    if let Some(target) = view.ivars().view.borrow().as_ref() {
+        target.set_scale_factor(scale);
+        target.resize(size);
     }
 }

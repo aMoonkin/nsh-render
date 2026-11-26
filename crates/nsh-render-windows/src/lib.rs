@@ -10,18 +10,19 @@
 //! its own swap chain, so moving, resizing or fading it does not repaint
 //! the window.
 //!
-//! Registration is lazy: the worker — and with it the domain's device — is
-//! spawned by the first `draw`, the first moment the host adapter's LUID
+//! Registration is lazy: the source's view — and with it the device — is
+//! attached by the first `draw`, the first moment the host adapter's LUID
 //! can be read from the window's device context. The component brings its
 //! own frame clock, because NSH's Windows host has no display link a
-//! component could arm.
+//! component could arm; a pushing source owns its loop instead.
 
 #![cfg(target_os = "windows")]
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub use nsh_platform_windows::Components;
-use nsh_render_core::Runtime;
+use nsh_render_core::FrameSource;
 
 mod capture;
 mod clock;
@@ -29,22 +30,13 @@ mod composed;
 mod host;
 mod presenter;
 
-/// Registers a runtime as an NSH native component: `make_scene` produces the
-/// application scene for every mounted view.
-pub fn register<R: Runtime>(
-    components: &Components,
-    name: &'static str,
-    runtime: R,
-    make_scene: impl Fn() -> R::Scene + 'static,
-) {
+/// Registers a frame source as an NSH native component: every mounted view
+/// attaches to the source through the [`FrameSource`] contract and shows
+/// the frames it produces.
+pub fn register<S: FrameSource>(components: &Components, name: &'static str, source: S) {
+    let source = Arc::new(source);
     components.register(
         name,
-        Rc::new(move |context| {
-            Box::new(host::WindowsHost::new(
-                context,
-                runtime.clone(),
-                &make_scene,
-            ))
-        }),
+        Rc::new(move |context| Box::new(host::WindowsHost::new(context, source.clone()))),
     );
 }

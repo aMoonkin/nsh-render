@@ -2,8 +2,7 @@
 
 This document records the crate and module boundaries, the ownership rules
 around the GPU, the wire protocol and the platform differences. It is the
-reference the framework's reviews and tests assume; `docs/refactor-plan.md`
-records the refactor that produced it.
+reference the framework's reviews and tests assume.
 
 ## Crates and dependency direction
 

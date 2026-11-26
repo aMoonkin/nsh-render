@@ -12,8 +12,8 @@
 #   scripts/verify.sh --quick    # host-only: fmt, clippy, tests, docs
 #   scripts/verify.sh --list     # print the steps without running them
 #
-# The wasm build needs an `llvm-ar` for cc-rs; the Homebrew LLVM on the
-# development machine provides it (see docs/refactor-plan.md §0.1).
+# The wasm build needs an `llvm-ar` for cc-rs; the Homebrew LLVM provides
+# it (`/opt/homebrew/opt/llvm/bin` on the development Mac).
 
 set -uo pipefail
 

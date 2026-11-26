@@ -335,12 +335,19 @@ EGL images, sync file descriptors and GSK/GTK renderer capability
 detection. GTK and wgpu may not share a device or even a graphics API, so
 the readback path stays.
 
-**Today.** No Linux presenter crate exists. The worker's asynchronous RGBA8
+**Today.** No Linux presenter crate exists, but the contract it will
+consume does: the frame-source seam (`FrameSource`, `SourceCapabilities`,
+`FrameKinds` in `nsh-render-core/src/source.rs`; see *Frame sources* in
+`docs/architecture.md`) is what a Linux host crate registers against,
+`FrameKinds::DMA_BUF` is already declared, and `nsh-render-wgpu` attaches
+through `RuntimeSource` unchanged. The worker's asynchronous RGBA8
 readback (`crates/nsh-render-wgpu/src/present/readback.rs`) is the portable path the
-Linux presenter starts from.
+Linux presenter starts from, and the CPU-readback kind is the fallback
+every source declares.
 
 **Remaining.** Everything above, beginning with the readback presenter and
-its capability detection.
+its capability detection — and the `Frame` variant for external memory
+that the declared `DMA_BUF` kind waits on.
 
 ### 8. Render target capability protocol — partial
 
@@ -363,7 +370,15 @@ count) in `WgpuOptions::target`, and the domain resolves it once at creation int
 the `TargetCapabilities` it actually grants — queryable as
 `WgpuDeviceDomain::capabilities` and `WgpuContext::capabilities`, with
 `target_format()` reading the granted format as the single source of
-truth. The granted format is always the platform's presentation format,
+truth. The display half of the negotiation has its own declaration now:
+a frame source states `SourceCapabilities` — the frame kinds it can
+produce on this platform (`FrameKinds`), its preferred `PresentMode`,
+the preferred representation's `FrameFormat` and the frames' `ColorSpace`
+— the host asks before paying for a handoff, and CPU readback is always
+declared (`crates/nsh-render-core/src/source.rs`);
+`WgpuDeviceDomain::frame_capabilities` derives the wgpu backend's
+declaration from the granted target capabilities. The granted format is
+always the platform's presentation format,
 and `copy_source` is always true as a capability; each pool requests
 `COPY_SRC` only when it actually copies — the CPU-readback presenter does
 every frame, the IOSurface and shared-texture presenters do not (they hand

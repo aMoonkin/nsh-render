@@ -33,6 +33,17 @@ worker, target pool, input transport and presentation.
   Windows the wgpu backend defaults to D3D12 because the composition
   presenter opens the renderer's shared textures through its D3D11/D2D
   device; `WgpuOptions::backends` overrides that policy.
+- A public frame-source contract below the scene layer, for
+  bring-your-own-renderer integrations: a `FrameSource` produces `Frame`
+  values for a view, declares its capabilities (the frame kinds it can
+  produce, its preferred presentation, format and color space — CPU
+  readback always available) and its clock mode — driven (the platform
+  ticks it) or pushing (the renderer owns its loop and presents within
+  the outlet's credits, so it never outruns the presenter). The platform
+  hosts consume that contract and nothing above it; the wgpu backend
+  crosses it through `RuntimeSource`, and `register_source` is the entry
+  point for a bare source. See *Frame sources* in
+  [docs/architecture.md](docs/architecture.md).
 - An AppView-scoped `WgpuDeviceDomain`: lazy initialization on a scene worker,
   shared Device/Queue and a type-checked resource cache for pipelines, buffers
   and other application resources.

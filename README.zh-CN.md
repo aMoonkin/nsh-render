@@ -24,6 +24,13 @@
   物体）的场景在 `Scene` 旁实现 `SceneEvents`。`register_wgpu` 仍是自定义 `WgpuScene`
   的后端相关逃生通道。在 Windows 上 wgpu 后端默认使用 D3D12，因为合成 presenter 通过
   自己的 D3D11/D2D 设备打开渲染器共享的纹理；`WgpuOptions::backends` 可覆盖该策略。
+- 场景层之下的公开 frame-source 契约，面向自带渲染器（Vulkan、Metal、自研引擎）的集成：
+  `FrameSource` 为一个视图产出 `Frame`，声明自己的能力（可产出的帧种类、首选呈现方式、
+  格式与色彩空间——CPU 回读始终可用）和时钟模式：driven（由平台 tick）或 pushing（渲染器
+  拥有自己的循环，在 outlet 的额度内呈现，绝不会超过 presenter 的释放速度）。平台 host 只消费
+  这套契约、不接触其上的场景层；wgpu 后端经由 `RuntimeSource` 跨越它，`register_source`
+  是裸 source 的注册入口。见 [docs/architecture.md](docs/architecture.md) 的 *Frame sources*
+  一节。
 - 以 AppView 为作用域的 `WgpuDeviceDomain`：在场景 worker 上懒初始化，共享 Device/Queue，
   并提供带类型检查的资源缓存，用于 pipeline、buffer 及其他应用资源。
 - 每个视图一个 wgpu worker：有序的场景更新、三个渲染/回读目标、背压与帧统计。

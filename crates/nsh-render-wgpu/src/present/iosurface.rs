@@ -84,9 +84,10 @@ fn slot(device: &wgpu::Device, size: PhysicalSize, sample_count: u32) -> Option<
                 sample_count,
                 dimension: wgpu::TextureDimension::D2,
                 format: FORMAT,
+                // Core Animation shows the surface itself; nothing copies
+                // this target, so it does not ask to be a copy source.
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             },
         )

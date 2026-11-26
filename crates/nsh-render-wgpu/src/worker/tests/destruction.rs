@@ -7,14 +7,10 @@ use crate::*;
 
 #[test]
 fn dropping_a_generation_releases_adopted_textures_before_the_device() {
-    // A shared-texture plan needs a D3D12 device: an NT handle cannot
-    // come from another backend, and the default leaves every backend
-    // open. The demo's Windows host pins the same backend for the same
-    // reason.
-    let domain = WgpuDeviceDomain::new(WgpuOptions {
-        backends: wgpu::Backends::DX12,
-        ..WgpuOptions::default()
-    });
+    // A shared-texture plan needs a D3D12 device: an NT handle cannot come
+    // from another backend. The backend's Windows default is DX12 for
+    // exactly this reason, so the default options are the test's options.
+    let domain = WgpuDeviceDomain::new(WgpuOptions::default());
     let events: EventSink = Arc::new(|_| {});
     let cx = domain.acquire(0, events).expect("a D3D12 test device");
     let size = PhysicalSize::new(64, 64);

@@ -7,9 +7,7 @@ mod scene;
 
 use nsh_core::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
-use nsh_render::backend::{TargetPreference, WgpuDeviceDomain, WgpuOptions};
-#[cfg(target_os = "windows")]
-use nsh_render::wgpu;
+use nsh_render::RenderOptions;
 
 /// The crate's UI set, which `App.tsx` imports as `dcc-demo/native`. On
 /// native platforms it registers nothing to render: the viewport is
@@ -28,44 +26,31 @@ fn components(components: &nsh_platform_macos::Components) {
     // Requesting 4x MSAA exercises the negotiation path in a real app: MSAA
     // is not implemented yet, so the domain grants 1x and each viewport
     // reports the downgrade once as `targetChanged` (shown in STATUS).
-    let domain = WgpuDeviceDomain::new(WgpuOptions {
-        target: TargetPreference {
-            sample_count: 4,
-            ..Default::default()
-        },
-        ..Default::default()
-    });
+    let mut options = RenderOptions::default();
+    options.sample_count = 4;
     nsh_render::register_component(
         components,
         protocol::COMPONENT,
-        domain,
+        options,
         hosts::NativeHost::default,
     );
 }
 
 /// Registers the viewport on every generated Windows AppView: the same
 /// scene and the same options as the macOS registration, presented as
-/// Direct2D bitmaps.
+/// Direct2D bitmaps. The backend's Windows policy pins the device to D3D12,
+/// which is what the composition presenter can share textures with.
 #[cfg(target_os = "windows")]
 #[native_components(windows)]
 fn components(components: &nsh_platform_windows::Components) {
     // The same 4x MSAA request as on macOS: granted as 1x and reported
     // once per viewport as `targetChanged`.
-    let domain = WgpuDeviceDomain::new(WgpuOptions {
-        // The host composes with Direct3D 11 and Direct2D: only a D3D12
-        // device can share textures with it, so the domain never falls
-        // back to Vulkan here.
-        backends: wgpu::Backends::DX12,
-        target: TargetPreference {
-            sample_count: 4,
-            ..Default::default()
-        },
-        ..Default::default()
-    });
+    let mut options = RenderOptions::default();
+    options.sample_count = 4;
     nsh_render::register_component(
         components,
         protocol::COMPONENT,
-        domain,
+        options,
         hosts::NativeHost::default,
     );
 }

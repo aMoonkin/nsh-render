@@ -28,16 +28,18 @@ nsh-render-web ──> nsh-render-core only
   application depends on. It re-exports the contract at its root and the
   enabled pieces under modules (`core`, `backend`, `wgpu`, `component`,
   `native`, `web`). It is the only crate that pairs a backend with a
-  platform: `register_component` is the application-facing entry and
-  forwards to `register_wgpu`, which wraps a `WgpuDeviceDomain` in a
-  `WgpuRuntime<S>` and hands it to the platform's generic `register`.
+  platform: `register_component` is the application-facing entry, takes
+  backend-neutral `RenderOptions`, builds the backend's device domain and
+  forwards to `register_wgpu`; that backend-specific entry wraps a
+  `WgpuDeviceDomain` in a `WgpuRuntime<S>` and hands it to the platform's
+  generic `register`.
 - **`nsh-render-core`** is the backend-neutral contract and the wire
   vocabulary. It depends only on `serde_json`; it does not depend on wgpu,
-  NSH or a platform. Besides updates, input, frames and the wire protocol,
-  it owns the presenter seam (`Frame`, `SharedSurface`, `SharedFrame`,
-  `TexturePool`, `AdapterLuid`, `SharedHandles`, `TARGET_SLOTS`) and the
-  host seam (`Runtime`, `ViewHandle`, `FrameSink`, `EventSink`,
-  `RenderEvent`).
+  NSH or a platform. Besides updates, input, frames, device options
+  (`RenderOptions`, `AdapterPreference`) and the wire protocol, it owns the
+  presenter seam (`Frame`, `SharedSurface`, `SharedFrame`, `TexturePool`,
+  `AdapterLuid`, `SharedHandles`, `TARGET_SLOTS`) and the host seam
+  (`Runtime`, `ViewHandle`, `FrameSink`, `EventSink`, `RenderEvent`).
 - **`nsh-render-wgpu`** owns the wgpu device domain, the scene worker, the
   GPU-side target pool and texel readback. It implements the contract's
   seams: `WgpuRuntime<S>` is a `Runtime`, `WgpuHandle` is a `ViewHandle`
@@ -77,6 +79,7 @@ crates/nsh-render-core/src/
   presenter.rs        Frame, SharedSurface, SharedFrame, TexturePool,
                       AdapterLuid, SharedHandles, TARGET_SLOTS
   host.rs             Runtime, ViewHandle, FrameSink, EventSink, RenderEvent
+  options.rs          RenderOptions, AdapterPreference
   presentation.rs     PresentMode (wire values unchanged)
   stats.rs            RenderStats
   readback.rs         ReadbackRequest/Result, MAX_READBACK_BYTES
@@ -223,6 +226,12 @@ or `readback`.
   **domain-wide paint gate**, not per-view: a covered viewport of a painting
   domain can still receive ticks. Per-view visibility needs a host callback
   and is future work.
+- **Windows**: the wgpu backend's default is `wgpu::Backends::DX12`. The
+  composition presenter opens shared textures through its D3D11/D2D device,
+  and only a D3D12 texture can be shared with it, so the default never falls
+  back to Vulkan. `WgpuOptions::backends` is the documented escape hatch;
+  applications that never name `WgpuOptions` get the policy through
+  `register_component` and `RenderOptions`.
 - Windows frames reach the screen through a shared D3D12 texture copied into
   a window-owned snapshot, or through CPU readback when the shared path is
   unavailable; a capture run selects readback because a shared frame has no

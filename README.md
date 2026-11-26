@@ -9,6 +9,13 @@ component, render worker, target pool, input transport and presentation.
 ## Current vertical slice
 
 - Backend-neutral `SceneUpdate`, native input, bounded update queue and frames.
+- Backend-neutral `RenderOptions` (requested sample count and adapter
+  preference) that `register_component` turns into the backend's device
+  options, so an application registers a viewport without naming a device
+  domain. `register_wgpu` stays the backend-specific escape hatch. On
+  Windows the wgpu backend defaults to D3D12 because the composition
+  presenter opens the renderer's shared textures through its D3D11/D2D
+  device; `WgpuOptions::backends` overrides that policy.
 - An AppView-scoped `WgpuDeviceDomain`: lazy initialization on a scene worker,
   shared Device/Queue and a type-checked resource cache for pipelines, buffers
   and other application resources.
@@ -52,8 +59,9 @@ component, render worker, target pool, input transport and presentation.
   `TargetCapabilities` it grants (`WgpuContext::capabilities`), and any gap
   is reported once per viewport as a `targetChanged` event with the
   requested values, the granted capabilities and the reasons — never a
-  silent substitution. The demo requests 4× MSAA, which is not implemented,
-  and its status line shows the granted 1×.
+  silent substitution. The demo requests 4× MSAA through `RenderOptions`
+  (`sample_count`), which is not implemented, and its status line shows the
+  granted 1×.
 - `frameStats` carries the runtime facts: which presenter is live
   (`iosurface`, `sharedTexture`, `dmaBuf` or `readback`), the target's size
   and bytes, the target pool's occupancy, and per-second update, encode and
@@ -117,9 +125,10 @@ status bar — and declares the viewport with
 dependency is the `nsh-render` facade. Its root `native/src/lib.rs`
 declares `#[native_module("dcc-demo/native")]`, the app's UI set, which
 registers the `WebHost` class the web build presents through (see below),
-and `#[native_components(macos)]`, which creates one `WgpuDeviceDomain` and
-calls `nsh_render::register_component(components, "dcc.viewport",
-domain, NativeHost::default)`. The facade is the one crate that pairs a
+and `#[native_components(macos)]`, which calls
+`nsh_render::register_component(components, "dcc.viewport", options,
+NativeHost::default)` with backend-neutral `RenderOptions`; the facade builds
+the device domain the views share. The facade is the one crate that pairs a
 backend with a platform: the platform crates depend only on the
 `nsh-render-core` contract, and the wgpu backend implements that contract,
 so neither knows the other. `native/src/scene.rs`

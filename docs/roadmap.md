@@ -311,8 +311,10 @@ dropped at the sink (`FrameGate`), and
 `NSH_RENDER_CAPTURE`/`NSH_RENDER_CAPTURE_AFTER` write one presented frame as
 a PNG — the only verification without a desktop session. The demo registers
 the same `NativeHost` as `dcc.viewport` through
-`#[native_components(windows)]`, pins the domain to `wgpu::Backends::DX12`
-(`WgpuOptions::backends`), and `deviceReady` reports the granted backend,
+`#[native_components(windows)]`; the wgpu backend's Windows default is
+`wgpu::Backends::DX12` (only a D3D12 device can share textures with the
+D3D11/D2D host, and `WgpuOptions::backends` stays the escape hatch), and
+`deviceReady` reports the granted backend,
 the adapter and its LUID (`{domainId, backend, adapter, adapterLuid,
 generation, zeroCopy}`). `zeroCopy` describes the pool the generation built
 when it became ready; `presentMode` stays the live answer.

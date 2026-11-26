@@ -7,16 +7,18 @@
 //! queue), `input` (native input), `frame` (CPU frames and the presenter
 //! gate), `presenter` (the frames a platform presenter receives and the
 //! Windows shared-texture handshake), `host` (the runtime seam a platform
-//! host drives), `presentation` (how frames reach the screen), `stats`
-//! (what a worker reports), `readback` (texel readback requests), `error`
-//! (the error type) and [`protocol`] (the wire names, error codes and
-//! payload constructors). The crate root re-exports every public item, so
-//! callers keep using `nsh_render_core::…` paths.
+//! host drives), `options` (backend-neutral device options),
+//! `presentation` (how frames reach the screen), `stats` (what a worker
+//! reports), `readback` (texel readback requests), `error` (the error type)
+//! and [`protocol`] (the wire names, error codes and payload constructors).
+//! The crate root re-exports every public item, so callers keep using
+//! `nsh_render_core::…` paths.
 
 mod error;
 mod frame;
 mod host;
 mod input;
+mod options;
 mod presentation;
 mod presenter;
 pub mod protocol;
@@ -31,6 +33,7 @@ pub use input::{
     ButtonMask, GesturePhase, Key, KeyPhase, Modifiers, PointerButton, PointerDevice, PointerId,
     PointerInput, PointerPhase, RenderInput,
 };
+pub use options::{AdapterPreference, RenderOptions};
 pub use presentation::PresentMode;
 #[cfg(target_vendor = "apple")]
 pub use presenter::SharedSurface;

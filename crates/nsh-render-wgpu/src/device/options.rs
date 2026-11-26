@@ -2,16 +2,25 @@
 
 use std::time::Duration;
 
+#[cfg(target_os = "windows")]
+use nsh_render_core::AdapterPreference;
+use nsh_render_core::RenderOptions;
+
 use crate::capabilities::TargetPreference;
 use crate::device::AdapterLuid;
 
 /// Configuration shared by all scenes in one device domain.
 #[derive(Debug, Clone)]
 pub struct WgpuOptions {
-    /// The wgpu backends the domain may create its device on. A platform
-    /// whose presenter interoperates with a specific graphics API pins it
-    /// (Windows: `wgpu::Backends::DX12`, which a D3D11/Direct2D host can
-    /// share textures with); the default leaves every native backend open.
+    /// The wgpu backends the domain may create its device on.
+    ///
+    /// The default is backend policy: on Windows it is
+    /// `wgpu::Backends::DX12` because the composition presenter opens the
+    /// renderer's shared textures through its D3D11/D2D device, and only a
+    /// D3D12 texture can be shared with it; elsewhere every native backend
+    /// is open. This field is the escape hatch: a set value replaces the
+    /// policy, e.g. to fall back to Vulkan on a Windows machine without
+    /// D3D12.
     pub backends: wgpu::Backends,
     /// The adapter the domain must create its device on, as a Windows
     /// adapter LUID (`None`: wgpu's default selection). Creation then
@@ -51,7 +60,7 @@ pub struct WgpuOptions {
 impl Default for WgpuOptions {
     fn default() -> Self {
         Self {
-            backends: wgpu::Backends::PRIMARY,
+            backends: default_backends(),
             adapter: None,
             power_preference: wgpu::PowerPreference::HighPerformance,
             required_features: wgpu::Features::empty(),
@@ -63,6 +72,38 @@ impl Default for WgpuOptions {
             target: TargetPreference::default(),
             frame_rate: None,
         }
+    }
+}
+
+impl From<RenderOptions> for WgpuOptions {
+    /// Maps the application's backend-neutral wishes onto this backend's
+    /// options: the sample count becomes the target preference's sample
+    /// count, and a Windows adapter LUID becomes the adapter pin. Every
+    /// other option keeps the backend's default, including the Windows
+    /// D3D12 backend policy.
+    fn from(options: RenderOptions) -> Self {
+        let mut wgpu = Self::default();
+        wgpu.target.sample_count = options.sample_count;
+        #[cfg(target_os = "windows")]
+        if let AdapterPreference::Luid(luid) = options.adapter {
+            wgpu.adapter = Some(luid);
+        }
+        wgpu
+    }
+}
+
+/// The default backend policy. On Windows a D3D12 device is the only one
+/// the composition presenter can share textures with (it opens them through
+/// a D3D11/D2D device), so DX12 is the default there; elsewhere every
+/// native backend stays open. `WgpuOptions::backends` overrides it.
+fn default_backends() -> wgpu::Backends {
+    #[cfg(target_os = "windows")]
+    {
+        wgpu::Backends::DX12
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        wgpu::Backends::PRIMARY
     }
 }
 
@@ -113,5 +154,41 @@ impl RecoveryOptions {
     /// resets the restart budget.
     pub(crate) fn stable_for(&self) -> Duration {
         self.max_backoff.saturating_mul(8)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_options_map_onto_the_target_preference() {
+        let options = WgpuOptions::from(RenderOptions::default());
+        assert_eq!(options.target.sample_count, 1);
+        let mut requested = RenderOptions::default();
+        requested.sample_count = 4;
+        assert_eq!(WgpuOptions::from(requested).target.sample_count, 4);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_windows_default_is_dx12_and_a_luid_becomes_the_pin() {
+        let options = WgpuOptions::default();
+        assert_eq!(options.backends, wgpu::Backends::DX12);
+        assert_eq!(options.adapter, None);
+        let luid = AdapterLuid::new(1, 2);
+        let requested = RenderOptions {
+            adapter: AdapterPreference::Luid(luid),
+            ..RenderOptions::default()
+        };
+        assert_eq!(WgpuOptions::from(requested).adapter, Some(luid));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn the_default_leaves_every_native_backend_open() {
+        let options = WgpuOptions::default();
+        assert_eq!(options.backends, wgpu::Backends::PRIMARY);
+        assert_eq!(options.adapter, None);
     }
 }

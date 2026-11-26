@@ -8,6 +8,10 @@
 ## 当前垂直切片
 
 - 与后端无关的 `SceneUpdate`、原生输入、有界更新队列与帧。
+- 与后端无关的 `RenderOptions`（请求的采样数与 adapter 偏好），由 `register_component`
+  转换成后端的设备选项，应用注册视口时不再需要命名 device domain。`register_wgpu` 仍是
+  后端相关的逃生通道。在 Windows 上 wgpu 后端默认使用 D3D12，因为合成 presenter 通过
+  自己的 D3D11/D2D 设备打开渲染器共享的纹理；`WgpuOptions::backends` 可覆盖该策略。
 - 以 AppView 为作用域的 `WgpuDeviceDomain`：在场景 worker 上懒初始化，共享 Device/Queue，
   并提供带类型检查的资源缓存，用于 pipeline、buffer 及其他应用资源。
 - 每个视图一个 wgpu worker：有序的场景更新、三个渲染/回读目标、背压与帧统计。
@@ -35,7 +39,8 @@
 - 最终渲染目标的能力可协商、可查询：应用声明 `TargetPreference`，domain 一次性解析出实际
   授予的 `TargetCapabilities`（`WgpuContext::capabilities`）；请求与授予之间的任何落差都会
   由每个视口以一次 `targetChanged` 事件上报——携带请求值、授予的能力和原因——绝不静默替换。
-  示例请求了尚未实现的 4× MSAA，其状态栏显示实际授予的 1×。
+  示例通过 `RenderOptions`（`sample_count`）请求了尚未实现的 4× MSAA，其状态栏显示实际
+  授予的 1×。
 - `frameStats` 携带运行时事实：当前实际生效的 presenter（`iosurface`、`sharedTexture`、
   `dmaBuf` 或 `readback`）、目标尺寸与字节数、目标池占用，以及每秒的 update / encode /
   present 耗时——回退到 CPU 回读不会被误认成零拷贝路径。
@@ -62,9 +67,9 @@ ray casting 或 BVH。
 wgpu 后端实现该契约，两者互不相识。
 它的根 `native/src/lib.rs` 声明 `#[native_module("dcc-demo/native")]`，即应用的 UI set
 （其中注册了 web 构建用来呈现的 `WebHost` class，见下文），以及
-`#[native_components(macos)]`，后者创建一个 `WgpuDeviceDomain` 并调用
-`nsh_render::register_component(components, "dcc.viewport", domain,
-NativeHost::default)`。`native/src/scene.rs` 存放两条呈现路径共用的场景：mesh 与地面网格、orbit 相机、
+`#[native_components(macos)]`，后者用与后端无关的 `RenderOptions` 调用
+`nsh_render::register_component(components, "dcc.viewport", options,
+NativeHost::default)`，由门面构建视口共享的 device domain。`native/src/scene.rs` 存放两条呈现路径共用的场景：mesh 与地面网格、orbit 相机、
 输入处理和 render pass；WGSL 在 `native/src/shaders/scene.wgsl`。TSX 与场景共享的协议名
 （props、commands、events）在 `native/src/protocol.rs`。`native/src/hosts/native.rs`
 在 native（macOS/Windows）的 wgpu worker 上驱动它；其中没有布局代码。

@@ -38,8 +38,11 @@ pub use nsh_render_web as web;
 ///
 /// The name an application writes. The backend behind it is the one the
 /// facade enabled, so a second backend changes this function rather than the
-/// call sites. Today's single backend still takes its device domain
-/// explicitly: that parameter is the first thing a second backend replaces.
+/// call sites. The application states what it wants from the device as
+/// backend-neutral [`RenderOptions`]; the facade builds the backend's device
+/// domain from them, so no application code names one. [`register_wgpu`]
+/// stays the backend-specific escape hatch for options `RenderOptions`
+/// cannot express.
 ///
 /// On a target without a native presenter (WebAssembly) this entry point
 /// does not exist.
@@ -47,21 +50,24 @@ pub use nsh_render_web as web;
 pub fn register_component<S, F>(
     components: &native::Components,
     name: &'static str,
-    domain: nsh_render_wgpu::WgpuDeviceDomain,
+    options: RenderOptions,
     make_scene: F,
 ) where
     S: nsh_render_wgpu::WgpuScene,
     F: Fn() -> S + 'static,
 {
+    let domain =
+        nsh_render_wgpu::WgpuDeviceDomain::new(nsh_render_wgpu::WgpuOptions::from(options));
     register_wgpu(components, name, domain, make_scene);
 }
 
 /// Registers `name` on the wgpu backend.
 ///
 /// The backend-specific entry point: a wgpu scene plus the device domain its
-/// views share. The backend and the platform's presenter are paired here, in
-/// the one crate that knows both; [`register_component`] is the
-/// application-facing name.
+/// views share. Use it when the application needs options beyond
+/// [`RenderOptions`] (the backend's limits, its target preference or its
+/// frame-rate fallback); [`register_component`] is the application-facing
+/// name and builds the domain from backend-neutral options.
 #[cfg(all(feature = "wgpu", any(target_os = "macos", target_os = "windows")))]
 pub fn register_wgpu<S, F>(
     components: &native::Components,

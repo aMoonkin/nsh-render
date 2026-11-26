@@ -11,6 +11,5 @@ log.workspace = true
 nsh-platform-windows.workspace = true
 nsh-render-core.workspace = true
 nsh-render-component.workspace = true
-nsh-render-wgpu.workspace = true
 png.workspace = true
 serde_json.workspace = true

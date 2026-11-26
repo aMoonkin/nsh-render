@@ -19,12 +19,9 @@ use nsh_render_component::{
     gated_frame_sink,
 };
 use nsh_render_core::{
-    Modifiers, PhysicalSize, RenderError, RenderInput, SceneUpdate,
+    AdapterLuid, EventSink, Frame, Modifiers, PhysicalSize, RenderError, RenderEvent, RenderInput,
+    Runtime, SceneUpdate, SharedFrame, TexturePool, ViewHandle,
     protocol::{codes, events},
-};
-use nsh_render_wgpu::{
-    AdapterLuid, EventSink, RenderEvent, SharedTexturePool, WgpuDeviceDomain, WgpuFrame,
-    WgpuHandle, WgpuScene,
 };
 use serde_json::{Value as JsonValue, json};
 
@@ -39,13 +36,13 @@ use nsh_platform_windows::windows::Win32::Graphics::DirectComposition::{
     IDCompositionDesktopDevice, IDCompositionVisual2,
 };
 
-pub(crate) struct WindowsHost {
+pub(crate) struct WindowsHost<R: Runtime> {
     /// Set false before the worker shuts down: no frame callback may
     /// invalidate the window after that.
     alive: Arc<AtomicBool>,
     /// The newest frame the worker's callback accepted, taken by the next
     /// `draw`.
-    latest: Arc<Mutex<Option<WgpuFrame>>>,
+    latest: Arc<Mutex<Option<Frame>>>,
     /// `draw`'s side: the trait hands out `&self` there, so the cached
     /// bitmap, the resize bookkeeping and the capture request live in a
     /// cell, touched from the window's thread only.
@@ -62,16 +59,16 @@ pub(crate) struct WindowsHost {
     /// The viewport's content when it is composed, made by the first
     /// placement: the visuals the window stacks and the surface they show.
     composed: RefCell<Option<ComposedPresenter>>,
-    /// The domain this viewport's worker belongs to, kept so the first
+    /// The runtime this viewport's worker belongs to, kept so the first
     /// `draw` can pin it to the host's adapter before any device exists.
-    domain: WgpuDeviceDomain,
+    runtime: R,
     /// Everything needed to spawn the worker, taken by the first `draw`:
     /// the host adapter's LUID is only knowable from a live device context,
-    /// so the worker — and with it the domain's device — starts on the
+    /// so the worker — and with it the runtime's device — starts on the
     /// first paint, not at registration.
-    spawn: RefCell<Option<Box<dyn FnOnce() -> WgpuHandle>>>,
+    spawn: RefCell<Option<Box<dyn FnOnce() -> R::Handle>>>,
     /// The worker, once the first `draw` spawned it.
-    handle: RefCell<Option<WgpuHandle>>,
+    handle: RefCell<Option<R::Handle>>,
     /// Worker-bound messages received before the worker existed, replayed
     /// in order right after the spawn.
     pending: RefCell<PreSpawnQueue>,
@@ -82,18 +79,18 @@ pub(crate) struct WindowsHost {
     events: EventSink,
 }
 
-impl WindowsHost {
-    pub(crate) fn new<S: WgpuScene>(
+impl<R: Runtime> WindowsHost<R> {
+    pub(crate) fn new(
         context: ComponentContext,
-        domain: WgpuDeviceDomain,
-        make_scene: &dyn Fn() -> S,
+        runtime: R,
+        make_scene: &dyn Fn() -> R::Scene,
     ) -> Self {
         let alive = Arc::new(AtomicBool::new(true));
-        let latest: Arc<Mutex<Option<WgpuFrame>>> = Arc::new(Mutex::new(None));
+        let latest: Arc<Mutex<Option<Frame>>> = Arc::new(Mutex::new(None));
         let frame_sink = gated_frame_sink(alive.clone(), {
             let context = context.clone();
             let latest = latest.clone();
-            move |frame: WgpuFrame| {
+            move |frame: Frame| {
                 *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
                 context.redraw();
             }
@@ -104,24 +101,24 @@ impl WindowsHost {
         });
         let events = event_sink.clone();
         let spawn = {
-            let domain = domain.clone();
+            let runtime = runtime.clone();
             let scene = make_scene();
-            move || domain.spawn(scene, frame_sink, event_sink)
+            move || runtime.spawn(scene, frame_sink, event_sink)
         };
-        // One clock per device domain: every viewport of a domain must feed
+        // One clock per device runtime: every viewport of a runtime must feed
         // the workers the same time base, or the rate window and the tick
         // interval of one viewport would see another's epochs. The thread
-        // stops with the last viewport of the domain and is never joined,
+        // stops with the last viewport of the runtime and is never joined,
         // so dropping a viewport never blocks the window.
-        let domain_id = domain.id();
-        let clock = clock_for(&domain);
+        let domain_id = runtime.id();
+        let clock = clock_for(&runtime);
         // `NSH_RENDER_CAPTURE` writes one presented frame as a PNG: with no
         // desktop session it is the only way to verify a real run.
         // `NSH_RENDER_CAPTURE_AFTER=<serial>` delays the capture past the
         // first frames (default 8), so a run can capture a settled or a
         // recovered viewport instead of the startup one.
         let capture = CaptureRequest::from_env();
-        let pending_capacity = domain.update_capacity();
+        let pending_capacity = runtime.update_capacity();
         Self {
             alive,
             latest,
@@ -134,7 +131,7 @@ impl WindowsHost {
                 capture,
                 ..PresenterState::default()
             }),
-            domain,
+            runtime,
             spawn: RefCell::new(Some(Box::new(spawn))),
             handle: RefCell::new(None),
             pending: RefCell::new(PreSpawnQueue::new(pending_capacity)),
@@ -158,7 +155,7 @@ impl WindowsHost {
         };
         match host_adapter_luid(dc) {
             Some(luid) => {
-                let pinned = self.domain.pin_adapter(luid);
+                let pinned = self.runtime.pin_adapter(luid);
                 if pinned != luid {
                     log::warn!(
                         "nsh-render-windows: the host adapter {luid:?} differs from the domain's \
@@ -207,7 +204,7 @@ impl WindowsHost {
             None => {
                 if !self.pending.borrow_mut().push(message) && !self.pending_overflow_warned {
                     self.pending_overflow_warned = true;
-                    let capacity = self.domain.update_capacity();
+                    let capacity = self.runtime.update_capacity();
                     log::warn!(
                         "nsh-render-windows: the window never painted and {capacity} messages \
                          are queued; dropping further ones until the first draw"
@@ -273,7 +270,7 @@ impl WindowsHost {
         &self,
         dc: &ID2D1DeviceContext,
         state: &mut PresenterState,
-        pool: &Arc<SharedTexturePool>,
+        pool: &Arc<dyn TexturePool>,
         slot: usize,
         value: u64,
         size: PhysicalSize,
@@ -364,7 +361,7 @@ impl WindowsHost {
             return;
         };
         match frame {
-            WgpuFrame::Readback(frame) => {
+            Frame::Readback(frame) => {
                 if state
                     .bitmap
                     .as_ref()
@@ -387,13 +384,13 @@ impl WindowsHost {
                     capture_frame(capture.path(), &frame);
                 }
             }
-            WgpuFrame::Shared {
+            Frame::Shared(SharedFrame {
                 pool,
                 slot,
                 value,
                 size: frame_size,
                 ..
-            } => {
+            }) => {
                 // A capture needs pixels and a shared frame has none: a capture
                 // run presents through readback instead, so the frame can be
                 // dumped. One pool rebuild, once.
@@ -413,6 +410,7 @@ impl WindowsHost {
                     self.prepare_shared(dc, state, &pool, slot, value, frame_size, scale);
                 }
             }
+            _ => {}
         }
     }
 
@@ -443,7 +441,7 @@ pub(crate) fn host_adapter_luid(dc: &ID2D1DeviceContext) -> Option<AdapterLuid> 
     host_devices(dc).map(|host| host.luid)
 }
 
-impl Drop for WindowsHost {
+impl<R: Runtime> Drop for WindowsHost<R> {
     fn drop(&mut self) {
         // No frame callback may invalidate the window after this.
         self.alive.store(false, Ordering::Release);
@@ -456,7 +454,7 @@ impl Drop for WindowsHost {
     }
 }
 
-impl NativeComponent for WindowsHost {
+impl<R: Runtime> NativeComponent for WindowsHost<R> {
     fn composed(&self) -> bool {
         self.compose
     }

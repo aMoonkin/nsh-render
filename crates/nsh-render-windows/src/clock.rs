@@ -11,13 +11,13 @@ use std::{
 };
 
 use nsh_platform_windows::windows::Win32::Graphics::Dwm::DwmFlush;
-use nsh_render_wgpu::WgpuDeviceDomain;
+use nsh_render_core::Runtime;
 
 /// How long after the last `draw` the clock keeps ticking.
 const IDLE: Duration = Duration::from_millis(500);
 
-/// One device domain's clock: the thread that ticks its workers and the
-/// paint signal that gates it.
+/// One runtime's clock: the thread that ticks its workers and the paint
+/// signal that gates it.
 pub(crate) struct DomainClockDriver {
     /// Set false when the domain's last viewport dropped: the thread exits
     /// on its next turn.
@@ -32,11 +32,11 @@ pub(crate) struct DomainClockDriver {
 /// The clocks of the process, by domain id.
 static CLOCKS: OnceLock<Mutex<HashMap<u64, Arc<DomainClockDriver>>>> = OnceLock::new();
 
-/// The clock of `domain`, started on the first viewport that asks.
-pub(crate) fn clock_for(domain: &WgpuDeviceDomain) -> Arc<DomainClockDriver> {
+/// The clock of `runtime`, started on the first viewport that asks.
+pub(crate) fn clock_for<R: Runtime>(runtime: &R) -> Arc<DomainClockDriver> {
     let clocks = CLOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut clocks = clocks.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(shared) = clocks.get(&domain.id()) {
+    if let Some(shared) = clocks.get(&runtime.id()) {
         shared.users.fetch_add(1, Ordering::Relaxed);
         return shared.clone();
     }
@@ -46,12 +46,12 @@ pub(crate) fn clock_for(domain: &WgpuDeviceDomain) -> Arc<DomainClockDriver> {
         users: AtomicUsize::new(1),
     });
     let thread_shared = shared.clone();
-    let thread_domain = domain.clone();
+    let thread_runtime = runtime.clone();
     thread::Builder::new()
-        .name(format!("nsh-render clock {}", domain.id()))
-        .spawn(move || clock_loop(thread_domain, thread_shared))
+        .name(format!("nsh-render clock {}", runtime.id()))
+        .spawn(move || clock_loop(thread_runtime, thread_shared))
         .expect("create the render clock thread");
-    clocks.insert(domain.id(), shared.clone());
+    clocks.insert(runtime.id(), shared.clone());
     shared
 }
 
@@ -73,9 +73,9 @@ pub(crate) fn release_clock(domain_id: u64, shared: &Arc<DomainClockDriver>) {
     }
 }
 
-/// Drives the domain's clock: paces on the compositor and ticks every
-/// worker while a viewport of the domain paints.
-fn clock_loop(domain: WgpuDeviceDomain, shared: Arc<DomainClockDriver>) {
+/// Drives the runtime's clock: paces on the compositor and ticks every
+/// worker while a viewport of the runtime paints.
+fn clock_loop<R: Runtime>(runtime: R, shared: Arc<DomainClockDriver>) {
     let start = Instant::now();
     let mut previous = 0.0_f64;
     while shared.alive.load(Ordering::Acquire) {
@@ -95,7 +95,7 @@ fn clock_loop(domain: WgpuDeviceDomain, shared: Arc<DomainClockDriver>) {
             .unwrap_or_else(|e| e.into_inner())
             .is_some_and(|at| at.elapsed() < IDLE);
         if painting {
-            domain.tick(now, interval);
+            runtime.tick(now, interval);
         }
     }
 }

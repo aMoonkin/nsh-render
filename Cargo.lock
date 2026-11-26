@@ -1579,7 +1579,6 @@ version = "0.1.0"
 dependencies = [
  "log",
  "nsh-render-core",
- "nsh-render-wgpu",
  "serde_json",
 ]
 
@@ -1600,7 +1599,6 @@ dependencies = [
  "nsh-platform-macos",
  "nsh-render-component",
  "nsh-render-core",
- "nsh-render-wgpu",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",
@@ -1646,7 +1644,6 @@ dependencies = [
  "nsh-platform-windows",
  "nsh-render-component",
  "nsh-render-core",
- "nsh-render-wgpu",
  "png",
  "serde_json",
 ]

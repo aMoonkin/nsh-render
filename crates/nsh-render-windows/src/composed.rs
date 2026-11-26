@@ -37,7 +37,7 @@ use nsh_platform_windows::{
     windows::core::{BOOL, Interface},
 };
 use nsh_render_component::CaptureRequest;
-use nsh_render_core::PhysicalSize;
+use nsh_render_core::{PhysicalSize, Runtime};
 
 use crate::presenter::PresenterState;
 use crate::presenter::shared::HostDevices;
@@ -189,7 +189,11 @@ impl ComposedPresenter {
 
     /// Draws the newest frame into the swap chain the visual shows, at `at`.
     /// The window commits its composition after, so it appears as it is now.
-    pub(crate) fn present(&mut self, owner: &crate::host::WindowsHost, at: &Placement) {
+    pub(crate) fn present<R: Runtime>(
+        &mut self,
+        owner: &crate::host::WindowsHost<R>,
+        at: &Placement,
+    ) {
         self.place(at);
         let Self {
             devices,

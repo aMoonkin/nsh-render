@@ -18,8 +18,7 @@ use nsh_platform_windows::windows::Win32::Graphics::{
     Dxgi::{IDXGIDevice, IDXGISurface},
 };
 use nsh_platform_windows::windows::core::{IUnknown, Interface};
-use nsh_render_core::PhysicalSize;
-use nsh_render_wgpu::{AdapterLuid, SharedTexturePool, TARGET_SLOTS};
+use nsh_render_core::{AdapterLuid, PhysicalSize, TARGET_SLOTS, TexturePool};
 
 pub(crate) struct HostDevices {
     /// The D3D11 device's `IUnknown` pointer: COM identity compares equal only
@@ -42,7 +41,7 @@ pub(crate) struct HostDevices {
 
 /// One shared pool opened on the window's device.
 pub(crate) struct HostPool {
-    pub(crate) pool: Arc<SharedTexturePool>,
+    pub(crate) pool: Arc<dyn TexturePool>,
     /// The opened textures, one per worker slot.
     pub(crate) textures: [ID3D11Texture2D; TARGET_SLOTS],
     /// The worker signals this fence once a frame's writes are submitted.
@@ -130,7 +129,7 @@ impl HostDevices {
 /// worker then presents through CPU readback.
 pub(crate) fn open_shared_pool(
     host: &HostDevices,
-    pool: &Arc<SharedTexturePool>,
+    pool: &Arc<dyn TexturePool>,
 ) -> Option<HostPool> {
     if pool.adapter_luid() != host.luid {
         log::warn!(
@@ -147,14 +146,14 @@ pub(crate) fn open_shared_pool(
         // pool or refused it, and this frame is late.
         return None;
     };
-    let produced = match open_fence(host, handles.take_produced()) {
+    let produced = match open_fence(host, HANDLE(handles.take_produced())) {
         Some(fence) => fence,
         None => {
             pool.reject(true);
             return None;
         }
     };
-    let consumed = match open_fence(host, handles.take_consumed()) {
+    let consumed = match open_fence(host, HANDLE(handles.take_consumed())) {
         Some(fence) => fence,
         None => {
             pool.reject(true);
@@ -163,7 +162,7 @@ pub(crate) fn open_shared_pool(
     };
     let mut textures = Vec::with_capacity(TARGET_SLOTS);
     for index in 0..TARGET_SLOTS {
-        let handle = handles.take_texture(index);
+        let handle = HANDLE(handles.take_texture(index));
         // SAFETY: `handle` is one of the pool's live shared-texture handles and
         // the device sits on the adapter that created it; a failed open does
         // not consume the handle, which is closed either way.

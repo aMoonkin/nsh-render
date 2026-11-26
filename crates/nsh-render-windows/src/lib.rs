@@ -21,7 +21,7 @@
 use std::rc::Rc;
 
 pub use nsh_platform_windows::Components;
-use nsh_render_wgpu::{WgpuDeviceDomain, WgpuScene};
+use nsh_render_core::Runtime;
 
 mod capture;
 mod clock;
@@ -29,20 +29,22 @@ mod composed;
 mod host;
 mod presenter;
 
-/// Registers a wgpu scene as an NSH native component.
-pub fn register_wgpu<S, F>(
+/// Registers a runtime as an NSH native component: `make_scene` produces the
+/// application scene for every mounted view.
+pub fn register<R: Runtime>(
     components: &Components,
     name: &'static str,
-    domain: WgpuDeviceDomain,
-    make_scene: F,
-) where
-    S: WgpuScene,
-    F: Fn() -> S + 'static,
-{
+    runtime: R,
+    make_scene: impl Fn() -> R::Scene + 'static,
+) {
     components.register(
         name,
         Rc::new(move |context| {
-            Box::new(host::WindowsHost::new(context, domain.clone(), &make_scene))
+            Box::new(host::WindowsHost::new(
+                context,
+                runtime.clone(),
+                &make_scene,
+            ))
         }),
     );
 }

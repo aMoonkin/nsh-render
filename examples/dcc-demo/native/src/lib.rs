@@ -35,7 +35,7 @@ fn components(components: &nsh_platform_macos::Components) {
         },
         ..Default::default()
     });
-    nsh_render::native::register_wgpu(
+    nsh_render::register_wgpu(
         components,
         protocol::COMPONENT,
         domain,
@@ -62,7 +62,7 @@ fn components(components: &nsh_platform_windows::Components) {
         },
         ..Default::default()
     });
-    nsh_render::native::register_wgpu(
+    nsh_render::register_wgpu(
         components,
         protocol::COMPONENT,
         domain,

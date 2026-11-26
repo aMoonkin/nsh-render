@@ -6,7 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[dependencies]
+# Every dependency is native-only; off native targets (WebAssembly) the
+# crate is empty, like NSH's other platform crates.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 log.workspace = true
 nsh-render-core.workspace = true
 nsh-render-wgpu.workspace = true

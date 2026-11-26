@@ -76,22 +76,36 @@ has_package() {
         | grep -q "\"name\":\"$1\""
 }
 
-# The direct dependencies of a package, for the dependency-direction step.
+# The direct dependencies of a package on every target, for the
+# dependency-direction step: target-gated edges count too.
 deps_of() {
-    cargo tree -p "$1" --depth 1 --edges normal --prefix none 2>/dev/null \
+    cargo tree -p "$1" --depth 1 --edges normal --prefix none --target all 2>/dev/null \
         | sed '1d' | awk '{print $1}' | sort -u
 }
 
 check_dependency_direction() {
     local violations=0
-    # The contract crate must stay backend- and platform-neutral.
+    # The contract crate depends only on serde_json.
     for dep in $(deps_of nsh-render-core); do
-        case "$dep" in
-            wgpu|nsh-platform-*|nsh-core|nsh-base|objc2-*|windows)
-                echo "nsh-render-core depends on $dep"
-                violations=1
-                ;;
-        esac
+        if [ "$dep" != serde_json ]; then
+            echo "nsh-render-core depends on $dep"
+            violations=1
+        fi
+    done
+    # The backend, the component rules and every platform crate build on
+    # the contract and never on the facade.
+    local package deps
+    for package in nsh-render-wgpu nsh-render-component nsh-render-macos \
+        nsh-render-windows nsh-render-web; do
+        deps=$(deps_of "$package")
+        if ! printf '%s\n' "$deps" | grep -qx nsh-render-core; then
+            echo "$package does not depend on nsh-render-core"
+            violations=1
+        fi
+        if printf '%s\n' "$deps" | grep -qx nsh-render; then
+            echo "$package depends on the facade nsh-render"
+            violations=1
+        fi
     done
     # The component host rules must not reach into the engine or a platform.
     if has_package nsh-render-component; then
@@ -104,6 +118,17 @@ check_dependency_direction() {
             esac
         done
     fi
+    # Only the facade pairs a backend with a platform: it depends on the
+    # contract, the backend, the component rules and every platform crate.
+    local facade_deps
+    facade_deps=$(deps_of nsh-render)
+    for dep in nsh-render-core nsh-render-wgpu nsh-render-component \
+        nsh-render-macos nsh-render-windows nsh-render-web; do
+        if ! printf '%s\n' "$facade_deps" | grep -qx "$dep"; then
+            echo "nsh-render does not depend on $dep"
+            violations=1
+        fi
+    done
     if [ "$violations" = 1 ]; then
         return 1
     fi
@@ -115,11 +140,17 @@ step "clippy" cargo clippy --workspace --all-targets -- -D warnings
 step "tests" cargo test --workspace
 step "docs" env "RUSTDOCFLAGS=-D warnings" cargo doc --workspace --no-deps
 step "demo host check" cargo check -p nsh-dcc-demo-native
+step "facade no features" cargo check -p nsh-render --no-default-features
+step "facade wgpu only" cargo check -p nsh-render --no-default-features --features wgpu
+step "facade component only" \
+    cargo check -p nsh-render --no-default-features --features component
+step "facade default" cargo check -p nsh-render
 
 if [ "$QUICK" = 0 ]; then
     step "windows target check" \
         env CARGO_TARGET_DIR=target/wintgt \
-        cargo check -p nsh-render-windows --target x86_64-pc-windows-msvc
+        cargo check -p nsh-render -p nsh-render-windows -p nsh-render-component \
+        --target x86_64-pc-windows-msvc
     # Cross-compiling the tests catches test-only errors for the Windows
     # destruction-order and host suites, which run on a Windows machine.
     step "windows test check" \
@@ -128,7 +159,7 @@ if [ "$QUICK" = 0 ]; then
         --tests --target x86_64-pc-windows-msvc
     step "wasm target check" \
         env CARGO_TARGET_DIR=target/wasmtgt \
-        cargo check -p nsh-render-web --target wasm32-unknown-unknown
+        cargo check -p nsh-render -p nsh-render-web --target wasm32-unknown-unknown
     step "demo wasm check" \
         env CARGO_TARGET_DIR=target/wasmtgt \
         cargo check -p nsh-dcc-demo-native --target wasm32-unknown-unknown

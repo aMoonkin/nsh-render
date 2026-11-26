@@ -7,6 +7,10 @@
 //! `nsh-render-core` types, so a host only supplies the platform side (a
 //! window, a presenter, a clock) and the same logic can be tested on any
 //! machine. It deliberately has no vendor or platform dependency.
+//!
+//! Empty off native targets (WebAssembly), like NSH's other platform crates.
+
+#![cfg(not(target_arch = "wasm32"))]
 
 pub mod capture;
 pub mod control;

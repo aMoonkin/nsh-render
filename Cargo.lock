@@ -1566,6 +1566,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-render"
+version = "0.1.0"
+dependencies = [
+ "nsh-render-component",
+ "nsh-render-core",
+ "nsh-render-macos",
+ "nsh-render-web",
+ "nsh-render-wgpu",
+ "nsh-render-windows",
+]
+
+[[package]]
 name = "nsh-render-component"
 version = "0.1.0"
 dependencies = [

@@ -14,12 +14,15 @@ use std::{
 
 use nsh_render_core::{EventSink, FrameSink, RenderEvent, RenderOptions, Runtime as _, ViewHandle};
 use nsh_render_cpu::CpuRuntime;
-use nsh_render_wgpu::{NeutralScene, WgpuDeviceDomain, WgpuOptions, WgpuRuntime};
+use nsh_render_wgpu::{NeutralScene, SceneEvents, WgpuDeviceDomain, WgpuOptions, WgpuRuntime};
 
 #[path = "../../nsh-render-cpu/tests/support/scene.rs"]
 mod fixture;
 
 use fixture::{CubeOnGrid, SIZE};
+
+/// The fixture draws only; the neutral adapter's event hook stays empty.
+impl SceneEvents for CubeOnGrid {}
 
 /// The per-channel tolerance between the two rasterisers.
 const TOLERANCE: u8 = 24;

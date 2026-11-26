@@ -1,0 +1,14 @@
+[package]
+name = "nsh-render-scene-wgpu"
+description = "The backend-neutral scene vocabulary rendered on wgpu."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Portable on purpose: the native worker and the web presenter share this
+# renderer, so it names neither a host nor a platform. It must build on
+# wasm32 and on Windows.
+[dependencies]
+nsh-render-core.workspace = true
+wgpu.workspace = true

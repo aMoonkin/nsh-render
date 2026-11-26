@@ -1617,11 +1617,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-render-scene-wgpu"
+version = "0.1.0"
+dependencies = [
+ "nsh-render-core",
+ "wgpu",
+]
+
+[[package]]
 name = "nsh-render-web"
 version = "0.1.0"
 dependencies = [
  "nsh-core",
  "nsh-render-core",
+ "nsh-render-scene-wgpu",
  "png",
  "wgpu",
 ]
@@ -1635,6 +1644,7 @@ dependencies = [
  "log",
  "nsh-render-core",
  "nsh-render-cpu",
+ "nsh-render-scene-wgpu",
  "objc2-core-foundation",
  "objc2-io-surface",
  "objc2-metal",

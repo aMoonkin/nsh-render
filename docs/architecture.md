@@ -7,35 +7,56 @@ reference the framework's reviews and tests assume.
 ## Crates and dependency direction
 
 ```text
+applications
+  └─> nsh-render (facade) ──┬─> nsh-render-core
+                            ├─> nsh-render-wgpu
+                            ├─> nsh-render-component
+                            ├─> nsh-render-macos
+                            ├─> nsh-render-windows
+                            └─> nsh-render-web
+
 vendor/nsh  (read-only upstream)
   └─ nsh-platform-macos / nsh-platform-windows
-        └─ nsh-render-macos / nsh-render-windows ──┐
-                                                   ├─> nsh-render-host ─> nsh-render-wgpu ─> nsh-render
-nsh-render-web ────────────────────────────────────┘              (wgpu also used directly by web)
+        └─ nsh-render-macos / nsh-render-windows
+
+nsh-render-macos / nsh-render-windows ──> nsh-render-component, nsh-render-wgpu
+nsh-render-wgpu / nsh-render-component / nsh-render-macos /
+nsh-render-windows / nsh-render-web ──> nsh-render-core
 ```
 
-- **`nsh-render`** is the backend-neutral contract and the wire vocabulary.
-  It does not depend on wgpu, NSH or a platform.
+- **`nsh-render`** is the user-facing facade and the only crate an
+  application depends on. It re-exports the contract at its root and the
+  enabled pieces under modules (`core`, `wgpu`, `component`, `native`,
+  `web`). It is the only crate that pairs a backend with a platform.
+- **`nsh-render-core`** is the backend-neutral contract and the wire
+  vocabulary. It depends only on `serde_json`; it does not depend on wgpu,
+  NSH or a platform.
 - **`nsh-render-wgpu`** owns the wgpu device domain, the scene worker, the
   GPU-side target pool and texel readback.
-- **`nsh-render-host`** owns the native-component host rules shared by the
-  platform presenters: host props, capture environment variables, event
-  forwarding, the frame gate, the JS pointer state machine and the
-  pre-spawn queue. It has no vendor or platform dependency, so its logic is
-  testable on any machine.
+- **`nsh-render-component`** owns the native-component host rules shared by
+  the platform presenters: host props, capture environment variables,
+  event forwarding, the frame gate, the JS pointer state machine and the
+  pre-spawn queue. It has no vendor or platform dependency, so its logic
+  is testable on any machine.
 - **`nsh-render-macos` / `nsh-render-windows`** own the NSH component, the
   native view/window, the display side of the presenter, the platform clock
   and input mapping.
 - **`nsh-render-web`** is the independent WebGPU offscreen presenter.
 
-The dependency direction is checked by `scripts/verify.sh`: `nsh-render`
-must not depend on wgpu, NSH or a platform crate, and `nsh-render-host`
-must not depend on NSH, a platform crate or an Objective-C/Win32 binding.
+The dependency direction is checked by `scripts/verify.sh`:
+`nsh-render-core` depends only on `serde_json`; the backend, component and
+platform crates depend on `nsh-render-core` and never on the facade; and
+`nsh-render-component` must not depend on NSH, a platform crate or an
+Objective-C/Win32 binding. Only `nsh-render` depends on all of them: it is
+the single place that knows a backend × platform pair.
 
 ## Module map
 
 ```text
 crates/nsh-render/src/
+  lib.rs              re-exports and the application prelude
+
+crates/nsh-render-core/src/
   lib.rs              re-exports only
   update.rs           SceneUpdate, UpdateQueue (coalescing)
   input.rs            RenderInput, PointerInput, Key, Modifiers, ButtonMask
@@ -59,7 +80,7 @@ crates/nsh-render-wgpu/src/
   worker/             mod (loop), message, schedule, recovery, pacing,
                       generation, render, tests/
 
-crates/nsh-render-host/src/
+crates/nsh-render-component/src/
   control.rs          HostProp::parse (paused, frameRate)
   capture.rs          CaptureRequest (NSH_RENDER_CAPTURE/_AFTER)
   events.rs           forward_event (Business/Error/Stats)
@@ -115,7 +136,7 @@ flag plus a best-effort wake: the flag is the truth.
 ## Wire protocol
 
 The native-component protocol is a live contract with the app's TSX code;
-`nsh-render/src/protocol.rs` is its single owner.
+`nsh-render-core/src/protocol.rs` is its single owner.
 
 Events: `deviceReady`, `deviceRecovered`, `targetChanged`,
 `overloadRecovered`, `frameStats`, `error`.
@@ -173,15 +194,16 @@ or `readback`.
 ## Verification matrix
 
 Run `scripts/verify.sh` for the full local matrix (format, clippy with
-`-D warnings`, workspace tests, docs, the demo host, Windows and wasm
-cross-checks, the demo wasm check and the dependency-direction check). Every
-step logs under `target/verify/` and any failure exits non-zero.
+`-D warnings`, workspace tests, docs, the demo host, the facade feature
+matrix, Windows and wasm cross-checks, the demo wasm check and the
+dependency-direction check). Every step logs under `target/verify/` and any
+failure exits non-zero.
 `scripts/verify.sh --quick` runs the host-only subset.
 
 On a Windows machine:
 
 ```sh
-cargo test -p nsh-render-wgpu -p nsh-render-host -p nsh-render-windows
+cargo test -p nsh-render-wgpu -p nsh-render-component -p nsh-render-windows
 NSH_RENDER_CAPTURE=... nsh run -v examples/dcc-demo
 NSH_RENDER_NO_COMPOSE=1 NSH_RENDER_CAPTURE=... nsh run -v examples/dcc-demo
 ```
@@ -204,8 +226,8 @@ The web presenter is verified with `nsh run --target web` (wasm target,
 - GPU pass resources belong to the scene; the final target belongs to
   `nsh-render-wgpu`'s present module; display-side resources belong to the
   platform host.
-- Protocol strings live only in `nsh-render/src/protocol.rs` or
-  `nsh-render-host`; other crates use the constants.
+- Protocol strings live only in `nsh-render-core/src/protocol.rs` or
+  `nsh-render-component`; other crates use the constants.
 - The control plane is lossless; the update plane is bounded and may drop
   (with the overload episode reported once).
 - `DeviceGeneration` owns the pool, the texel readback service and the

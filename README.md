@@ -113,12 +113,13 @@ The demo follows the standard NSH application layout.
 viewports, a right-hand property and display panel with buttons, and a
 status bar — and declares the viewport with
 `nativeComponent<Props, Events>("dcc.viewport", ...)`.
-`examples/dcc-demo/native/` is the app's Rust crate. Its root
-`native/src/lib.rs` declares `#[native_module("dcc-demo/native")]`, the
-app's UI set, which registers the `WebHost` class the web build presents
-through (see below), and `#[native_components(macos)]`, which creates one
-`WgpuDeviceDomain` and calls `nsh_render_macos::register_wgpu(components,
-"dcc.viewport", domain, NativeHost::default)`. `native/src/scene.rs`
+`examples/dcc-demo/native/` is the app's Rust crate, and its only render
+dependency is the `nsh-render` facade. Its root `native/src/lib.rs`
+declares `#[native_module("dcc-demo/native")]`, the app's UI set, which
+registers the `WebHost` class the web build presents through (see below),
+and `#[native_components(macos)]`, which creates one `WgpuDeviceDomain` and
+calls `nsh_render::native::register_wgpu(components, "dcc.viewport",
+domain, NativeHost::default)`. `native/src/scene.rs`
 holds the scene both presentation paths share: the mesh and ground grid, the
 orbit camera, input handling and the render pass; its WGSL lives in
 `native/src/shaders/scene.wgsl`. The names the TSX side and the scene share

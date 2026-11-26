@@ -57,11 +57,12 @@ ray casting 或 BVH。
 示例遵循标准 NSH 应用结构。`examples/dcc-demo/App.tsx` 构建工作区——顶栏、上下两个视口、
 右侧带按钮的属性与显示面板，以及状态栏——并用
 `nativeComponent<Props, Events>("dcc.viewport", ...)` 声明视口。
-`examples/dcc-demo/native/` 是应用的 Rust crate。它的根 `native/src/lib.rs` 声明
-`#[native_module("dcc-demo/native")]`，即应用的 UI set（其中注册了 web 构建用来呈现的
-`WebHost` class，见下文），以及 `#[native_components(macos)]`，后者创建一个
-`WgpuDeviceDomain` 并调用 `nsh_render_macos::register_wgpu(components, "dcc.viewport",
-domain, NativeHost::default)`。`native/src/scene.rs` 存放两条呈现路径共用的场景：mesh 与地面网格、orbit 相机、
+`examples/dcc-demo/native/` 是应用的 Rust crate，它唯一的渲染依赖是 `nsh-render` 门面。
+它的根 `native/src/lib.rs` 声明 `#[native_module("dcc-demo/native")]`，即应用的 UI set
+（其中注册了 web 构建用来呈现的 `WebHost` class，见下文），以及
+`#[native_components(macos)]`，后者创建一个 `WgpuDeviceDomain` 并调用
+`nsh_render::native::register_wgpu(components, "dcc.viewport", domain,
+NativeHost::default)`。`native/src/scene.rs` 存放两条呈现路径共用的场景：mesh 与地面网格、orbit 相机、
 输入处理和 render pass；WGSL 在 `native/src/shaders/scene.wgsl`。TSX 与场景共享的协议名
 （props、commands、events）在 `native/src/protocol.rs`。`native/src/hosts/native.rs`
 在 native（macOS/Windows）的 wgpu worker 上驱动它；其中没有布局代码。

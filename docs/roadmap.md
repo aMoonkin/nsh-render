@@ -54,7 +54,7 @@ still resizes, pauses and shuts down on its own worker.
 requirements differ — and the memory budget the target structure calls for.
 The module boundaries, the wire protocol and the statistics semantics are
 now single-source (see `docs/architecture.md`); keep new protocol names in
-`nsh-render/src/protocol.rs` and new host rules in `nsh-render-host`.
+`nsh-render-core/src/protocol.rs` and new host rules in `nsh-render-component`.
 
 ### 2. A truly zero-copy macOS presenter — done
 
@@ -113,7 +113,7 @@ Every successful (re)`setup` emits `deviceReady` with the generation, and a
 restart that succeeds emits `deviceRecovered` with the generation, attempts
 and cause. Completions travel on per-generation channels and the macOS
 presenter drops any frame from a superseded generation (`FrameGate` in
-`crates/nsh-render/src/frame.rs`), so a stale frame can never be presented;
+`crates/nsh-render-core/src/frame.rs`), so a stale frame can never be presented;
 the last valid frame stays on screen because the layer retains it.
 `NSH_RENDER_FORCE_DEVICE_LOST=<serial>` and
 `NSH_RENDER_FORCE_SETUP_FAILURE=<n>` force a loss or a failing setup for a
@@ -198,7 +198,7 @@ overload should be one clear, recoverable error that neither blocks the UI
 nor silently corrupts scene state.
 
 **Today.** The coalescing policy is declared on `SceneUpdate`
-(`crates/nsh-render/src/update.rs`): props and animated values are *state* —
+(`crates/nsh-render-core/src/update.rs`): props and animated values are *state* —
 two adjacent writes of one name coalesce into the latest, a `None` removal
 winning as the latest write — while commands and input are *events* that
 keep their order, never coalesce and act as barriers between the updates
@@ -306,7 +306,7 @@ new size arrives; props,
 commands, animated values, the `wheel` scroll input and the pointer commands
 the TSX side forwards match the macOS host; `frameStats`/`error`/business
 events forward identically (`stats_json` is shared with macOS in
-`crates/nsh-render/src/protocol.rs`), frames of a superseded device generation are
+`crates/nsh-render-core/src/protocol.rs`), frames of a superseded device generation are
 dropped at the sink (`FrameGate`), and
 `NSH_RENDER_CAPTURE`/`NSH_RENDER_CAPTURE_AFTER` write one presented frame as
 a PNG — the only verification without a desktop session. The demo registers
@@ -346,7 +346,7 @@ its capability detection.
 count, depth/stencil, render scale, maximum target size, transparent
 background and readback support. Keep the split explicit: the scene owns
 HDR targets, depth, MSAA, picking, shadow maps and post-processing;
-`nsh-render` owns the final single-sampled present target, its color space,
+`nsh-render-wgpu` owns the final single-sampled present target, its color space,
 its alpha mode and the composition.
 
 **Today.** The split exists in embryo. The host owns the final
@@ -399,7 +399,7 @@ the submit, and the tightly packed result is delivered to
 `WgpuScene::readback` from the worker's per-turn device poll, one to three
 frames later, tagged with the requesting frame's `(generation, serial)`
 (`ReadbackRequest`/`ReadbackResult`/`MAX_READBACK_BYTES` in
-`crates/nsh-render/src/readback.rs`). An invalid request is one error event,
+`crates/nsh-render-core/src/readback.rs`). An invalid request is one error event,
 never a device restart; a restart drops every pending request and the
 whole buffer pool, so a stale result is never delivered. The demo renders
 an id pass (an `R32Uint` texture cleared to 0, one document id per
@@ -429,7 +429,7 @@ and tilt, multi-finger gestures, points-to-physical-pixels conversion, and
 input tagged with the camera generation. Middle-drag pan, alt-orbit, box
 select and gizmo dragging all depend on these.
 
-**Today.** `RenderInput` (`crates/nsh-render/src/input.rs`) carries full
+**Today.** `RenderInput` (`crates/nsh-render-core/src/input.rs`) carries full
 pointer transitions (phase, logical position and delta, the button a
 transition belongs to and the held-button mask, modifiers, pointer id and
 device, pressure and tilt), scroll with modifiers, a pinch gesture, key
@@ -512,8 +512,8 @@ CPU readback), the device generation, the target's physical size and
 bytes, the target pool's slot count and in-flight slots, the bytes copied
 to the CPU per frame (`readbackBytes`, 0 on the zero-copy path), and the
 per-second update/encode/present/slot-cycle timings with their maxima. It
-reaches the app as `frameStats` (`crates/nsh-render/src/stats.rs`,
-`crates/nsh-render/src/protocol.rs`,
+reaches the app as `frameStats` (`crates/nsh-render-core/src/stats.rs`,
+`crates/nsh-render-core/src/protocol.rs`,
 `crates/nsh-render-wgpu/src/worker/pacing.rs`), and the same window is logged by the
 worker's pacing line. `deviceReady` reports the domain id, backend, adapter
 name and generation.
@@ -536,7 +536,7 @@ versus continuous, zero-copy versus readback, UI responsiveness with a busy
 GPU, CPU/GPU/memory and frame-pool high-water marks).
 
 **Today.** Unit tests cover queue coalescing, overflow and ordering
-(`crates/nsh-render/src/update.rs`), concurrent device and resource sharing
+(`crates/nsh-render-core/src/update.rs`), concurrent device and resource sharing
 (`crates/nsh-render-wgpu/src/device/domain.rs`), IOSurface target allocation and
 device-loss recovery, and — with an injected clock
 (`crates/nsh-render-wgpu/src/clock.rs` and `worker/mod.rs`) — the frame clock: same-vsync
@@ -555,9 +555,9 @@ baselines.
 
 Scene graphs, glTF/FBX/USD import, a full PBR material library, BVH,
 gizmos, undo/redo, animation, physics, a plugin system and any document
-model belong to the DCC application or to separate render crates.
-`nsh-render` owns scene lifetime, the device and resource context, input
-and messages, frame scheduling, platform presentation, recovery and
+model belong to the DCC application or to separate render crates. The
+framework owns scene lifetime, the device and resource context, input and
+messages, frame scheduling, platform presentation, recovery and
 diagnostics.
 
 ## Recommended order

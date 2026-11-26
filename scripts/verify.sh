@@ -83,6 +83,21 @@ deps_of() {
         | sed '1d' | awk '{print $1}' | sort -u
 }
 
+# The platform crates and the component rules know the contract only: the
+# facade is what pairs them with a backend.
+check_platform_contract_only() {
+    local package violations=0
+    for package in nsh-render-component nsh-render-macos nsh-render-windows; do
+        if printf '%s\n' "$(deps_of "$package")" | grep -qx nsh-render-wgpu; then
+            echo "$package depends on the backend nsh-render-wgpu"
+            violations=1
+        fi
+    done
+    if [ "$violations" = 1 ]; then
+        return 1
+    fi
+}
+
 check_dependency_direction() {
     local violations=0
     # The contract crate depends only on serde_json.
@@ -107,6 +122,9 @@ check_dependency_direction() {
             violations=1
         fi
     done
+    if ! check_platform_contract_only; then
+        violations=1
+    fi
     # The component host rules must not reach into the engine or a platform.
     if has_package nsh-render-component; then
         for dep in $(deps_of nsh-render-component); do
@@ -135,7 +153,12 @@ check_dependency_direction() {
     echo "dependency direction holds"
 }
 
-step "format" cargo fmt --all -- --check
+# Format the workspace members only. `--all` also walks local path
+# dependencies, which includes the read-only `vendor/nsh` submodule; its
+# committed files are not ours to reformat.
+step "format" cargo fmt -p nsh-render -p nsh-render-core -p nsh-render-wgpu \
+    -p nsh-render-component -p nsh-render-macos -p nsh-render-windows \
+    -p nsh-render-web -p nsh-dcc-demo-native -- --check
 step "clippy" cargo clippy --workspace --all-targets -- -D warnings
 step "tests" cargo test --workspace
 step "docs" env "RUSTDOCFLAGS=-D warnings" cargo doc --workspace --no-deps
@@ -165,6 +188,7 @@ if [ "$QUICK" = 0 ]; then
         cargo check -p nsh-dcc-demo-native --target wasm32-unknown-unknown
 fi
 
+step "platform contract only" check_platform_contract_only
 step "dependency direction" check_dependency_direction
 
 if [ "$LIST_ONLY" = 1 ]; then

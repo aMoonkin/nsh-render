@@ -5,28 +5,7 @@ use nsh_render_core::RenderError;
 use crate::device::SharedDevice;
 use crate::device::options::WgpuOptions;
 
-/// A Windows display adapter's Locally Unique Identifier: the per-boot
-/// identity DXGI, D3D11 and D3D12 all agree on. A presenter that shares GPU
-/// objects with the host (a D3D12 texture the host's D3D11 device opens by
-/// its NT handle) only works when both devices run on the same adapter, so
-/// the host's LUID pins the domain's adapter selection: no match is an
-/// error, never a silent move to another GPU.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct AdapterLuid {
-    /// The high 32 bits of the LUID (the Win32 `LUID::HighPart`, as bits).
-    pub high: u32,
-    /// The low 32 bits of the LUID (the Win32 `LUID::LowPart`).
-    pub low: u32,
-}
-
-impl AdapterLuid {
-    /// A LUID from its two halves; the signed Win32 `HighPart` is passed as
-    /// its bit pattern (`as u32`).
-    pub fn new(high: u32, low: u32) -> Self {
-        Self { high, low }
-    }
-}
+pub use nsh_render_core::AdapterLuid;
 
 /// Creates the domain's next device on `pin`, if any.
 pub(super) fn create_device(

@@ -66,10 +66,8 @@ use std::{
 
 use crossbeam_channel::{Sender, TrySendError};
 use nsh_render_core::{
-    PhysicalSize, ReadbackRequest, ReadbackResult, RenderError, RenderFrame, RenderStats,
-    SceneUpdate, protocol::codes,
+    PhysicalSize, ReadbackRequest, ReadbackResult, RenderError, SceneUpdate, protocol::codes,
 };
-use serde_json::Value as JsonValue;
 
 use control::ViewportControl;
 
@@ -79,127 +77,19 @@ mod control;
 mod device;
 mod event;
 mod present;
+mod runtime;
 mod texel_readback;
 
 pub use capabilities::{AlphaMode, ColorSpace, TargetCapabilities, TargetPreference};
 pub use device::{AdapterLuid, RecoveryOptions, WgpuContext, WgpuDeviceDomain, WgpuOptions};
-#[cfg(target_vendor = "apple")]
-pub use objc2_io_surface::IOSurfaceRef;
+pub use nsh_render_core::{EventSink, Frame, FrameSink, RenderEvent, TARGET_SLOTS};
 #[cfg(target_os = "windows")]
-pub use present::shared_texture::{SharedHandles, SharedTexturePool};
+pub use nsh_render_core::{SharedHandles, TexturePool};
+#[cfg(target_os = "windows")]
+pub use present::shared_texture::SharedTexturePool;
+pub use runtime::WgpuRuntime;
 use texel_readback::TexelReadbackService;
 pub use wgpu;
-
-/// The number of target slots in every presenter's pool: enough frames in
-/// flight to cover a display side that holds the last one shown.
-pub const TARGET_SLOTS: usize = 3;
-
-/// A retained IOSurface that can be handed to the main queue for display.
-///
-/// IOSurface is a thread-safe Core Foundation object. This wrapper moves only
-/// retained references; it never maps or mutates the surface's pixel storage.
-#[cfg(target_vendor = "apple")]
-#[derive(Clone)]
-pub struct SharedIOSurface(objc2_core_foundation::CFRetained<IOSurfaceRef>);
-
-#[cfg(target_vendor = "apple")]
-impl AsRef<IOSurfaceRef> for SharedIOSurface {
-    fn as_ref(&self) -> &IOSurfaceRef {
-        &self.0
-    }
-}
-
-// SAFETY: IOSurface supports cross-thread retain/release and Core Animation
-// accepts the same retained object on the main thread. Pixel access remains
-// synchronized by the render-worker slot state and `IOSurfaceIsInUse`.
-#[cfg(target_vendor = "apple")]
-unsafe impl Send for SharedIOSurface {}
-// SAFETY: shared references permit only borrowing the immutable CF reference.
-#[cfg(target_vendor = "apple")]
-unsafe impl Sync for SharedIOSurface {}
-
-/// A completed frame, either CPU pixels or an Apple shared surface.
-pub enum WgpuFrame {
-    /// A complete frame copied out of the GPU.
-    Readback(RenderFrame),
-    /// A Metal-rendered IOSurface, retained until presentation returns.
-    #[cfg(target_vendor = "apple")]
-    Surface {
-        /// The surface to set as the view layer's contents.
-        surface: SharedIOSurface,
-        /// The frame's physical size.
-        size: PhysicalSize,
-        /// The frame serial.
-        serial: u64,
-        /// The device generation.
-        generation: u64,
-    },
-    /// A D3D12 texture the host's D3D11/Direct2D device opens through its NT
-    /// handle: the frame reaches the screen with no CPU copy.
-    #[cfg(target_os = "windows")]
-    Shared {
-        /// The pool the texture belongs to: the presenter opens it once and
-        /// reports back through its handshake.
-        pool: Arc<SharedTexturePool>,
-        /// Which of the pool's textures holds this frame.
-        slot: usize,
-        /// The `produced` fence value a presenter waits on before drawing it.
-        value: u64,
-        /// The frame's physical size.
-        size: PhysicalSize,
-        /// The frame serial.
-        serial: u64,
-        /// The device generation.
-        generation: u64,
-    },
-}
-
-impl WgpuFrame {
-    /// The frame serial regardless of its presentation representation.
-    pub fn serial(&self) -> u64 {
-        match self {
-            Self::Readback(frame) => frame.serial,
-            #[cfg(target_vendor = "apple")]
-            Self::Surface { serial, .. } => *serial,
-            #[cfg(target_os = "windows")]
-            Self::Shared { serial, .. } => *serial,
-        }
-    }
-
-    /// The device generation that produced the frame.
-    pub fn generation(&self) -> u64 {
-        match self {
-            Self::Readback(frame) => frame.generation,
-            #[cfg(target_vendor = "apple")]
-            Self::Surface { generation, .. } => *generation,
-            #[cfg(target_os = "windows")]
-            Self::Shared { generation, .. } => *generation,
-        }
-    }
-}
-
-/// A message emitted by a scene or the render host.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub enum RenderEvent {
-    /// An application-defined event.
-    Business {
-        /// The event name.
-        name: Arc<str>,
-        /// Its data payload.
-        data: JsonValue,
-    },
-    /// A host or scene error.
-    Error(RenderError),
-    /// Counters, presenter facts and the last completed diagnostic
-    /// second's timings, after a submitted or displayed frame.
-    Stats(RenderStats),
-}
-
-/// A thread-safe destination for completed frames.
-pub type FrameSink = Arc<dyn Fn(WgpuFrame) + Send + Sync + 'static>;
-/// A thread-safe destination for render events.
-pub type EventSink = Arc<dyn Fn(RenderEvent) + Send + Sync + 'static>;
 
 /// A host-owned final color target and its one submission encoder.
 pub struct WgpuTarget<'a> {

@@ -2,7 +2,7 @@
 
 use super::support::wait_for;
 
-use serde_json::json;
+use serde_json::{Value as JsonValue, json};
 use std::{
     sync::{
         Mutex,

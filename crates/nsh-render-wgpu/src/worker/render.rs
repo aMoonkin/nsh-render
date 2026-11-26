@@ -2,14 +2,16 @@
 
 use std::time::Instant;
 
-use nsh_render_core::{RenderError, RenderFrame, protocol::codes};
+#[cfg(target_os = "windows")]
+use nsh_render_core::SharedFrame;
+#[cfg(target_vendor = "apple")]
+use nsh_render_core::SharedSurface;
+use nsh_render_core::{Frame, RenderError, RenderFrame, protocol::codes};
 
 use super::Worker;
 use super::generation::stats_snapshot;
-#[cfg(target_vendor = "apple")]
-use crate::SharedIOSurface;
 use crate::present::{TargetBacking, TargetPool};
-use crate::{RenderEvent, WgpuFrame, WgpuScene, WgpuTarget};
+use crate::{RenderEvent, WgpuScene, WgpuTarget};
 
 impl<S: WgpuScene> Worker<S> {
     /// Emits a stats snapshot: the counters, the last completed diagnostic
@@ -74,7 +76,7 @@ impl<S: WgpuScene> Worker<S> {
                                     pixel.swap(0, 2);
                                 }
                             }
-                            WgpuFrame::Readback(RenderFrame {
+                            Frame::Readback(RenderFrame {
                                 pixels,
                                 size: frame_size,
                                 serial,
@@ -82,23 +84,29 @@ impl<S: WgpuScene> Worker<S> {
                             })
                         }
                         #[cfg(target_vendor = "apple")]
-                        TargetBacking::IoSurface { surface } => WgpuFrame::Surface {
-                            surface: SharedIOSurface(surface.clone()),
-                            size: slot.size,
-                            serial,
-                            generation: generation.cx.generation,
-                        },
+                        TargetBacking::IoSurface { surface } => {
+                            // SAFETY: the pool's slot owns the retained surface
+                            // and the frame is delivered synchronously, so it
+                            // stays alive across the present call.
+                            let ptr = std::ptr::NonNull::new(surface.as_ref()
+                                as *const objc2_io_surface::IOSurfaceRef
+                                as *mut std::ffi::c_void)
+                            .expect("an IOSurface pointer is never null");
+                            let shared = unsafe { SharedSurface::from_raw(ptr, slot.size) }
+                                .with_identity(serial, generation.cx.generation);
+                            Frame::Surface(shared)
+                        }
                         #[cfg(target_os = "windows")]
                         TargetBacking::SharedTexture {
                             pool, slot: shared, ..
-                        } => WgpuFrame::Shared {
+                        } => Frame::Shared(SharedFrame {
                             pool: pool.clone(),
                             slot: *shared,
                             value: pool.slot_value(*shared),
                             size: slot.size,
                             serial,
                             generation: generation.cx.generation,
-                        },
+                        }),
                     };
                     // A readback frame reaches the presenter as CPU pixels,
                     // so its slot is free at once; a zero-copy frame keeps

@@ -1,6 +1,7 @@
 //! The characterization worker tests.
 
 use nsh_render_core::PresentMode;
+use objc2_io_surface::IOSurfaceRef;
 
 use crate::present::{PoolPlan, TargetBacking, TargetPool};
 use crate::*;

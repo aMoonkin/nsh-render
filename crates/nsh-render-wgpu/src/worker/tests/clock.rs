@@ -1,6 +1,7 @@
 //! The clock worker tests.
 
-use nsh_render_core::PresentMode;
+use nsh_render_core::{PresentMode, RenderStats};
+use serde_json::Value as JsonValue;
 
 use super::support::wait_for;
 
@@ -163,6 +164,7 @@ fn spawn_rig(options: WgpuOptions) -> Rig {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(stats),
+            _ => {}
         })
     };
     let scene = TestScene {
@@ -523,6 +525,7 @@ fn spawn_rig_on(domain: &WgpuDeviceDomain) -> Rig {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(stats),
+            _ => {}
         })
     };
     let scene = TestScene {

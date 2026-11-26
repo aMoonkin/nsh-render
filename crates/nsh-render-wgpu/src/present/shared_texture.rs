@@ -69,9 +69,9 @@ pub(crate) fn slot_reusable(delivered: u64, consumed: u64) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) use platform::slots;
+pub use platform::SharedTexturePool;
 #[cfg(target_os = "windows")]
-pub use platform::{SharedHandles, SharedTexturePool};
+pub(crate) use platform::slots;
 
 #[cfg(test)]
 mod tests {
@@ -115,7 +115,7 @@ mod platform {
         },
     };
 
-    use nsh_render_core::PhysicalSize;
+    use nsh_render_core::{AdapterLuid, PhysicalSize, SharedHandles, TARGET_SLOTS, TexturePool};
     use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_FENCE_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED,
@@ -130,8 +130,6 @@ mod platform {
     use windows::core::{Interface, PCWSTR};
 
     use super::{Handshake, slot_reusable};
-    use crate::AdapterLuid;
-    use crate::TARGET_SLOTS;
     use crate::capabilities::TargetCapabilities;
     use crate::present::{TargetBacking, TargetSlot};
 
@@ -151,60 +149,6 @@ mod platform {
         ),
         (D3D12_RESOURCE_FLAG_NONE, "copy destination"),
     ];
-
-    /// The pool's exportable state: one NT handle per texture and per fence,
-    /// taken by the presenter when it opens the pool.
-    ///
-    /// An NT handle keeps its object alive until it is closed, so a handle the
-    /// presenter takes and never uses must still be closed; every take leaves
-    /// a null handle behind and `Drop` closes only what is left, which makes
-    /// "the presenter closes what it takes" and "a failed open closes it too"
-    /// the same rule.
-    pub struct SharedHandles {
-        textures: [HANDLE; TARGET_SLOTS],
-        produced: HANDLE,
-        consumed: HANDLE,
-    }
-
-    impl SharedHandles {
-        /// Takes one texture's NT handle (or a null one when it was taken
-        /// before).
-        pub fn take_texture(&mut self, index: usize) -> HANDLE {
-            match self.textures.get_mut(index) {
-                Some(handle) => mem::replace(handle, HANDLE(std::ptr::null_mut())),
-                None => HANDLE(std::ptr::null_mut()),
-            }
-        }
-
-        /// Takes the `produced` fence's NT handle.
-        pub fn take_produced(&mut self) -> HANDLE {
-            mem::replace(&mut self.produced, HANDLE(std::ptr::null_mut()))
-        }
-
-        /// Takes the `consumed` fence's NT handle.
-        pub fn take_consumed(&mut self) -> HANDLE {
-            mem::replace(&mut self.consumed, HANDLE(std::ptr::null_mut()))
-        }
-    }
-
-    impl Drop for SharedHandles {
-        fn drop(&mut self) {
-            // SAFETY: every handle is one this pool exported and nobody
-            // closed; taken handles are null and skipped.
-            unsafe {
-                for handle in self.textures {
-                    close(handle);
-                }
-                close(self.produced);
-                close(self.consumed);
-            }
-        }
-    }
-
-    // SAFETY: NT handles are process-wide kernel objects: moving the record
-    // that owns them to another thread changes nothing about who may close
-    // them, and the D3D12 device that created them is free-threaded.
-    unsafe impl Send for SharedHandles {}
 
     /// Closes one NT handle, if it is one.
     ///
@@ -340,6 +284,28 @@ mod platform {
         }
     }
 
+    impl TexturePool for SharedTexturePool {
+        fn adapter_luid(&self) -> AdapterLuid {
+            SharedTexturePool::adapter_luid(self)
+        }
+
+        fn size(&self) -> PhysicalSize {
+            SharedTexturePool::size(self)
+        }
+
+        fn take_handles(&self) -> Option<SharedHandles> {
+            SharedTexturePool::take_handles(self)
+        }
+
+        fn mark_accepted(&self) {
+            SharedTexturePool::mark_accepted(self);
+        }
+
+        fn reject(&self, retry: bool) {
+            SharedTexturePool::reject(self, retry);
+        }
+    }
+
     /// Builds three shared targets for `size`, or `None` when this device
     /// cannot share a target (another format or sample count, or a driver
     /// that refuses a shareable render target at every rung).
@@ -393,11 +359,11 @@ mod platform {
             let pool = Arc::new(SharedTexturePool {
                 adapter_luid,
                 size,
-                handles: Mutex::new(Some(SharedHandles {
-                    textures: handles,
-                    produced: produced_handle,
-                    consumed: consumed_handle,
-                })),
+                handles: Mutex::new(Some(SharedHandles::new(
+                    handles.map(|handle| handle.0),
+                    produced_handle.0,
+                    consumed_handle.0,
+                ))),
                 handshake: AtomicU8::new(Handshake::Pending.code()),
                 queue,
                 produced,

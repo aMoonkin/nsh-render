@@ -50,6 +50,10 @@
 //! `ERR_NSH_RENDER_RECOVERY_EXHAUSTED` error and stops the worker. A hidden
 //! worker notices a lost or replaced device through `WorkerMessage::Wake`, which
 //! the domain's device-lost callback and every new generation send.
+//!
+//! Empty off native targets (WebAssembly), like NSH's other platform crates.
+
+#![cfg(not(target_arch = "wasm32"))]
 
 use std::{
     sync::{

@@ -9,10 +9,8 @@ use std::sync::Arc;
 
 use nsh_core::prelude::*;
 #[cfg(target_arch = "wasm32")]
-use nsh_render_core::PhysicalSize;
-use nsh_render_core::{
-    Modifiers, PointerButton, PointerInput, PointerPhase, RenderInput, SceneUpdate,
-};
+use nsh_render::PhysicalSize;
+use nsh_render::{Modifiers, PointerButton, PointerInput, PointerPhase, RenderInput, SceneUpdate};
 use serde_json::json;
 
 use crate::protocol::{
@@ -53,7 +51,7 @@ pub struct WebFrame {
 pub struct WebHost {
     scene: Scene,
     #[cfg(target_arch = "wasm32")]
-    host: Option<nsh_render_web::WebRenderHost>,
+    host: Option<nsh_render::web::WebRenderHost>,
     /// Whether the cube is selected. This host has no readback service yet
     /// (a known follow-up), so a resolved click keeps the placeholder
     /// selection instead of picking through the id texture.
@@ -95,7 +93,7 @@ impl WebHost {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = (this, width, height, time);
-            Err(nsh_render_core::RenderError::unavailable(
+            Err(nsh_render::RenderError::unavailable(
                 "the web viewport renders only in the web runtime",
             )
             .to_string())
@@ -186,7 +184,7 @@ async fn render_frame(
     time: f64,
 ) -> Result<WebFrame, String> {
     if this.with(|viewport| viewport.host.is_none()) {
-        let host = nsh_render_web::WebRenderHost::request()
+        let host = nsh_render::web::WebRenderHost::request()
             .await
             .map_err(|error| error.to_string())?;
         this.with_mut(|viewport| -> Result<(), String> {
@@ -217,7 +215,7 @@ async fn render_frame(
         })
         .map_err(|error| error.to_string())?;
     let pixels = pending.await.map_err(|error| error.to_string())?;
-    let png = nsh_render_web::png_data_url(size.width, size.height, &pixels)
+    let png = nsh_render::web::png_data_url(size.width, size.height, &pixels)
         .map_err(|error| error.to_string())?;
     Ok(this.with_mut(|viewport| {
         viewport.serial += 1;

@@ -8,12 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsh_render_core::{
-    PhysicalSize, PointerButton, PointerInput, PointerPhase, RenderInput, SceneUpdate,
-};
-use nsh_render_wgpu::{
-    EventSink, FrameSink, RenderEvent, WgpuDeviceDomain, WgpuHandle, WgpuOptions,
-};
+use nsh_render::prelude::*;
 use serde_json::{Value as JsonValue, json};
 
 use super::NativeHost;

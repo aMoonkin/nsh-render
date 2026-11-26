@@ -9,31 +9,22 @@ license.workspace = true
 [lib]
 path = "src/lib.rs"
 
+# One render dependency: `nsh-render` re-exports the contract and picks the
+# backend and presenter for the target.
 [dependencies]
 bytemuck.workspace = true
 glam.workspace = true
 log.workspace = true
 nsh-core.workspace = true
-nsh-render-core.workspace = true
+nsh-render.workspace = true
 serde_json.workspace = true
 wgpu.workspace = true
 
-# The native host (`hosts/native.rs`): a render worker per view on
-# threads. WebAssembly has neither, so the web build does not link them.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-nsh-render-wgpu.workspace = true
-
-# The macOS presentation: IOSurfaces shown as the layer's contents.
+# The vendor platform crates whose `Components` types appear in the
+# `#[native_components(...)]` registrations; the render platform crates
+# come through `nsh-render`.
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-render-macos.workspace = true
 nsh-platform-macos.workspace = true
 
-# The Windows presentation: readback frames drawn as Direct2D bitmaps.
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-render-windows.workspace = true
 nsh-platform-windows.workspace = true
-
-# The web host (`hosts/web.rs`): WebGPU in WebAssembly, offscreen rendering
-# and PNG readback. Off WebAssembly the crate is empty.
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-nsh-render-web.workspace = true

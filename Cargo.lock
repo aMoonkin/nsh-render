@@ -1457,11 +1457,7 @@ dependencies = [
  "nsh-core",
  "nsh-platform-macos",
  "nsh-platform-windows",
- "nsh-render-core",
- "nsh-render-macos",
- "nsh-render-web",
- "nsh-render-wgpu",
- "nsh-render-windows",
+ "nsh-render",
  "serde_json",
  "wgpu",
 ]

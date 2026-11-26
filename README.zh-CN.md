@@ -141,8 +141,8 @@ UI set 中注册一个 `WebHost` class；该 class 每次调用用 wgpu 的 WebG
 `data:image/png;base64,` URL。`App.tsx` 每个视口保留一个实例，在 turntable 运行时（或输入、
 布局、prop 变化使场景 dirty 时）每个动画帧 await 一次 `render(width, height, time)`，把结果
 设为 image 的 `src`。image 视图会一直显示最后解码完成的帧，直到下一帧解码完成，因此呈现不会
-在帧之间变黑。场景就是与 native 路径共享的 `native/src/scene.rs`，所以 shader、
-几何、相机和着色模式都一致。
+在帧之间变黑。场景就是与 native 路径共享的 `native/src/scene.rs`，web 呈现用与 native worker
+相同的 `SceneRenderer` 绘制它，所以几何、相机和着色模式都一致。
 
 这是 WebGPU-in-WebAssembly 变体；CPU 光栅化回退没有用上。开发机器上的 headless Chrome 提供了
 真实的、由 Metal 支撑的 WebGPU adapter。

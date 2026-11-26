@@ -176,6 +176,33 @@ support generic types), so `NativeRenderView` holds a type-erased
 `ErasedViewHandle` and an erased `ClockControl`; `MacHost<R>` and
 `Clock<R>` themselves are generic over `R`.
 
+## Scene vocabulary
+
+An application scene implements `nsh_render_core::scene::Scene`: `update`
+receives the same ordered updates the runtime delivers, and `frame`
+describes one frame as a draw list — a clear colour, a camera, one
+directional light, meshes with a flat or lambert material, and line
+segments. Math crosses as plain `[[f32; 4]; 4]` and `[f32; 3]` arrays, so
+the module names no rendering API, no GPU object and no platform.
+
+Two implementations prove the seam. `nsh-render-scene-wgpu` records the
+list on wgpu — one pipeline per shading mode, a line pipeline, a depth
+buffer, a per-draw uniform slot and a per-generation mesh cache — and
+builds on native and wasm alike; `nsh-render-cpu` rasterises it on the CPU
+into `Frame::Readback`. Both agree on the semantics the vocabulary
+promises: premultiplied output, a depth-tested mesh pass, lines after
+meshes, no back-face culling. `nsh_render_wgpu::NeutralScene` adapts any
+`Scene` to the wgpu worker, and the facade's `register_component` wraps an
+application scene in it; a scene with business events (a click selects an
+object) implements `SceneEvents` next to `Scene`.
+
+Deliberately absent: custom shaders, textures, MSAA, blending, several
+passes per frame and per-object picking. These are rendering features, not
+seam concerns: roadmap items 8-10 own the ones already planned (capability
+negotiation, picking, the input model), and custom shaders stay the escape
+hatch's job. An application that needs them today writes a `WgpuScene` and
+registers it with `register_wgpu`.
+
 ## GPU lifetime and ownership
 
 A worker distinguishes four lifetimes:
@@ -298,6 +325,13 @@ NSH_RENDER_CAPTURE=... nsh run -v examples/dcc-demo
 NSH_RENDER_NO_COMPOSE=1 NSH_RENDER_CAPTURE=... nsh run -v examples/dcc-demo
 ```
 
+The neutral vocabulary has two backends, so its tests run without a window:
+
+```sh
+cargo test -p nsh-render-cpu --test golden            # committed golden image
+cargo test -p nsh-render-wgpu --test neutral_parity   # both backends, same picture
+```
+
 On a machine with an unlocked GUI session (macOS):
 
 ```sh
@@ -313,9 +347,9 @@ The web presenter is verified with `nsh run --target web` (wasm target,
 
 ## Review checklist
 
-- GPU pass resources belong to the scene; the final target belongs to
-  `nsh-render-wgpu`'s present module; display-side resources belong to the
-  platform host.
+- GPU pass resources belong to the scene (a `WgpuScene`) or to the neutral
+  renderer; the final target belongs to `nsh-render-wgpu`'s present module;
+  display-side resources belong to the platform host.
 - Protocol strings live only in `nsh-render-core/src/protocol.rs` or
   `nsh-render-component`; other crates use the constants.
 - Platform and component crates speak the contract only: a backend type

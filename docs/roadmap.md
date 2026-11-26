@@ -354,11 +354,12 @@ its alpha mode and the composition.
 **Today.** The split exists in embryo. The host owns the final
 single-sampled target and picks its format per platform, tags IOSurfaces
 as sRGB (`crates/nsh-render-wgpu/src/present/iosurface.rs`) and enforces a maximum
-target side; the scene owns its depth buffer
-(`examples/dcc-demo/native/src/scene.rs`). The negotiation contract now
-exists (`crates/nsh-render-wgpu/src/capabilities.rs`): the application states a
-`TargetPreference` (color space, alpha mode, sample count) in
-`WgpuOptions::target`, and the domain resolves it once at creation into
+target side; a `WgpuScene` owns its depth buffer, and a neutral `Scene`
+gets one from `nsh-render-scene-wgpu`. The negotiation contract now
+exists (`crates/nsh-render-wgpu/src/capabilities.rs`): the application states
+`RenderOptions` (a sample count and, on Windows, an adapter LUID), the wgpu
+backend maps them onto a `TargetPreference` (color space, alpha mode, sample
+count) in `WgpuOptions::target`, and the domain resolves it once at creation into
 the `TargetCapabilities` it actually grants — queryable as
 `WgpuDeviceDomain::capabilities` and `WgpuContext::capabilities`, with
 `target_format()` reading the granted format as the single source of
@@ -469,8 +470,8 @@ select, hover pick and gizmo dragging.
 
 ### 11. Registration and declaration layer — partial
 
-**Goal.** An app writes only a scene factory, a `WgpuScene` and its
-business props/events. This covers a registration macro, a TSX wrapper for
+**Goal.** An app writes only a `Scene` (a `WgpuScene` for the escape
+hatch) and its business props/events. This covers a registration macro, a TSX wrapper for
 the viewport, shared `paused`/`renderScale`/`frameRate` props, shared
 `onError`/`onFrameStats` events, generated TypeScript declarations, a
 capture API and a reset/recovery API.
@@ -552,11 +553,15 @@ device-loss recovery, and — with an injected clock
 de-duplication, one-timestamp fan-out to two viewports, on-demand and
 continuous rendering, the domain and per-viewport frame-rate caps,
 invisible and zero-sized viewports, the stall valve, and `Wake` reaching
-a hidden worker. The `NSH_RENDER_CAPTURE` path exercises the real
-wgpu/Metal pipeline and AppKit composition for manual verification (see
-the README).
+a hidden worker. `nsh-render-cpu` renders the neutral vocabulary into a
+committed golden image (a 320x200 cube on a grid, per-pixel tolerance, with
+a coverage check that a blank frame cannot pass), and
+`crates/nsh-render-wgpu/tests/neutral_parity.rs` renders the same scene
+through the real wgpu runtime and compares it with the software one within a
+tolerance. The `NSH_RENDER_CAPTURE` path exercises the real wgpu/Metal
+pipeline and AppKit composition for manual verification (see the README).
 
-**Remaining.** Golden-image rendering tests; the multi-viewport, DPI,
+**Remaining.** The multi-viewport, DPI,
 resize-storm, device-loss and long-run scenarios; and all performance
 baselines.
 
@@ -585,9 +590,10 @@ diagnostics.
 The platform half of P0 is in place: one device domain per surface, an
 IOSurface presenter on macOS, a shared-texture presenter behind a
 DirectComposition visual on Windows, a native frame clock and lifecycle
-recovery. The next step is not more rendering features but the P1 capability
+recovery. The backend-neutral scene vocabulary and its two implementations —
+wgpu and a software rasteriser — are in place, and the demo draws through
+them. The next step is not more rendering features but the P1 capability
 layer — what a target can be asked for, picking, and the complete input
 model — then the Linux presenter, with the automated verification of item 14
-(golden images, resize and device-loss storms, long runs) growing alongside
-them. With those, `nsh-render` moves from a convincing technical demo to
+(resize and device-loss storms, long runs) growing alongside them. With those, `nsh-render` moves from a convincing technical demo to
 infrastructure a real DCC viewport can be built on.

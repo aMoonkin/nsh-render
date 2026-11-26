@@ -227,8 +227,9 @@ the turntable runs (or when input, layout or prop changes make the scene
 dirty), awaits `render(width, height, time)` and sets the answer as the
 image's `src`. The image view keeps showing the last decoded frame until the
 next one has decoded, so the presentation does not blank between frames. The
-scene is the shared `native/src/scene.rs`, so shader, geometry, camera
-and shading modes match the native path.
+scene is the shared `native/src/scene.rs`, and the web presenter draws it
+with the same `SceneRenderer` as the native worker, so geometry, camera and
+shading modes match the native path.
 
 This is the WebGPU-in-WebAssembly variant; the CPU rasterizer fallback was
 not needed. Headless Chrome on the development machine provides a real

@@ -40,7 +40,10 @@ skip() {
 if ioreg -n Root -d1 -a 2>/dev/null | grep -A1 'CGSSessionScreenIsLocked' | grep -q '<true/>'; then
     skip "the console screen is locked; unlock it and rerun"
 fi
-if [ "$(launchctl managername 2>/dev/null)" = "Background" ]; then
+# The caller is an SSH session, whose launchd domain is "Background" even
+# when the console user has a GUI session; ask who owns the console and
+# launch through `open`, which reaches the Aqua session.
+if [ "$(stat -f%Su /dev/console 2>/dev/null)" != "$(id -un)" ]; then
     skip "no GUI (Aqua) session for this user"
 fi
 

@@ -97,8 +97,11 @@ public Rust API only changes additively within a minor version, and any
 breaking change is listed with a migration path. The TSX wire protocol (prop,
 command and event names and their payloads) is a live contract and does not
 change silently. The demo's
-click selection renders an id pass and reads the texel under the cursor
-back asynchronously — a real GPU pick, still without ray casting or a BVH.
+native click selection is a runtime pick: the scene records the click on
+the next frame, the backend renders an id pass only for that frame and
+reads the one texel back asynchronously — a real GPU pick, still without
+ray casting or a BVH. The scene keeps its CPU ray test as the fallback the
+web host uses.
 
 The crate and module boundaries, the GPU lifetime rules and the wire
 protocol are recorded in [docs/architecture.md](docs/architecture.md). The
@@ -144,21 +147,26 @@ declares `#[native_module("dcc-demo/native")]`, the app's UI set, which
 registers the `WebHost` class the web build presents through (see below),
 and `#[native_components(macos)]`, which calls
 `nsh_render::register_component(components, "dcc.viewport", options,
-scene::Scene::new)` with backend-neutral `RenderOptions` and the neutral
-scene; the facade builds the device domain the views share and wraps the
-scene in `NeutralScene`. The facade is the one crate that pairs a backend
+|| scene::Scene::new(Picking::Runtime))` with backend-neutral
+`RenderOptions` and the neutral scene; the facade builds the device domain
+the views share and wraps the scene in `NeutralScene`. The facade is the one crate that pairs a backend
 with a platform: the platform crates depend only on the `nsh-render-core`
 contract, and the wgpu backend implements that contract, so neither knows
 the other. `native/src/scene.rs` holds the scene both presentation paths
-share: the cube and ground grid, the orbit camera, input handling, the CPU
-ray pick and the frame's draw list. It owns no GPU resources and has no
+share: the cube and ground grid, the orbit camera, input handling, the
+picking mode and the frame's draw list. It owns no GPU resources and has no
 shader; the adapter's `SceneEvents` implementation forwards the events the
 scene queues. The names the TSX side and the scene share (props, commands,
 events) live in `native/src/protocol.rs`. `native/src/hosts/web.rs` renders
 the same scene through `WebRenderHost::render_scene`; the native path needs
 no app host module, because the facade's registration drives the neutral
-scene directly. A click ray-tests the cube on the CPU, so picking needs no
-id pass, no readback and no scene-vocabulary picking API.
+scene directly. The native viewports pick through the runtime
+(`Picking::Runtime`): the scene records the click with `Frame::pick`, the
+backend renders an id pass for that frame and reads one texel back, and
+`Scene::picked` maps the `DrawId` to the cube. The web host uses the
+scene's CPU ray fallback (`Picking::Local`), because its pointer protocol
+carries deltas rather than positions; `NSH_RENDER_PICK_AT` also exercises
+that fallback.
 
 The two halves speak the native-component protocol. The `turntable`,
 `paused`, `frameRate` and `shading` props arrive as `SceneUpdate::Prop`;
@@ -379,8 +387,9 @@ A fourth switch exercises click picking without an actual click, for
 unattended verification:
 
 ```sh
-# Requests one pick at the normalized position (0.5, 0.45) on the first
-# recorded frame and logs the delivered id (`NSH_RENDER_PICK_AT picked id
-# 1 at [x, y] ...` — 1 is the cube, 0 empty space).
+# Runs the scene's local CPU ray pick at the normalized position (0.5,
+# 0.45) on the first recorded frame and logs the id
+# (`NSH_RENDER_PICK_AT picked id 1 at [x, y] ...` — 1 is the cube, 0 empty
+# space). This is the scene-level fallback, independent of runtime picking.
 NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo
 ```

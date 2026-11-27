@@ -15,6 +15,9 @@ struct PerDraw {
     model: mat4x4f,
     // The material's base color, or a line set's color, in straight RGBA.
     color: vec4f,
+    // x: the draw's id + 1 in the id pass (0 means "not pickable"); yzw:
+    // padding so the struct keeps a 16-byte alignment.
+    id: vec4u,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -26,7 +29,9 @@ struct VertexInput {
 };
 
 struct VertexOutput {
-    @builtin(position) position: vec4f,
+    // `@invariant` makes the id pass's `Equal` depth test see exactly the
+    // depth the colour pass wrote, as Metal (and other drivers) require.
+    @invariant @builtin(position) position: vec4f,
     @location(0) normal: vec3f,
 };
 
@@ -51,6 +56,14 @@ fn vertex_line(input: LineInput) -> @builtin(position) vec4f {
 @fragment
 fn fragment_flat() -> @location(0) vec4f {
     return vec4f(per_draw.color.rgb * per_draw.color.a, per_draw.color.a);
+}
+
+// The id pass writes the draw's id + 1 into an R32Uint target after the
+// colour pass has decided which surface wins each texel; zero is "nothing
+// was drawn here".
+@fragment
+fn fragment_id() -> @location(0) u32 {
+    return per_draw.id.x;
 }
 
 @fragment

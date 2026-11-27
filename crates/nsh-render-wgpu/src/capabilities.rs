@@ -100,11 +100,13 @@ pub struct TargetCapabilities {
     pub sample_count: u32,
     /// The maximum target side: the `WgpuOptions::max_side` quota.
     pub max_size: u32,
-    /// Whether the final target can be copied out. It is always readable
-    /// today because the CPU-readback presenter copies every frame from
-    /// it; the IOSurface presenter hands the surface to Core Animation
-    /// instead, so the permission is unused there. Picking reads the
-    /// scene's own id texture, not this target.
+    /// Whether the final target can be copied out. The platform supports
+    /// it, but a pool only asks for `COPY_SRC` when its presenter actually
+    /// copies: the CPU-readback presenter copies every frame, while the
+    /// IOSurface and shared-texture presenters copy nothing and do not
+    /// request it. Picking reads the scene renderer's own R32Uint id
+    /// target (created only for a frame that owes a pick), not this
+    /// target.
     pub copy_source: bool,
 }
 

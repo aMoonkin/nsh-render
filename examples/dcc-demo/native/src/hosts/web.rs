@@ -20,7 +20,7 @@ use crate::protocol::{
     BUTTON_MIDDLE, BUTTON_RIGHT, COMMAND_RESET_CAMERA, PHASE_DOWN, PHASE_MOVE, PROP_SHADING,
     PROP_TURNTABLE,
 };
-use crate::scene::Scene;
+use crate::scene::{Picking, Scene};
 
 /// One rendered frame and the scene's status, as `<Image>`'s `src` and the
 /// panel consume them.
@@ -66,10 +66,12 @@ pub struct WebHost {
 #[class]
 impl WebHost {
     /// A viewport with the demo's default camera; the WebGPU device is
-    /// requested by the first `render`.
+    /// requested by the first `render`. The web host picks locally: its
+    /// pointer protocol carries deltas rather than positions, so no runtime
+    /// id pass can be asked about a click position.
     pub fn new() -> Self {
         Self {
-            scene: Scene::new(),
+            scene: Scene::new(Picking::Local),
             #[cfg(target_arch = "wasm32")]
             host: None,
             selected: false,

@@ -434,12 +434,9 @@ mod platform {
             )?;
             handles.0.push(handle);
             let (target, view, copy_target) = if direct {
-                let texture = adopt(
-                    device,
-                    shared,
-                    size,
-                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                )?;
+                // The host shows the shared texture itself; the worker
+                // renders into it directly and copies nothing out of it.
+                let texture = adopt(device, shared, size, wgpu::TextureUsages::RENDER_ATTACHMENT)?;
                 let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
                 (texture, view, None)
             } else {
@@ -454,12 +451,9 @@ mod platform {
                     view_formats: &[],
                 });
                 let view = private.create_view(&wgpu::TextureViewDescriptor::default());
-                let shared = adopt(
-                    device,
-                    shared,
-                    size,
-                    wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
-                )?;
+                // The shared target is only ever a copy destination; the
+                // private render texture above is the copy source.
+                let shared = adopt(device, shared, size, wgpu::TextureUsages::COPY_DST)?;
                 (private, view, Some(shared))
             };
             textures.push((target, view, copy_target));

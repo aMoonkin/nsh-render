@@ -32,8 +32,8 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// `Globals`: a `mat4x4f` and two `vec4f`s.
 const GLOBALS_BYTES: u32 = 96;
-/// `PerDraw`: a `mat4x4f` and one `vec4f`.
-const PER_DRAW_BYTES: u32 = 80;
+/// `PerDraw`: a `mat4x4f`, a `vec4f` color and a `vec4u` id/padding.
+const PER_DRAW_BYTES: u32 = 96;
 
 static MESH_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
@@ -45,11 +45,12 @@ static LINE_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 
 /// Create it on a fresh device (or after a device restart), record one frame
 /// at a time with [`Self::render`], and drop it to release every derived
 /// resource. It owns the pipelines, the depth buffer, the per-draw uniform
-/// slot and the mesh upload cache; the caller owns the device, the queue,
-/// the target and the frame's encoder.
+/// slot, the mesh upload cache and the on-demand id target; the caller owns
+/// the device, the queue, the target and the frame's encoder.
 pub struct SceneRenderer {
     pipelines: [wgpu::RenderPipeline; 2],
     line_pipeline: wgpu::RenderPipeline,
+    id_pipeline: wgpu::RenderPipeline,
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     model_layout: wgpu::BindGroupLayout,
@@ -62,6 +63,10 @@ pub struct SceneRenderer {
     /// Derived mesh buffers of this device generation, keyed by content.
     meshes: HashMap<u64, Geometry>,
     depth: Option<(wgpu::Texture, wgpu::TextureView, PhysicalSize)>,
+    /// The R32Uint id target, allocated only once a frame owes a pick.
+    id_target: Option<(wgpu::Texture, wgpu::TextureView, PhysicalSize)>,
+    /// Whether the last [`Self::render`] recorded an id pass.
+    id_rendered: bool,
 }
 
 impl SceneRenderer {
@@ -122,6 +127,7 @@ impl SceneRenderer {
                 fragment_entry: "fragment_flat",
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 vertices: mesh_layout.clone(),
+                depth: DepthMode::Color,
             },
         );
         let lambert = create_pipeline(
@@ -133,7 +139,8 @@ impl SceneRenderer {
                 vertex_entry: "vertex",
                 fragment_entry: "fragment_lambert",
                 topology: wgpu::PrimitiveTopology::TriangleList,
-                vertices: mesh_layout,
+                vertices: mesh_layout.clone(),
+                depth: DepthMode::Color,
             },
         );
         let line = create_pipeline(
@@ -146,6 +153,23 @@ impl SceneRenderer {
                 fragment_entry: "fragment_flat",
                 topology: wgpu::PrimitiveTopology::LineList,
                 vertices: line_layout,
+                depth: DepthMode::Color,
+            },
+        );
+        // The id pass runs after the colour pass over the same depth buffer:
+        // `Equal` accepts exactly the fragments the colour pass kept, and
+        // the pass writes no depth of its own.
+        let id = create_pipeline(
+            device,
+            &layout,
+            &shader,
+            wgpu::TextureFormat::R32Uint,
+            Pipeline {
+                vertex_entry: "vertex",
+                fragment_entry: "fragment_id",
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                vertices: mesh_layout,
+                depth: DepthMode::Id,
             },
         );
         let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -172,6 +196,7 @@ impl SceneRenderer {
         Self {
             pipelines: [flat, lambert],
             line_pipeline: line,
+            id_pipeline: id,
             globals_buffer,
             globals_bind_group,
             model_layout,
@@ -181,6 +206,8 @@ impl SceneRenderer {
             model_stride,
             meshes: HashMap::new(),
             depth: None,
+            id_target: None,
+            id_rendered: false,
         }
     }
 
@@ -211,15 +238,19 @@ impl SceneRenderer {
         if !draws.is_empty() {
             let mut uniforms = vec![0_u8; draws.len() * self.model_stride as usize];
             for (slot, draw) in draws.iter().enumerate() {
-                let (model, color) = match draw {
+                let (model, color, id) = match draw {
                     Draw::Mesh {
-                        model, material, ..
-                    } => (model, material.base_color),
-                    Draw::Lines { model, color, .. } => (model, *color),
+                        id,
+                        model,
+                        material,
+                        ..
+                    } => (model, material.base_color, id.0 + 1),
+                    Draw::Lines { model, color, .. } => (model, *color, 0),
                 };
                 let mut bytes = Vec::with_capacity(PER_DRAW_BYTES as usize);
                 write_mat4(&mut bytes, model);
                 write_vec4(&mut bytes, color);
+                write_id(&mut bytes, id);
                 let base = slot * self.model_stride as usize;
                 uniforms[base..base + bytes.len()].copy_from_slice(&bytes);
             }
@@ -240,59 +271,99 @@ impl SceneRenderer {
         write_vec4(&mut globals, light.color);
         queue.write_buffer(&self.globals_buffer, 0, &globals);
         self.ensure_depth(device, size);
+        let owes_pick = !frame.picks().is_empty();
+        if owes_pick {
+            self.ensure_id_target(device, size);
+        }
 
         let prepared = self.prepare(device, frame);
         let Some((_, depth, _)) = &self.depth else {
             return;
         };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("neutral scene pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(clear_color(frame.clear_color())),
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("neutral scene pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear_color(frame.clear_color())),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
                 }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_bind_group(0, &self.globals_bind_group, &[]);
-        for draw in &prepared {
-            pass.set_pipeline(match draw.kind {
-                Kind::Flat => &self.pipelines[0],
-                Kind::Lambert => &self.pipelines[1],
-                Kind::Line => &self.line_pipeline,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
             });
-            let offset = [draw.slot * self.model_stride];
-            pass.set_bind_group(1, &self.model_bind_group, &offset);
-            match &draw.geometry {
-                Geometry::Indexed {
-                    vertex,
-                    index,
-                    count,
-                } => {
-                    pass.set_vertex_buffer(0, vertex.slice(..));
-                    pass.set_index_buffer(index.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..*count, 0, 0..1);
-                }
-                Geometry::Vertices { vertex, count } => {
-                    pass.set_vertex_buffer(0, vertex.slice(..));
-                    pass.draw(0..*count, 0..1);
-                }
+            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+            for draw in &prepared {
+                pass.set_pipeline(match draw.kind {
+                    Kind::Flat => &self.pipelines[0],
+                    Kind::Lambert => &self.pipelines[1],
+                    Kind::Line => &self.line_pipeline,
+                });
+                draw.bind(&mut pass, &self.model_bind_group, self.model_stride);
             }
         }
+
+        // The id pass exists only for a frame that owes a pick. It tests
+        // against the depth the colour pass just wrote (`Equal`), so only
+        // the surface the colour pass kept writes an id; reversing the
+        // draw order makes equal-depth ties keep the first draw, exactly
+        // as the colour pass's strict `Less` does.
+        self.id_rendered = false;
+        if owes_pick && let Some((_, id_view, _)) = &self.id_target {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("neutral scene id pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: id_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+            for draw in prepared.iter().rev() {
+                let (Kind::Flat | Kind::Lambert) = draw.kind else {
+                    continue;
+                };
+                pass.set_pipeline(&self.id_pipeline);
+                draw.bind(&mut pass, &self.model_bind_group, self.model_stride);
+            }
+            self.id_rendered = true;
+        }
+    }
+
+    /// The id target the last [`Self::render`] filled, for the caller's
+    /// pick readbacks. `None` when that frame owed no pick.
+    pub fn id_target(&self) -> Option<&wgpu::Texture> {
+        if !self.id_rendered {
+            return None;
+        }
+        self.id_target.as_ref().map(|(texture, _, _)| texture)
     }
 
     /// Uploads the frame's line geometry and collects every draw with its
@@ -363,6 +434,35 @@ impl SceneRenderer {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.depth = Some((texture, view, size));
     }
+
+    /// Creates the R32Uint id target on the first frame that owes a pick,
+    /// and recreates it when the target size changes. It is never allocated
+    /// for a frame that owes none.
+    fn ensure_id_target(&mut self, device: &wgpu::Device, size: PhysicalSize) {
+        if self
+            .id_target
+            .as_ref()
+            .is_some_and(|(_, _, current)| *current == size)
+        {
+            return;
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("neutral scene ids"),
+            size: wgpu::Extent3d {
+                width: size.width,
+                height: size.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Uint,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.id_target = Some((texture, view, size));
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -376,6 +476,33 @@ struct Prepared {
     kind: Kind,
     slot: u32,
     geometry: Geometry,
+}
+
+impl Prepared {
+    /// Binds this draw's per-draw uniform slot and geometry and issues it.
+    fn bind<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        model: &'a wgpu::BindGroup,
+        stride: u32,
+    ) {
+        pass.set_bind_group(1, model, &[self.slot * stride]);
+        match &self.geometry {
+            Geometry::Indexed {
+                vertex,
+                index,
+                count,
+            } => {
+                pass.set_vertex_buffer(0, vertex.slice(..));
+                pass.set_index_buffer(index.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..*count, 0, 0..1);
+            }
+            Geometry::Vertices { vertex, count } => {
+                pass.set_vertex_buffer(0, vertex.slice(..));
+                pass.draw(0..*count, 0..1);
+            }
+        }
+    }
 }
 
 /// The vertex buffers a draw uses. Cloning is cheap: buffers are handles.
@@ -406,6 +533,17 @@ struct Pipeline<'a> {
     fragment_entry: &'a str,
     topology: wgpu::PrimitiveTopology,
     vertices: wgpu::VertexBufferLayout<'a>,
+    depth: DepthMode,
+}
+
+/// How a pipeline treats the shared depth buffer.
+#[derive(Clone, Copy)]
+enum DepthMode {
+    /// The colour pass clears and writes depth with the strict test.
+    Color,
+    /// The id pass tests against what the colour pass kept and writes
+    /// nothing.
+    Id,
 }
 
 fn create_pipeline(
@@ -443,8 +581,11 @@ fn create_pipeline(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
+            depth_write_enabled: Some(matches!(pipeline.depth, DepthMode::Color)),
+            depth_compare: Some(match pipeline.depth {
+                DepthMode::Color => wgpu::CompareFunction::Less,
+                DepthMode::Id => wgpu::CompareFunction::Equal,
+            }),
             stencil: Default::default(),
             bias: Default::default(),
         }),
@@ -636,6 +777,12 @@ fn write_vec4(bytes: &mut Vec<u8>, value: [f32; 4]) {
     for component in value {
         bytes.extend_from_slice(&component.to_le_bytes());
     }
+}
+
+/// Writes the `vec4u` tail of `PerDraw`: the id in x, padding in yzw.
+fn write_id(bytes: &mut Vec<u8>, id: u32) {
+    bytes.extend_from_slice(&id.to_le_bytes());
+    bytes.extend_from_slice(&[0; 12]);
 }
 
 /// The clear value in the target's premultiplied convention.

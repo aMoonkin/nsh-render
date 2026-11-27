@@ -293,6 +293,10 @@ impl Default for ViewSettings {
 pub(crate) enum Picking {
     /// Record a pick on the next frame and map the runtime's answer to the
     /// cube: the backend renders an id pass and reads one texel back.
+    ///
+    /// Only the macOS and Windows hosts register a component, so the other
+    /// targets never construct this variant.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     Runtime,
     /// Ray-test the cube on the CPU with the last frame's view. The
     /// fallback a scene can always implement itself, and the only one the

@@ -285,6 +285,9 @@ impl<S: WgpuScene> Worker<S> {
         if let Err(error) = self.scene.render(&generation.cx, &mut target) {
             return Some(error);
         }
+        // A target where readback is the only backing makes this pattern
+        // irrefutable; the Apple and Windows targets add the others.
+        #[allow(irrefutable_let_patterns)]
         if let TargetBacking::Readback {
             buffer,
             padded_bytes_per_row,

@@ -1,7 +1,7 @@
 //! The backend-neutral draw vocabulary: what one frame draws, never how.
 //!
 //! A [`Scene`] is what a render runtime asks the application for: ordered
-//! [`SceneUpdate`]s and, once per frame, a description of what to draw. A
+//! [`RenderUpdate`]s and, once per frame, a description of what to draw. A
 //! [`Frame`] is a draw list — triangle meshes with flat or lambert
 //! materials, and line segments — plus the clear color, camera and light
 //! they share. Nothing here names a rendering API or describes a resource:
@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use crate::{PhysicalSize, RenderError, SceneUpdate};
+use crate::{PhysicalSize, RenderError, RenderUpdate};
 
 /// What a render runtime asks the application for.
 ///
@@ -24,7 +24,7 @@ use crate::{PhysicalSize, RenderError, SceneUpdate};
 /// and [`Self::frame`] once per frame it decides to draw.
 pub trait Scene: 'static {
     /// Applies one ordered business update before the next frame.
-    fn update(&mut self, update: SceneUpdate) -> Result<(), RenderError> {
+    fn update(&mut self, update: RenderUpdate) -> Result<(), RenderError> {
         let _ = update;
         Ok(())
     }

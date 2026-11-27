@@ -103,7 +103,7 @@ use std::sync::Arc;
 
 use crate::{
     ColorSpace, DEFAULT_UPDATE_CAPACITY, EventSink, FrameFormat, PhysicalSize, PresentMode,
-    Runtime, SceneUpdate, UpdateSink, ViewHandle,
+    RenderUpdate, Runtime, UpdateSink, ViewHandle,
 };
 
 #[cfg(target_os = "windows")]
@@ -418,7 +418,7 @@ where
         handle.set_scale_factor(scale);
         let updates: UpdateSink = {
             let handle = handle.clone();
-            Arc::new(move |update: SceneUpdate| handle.update(update))
+            Arc::new(move |update: RenderUpdate| handle.update(update))
         };
         AttachedView {
             view: Arc::new(RuntimeView(handle)),

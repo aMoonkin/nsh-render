@@ -110,7 +110,7 @@ impl<S: scene::Scene + SceneEvents + Send> WgpuScene for NeutralScene<S> {
     fn update(
         &mut self,
         cx: &WgpuContext,
-        update: nsh_render_core::SceneUpdate,
+        update: nsh_render_core::RenderUpdate,
     ) -> Result<(), RenderError> {
         self.scene.update(update)?;
         self.drain_events(cx);

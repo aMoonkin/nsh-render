@@ -3,7 +3,7 @@
 
 use std::{marker::PhantomData, sync::Arc};
 
-use nsh_render_core::{EventSink, FrameOutlet, PhysicalSize, Runtime, SceneUpdate, ViewHandle};
+use nsh_render_core::{EventSink, FrameOutlet, PhysicalSize, RenderUpdate, Runtime, ViewHandle};
 
 use crate::{WgpuDeviceDomain, WgpuHandle, WgpuScene};
 
@@ -85,7 +85,7 @@ impl<S: WgpuScene> Runtime for WgpuRuntime<S> {
 }
 
 impl ViewHandle for WgpuHandle {
-    fn update(&self, update: SceneUpdate) {
+    fn update(&self, update: RenderUpdate) {
         WgpuHandle::update(self, update);
     }
 

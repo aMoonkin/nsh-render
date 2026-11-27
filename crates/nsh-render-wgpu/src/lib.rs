@@ -66,7 +66,7 @@ use std::{
 
 use crossbeam_channel::{Sender, TrySendError};
 use nsh_render_core::{
-    PhysicalSize, ReadbackRequest, ReadbackResult, RenderError, SceneUpdate, protocol::codes,
+    PhysicalSize, ReadbackRequest, ReadbackResult, RenderError, RenderUpdate, protocol::codes,
 };
 
 use control::ViewportControl;
@@ -142,7 +142,7 @@ pub trait WgpuScene: Send + 'static {
     fn setup(&mut self, cx: &WgpuContext) -> Result<(), RenderError>;
 
     /// Applies ordered business updates before the next frame.
-    fn update(&mut self, _cx: &WgpuContext, _update: SceneUpdate) -> Result<(), RenderError> {
+    fn update(&mut self, _cx: &WgpuContext, _update: RenderUpdate) -> Result<(), RenderError> {
         Ok(())
     }
 
@@ -267,7 +267,7 @@ impl WgpuHandle {
     }
 
     /// Queues a business update.
-    pub fn update(&self, update: SceneUpdate) {
+    pub fn update(&self, update: RenderUpdate) {
         self.send(WorkerMessage::Update(update));
     }
 

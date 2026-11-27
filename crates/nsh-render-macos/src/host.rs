@@ -13,7 +13,7 @@ use nsh_platform_macos::{
 };
 use nsh_render_component::{CaptureRequest, HostProp, forward_event, gated_frame_sink};
 use nsh_render_core::{
-    AttachedView, FrameDelivery, FrameOutlet, FrameSource, SceneUpdate, ViewBinding,
+    AttachedView, FrameDelivery, FrameOutlet, FrameSource, RenderUpdate, ViewBinding,
 };
 use objc2_core_foundation::CGRect;
 use objc2_quartz_core::kCAGravityResize;
@@ -106,28 +106,28 @@ impl NativeComponent for MacHost {
             HostProp::FrameRate(rate) => self.attached.view.set_frame_rate(rate),
             HostProp::Unknown => {}
         }
-        self.update(SceneUpdate::Prop {
+        self.update(RenderUpdate::Prop {
             name: name.into(),
             value: value.cloned(),
         });
     }
 
     fn command(&mut self, name: &str, args: &JsonValue) {
-        self.update(SceneUpdate::Command {
+        self.update(RenderUpdate::Command {
             name: name.into(),
             args: args.clone(),
         });
     }
 
     fn set_animated_number(&mut self, name: &str, value: f64) {
-        self.update(SceneUpdate::AnimatedNumber {
+        self.update(RenderUpdate::AnimatedNumber {
             name: name.into(),
             value,
         });
     }
 
     fn set_animated_color(&mut self, name: &str, value: u32) {
-        self.update(SceneUpdate::AnimatedColor {
+        self.update(RenderUpdate::AnimatedColor {
             name: name.into(),
             value,
         });
@@ -137,7 +137,7 @@ impl NativeComponent for MacHost {
 impl MacHost {
     /// Forwards a business update to the scene layer, when the source has
     /// one: a bare frame source receives the control channel only.
-    fn update(&self, update: SceneUpdate) {
+    fn update(&self, update: RenderUpdate) {
         if let Some(updates) = &self.attached.updates {
             updates(update);
         }

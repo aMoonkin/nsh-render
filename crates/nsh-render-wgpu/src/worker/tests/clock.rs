@@ -30,7 +30,7 @@ impl WgpuScene for TestScene {
         Ok(())
     }
 
-    fn update(&mut self, _cx: &WgpuContext, _update: SceneUpdate) -> Result<(), RenderError> {
+    fn update(&mut self, _cx: &WgpuContext, _update: RenderUpdate) -> Result<(), RenderError> {
         self.updates.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -254,7 +254,7 @@ fn stats_measure_update_encode_and_present() {
     });
     // The window that applies an update reports its drain time once it
     // closes; keep ticking until that second elapses.
-    rig.handle.update(SceneUpdate::Command {
+    rig.handle.update(RenderUpdate::Command {
         name: "touch".into(),
         args: JsonValue::Null,
     });
@@ -279,7 +279,7 @@ fn on_demand_renders_only_dirty_ticks_and_once_per_tick() {
         "clean on-demand ticks render nothing"
     );
     // An update marks the worker dirty; the following tick draws it.
-    rig.handle.update(SceneUpdate::Command {
+    rig.handle.update(RenderUpdate::Command {
         name: "touch".into(),
         args: JsonValue::Null,
     });
@@ -287,11 +287,11 @@ fn on_demand_renders_only_dirty_ticks_and_once_per_tick() {
     wait_for("the update's frame", || rig.frames().len() == 2);
     // Two updates collapse into one frame for the next tick, and a
     // further tick without an update renders nothing.
-    rig.handle.update(SceneUpdate::Command {
+    rig.handle.update(RenderUpdate::Command {
         name: "a".into(),
         args: JsonValue::Null,
     });
-    rig.handle.update(SceneUpdate::Command {
+    rig.handle.update(RenderUpdate::Command {
         name: "b".into(),
         args: JsonValue::Null,
     });
@@ -401,7 +401,7 @@ fn invisible_and_zero_sized_viewports_render_nothing() {
     // channel: once it is applied the worker is hidden — no ticks (the
     // domain gates them), no stall valve, no frames.
     rig.handle.set_visible(false);
-    rig.handle.update(SceneUpdate::Command {
+    rig.handle.update(RenderUpdate::Command {
         name: "hidden".into(),
         args: JsonValue::Null,
     });
@@ -460,11 +460,11 @@ fn several_links_callbacks_in_one_vsync_fan_out_once_with_one_timestamp() {
     domain.tick(42.0, 1.0 / 60.0);
     domain.tick(41.0, 1.0 / 60.0);
     // Both were clean: nothing renders, so count via a dirty frame each.
-    first.handle.update(SceneUpdate::Command {
+    first.handle.update(RenderUpdate::Command {
         name: "a".into(),
         args: JsonValue::Null,
     });
-    second.handle.update(SceneUpdate::Command {
+    second.handle.update(RenderUpdate::Command {
         name: "b".into(),
         args: JsonValue::Null,
     });
@@ -551,7 +551,7 @@ fn wake_reaches_an_invisible_worker_and_recovers_it() {
     // Ordered after `Visible(false)`: once the update is applied the
     // worker is hidden, so no frames can arrive from here on.
     rig.handle.set_visible(false);
-    rig.handle.update(SceneUpdate::Command {
+    rig.handle.update(RenderUpdate::Command {
         name: "hidden".into(),
         args: JsonValue::Null,
     });
@@ -595,7 +595,7 @@ fn the_stall_valve_renders_a_dirty_worker_without_ticks() {
     thread::sleep(Duration::from_millis(300));
     assert_eq!(rig.frames().len(), 1, "a clean worker stays asleep");
     // A new update re-arms the valve: rendered without a tick.
-    rig.handle.update(SceneUpdate::Command {
+    rig.handle.update(RenderUpdate::Command {
         name: "touch".into(),
         args: JsonValue::Null,
     });
@@ -621,7 +621,7 @@ impl WgpuScene for GatedScene {
         Ok(())
     }
 
-    fn update(&mut self, _cx: &WgpuContext, _update: SceneUpdate) -> Result<(), RenderError> {
+    fn update(&mut self, _cx: &WgpuContext, _update: RenderUpdate) -> Result<(), RenderError> {
         self.updates.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -704,7 +704,7 @@ fn spawn_gated_rig(capacity: usize) -> (Rig, Arc<AtomicBool>, Arc<AtomicBool>) {
 /// parked in `setup` (the first generation's wake already takes one slot).
 fn fill_channel(rig: &Rig) {
     for _ in 0..4 {
-        rig.handle.update(SceneUpdate::Command {
+        rig.handle.update(RenderUpdate::Command {
             name: "fill".into(),
             args: JsonValue::Null,
         });

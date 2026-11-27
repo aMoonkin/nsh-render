@@ -18,7 +18,7 @@ use nsh_platform_macos::{
 use nsh_render_component::CaptureRequest;
 use nsh_render_core::{
     ButtonMask, Key, KeyPhase, PhysicalSize, PointerButton, PointerDevice, PointerId, PointerInput,
-    PointerPhase, RenderInput, SceneUpdate, SourceView, UpdateSink,
+    PointerPhase, RenderInput, RenderUpdate, SourceView, UpdateSink,
 };
 
 use crate::clock::ClockControl;
@@ -170,7 +170,7 @@ define_class!(
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
             let position = self.position(event);
-            self.send(SceneUpdate::Input(RenderInput::Scroll {
+            self.send(RenderUpdate::Input(RenderInput::Scroll {
                 position,
                 delta: [event.scrollingDeltaX() as f32, event.scrollingDeltaY() as f32],
                 precise: event.hasPreciseScrollingDeltas(),
@@ -183,7 +183,7 @@ define_class!(
             let Some(phase) = input::gesture_phase(event.phase()) else {
                 return;
             };
-            self.send(SceneUpdate::Input(RenderInput::Pinch {
+            self.send(RenderUpdate::Input(RenderInput::Pinch {
                 phase,
                 position: self.position(event),
                 magnification: event.magnification() as f32,
@@ -209,7 +209,7 @@ define_class!(
                 _ => unreachable!("modifier_key returns only modifier keys"),
             };
             let phase = if held { KeyPhase::Down } else { KeyPhase::Up };
-            self.send(SceneUpdate::Input(RenderInput::Key {
+            self.send(RenderUpdate::Input(RenderInput::Key {
                 phase,
                 key,
                 modifiers,
@@ -226,7 +226,7 @@ define_class!(
             } else {
                 KeyPhase::Down
             };
-            self.send(SceneUpdate::Input(RenderInput::Key {
+            self.send(RenderUpdate::Input(RenderInput::Key {
                 phase,
                 key: input::key(event.keyCode()),
                 modifiers: input::modifiers(event.modifierFlags()),
@@ -235,7 +235,7 @@ define_class!(
 
         #[unsafe(method(keyUp:))]
         fn key_up(&self, event: &NSEvent) {
-            self.send(SceneUpdate::Input(RenderInput::Key {
+            self.send(RenderUpdate::Input(RenderInput::Key {
                 phase: KeyPhase::Up,
                 key: input::key(event.keyCode()),
                 modifiers: input::modifiers(event.modifierFlags()),
@@ -301,7 +301,7 @@ define_class!(
 );
 
 impl NativeRenderView {
-    fn send(&self, update: SceneUpdate) {
+    fn send(&self, update: RenderUpdate) {
         if let Some(updates) = self.ivars().updates.borrow().as_ref() {
             updates(update);
         }
@@ -322,7 +322,7 @@ impl NativeRenderView {
             }
         }
         self.send_pointer(PointerPhase::Down, Some(button), event);
-        self.send(SceneUpdate::Input(RenderInput::Capture { captured: true }));
+        self.send(RenderUpdate::Input(RenderInput::Capture { captured: true }));
     }
 
     /// A button came up: stop tracking it (the mask of an `Up` already
@@ -334,7 +334,9 @@ impl NativeRenderView {
             .borrow_mut()
             .retain(|&held| held != button);
         self.send_pointer(PointerPhase::Up, Some(button), event);
-        self.send(SceneUpdate::Input(RenderInput::Capture { captured: false }));
+        self.send(RenderUpdate::Input(RenderInput::Capture {
+            captured: false,
+        }));
     }
 
     /// The drag was interrupted (the window resigned key, the view was
@@ -351,9 +353,11 @@ impl NativeRenderView {
             // says which press is undone.
             let mut input = PointerInput::new(PointerPhase::Cancel, [0.0, 0.0]);
             input.button = Some(button);
-            self.send(SceneUpdate::Input(RenderInput::Pointer(input)));
+            self.send(RenderUpdate::Input(RenderInput::Pointer(input)));
         }
-        self.send(SceneUpdate::Input(RenderInput::Capture { captured: false }));
+        self.send(RenderUpdate::Input(RenderInput::Capture {
+            captured: false,
+        }));
     }
 
     /// Observes the key-status transitions of `window`, replacing any
@@ -384,9 +388,9 @@ impl NativeRenderView {
                 };
                 if resigned {
                     view.cancel_held_buttons();
-                    view.send(SceneUpdate::Input(RenderInput::Focus { focused: false }));
+                    view.send(RenderUpdate::Input(RenderInput::Focus { focused: false }));
                 } else {
-                    view.send(SceneUpdate::Input(RenderInput::Focus { focused: true }));
+                    view.send(RenderUpdate::Input(RenderInput::Focus { focused: true }));
                 }
             });
             // SAFETY: AppKit posts window notifications on the main
@@ -421,7 +425,7 @@ impl NativeRenderView {
         } else {
             (PointerDevice::Mouse, 0.0, [0.0, 0.0])
         };
-        self.send(SceneUpdate::Input(RenderInput::Pointer(PointerInput {
+        self.send(RenderUpdate::Input(RenderInput::Pointer(PointerInput {
             phase,
             position: self.position(event),
             delta: [event.deltaX() as f32, event.deltaY() as f32],

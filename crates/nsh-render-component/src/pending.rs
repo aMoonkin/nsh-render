@@ -3,13 +3,13 @@
 
 use std::collections::VecDeque;
 
-use nsh_render_core::SceneUpdate;
+use nsh_render_core::RenderUpdate;
 
 /// A worker-bound message received before the worker existed.
 #[derive(Debug)]
 pub enum PreSpawnMessage {
     /// A business update.
-    Update(SceneUpdate),
+    Update(RenderUpdate),
     /// The continuous-rendering state.
     Continuous(bool),
     /// The viewport's frame-rate cap.
@@ -69,13 +69,13 @@ impl PreSpawnQueue {
 
 #[cfg(test)]
 mod tests {
-    use nsh_render_core::SceneUpdate;
+    use nsh_render_core::RenderUpdate;
     use serde_json::Value as JsonValue;
 
     use super::*;
 
     fn update(name: &str) -> PreSpawnMessage {
-        PreSpawnMessage::Update(SceneUpdate::Command {
+        PreSpawnMessage::Update(RenderUpdate::Command {
             name: name.into(),
             args: JsonValue::Null,
         })
@@ -93,10 +93,10 @@ mod tests {
         let replayed = queue.drain();
         assert_eq!(replayed.len(), 2);
         assert!(
-            matches!(&replayed[0], PreSpawnMessage::Update(SceneUpdate::Command { name, .. }) if &**name == "a")
+            matches!(&replayed[0], PreSpawnMessage::Update(RenderUpdate::Command { name, .. }) if &**name == "a")
         );
         assert!(
-            matches!(&replayed[1], PreSpawnMessage::Update(SceneUpdate::Command { name, .. }) if &**name == "b")
+            matches!(&replayed[1], PreSpawnMessage::Update(RenderUpdate::Command { name, .. }) if &**name == "b")
         );
         assert!(queue.is_empty());
     }

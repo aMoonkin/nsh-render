@@ -20,7 +20,7 @@ use nsh_render_component::{
 };
 use nsh_render_core::{
     AdapterLuid, AttachedView, EventSink, Frame, FrameClock, FrameDelivery, FrameOutlet,
-    FrameSource, Modifiers, PhysicalSize, RenderError, RenderEvent, RenderInput, SceneUpdate,
+    FrameSource, Modifiers, PhysicalSize, RenderError, RenderEvent, RenderInput, RenderUpdate,
     TexturePool, ViewBinding,
     protocol::{codes, events},
 };
@@ -538,7 +538,7 @@ impl<S: FrameSource> NativeComponent for WindowsHost<S> {
             HostProp::FrameRate(rate) => self.deliver(PreSpawnMessage::FrameRate(rate)),
             HostProp::Unknown => {}
         }
-        self.deliver(PreSpawnMessage::Update(SceneUpdate::Prop {
+        self.deliver(PreSpawnMessage::Update(RenderUpdate::Prop {
             name: name.into(),
             value: value.cloned(),
         }));
@@ -552,34 +552,34 @@ impl<S: FrameSource> NativeComponent for WindowsHost<S> {
         if name == "pointer" {
             let updates = self.pointer.borrow_mut().updates(args);
             for input in updates {
-                self.deliver(PreSpawnMessage::Update(SceneUpdate::Input(
+                self.deliver(PreSpawnMessage::Update(RenderUpdate::Input(
                     RenderInput::Pointer(input),
                 )));
             }
             return;
         }
-        self.deliver(PreSpawnMessage::Update(SceneUpdate::Command {
+        self.deliver(PreSpawnMessage::Update(RenderUpdate::Command {
             name: name.into(),
             args: args.clone(),
         }));
     }
 
     fn set_animated_number(&mut self, name: &str, value: f64) {
-        self.deliver(PreSpawnMessage::Update(SceneUpdate::AnimatedNumber {
+        self.deliver(PreSpawnMessage::Update(RenderUpdate::AnimatedNumber {
             name: name.into(),
             value,
         }));
     }
 
     fn set_animated_color(&mut self, name: &str, value: u32) {
-        self.deliver(PreSpawnMessage::Update(SceneUpdate::AnimatedColor {
+        self.deliver(PreSpawnMessage::Update(RenderUpdate::AnimatedColor {
             name: name.into(),
             value,
         }));
     }
 
     fn wheel(&mut self, event: &Wheel) -> bool {
-        self.deliver(PreSpawnMessage::Update(SceneUpdate::Input(
+        self.deliver(PreSpawnMessage::Update(RenderUpdate::Input(
             RenderInput::Scroll {
                 position: [event.x, event.y],
                 delta: [event.dx, event.dy],

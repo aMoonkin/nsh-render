@@ -131,12 +131,13 @@ impl Runtime for RecordingRuntime {
 }
 
 impl ViewHandle for RecordingHandle {
-    fn update(&self, update: SceneUpdate) {
+    fn update(&self, update: RenderUpdate) {
         let name = match update {
-            SceneUpdate::Prop { name, .. } | SceneUpdate::Command { name, .. } => name.to_string(),
-            SceneUpdate::AnimatedNumber { name, .. } | SceneUpdate::AnimatedColor { name, .. } => {
+            RenderUpdate::Prop { name, .. } | RenderUpdate::Command { name, .. } => {
                 name.to_string()
             }
+            RenderUpdate::AnimatedNumber { name, .. }
+            | RenderUpdate::AnimatedColor { name, .. } => name.to_string(),
             _ => "other".to_owned(),
         };
         Recorded::lock(&self.state).updates.push(name);
@@ -218,7 +219,7 @@ fn attach_spawns_the_view_and_applies_the_binding() {
     attached.view.set_scale_factor(1.0);
     // The update channel is the scene layer's.
     let updates = attached.updates.expect("a scene-driven source has one");
-    updates(SceneUpdate::Prop {
+    updates(RenderUpdate::Prop {
         name: "shading".into(),
         value: None,
     });

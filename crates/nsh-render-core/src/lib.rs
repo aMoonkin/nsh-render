@@ -58,6 +58,6 @@ pub use source::{
     SourceView, ViewBinding,
 };
 pub use stats::RenderStats;
-pub use update::{SceneUpdate, UpdateQueue};
+pub use update::{RenderUpdate, UpdateQueue};
 
 pub use protocol::{error_json, stats_json};

@@ -111,7 +111,7 @@ crates/nsh-render/src/
 
 crates/nsh-render-core/src/
   lib.rs              re-exports only
-  update.rs           SceneUpdate, UpdateQueue (coalescing)
+  update.rs           RenderUpdate, UpdateQueue (coalescing)
   input.rs            RenderInput, PointerInput, Key, Modifiers, ButtonMask
   frame.rs            PhysicalSize, RenderFrame, FrameGate
   presenter.rs        Frame, FrameDelivery, FrameLease, FrameOutlet,
@@ -185,7 +185,7 @@ contract: a `FrameSource` produces `nsh_render_core::Frame` values for a
 view, and a platform host shows them. The scene vocabulary sits above the
 seam and never leaks into it: a user who brings their own renderer
 (Vulkan, Metal, a custom engine) implements the contract and never meets
-a `Scene`, a `DrawId`, a `SceneUpdate` or a `WgpuScene`. A platform crate
+a `Scene`, a `DrawId`, a `RenderUpdate` or a `WgpuScene`. A platform crate
 never names a backend type, so `register<S: FrameSource>` and the host
 structs are generic over the source alone.
 

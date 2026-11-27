@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use serde_json::Value as JsonValue;
 
-use crate::{FrameOutlet, PhysicalSize, RenderError, RenderStats, SceneUpdate};
+use crate::{FrameOutlet, PhysicalSize, RenderError, RenderStats, RenderUpdate};
 
 #[cfg(target_os = "windows")]
 use crate::AdapterLuid;
@@ -28,7 +28,7 @@ pub type EventSink = Arc<dyn Fn(RenderEvent) + Send + Sync + 'static>;
 ///
 /// This is the scene layer's channel: a bare frame source has no use for it
 /// and its [`crate::AttachedView::updates`] is `None`.
-pub type UpdateSink = Arc<dyn Fn(SceneUpdate) + Send + Sync + 'static>;
+pub type UpdateSink = Arc<dyn Fn(RenderUpdate) + Send + Sync + 'static>;
 
 /// The bound a bare frame source reports for [`FrameSource::update_capacity`]
 /// — the same default the backends' workers use.
@@ -103,7 +103,7 @@ pub trait Runtime: Clone + Send + Sync + 'static {
 /// One view's worker.
 pub trait ViewHandle: Clone + Send + Sync + 'static {
     /// Queues a business update.
-    fn update(&self, update: SceneUpdate);
+    fn update(&self, update: RenderUpdate);
 
     /// Reports whether the viewport is visible. While it is not, the
     /// runtime sends the worker no ticks.

@@ -20,7 +20,7 @@ use crate::input::{PointerPhase, RenderInput};
 /// distance travelled accumulates).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub enum SceneUpdate {
+pub enum RenderUpdate {
     /// A native-component property changed. `None` removes it.
     Prop {
         /// The application-defined property name.
@@ -55,7 +55,7 @@ pub enum SceneUpdate {
 
 /// A bounded queue that preserves business-update order.
 ///
-/// Coalescing follows the state/event split of [`SceneUpdate`], comparing
+/// Coalescing follows the state/event split of [`RenderUpdate`], comparing
 /// each new update with the last queued one only:
 ///
 /// - Two adjacent `Prop` updates of one name coalesce into the latest
@@ -70,7 +70,7 @@ pub enum SceneUpdate {
 /// unchanged and a full queue reports `ERR_NSH_QUOTA_EXCEEDED`.
 #[derive(Debug)]
 pub struct UpdateQueue {
-    updates: Vec<SceneUpdate>,
+    updates: Vec<RenderUpdate>,
     capacity: usize,
 }
 
@@ -90,15 +90,15 @@ impl UpdateQueue {
     }
 
     /// Appends an update or reports an explicit quota error.
-    pub fn push(&mut self, update: SceneUpdate) -> Result<(), RenderError> {
+    pub fn push(&mut self, update: RenderUpdate) -> Result<(), RenderError> {
         if let Some(last) = self.updates.last_mut() {
             match (last, &update) {
                 // Props are state: a later write to one name supersedes the
                 // earlier one, so two adjacent writes coalesce into the
                 // latest — a `None` (removal) is the latest write too.
                 (
-                    SceneUpdate::Prop { name, value },
-                    SceneUpdate::Prop {
+                    RenderUpdate::Prop { name, value },
+                    RenderUpdate::Prop {
                         name: next_name,
                         value: next_value,
                     },
@@ -108,8 +108,8 @@ impl UpdateQueue {
                 }
                 // Animated values are state the same way.
                 (
-                    SceneUpdate::AnimatedNumber { name, value },
-                    SceneUpdate::AnimatedNumber {
+                    RenderUpdate::AnimatedNumber { name, value },
+                    RenderUpdate::AnimatedNumber {
                         name: next_name,
                         value: next_value,
                     },
@@ -118,8 +118,8 @@ impl UpdateQueue {
                     return Ok(());
                 }
                 (
-                    SceneUpdate::AnimatedColor { name, value },
-                    SceneUpdate::AnimatedColor {
+                    RenderUpdate::AnimatedColor { name, value },
+                    RenderUpdate::AnimatedColor {
                         name: next_name,
                         value: next_value,
                     },
@@ -128,8 +128,8 @@ impl UpdateQueue {
                     return Ok(());
                 }
                 (
-                    SceneUpdate::Input(RenderInput::Pointer(previous)),
-                    SceneUpdate::Input(RenderInput::Pointer(next)),
+                    RenderUpdate::Input(RenderInput::Pointer(previous)),
+                    RenderUpdate::Input(RenderInput::Pointer(next)),
                 ) => {
                     // Two adjacent moves of one pointer coalesce only while the
                     // whole button/modifier/device context matches: a move of the
@@ -168,7 +168,7 @@ impl UpdateQueue {
     }
 
     /// Takes all pending updates in their original order.
-    pub fn drain(&mut self) -> Vec<SceneUpdate> {
+    pub fn drain(&mut self) -> Vec<RenderUpdate> {
         std::mem::take(&mut self.updates)
     }
 

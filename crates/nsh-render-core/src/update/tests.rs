@@ -6,10 +6,10 @@ use crate::input::{
     RenderInput,
 };
 
-fn pointer(phase: PointerPhase, x: f32, dx: f32) -> SceneUpdate {
+fn pointer(phase: PointerPhase, x: f32, dx: f32) -> RenderUpdate {
     let mut input = PointerInput::new(phase, [x, 20.0]);
     input.delta = [dx, 1.0];
-    SceneUpdate::Input(RenderInput::Pointer(input))
+    RenderUpdate::Input(RenderInput::Pointer(input))
 }
 
 fn held(button: PointerButton) -> ButtonMask {
@@ -24,8 +24,8 @@ fn pointer_with(
     modifiers: Modifiers,
     pointer: PointerId,
     device: PointerDevice,
-) -> SceneUpdate {
-    SceneUpdate::Input(RenderInput::Pointer(PointerInput {
+) -> RenderUpdate {
+    RenderUpdate::Input(RenderInput::Pointer(PointerInput {
         phase: PointerPhase::Move,
         position: [10.0, 20.0],
         delta: [2.0, 1.0],
@@ -53,7 +53,7 @@ fn adjacent_pointer_moves_coalesce_without_losing_distance() {
     queue.push(pointer(PointerPhase::Move, 14.0, 4.0)).unwrap();
     assert_eq!(queue.len(), 1);
     let drained = queue.drain();
-    let [SceneUpdate::Input(RenderInput::Pointer(input))] = drained.as_slice() else {
+    let [RenderUpdate::Input(RenderInput::Pointer(input))] = drained.as_slice() else {
         panic!("one pointer move remains");
     };
     assert_eq!(input.position, [14.0, 20.0]);
@@ -78,11 +78,11 @@ fn moves_of_one_drag_coalesce_and_take_the_latest_pressure() {
     latest.pressure = 0.5;
     latest.tilt = [0.25, -0.5];
     queue
-        .push(SceneUpdate::Input(RenderInput::Pointer(latest)))
+        .push(RenderUpdate::Input(RenderInput::Pointer(latest)))
         .unwrap();
     assert_eq!(queue.len(), 1);
     let drained = queue.drain();
-    let [SceneUpdate::Input(RenderInput::Pointer(input))] = drained.as_slice() else {
+    let [RenderUpdate::Input(RenderInput::Pointer(input))] = drained.as_slice() else {
         panic!("one pointer move remains");
     };
     assert_eq!(input.position, [16.0, 24.0]);
@@ -176,13 +176,13 @@ fn moves_of_different_pointers_or_devices_do_not_coalesce() {
 fn keys_focus_and_gestures_are_barriers_to_coalescing() {
     use crate::input::{GesturePhase, RenderInput};
     for barrier in [
-        SceneUpdate::Input(RenderInput::Key {
+        RenderUpdate::Input(RenderInput::Key {
             phase: KeyPhase::Down,
             key: Key::Space,
             modifiers: Modifiers::default(),
         }),
-        SceneUpdate::Input(RenderInput::Focus { focused: true }),
-        SceneUpdate::Input(RenderInput::Pinch {
+        RenderUpdate::Input(RenderInput::Focus { focused: true }),
+        RenderUpdate::Input(RenderInput::Pinch {
             phase: GesturePhase::Change,
             position: [0.0, 0.0],
             magnification: 0.1,
@@ -202,7 +202,7 @@ fn commands_are_barriers_to_coalescing() {
     let mut queue = UpdateQueue::default();
     queue.push(pointer(PointerPhase::Move, 10.0, 2.0)).unwrap();
     queue
-        .push(SceneUpdate::Command {
+        .push(RenderUpdate::Command {
             name: "select".into(),
             args: JsonValue::Null,
         })
@@ -214,7 +214,7 @@ fn commands_are_barriers_to_coalescing() {
 #[test]
 fn adjacent_props_of_one_name_coalesce_to_the_latest_value() {
     let mut queue = UpdateQueue::default();
-    let prop = |value: Option<&str>| SceneUpdate::Prop {
+    let prop = |value: Option<&str>| RenderUpdate::Prop {
         name: "shading".into(),
         value: value.map(JsonValue::from),
     };
@@ -225,7 +225,7 @@ fn adjacent_props_of_one_name_coalesce_to_the_latest_value() {
     queue.push(prop(None)).unwrap();
     assert_eq!(queue.len(), 1);
     let drained = queue.drain();
-    let [SceneUpdate::Prop { name, value }] = drained.as_slice() else {
+    let [RenderUpdate::Prop { name, value }] = drained.as_slice() else {
         panic!("one prop remains");
     };
     assert_eq!(&**name, "shading");
@@ -233,7 +233,7 @@ fn adjacent_props_of_one_name_coalesce_to_the_latest_value() {
     // Different names are different state: no coalescing.
     queue.push(prop(Some("material"))).unwrap();
     queue
-        .push(SceneUpdate::Prop {
+        .push(RenderUpdate::Prop {
             name: "frameRate".into(),
             value: Some(JsonValue::from(60)),
         })
@@ -241,7 +241,7 @@ fn adjacent_props_of_one_name_coalesce_to_the_latest_value() {
     assert_eq!(queue.len(), 2);
     // A command between two same-name props is a barrier.
     queue
-        .push(SceneUpdate::Command {
+        .push(RenderUpdate::Command {
             name: "select".into(),
             args: JsonValue::Null,
         })
@@ -253,11 +253,11 @@ fn adjacent_props_of_one_name_coalesce_to_the_latest_value() {
 #[test]
 fn animated_values_coalesce_per_name() {
     let mut queue = UpdateQueue::default();
-    let number = |name: &str, value: f64| SceneUpdate::AnimatedNumber {
+    let number = |name: &str, value: f64| RenderUpdate::AnimatedNumber {
         name: name.into(),
         value,
     };
-    let color = |name: &str, value: u32| SceneUpdate::AnimatedColor {
+    let color = |name: &str, value: u32| RenderUpdate::AnimatedColor {
         name: name.into(),
         value,
     };
@@ -274,19 +274,19 @@ fn animated_values_coalesce_per_name() {
     let [first, second, third, fourth] = drained.as_slice() else {
         panic!("four updates remain: {drained:?}");
     };
-    let SceneUpdate::AnimatedNumber { name, value } = first else {
+    let RenderUpdate::AnimatedNumber { name, value } = first else {
         panic!("a number: {first:?}");
     };
     assert_eq!((&**name, *value), ("spin", 2.5));
-    let SceneUpdate::AnimatedColor { name, value } = second else {
+    let RenderUpdate::AnimatedColor { name, value } = second else {
         panic!("a color: {second:?}");
     };
     assert_eq!((&**name, *value), ("tint", 0xFF00FF00));
-    let SceneUpdate::AnimatedNumber { name, value } = third else {
+    let RenderUpdate::AnimatedNumber { name, value } = third else {
         panic!("a number: {third:?}");
     };
     assert_eq!((&**name, *value), ("tint", 1.0));
-    let SceneUpdate::AnimatedNumber { name, value } = fourth else {
+    let RenderUpdate::AnimatedNumber { name, value } = fourth else {
         panic!("a number: {fourth:?}");
     };
     assert_eq!((&**name, *value), ("other", 2.0));

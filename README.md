@@ -41,7 +41,7 @@ struct MyScene {
 }
 
 impl Scene for MyScene {
-    fn update(&mut self, update: SceneUpdate) -> Result<(), RenderError> {
+    fn update(&mut self, update: RenderUpdate) -> Result<(), RenderError> {
         // Props, commands, animation and input.
         Ok(())
     }

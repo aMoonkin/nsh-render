@@ -20,7 +20,7 @@ use std::time::Instant;
 use glam::{Mat4, Vec3, Vec4};
 use nsh_render::{
     DrawId, PhysicalSize, PickResult, PointerButton, PointerInput, PointerPhase, RenderError,
-    RenderInput, SceneUpdate,
+    RenderInput, RenderUpdate,
     scene::{self, Frame as DrawFrame, Lines, Material, Mesh, Shading as SceneShading, View},
 };
 use serde_json::{Value as JsonValue, json};
@@ -413,9 +413,9 @@ impl Scene {
     }
 
     /// Applies one ordered update and resolves any click it completed.
-    fn apply(&mut self, update: SceneUpdate) {
+    fn apply(&mut self, update: RenderUpdate) {
         match update {
-            SceneUpdate::Prop { name, value } => match &*name {
+            RenderUpdate::Prop { name, value } => match &*name {
                 PROP_TURNTABLE => {
                     self.view.turntable =
                         value.as_ref().and_then(JsonValue::as_bool).unwrap_or(true)
@@ -429,17 +429,17 @@ impl Scene {
                 }
                 _ => {}
             },
-            SceneUpdate::Command { name, .. } if &*name == COMMAND_RESET_CAMERA => {
+            RenderUpdate::Command { name, .. } if &*name == COMMAND_RESET_CAMERA => {
                 self.camera.reset();
                 self.emit(EVENT_CAMERA_CHANGE, self.camera.event());
             }
-            SceneUpdate::Input(RenderInput::Pointer(pointer)) => self.on_pointer(&pointer),
-            SceneUpdate::Input(RenderInput::Scroll { delta, .. }) => {
+            RenderUpdate::Input(RenderInput::Pointer(pointer)) => self.on_pointer(&pointer),
+            RenderUpdate::Input(RenderInput::Scroll { delta, .. }) => {
                 self.camera.distance *= (-delta[1] * 0.012).exp();
                 self.camera.update();
                 self.emit(EVENT_CAMERA_CHANGE, self.camera.event());
             }
-            SceneUpdate::Input(RenderInput::Pinch { magnification, .. }) => {
+            RenderUpdate::Input(RenderInput::Pinch { magnification, .. }) => {
                 // A pinch zooms like a precise scroll: the magnification
                 // ratio maps to an exponential distance change.
                 self.camera.distance *= (-magnification * 4.0).exp();
@@ -575,7 +575,7 @@ impl Default for Scene {
 }
 
 impl scene::Scene for Scene {
-    fn update(&mut self, update: SceneUpdate) -> Result<(), RenderError> {
+    fn update(&mut self, update: RenderUpdate) -> Result<(), RenderError> {
         self.apply(update);
         Ok(())
     }

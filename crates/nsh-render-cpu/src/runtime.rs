@@ -12,7 +12,7 @@ use std::{
 
 use nsh_render_core::{
     DrawId, EventSink, Frame, FrameOutlet, PhysicalSize, Pick, PickResult, RenderError,
-    RenderEvent, RenderFrame, RenderOptions, Runtime, SceneUpdate, ViewHandle,
+    RenderEvent, RenderFrame, RenderOptions, RenderUpdate, Runtime, ViewHandle,
     protocol::codes,
     scene::{Frame as DrawFrame, Scene, View},
 };
@@ -256,7 +256,7 @@ impl CpuHandle {
 }
 
 impl ViewHandle for CpuHandle {
-    fn update(&self, update: SceneUpdate) {
+    fn update(&self, update: RenderUpdate) {
         self.send(WorkerMessage::Update(update));
     }
 
@@ -392,7 +392,7 @@ impl ViewControl {
 }
 
 enum WorkerMessage {
-    Update(SceneUpdate),
+    Update(RenderUpdate),
     Tick {
         now: f64,
     },

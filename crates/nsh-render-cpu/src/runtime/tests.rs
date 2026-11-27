@@ -8,8 +8,8 @@ use std::{
 
 use nsh_render_core::{
     DrawId, EventSink, FrameClock, FrameKinds, FrameOutlet, FrameSink, FrameSource as _,
-    PhysicalSize, PickResult, PresentMode, RenderError, RenderOptions, Runtime as _, RuntimeSource,
-    SceneUpdate, SourceCapabilities, ViewBinding, ViewHandle,
+    PhysicalSize, PickResult, PresentMode, RenderError, RenderOptions, RenderUpdate, Runtime as _,
+    RuntimeSource, SourceCapabilities, ViewBinding, ViewHandle,
     scene::{Frame as DrawFrame, Material, Mesh, Scene, Shading, View},
 };
 
@@ -239,7 +239,7 @@ fn a_hidden_view_answers_none_instead_of_nothing() {
     rig.handle.set_visible(false);
     // The scene records the pick in `frame`, which the worker reaches on
     // this update's turn; a hidden view gets no ticks.
-    rig.handle.update(SceneUpdate::Prop {
+    rig.handle.update(RenderUpdate::Prop {
         name: Arc::from("noop"),
         value: None,
     });
@@ -263,8 +263,8 @@ struct CountingScene {
 }
 
 impl Scene for CountingScene {
-    fn update(&mut self, update: SceneUpdate) -> Result<(), RenderError> {
-        if let SceneUpdate::Prop { name, .. } = update {
+    fn update(&mut self, update: RenderUpdate) -> Result<(), RenderError> {
+        if let RenderUpdate::Prop { name, .. } = update {
             self.heard
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -321,7 +321,7 @@ fn a_scene_driven_runtime_crosses_the_frame_source_seam() {
     let updates = attached
         .updates
         .expect("a scene-driven source carries the scene's updates");
-    updates(SceneUpdate::Prop {
+    updates(RenderUpdate::Prop {
         name: Arc::from("theme"),
         value: None,
     });

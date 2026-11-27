@@ -2,38 +2,26 @@
 
 # nsh-render
 
-A render viewport for [Native Shell](vendor/nsh) applications. Describe a frame with
-the backend-neutral `Scene` vocabulary and the framework draws it, or bring a
-renderer you already have and hand NSH its frames. In both cases NSH owns the native
-view, the render worker, the frame targets, input and presentation.
+A render viewport for [Native Shell](vendor/nsh) applications. Describe a
+frame with the backend-neutral `Scene` vocabulary and the framework draws it,
+or register a renderer you already own as a `FrameSource` and hand NSH its
+frames. Both run on the same host: NSH owns the native view, the render
+worker, the frame targets, input and presentation.
 
-The crates are 0.1.0 and unpublished, so applications depend on this repository by
-path. The Rust API and the component's wire protocol change without notice. macOS is
-where the code is developed and verified; Windows is cross-checked on every verify
-run and checked by hand on a second machine; the web presenter is an MVP. See
-[Limitations](#limitations).
+The crates are 0.1.0 and unpublished; applications depend on this repository
+by path. The Rust API and the component's wire protocol change without notice.
+macOS is where the code is developed and verified; Windows is cross-compiled
+on every full verify run and checked by hand on a second machine; the web
+presenter is an MVP.
 
-## Two ways in
+## Describe a scene
 
-| You have | Implement | Register |
-| --- | --- | --- |
-| no renderer | `Scene` | `register_component` |
-| your own renderer | `FrameSource` | `register_source` |
-
-Registration is a call inside the app's `#[native_components(...)]` function. The two
-contracts do not meet: a `FrameSource` never sees a scene, a draw id or a backend
-type, and the scene vocabulary never mentions a device or a platform.
-
-### Describe a scene
-
-`Scene` answers two questions: what changed, and what the next frame draws. Updates
-arrive in order as props, commands, animation and input. A frame is a clear color,
-one camera, one directional light, triangle meshes with a flat or lambert material,
-and line segments.
-
-Picking is part of the vocabulary. `Frame::draw` returns a `DrawId`,
-`Frame::pick(request_id, position)` records a pick for that frame, and the answer
-arrives in `Scene::picked`.
+A scene receives ordered updates (props, commands, animation and input) and,
+once per frame, describes what to draw: a clear color, one camera, one
+directional light, triangle meshes with a flat or lambert material, and line
+segments. `Frame::draw` returns a `DrawId`,
+`Frame::pick(request_id, position)` records a pick, and the answer arrives in
+`Scene::picked`.
 
 ```rust
 use nsh_render::prelude::*;
@@ -79,6 +67,9 @@ impl Scene for MyScene {
 impl SceneEvents for MyScene {}
 ```
 
+Implement `Scene`, then register it inside the app's
+`#[native_components(...)]` function with `register_component`:
+
 ```rust
 let mut options = RenderOptions::default();
 options.sample_count = 4; // a request; the backend may grant less
@@ -86,16 +77,17 @@ options.sample_count = 4; // a request; the backend may grant less
 nsh_render::register_component(components, "app.viewport", options, MyScene::new);
 ```
 
-The TSX side declares the viewport as a native component with
-`nativeComponent("app.viewport", { props, events })`. `examples/dcc-demo` uses this
-mode end to end.
+The TSX side declares the viewport with
+`nativeComponent("app.viewport", { props, events })`. `examples/dcc-demo` uses
+this mode end to end.
 
-### Bring your own renderer
+## Bring your own renderer
 
-A `FrameSource` produces `Frame` values for a view: CPU pixels on any platform, an
-IOSurface on Apple platforms, a shared D3D12 texture on Windows. The host owns the
-view and the presenter; the source owns the device, its resources and, unless it
-asks to be driven, its own loop.
+A `FrameSource` produces `Frame` values for a view: CPU pixels on any
+platform, an IOSurface on Apple platforms, a shared D3D12 texture on Windows.
+The host owns the view and the presenter; the source owns the device, its
+resources and, unless it asks to be driven, its loop. Registration is
+`register_source`.
 
 ```rust
 use std::sync::Arc;
@@ -151,51 +143,57 @@ impl SourceView for MyView {
 nsh_render::register_source(components, "app.viewport", MyEngine);
 ```
 
-`FrameClock::Driven` means the host calls `tick(now, interval)` and the source draws
-then, which is what the wgpu backend does. `Pushing` means the source has its own
-loop: it takes a lease before producing and delivers when the frame is ready, so it
-cannot run more than the pool's slots ahead of the presenter. Hidden and zero-sized
-views get no work either way.
+`FrameClock::Driven` means the host calls `tick(now, interval)` and the source
+draws then; the wgpu backend works this way. `Pushing` means the source keeps
+its own loop: it takes a lease before producing a frame and delivers when the
+frame is ready, so it never runs more than the pool's slots ahead of the
+presenter. Hidden and zero-sized views receive no work.
 
-A bare frame source receives no business updates or input (`updates: None`) and does
-no picking. Those belong to the scene layer.
+A bare frame source receives no business updates or input (`updates: None`)
+and does no picking; those belong to the scene layer. The two contracts never
+meet: a `FrameSource` sees no scene, draw id or backend type, and the scene
+vocabulary names no device or platform.
 
-## What works
+## Platforms
 
-- The wgpu backend (Metal, D3D12, WebGPU) and a software rasteriser used by the
-  tests; both draw the same scene vocabulary.
-- macOS: Metal renders into retained IOSurfaces shown as the layer's contents. CPU
-  readback is the fallback.
-- Windows: D3D12 shared textures composited through a DirectComposition visual. CPU
-  readback is the fallback.
-- Web: an offscreen WebGPU frame read back as a PNG data URL.
-- A per-view display link with visibility scheduling and frame-rate caps on macOS; a
-  paint-gated clock on Windows.
-- Pointer, modifiers and keyboard input (no text input), and trackpad pinch on macOS.
-- Runtime picking, `frameStats` statistics, device-loss recovery and PNG capture.
+- macOS: the wgpu backend renders with Metal into retained IOSurfaces shown as
+  the layer's contents; CPU readback is the fallback. Each view has its own
+  display link with visibility scheduling and frame-rate caps.
+- Windows: the wgpu backend renders with D3D12 into shared textures composited
+  through a DirectComposition visual; CPU readback is the fallback. A
+  paint-gated clock paces the worker.
+- Web: each viewport renders an offscreen WebGPU frame read back as a PNG data
+  URL.
+- Tests: the `nsh-render-cpu` software rasteriser draws the same scene
+  vocabulary.
+
+Input is pointer, modifiers and keyboard, plus trackpad pinch on macOS; there
+is no text input. Runtime picking, `frameStats` statistics, device-loss
+recovery and PNG capture work on the native platforms.
 
 ## Limitations
 
-- There is no Linux presenter. `FrameKinds::DMA_BUF` is declared, but no `Frame`
-  carries one and nothing presents it.
+- No Linux presenter. `FrameKinds::DMA_BUF` is declared; no `Frame` carries
+  one and nothing presents it.
 - No mobile targets.
-- The frame-source seam has one real implementation: the wgpu backend. The other
-  implementations are test fixtures, and no Vulkan, Metal or custom engine has been
-  integrated yet.
-- The scene vocabulary is small. There is no MSAA (a 4x request is granted 1x and
-  reported as a downgrade), no textures, blending, multiple passes or custom shaders.
-  `register_wgpu` with a `WgpuScene` is the escape hatch.
-- There is no CI and no published performance data. `scripts/verify.sh` is the check.
-- Windows is verified by hand, and the machine is not always available. Visibility is
-  a domain-wide paint gate, so a covered viewport of a painting domain still renders,
-  and a composed viewport does not rebuild its device after a device loss.
-- The web presenter gives every viewport its own WebGPU device and sends each frame
-  as a PNG.
+- The frame-source seam has one real implementation, the wgpu backend. The
+  others are test fixtures; no Vulkan, Metal or custom engine has been
+  integrated.
+- The scene vocabulary is small: no MSAA (a 4x request is granted 1x and
+  reported as a downgrade), textures, blending, multiple passes or custom
+  shaders. `register_wgpu` with a `WgpuScene` is the escape hatch.
+- No CI and no published performance data; `scripts/verify.sh` is the check.
+- Windows is verified by hand and the machine is not always available.
+  Visibility is a domain-wide paint gate, so a covered viewport keeps
+  rendering while its domain paints; a composed viewport does not rebuild its
+  device after a device loss.
+- The web presenter gives every viewport its own WebGPU device and sends each
+  frame as a PNG.
 
 ## Running the demo
 
-The workspace uses the `vendor/nsh` submodule and its pinned Rust 1.98.1 toolchain.
-With `nsh` on `PATH`:
+The workspace uses the `vendor/nsh` submodule and its pinned Rust 1.98.1
+toolchain. With `nsh` on `PATH`:
 
 ```sh
 nsh run examples/dcc-demo
@@ -207,10 +205,10 @@ Or through the vendored CLI:
 cargo run --manifest-path vendor/nsh/Cargo.toml -p nsh-cli -- run "$PWD/examples/dcc-demo"
 ```
 
-The same command runs the demo on Windows. Drag or Alt+drag to orbit, middle-drag to
-pan, wheel or trackpad pinch to zoom, and click the cube to select it. The panel
-resets the camera, pauses the turntable and switches between Lambert and flat
-shading.
+The same command runs the demo on Windows. Drag or Alt+drag to orbit,
+middle-drag to pan, wheel or trackpad pinch to zoom, and click the cube to
+select it. The panel resets the camera, pauses the turntable and switches
+between Lambert and flat shading.
 
 ### Web
 
@@ -220,12 +218,12 @@ CC_wasm32_unknown_unknown=clang \
   nsh run --target web examples/dcc-demo
 ```
 
-This needs the `wasm32-unknown-unknown` target, the `llvm-tools` rustup component
-(which provides the `llvm-ar` above) and a `wasm-bindgen-cli` matching the vendored
-CLI (`0.2.129` today).
+This needs the `wasm32-unknown-unknown` target, the `llvm-tools` rustup
+component (which provides the `llvm-ar` above) and a `wasm-bindgen-cli`
+matching the vendored CLI (`0.2.129` today).
 
-WebGPU requires a secure context. A loopback address is one and a LAN address is not,
-so from another machine tunnel to the server's loopback port:
+WebGPU requires a secure context: a loopback address is one, a LAN address is
+not. From another machine, tunnel to the server's loopback port:
 
 ```sh
 ssh -N -L 18791:127.0.0.1:8791 user@host
@@ -240,9 +238,10 @@ scripts/verify.sh          # the full local matrix
 scripts/verify.sh --quick  # fmt, clippy, tests and docs only
 ```
 
-`verify.sh` runs formatting, clippy with `-D warnings`, the workspace tests, the docs
-build, the demo host check, the facade feature matrix, the Windows and wasm
-cross-checks and the dependency-direction check. Each step logs under `target/verify/`.
+`verify.sh` runs formatting, clippy with `-D warnings`, the workspace tests,
+the docs build, the demo host check, the facade feature matrix, the Windows
+and wasm cross-checks and the dependency-direction check. Each step logs under
+`target/verify/`.
 
 The rendering tests need no window:
 
@@ -255,7 +254,7 @@ cargo test -p nsh-render-wgpu --test pick_parity     # both backends pick the sa
 After an intentional rendering change, regenerate the image with
 `NSH_RENDER_CPU_UPDATE_GOLDEN=1 cargo test -p nsh-render-cpu --test golden`.
 
-Two scripts run the real thing. Both need an unlocked GUI session.
+Two scripts run the real thing; both need an unlocked GUI session.
 
 ```sh
 scripts/smoke-macos.sh   # the demo in a temporary .app, captured to target/verify/smoke-macos.png
@@ -272,8 +271,8 @@ NSH_RENDER_CAPTURE="$PWD/target/dcc-demo.png" \
 ```
 
 The capture is written after the eighth presented frame;
-`NSH_RENDER_CAPTURE_AFTER=<serial>` delays it. Four diagnostic switches exercise
-recovery, visibility and picking:
+`NSH_RENDER_CAPTURE_AFTER=<serial>` delays it. Four diagnostic switches
+exercise recovery, visibility and picking:
 
 ```sh
 NSH_RENDER_FORCE_DEVICE_LOST=30 nsh run -v examples/dcc-demo       # destroy the device after frame 30
@@ -299,7 +298,7 @@ NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo           # log the sce
 
 ## Documentation
 
-- [docs/architecture.md](docs/architecture.md): crate boundaries, the frame-source
-  contract, the scene vocabulary, GPU lifetime, the wire protocol.
-- [docs/roadmap.md](docs/roadmap.md): the status of each planned piece.
-- [examples/dcc-demo](examples/dcc-demo): the demo.
+[docs/architecture.md](docs/architecture.md) covers the crate boundaries, the
+frame-source contract, the scene vocabulary, GPU lifetime and the wire
+protocol; [docs/roadmap.md](docs/roadmap.md) tracks each planned piece.
+[examples/dcc-demo](examples/dcc-demo) is the demo.

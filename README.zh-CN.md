@@ -2,31 +2,21 @@
 
 # nsh-render
 
-给 [Native Shell](vendor/nsh) 应用用的渲染视口。你可以用与后端无关的 `Scene` 词汇描述一帧、
-让框架来画，也可以接上自己已有的渲染器，把它的帧交给 NSH。两种情况下，原生视图、渲染 worker、
-帧目标、输入和呈现都由 NSH 负责。
+给 [Native Shell](vendor/nsh) 应用用的渲染视口。用法有两种：用后端中立的
+`Scene` 词汇描述一帧，由框架绘制；或者把已有的渲染器注册成 `FrameSource`，把它
+的帧交给 NSH。两种用法共用同一个宿主：原生视图、渲染 worker、帧目标、输入和呈
+现都由 NSH 负责。
 
-这些 crate 还是 0.1.0、没有发布，应用只能按路径依赖本仓库；Rust API 和组件的 wire 协议都会随时
-变化。macOS 是开发和验证的平台，Windows 每次 verify 交叉编译、并在另一台机器上人工验证，web
-呈现仍是 MVP。详见[限制](#限制)。
+这些 crate 是 0.1.0，没有发布，应用按路径依赖本仓库。Rust API 和组件的 wire 协
+议随时会变。macOS 是开发和验证的平台；Windows 在每次完整 verify 时交叉编译，在
+另一台机器上人工检查；web presenter 还是 MVP。
 
-## 两种接入方式
+## 描述场景
 
-| 你手上 | 实现 | 注册 |
-| --- | --- | --- |
-| 没有渲染器 | `Scene` | `register_component` |
-| 自带渲染器 | `FrameSource` | `register_source` |
-
-注册就是在应用的 `#[native_components(...)]` 函数里调用一次。两个契约互不相交：`FrameSource`
-看不到场景、draw id 或任何后端类型，场景词汇也不会提到设备或平台。
-
-### 描述场景
-
-`Scene` 回答两个问题：什么变了，下一帧画什么。更新按顺序以属性、命令、动画和输入的形式到达；
-一帧由清屏色、一个相机、一盏方向光、带 flat 或 lambert 材质的三角网格和线段组成。
-
-拾取属于这套词汇：`Frame::draw` 返回 `DrawId`，`Frame::pick(request_id, position)` 为该帧记录
-一次拾取，答案在 `Scene::picked` 里返回。
+场景收到按序到达的更新（属性、命令、动画、输入），每帧被问一次画什么：清屏色、
+一个相机、一盏方向光、三角网格（flat 或 lambert 材质）和线段。`Frame::draw` 返
+回 `DrawId`，`Frame::pick(request_id, position)` 记录一次拾取，结果从
+`Scene::picked` 回来。
 
 ```rust
 use nsh_render::prelude::*;
@@ -72,6 +62,9 @@ impl Scene for MyScene {
 impl SceneEvents for MyScene {}
 ```
 
+实现 `Scene`，然后在应用的 `#[native_components(...)]` 函数里用
+`register_component` 注册：
+
 ```rust
 let mut options = RenderOptions::default();
 options.sample_count = 4; // a request; the backend may grant less
@@ -79,14 +72,15 @@ options.sample_count = 4; // a request; the backend may grant less
 nsh_render::register_component(components, "app.viewport", options, MyScene::new);
 ```
 
-TSX 侧用 `nativeComponent("app.viewport", { props, events })` 声明视口。
-`examples/dcc-demo` 完整地走了这条路。
+TSX 侧把视口声明成原生组件：
+`nativeComponent("app.viewport", { props, events })`。`examples/dcc-demo` 完整
+走了这条路。
 
-### 自带渲染器
+## 自带渲染器
 
-`FrameSource` 为每个视图产出 `Frame`：任何平台都可以是 CPU 像素，Apple 平台上是 IOSurface，
-Windows 上是共享的 D3D12 纹理。宿主拥有视图和 presenter，源拥有设备、资源和（除非它选择被驱动）
-自己的循环。
+`FrameSource` 为视图产出 `Frame`：任何平台都可以交 CPU 像素，Apple 平台交
+IOSurface，Windows 交共享的 D3D12 纹理。宿主管视图和 presenter；源管设备、资源
+和自己的循环，除非它选择被驱动。注册用 `register_source`。
 
 ```rust
 use std::sync::Arc;
@@ -142,52 +136,58 @@ impl SourceView for MyView {
 nsh_render::register_source(components, "app.viewport", MyEngine);
 ```
 
-`FrameClock::Driven` 表示宿主调用 `tick(now, interval)` 时源才绘制，内置的 wgpu 后端就是这样；
-`Pushing` 表示源有自己的循环：出帧前先取 lease，帧就绪后 deliver，因此最多领先 presenter 一个
-池子的槽位数。两种模式下，隐藏或零尺寸的视图都不会收到工作。
+`FrameClock::Driven` 表示宿主调用 `tick(now, interval)` 时源才绘制，wgpu 后端
+就是这样。`Pushing` 表示源自己跑循环：产出前先取 lease，帧就绪后 deliver，最多
+领先 presenter 一个池子的槽位。视图隐藏或尺寸为零时收不到工作。
 
-裸的 frame source 收不到业务更新和输入（`updates: None`），也不做拾取，那些属于场景层。
+裸的 frame source 没有业务更新和输入（`updates: None`），也不做拾取，这些归场
+景层。两个契约互不相交：`FrameSource` 看不到场景、draw id 和后端类型，场景词汇
+也不提设备和平台。
 
-## 目前可用的部分
+## 平台
 
-- wgpu 后端（Metal、D3D12、WebGPU）和测试用的软件光栅器，两者绘制同一套场景词汇。
-- macOS：Metal 渲染进保留的 IOSurface，直接作为图层的 contents。CPU 回读是回退路径。
-- Windows：D3D12 共享纹理经 DirectComposition visual 合成。CPU 回读是回退路径。
-- Web：离屏 WebGPU 帧回读成 PNG data URL。
-- macOS 上每视图一个 display link，带可见性调度与帧率上限；Windows 上是 paint gate 时钟。
-- 指针、修饰键和键盘输入（没有文本输入），macOS 上还有触控板 pinch。
-- 运行时拾取、`frameStats` 统计、设备丢失恢复和 PNG 捕获。
+- macOS：wgpu 后端用 Metal 渲染进保留的 IOSurface，作为图层的 contents 显示；
+  CPU 回读兜底。每个视图有自己的 display link，带可见性调度和帧率上限。
+- Windows：wgpu 后端用 D3D12 渲染进共享纹理，经 DirectComposition visual 合
+  成；CPU 回读兜底。worker 由 paint gate 时钟驱动。
+- Web：每个视图渲染到离屏 WebGPU 目标，回读成 PNG data URL。
+- 测试：`nsh-render-cpu` 软件光栅器绘制同一套场景词汇。
+
+输入是指针、修饰键和键盘（没有文本输入），macOS 上另有触控板 pinch。运行时拾
+取、`frameStats` 统计、设备丢失恢复和 PNG 捕获在原生平台上可用。
 
 ## 限制
 
-- 没有 Linux presenter。`FrameKinds::DMA_BUF` 已经声明，但没有 `Frame` 携带它，也没有任何东西
-  呈现它。
+- 没有 Linux presenter。`FrameKinds::DMA_BUF` 已经声明，但没有 `Frame` 携带
+  它，也没有东西呈现它。
 - 没有移动端目标。
-- frame-source 接缝只有一个真实实现，即 wgpu 后端；其余实现都是测试夹具，还没有接入过 Vulkan、
-  Metal 或自研引擎。
-- 场景词汇刻意保持很小：没有 MSAA（4x 的请求会被授予 1x，并报告为降级）、纹理、混合、多 pass
-  或自定义着色器。逃生门是用 `register_wgpu` 配 `WgpuScene`。
-- 没有 CI，也没有公布性能数据。检查靠 `scripts/verify.sh`。
-- Windows 靠人工验证，机器不总在。可见性是 domain 级的 paint gate，所以被遮挡的视口在仍在绘制的
-  domain 里照样渲染；组合视口在设备丢失后不会重建自己的设备。
-- web presenter 给每个视口一个自己的 WebGPU 设备，并且每帧都以 PNG 传输。
+- frame-source 接缝只有一个真实实现：wgpu 后端。其余实现都是测试夹具，还没接过
+  Vulkan、Metal 或自研引擎。
+- 场景词汇很小：没有 MSAA（请求 4x 会被授予 1x，并报告为降级）、纹理、混合、多
+  pass、自定义着色器。逃生门是 `register_wgpu` 配 `WgpuScene`。
+- 没有 CI，也没有公布的性能数据，检查靠 `scripts/verify.sh`。
+- Windows 靠人工验证，机器不总在。可见性是 domain 级的 paint gate，所以被遮挡
+  的视口在 domain 仍在绘制时照样渲染；组合视口在设备丢失后不会重建自己的设备。
+- Web presenter 给每个视口单独的 WebGPU 设备，每帧发一张 PNG。
 
 ## 运行示例
 
-工作区使用 `vendor/nsh` 子模块和它固定的 Rust 1.98.1 工具链。`nsh` 在 `PATH` 上时：
+工作区用 `vendor/nsh` 子模块和它固定的 Rust 1.98.1 工具链。`nsh` 在 `PATH` 
+上：
 
 ```sh
 nsh run examples/dcc-demo
 ```
 
-或者用 vendored CLI：
+或者走 vendored CLI：
 
 ```sh
 cargo run --manifest-path vendor/nsh/Cargo.toml -p nsh-cli -- run "$PWD/examples/dcc-demo"
 ```
 
-Windows 上也是同一条命令。拖拽或 Alt+拖拽旋转，中键拖拽平移，滚轮或触控板 pinch 缩放，点击
-立方体选中它。面板可以重置相机、暂停转台，以及在 Lambert 和 flat 着色之间切换。
+Windows 上是同一条命令。拖拽或 Alt+ 拖拽旋转，中键拖拽平移，滚轮或触控板 pinch
+缩放，点击立方体选中它。面板可以重置相机、暂停转台、在 Lambert 和 flat 着色之
+间切换。
 
 ### Web
 
@@ -197,11 +197,12 @@ CC_wasm32_unknown_unknown=clang \
   nsh run --target web examples/dcc-demo
 ```
 
-这需要 `wasm32-unknown-unknown` 目标、提供上面 `llvm-ar` 的 `llvm-tools` rustup 组件，以及
-与 vendored CLI 匹配的 `wasm-bindgen-cli`（目前是 `0.2.129`）。
+需要 `wasm32-unknown-unknown` 目标、`llvm-tools` rustup 组件（上面的 `llvm-ar`
+来自它），还要和 vendored CLI 版本一致的 `wasm-bindgen-cli`（目前是 `0.2.129
+`）。
 
-WebGPU 需要安全上下文：回环地址算，局域网地址不算。所以从另一台机器访问时，先隧道到服务器的回环
-端口：
+WebGPU 要求安全上下文：回环地址算，局域网地址不算。从另一台机器访问时，先隧道
+到服务器的回环端口：
 
 ```sh
 ssh -N -L 18791:127.0.0.1:8791 user@host
@@ -216,11 +217,11 @@ scripts/verify.sh          # the full local matrix
 scripts/verify.sh --quick  # fmt, clippy, tests and docs only
 ```
 
-`verify.sh` 会跑格式化、clippy（`-D warnings`）、workspace 测试、文档构建、demo host 检查、
-facade 的 feature 矩阵、Windows 与 wasm 交叉检查，以及依赖方向检查。每一步的日志都在
-`target/verify/` 下。
+`verify.sh` 依次跑格式化、clippy（`-D warnings`）、workspace 测试、文档构建、
+demo host 检查、facade 的 feature 矩阵、Windows 和 wasm 交叉检查、依赖方向检
+查。每步的日志在 `target/verify/` 下。
 
-渲染相关的测试不需要窗口：
+渲染测试不需要窗口：
 
 ```sh
 cargo test -p nsh-render-cpu --test golden           # the software backend against a committed image
@@ -228,8 +229,9 @@ cargo test -p nsh-render-wgpu --test neutral_parity  # wgpu and the software bac
 cargo test -p nsh-render-wgpu --test pick_parity     # both backends pick the same draw
 ```
 
-有意改动渲染结果之后，用
-`NSH_RENDER_CPU_UPDATE_GOLDEN=1 cargo test -p nsh-render-cpu --test golden` 重新生成基准图。
+有意改动渲染结果后，用
+`NSH_RENDER_CPU_UPDATE_GOLDEN=1 cargo test -p nsh-render-cpu --test golden` 重
+新生成基准图。
 
 两个脚本跑真实路径，都需要解锁的 GUI 会话：
 
@@ -238,17 +240,17 @@ scripts/smoke-macos.sh   # the demo in a temporary .app, captured to target/veri
 scripts/smoke-web.sh     # headless Chrome over CDP, captured to target/verify/smoke-web.png
 ```
 
-`smoke-macos.sh` 在锁屏时以状态码 2 退出。
+锁屏时 `smoke-macos.sh` 以状态码 2 退出。
 
-要自己抓取真实的 Metal 管线和 AppKit 合成结果：
+抓取真实 Metal 管线和 AppKit 合成结果：
 
 ```sh
 NSH_RENDER_CAPTURE="$PWD/target/dcc-demo.png" \
   cargo run --manifest-path vendor/nsh/Cargo.toml -p nsh-cli -- run "$PWD/examples/dcc-demo"
 ```
 
-捕获在第 8 个提交的帧之后写出，`NSH_RENDER_CAPTURE_AFTER=<serial>` 可以推迟它。四个诊断开关
-分别演练恢复、可见性和拾取：
+捕获在第 8 个提交的帧之后写出，`NSH_RENDER_CAPTURE_AFTER=<serial>` 可以推迟。
+四个诊断开关分别演练恢复、可见性和拾取：
 
 ```sh
 NSH_RENDER_FORCE_DEVICE_LOST=30 nsh run -v examples/dcc-demo       # destroy the device after frame 30
@@ -274,6 +276,6 @@ NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo           # log the sce
 
 ## 文档
 
-- [docs/architecture.md](docs/architecture.md)：crate 边界、frame-source 契约、场景词汇、GPU 生命周期、wire 协议。
-- [docs/roadmap.md](docs/roadmap.md)：每一块的进度。
-- [examples/dcc-demo](examples/dcc-demo)：示例。
+[docs/architecture.md](docs/architecture.md) 讲 crate 边界、frame-source 契
+约、场景词汇、GPU 生命周期和 wire 协议；[docs/roadmap.md](docs/roadmap.md) 记
+录每一块的状态。示例在 [examples/dcc-demo](examples/dcc-demo)。

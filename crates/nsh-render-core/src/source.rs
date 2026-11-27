@@ -103,7 +103,7 @@ use std::sync::Arc;
 
 use crate::{
     ColorSpace, DEFAULT_UPDATE_CAPACITY, EventSink, FrameFormat, PhysicalSize, PresentMode,
-    RenderUpdate, Runtime, UpdateSink, ViewHandle,
+    UpdateSink,
 };
 
 #[cfg(target_os = "windows")]
@@ -292,9 +292,9 @@ pub struct AttachedView {
 /// Anything that can produce frames for a view.
 ///
 /// This is the seam the platform hosts are written against: they know a
-/// source by this contract and never by its renderer. A scene-driven
-/// backend crosses it through [`RuntimeSource`]; a renderer of its own
-/// implements it directly.
+/// source by this contract and never by its renderer. A content-driven
+/// backend crosses it through `nsh-render-runtime`'s `RuntimeSource`; a
+/// renderer of its own implements it directly.
 pub trait FrameSource: Send + Sync + 'static {
     /// What this source can deliver for a view on this platform.
     fn capabilities(&self) -> SourceCapabilities;
@@ -359,133 +359,6 @@ pub trait FrameSource: Send + Sync + 'static {
     #[cfg(target_os = "windows")]
     fn pin_adapter(&self, luid: AdapterLuid) -> AdapterLuid {
         luid
-    }
-}
-
-/// A scene-driven [`Runtime`] paired with its scene factory, expressed as
-/// a [`FrameSource`].
-///
-/// This is the bridge every scene-driven backend crosses, so the platform
-/// hosts see exactly one seam: `attach` spawns the runtime's worker for the
-/// view, the worker presents through the binding's outlet, and the
-/// runtime's clock, caps and diagnostics answer the `FrameSource` queries.
-/// A scene-driven runtime is always [`FrameClock::Driven`].
-pub struct RuntimeSource<R: Runtime, F> {
-    runtime: R,
-    make_scene: F,
-    capabilities: SourceCapabilities,
-}
-
-impl<R: Runtime, F> RuntimeSource<R, F> {
-    /// Pairs `runtime` with the scene factory its views are spawned from
-    /// and the capabilities the backend can deliver on this platform.
-    pub fn new(runtime: R, capabilities: SourceCapabilities, make_scene: F) -> Self {
-        Self {
-            runtime,
-            make_scene,
-            capabilities,
-        }
-    }
-
-    /// The adapted runtime.
-    pub fn runtime(&self) -> &R {
-        &self.runtime
-    }
-}
-
-impl<R, F> FrameSource for RuntimeSource<R, F>
-where
-    R: Runtime,
-    F: Fn() -> R::Scene + Send + Sync + 'static,
-{
-    fn capabilities(&self) -> SourceCapabilities {
-        self.capabilities
-    }
-
-    fn clock(&self) -> FrameClock {
-        FrameClock::Driven
-    }
-
-    fn attach(&self, view: ViewBinding) -> AttachedView {
-        let ViewBinding {
-            outlet,
-            events,
-            size,
-            scale,
-        } = view;
-        let handle = self.runtime.spawn((self.make_scene)(), outlet, events);
-        handle.resize(size);
-        handle.set_scale_factor(scale);
-        let updates: UpdateSink = {
-            let handle = handle.clone();
-            Arc::new(move |update: RenderUpdate| handle.update(update))
-        };
-        AttachedView {
-            view: Arc::new(RuntimeView(handle)),
-            updates: Some(updates),
-        }
-    }
-
-    fn id(&self) -> u64 {
-        self.runtime.id()
-    }
-
-    fn tick(&self, now: f64, interval: f64) {
-        self.runtime.tick(now, interval);
-    }
-
-    fn max_frame_rate(&self) -> Option<u32> {
-        self.runtime.max_frame_rate()
-    }
-
-    fn add_frame_rate_listener(&self, listener: Arc<dyn Fn() + Send + Sync>) -> u64 {
-        self.runtime.add_frame_rate_listener(listener)
-    }
-
-    fn remove_frame_rate_listener(&self, id: u64) {
-        self.runtime.remove_frame_rate_listener(id);
-    }
-
-    fn update_capacity(&self) -> usize {
-        self.runtime.update_capacity()
-    }
-
-    fn force_device_lost(&self) -> bool {
-        self.runtime.force_device_lost()
-    }
-
-    #[cfg(target_os = "windows")]
-    fn pin_adapter(&self, luid: AdapterLuid) -> AdapterLuid {
-        self.runtime.pin_adapter(luid)
-    }
-}
-
-/// The [`SourceView`] over one runtime view's handle.
-struct RuntimeView<H>(H);
-
-impl<H: ViewHandle> SourceView for RuntimeView<H> {
-    fn set_visible(&self, visible: bool) {
-        self.0.set_visible(visible);
-    }
-
-    fn set_continuous(&self, continuous: bool) {
-        self.0.set_continuous(continuous);
-    }
-
-    fn set_frame_rate(&self, rate: Option<u32>) {
-        self.0.set_frame_rate(rate);
-    }
-
-    fn set_scale_factor(&self, scale: f32) {
-        self.0.set_scale_factor(scale);
-    }
-
-    fn resize(&self, size: PhysicalSize) {
-        self.0.resize(size);
-    }
-
-    fn shutdown(&self) {
-        self.0.shutdown();
     }
 }
 

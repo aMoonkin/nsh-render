@@ -26,7 +26,8 @@
 
 use std::sync::Arc;
 
-use nsh_render_core::{PhysicalSize, ReadbackRequest, ReadbackResult, RenderError};
+use nsh_render_core::{PhysicalSize, RenderError};
+use nsh_render_runtime::{ReadbackRequest, ReadbackResult};
 use nsh_render_scene as scene;
 use nsh_render_scene::{DrawId, Frame as SceneFrame, PickResult};
 use nsh_render_scene_wgpu::SceneRenderer;

@@ -147,6 +147,12 @@ check_dependency_direction() {
         echo "nsh-render-cpu depends on nsh-render-wgpu"
         violations=1
     fi
+    # The web presenter stays coupled to the starter vocabulary; it never
+    # picks up the hosting contract.
+    if printf '%s\n' "$(deps_of nsh-render-web)" | grep -qx nsh-render-runtime; then
+        echo "nsh-render-web depends on nsh-render-runtime"
+        violations=1
+    fi
     # The neutral renderer is portable and host-free: it depends on the
     # contract and wgpu only, never on the wgpu backend or a platform crate.
     for dep in $(deps_of nsh-render-scene-wgpu); do
@@ -176,8 +182,8 @@ check_dependency_direction() {
     # contract, the backend, the component rules and every platform crate.
     local facade_deps
     facade_deps=$(deps_of nsh-render)
-    for dep in nsh-render-core nsh-render-scene nsh-render-wgpu nsh-render-component \
-        nsh-render-macos nsh-render-windows nsh-render-web; do
+    for dep in nsh-render-core nsh-render-runtime nsh-render-scene nsh-render-wgpu \
+        nsh-render-component nsh-render-macos nsh-render-windows nsh-render-web; do
         if ! printf '%s\n' "$facade_deps" | grep -qx "$dep"; then
             echo "nsh-render does not depend on $dep"
             violations=1
@@ -193,15 +199,16 @@ check_dependency_direction() {
 # dependencies, which includes the read-only `vendor/nsh` submodule; its
 # committed files are not ours to reformat.
 step "format" cargo fmt -p nsh-render -p nsh-render-core -p nsh-render-cpu \
-    -p nsh-render-scene -p nsh-render-scene-wgpu -p nsh-render-wgpu \
-    -p nsh-render-component -p nsh-render-macos -p nsh-render-windows \
-    -p nsh-render-web -p nsh-dcc-demo-native -- --check
+    -p nsh-render-runtime -p nsh-render-scene -p nsh-render-scene-wgpu \
+    -p nsh-render-wgpu -p nsh-render-component -p nsh-render-macos \
+    -p nsh-render-windows -p nsh-render-web -p nsh-dcc-demo-native -- --check
 step "clippy" cargo clippy --workspace --all-targets -- -D warnings
 if [ "$PORTABLE" = 1 ]; then
     # A hosted runner has no Metal or DX12 device, so the crates that
     # create one keep their tests on a developer machine.
     step "tests (portable)" cargo test -p nsh-render-core \
-        -p nsh-render-scene -p nsh-render-cpu -p nsh-render-component
+        -p nsh-render-runtime -p nsh-render-scene -p nsh-render-cpu \
+        -p nsh-render-component
 else
     step "tests" cargo test --workspace
 fi
@@ -209,6 +216,8 @@ step "docs" env "RUSTDOCFLAGS=-D warnings" cargo doc --workspace --no-deps
 step "demo host check" cargo check -p nsh-dcc-demo-native
 step "facade no features" cargo check -p nsh-render --no-default-features
 step "facade wgpu only" cargo check -p nsh-render --no-default-features --features wgpu
+step "facade renderer only" \
+    cargo check -p nsh-render --no-default-features --features renderer
 step "facade component only" \
     cargo check -p nsh-render --no-default-features --features component
 step "facade default" cargo check -p nsh-render

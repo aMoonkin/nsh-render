@@ -1566,6 +1566,7 @@ dependencies = [
  "nsh-render-component",
  "nsh-render-core",
  "nsh-render-macos",
+ "nsh-render-runtime",
  "nsh-render-scene",
  "nsh-render-web",
  "nsh-render-wgpu",
@@ -1594,6 +1595,7 @@ name = "nsh-render-cpu"
 version = "0.1.0"
 dependencies = [
  "nsh-render-core",
+ "nsh-render-runtime",
  "nsh-render-scene",
  "png",
 ]
@@ -1615,6 +1617,13 @@ dependencies = [
  "objc2-foundation",
  "objc2-quartz-core",
  "serde_json",
+]
+
+[[package]]
+name = "nsh-render-runtime"
+version = "0.1.0"
+dependencies = [
+ "nsh-render-core",
 ]
 
 [[package]]
@@ -1654,6 +1663,7 @@ dependencies = [
  "log",
  "nsh-render-core",
  "nsh-render-cpu",
+ "nsh-render-runtime",
  "nsh-render-scene",
  "nsh-render-scene-wgpu",
  "objc2-core-foundation",

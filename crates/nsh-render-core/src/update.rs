@@ -7,6 +7,18 @@ use serde_json::Value as JsonValue;
 use crate::error::RenderError;
 use crate::input::{PointerPhase, RenderInput};
 
+/// A thread-safe destination for a view's ordered updates and input.
+///
+/// This is the scene layer's channel: a bare frame source has no use for it
+/// and its [`crate::AttachedView::updates`] is `None`.
+pub type UpdateSink = Arc<dyn Fn(RenderUpdate) + Send + Sync + 'static>;
+
+/// The bound a bare frame source reports for [`FrameSource::update_capacity`]
+/// — the same default the backends' workers use.
+///
+/// [`FrameSource::update_capacity`]: crate::FrameSource::update_capacity
+pub const DEFAULT_UPDATE_CAPACITY: usize = 4096;
+
 /// An ordered business update delivered to a scene before its next frame.
 ///
 /// Props and animated values are *state*: a later write to the same name

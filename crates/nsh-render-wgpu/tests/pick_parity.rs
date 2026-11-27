@@ -17,11 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsh_render_core::{
-    EventSink, FrameOutlet, FrameSink, RenderError, RenderEvent, RenderOptions, Runtime as _,
-    ViewHandle,
-};
+use nsh_render_core::{EventSink, FrameOutlet, FrameSink, RenderError, RenderEvent};
 use nsh_render_cpu::CpuRuntime;
+use nsh_render_runtime::{RenderOptions, Runtime as _, ViewHandle};
 use nsh_render_scene::{DrawId, Frame as SceneFrame, PickResult, Scene, View};
 use nsh_render_wgpu::{NeutralScene, SceneEvents, WgpuDeviceDomain, WgpuOptions, WgpuRuntime};
 

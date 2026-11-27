@@ -25,9 +25,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use nsh_render_core::{
-    MAX_READBACK_BYTES, ReadbackRequest, ReadbackResult, RenderError, protocol::codes,
-};
+use nsh_render_core::{RenderError, protocol::codes};
+use nsh_render_runtime::{MAX_READBACK_BYTES, ReadbackRequest, ReadbackResult};
 
 use crate::{EventSink, RenderEvent};
 

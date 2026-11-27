@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 nsh-render-core.workspace = true
+nsh-render-runtime.workspace = true
 nsh-render-scene.workspace = true
 
 [dev-dependencies]

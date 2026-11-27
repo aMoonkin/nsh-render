@@ -8,9 +8,9 @@ use std::{
 
 use nsh_render_core::{
     EventSink, FrameClock, FrameKinds, FrameOutlet, FrameSink, FrameSource as _, PhysicalSize,
-    PresentMode, RenderError, RenderOptions, RenderUpdate, Runtime as _, RuntimeSource,
-    SourceCapabilities, ViewBinding, ViewHandle,
+    PresentMode, RenderError, RenderUpdate, SourceCapabilities, ViewBinding,
 };
+use nsh_render_runtime::{RenderOptions, Runtime as _, RuntimeSource, ViewHandle};
 use nsh_render_scene::{
     DrawId, Frame as DrawFrame, Material, Mesh, PickResult, Scene, Shading, View,
 };

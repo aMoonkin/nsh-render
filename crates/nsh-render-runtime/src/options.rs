@@ -1,7 +1,7 @@
 //! Backend-neutral device options an application asks for.
 
 #[cfg(target_os = "windows")]
-use crate::presenter::AdapterLuid;
+use nsh_render_core::AdapterLuid;
 
 /// Backend-neutral device options an application asks for.
 ///

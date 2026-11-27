@@ -19,7 +19,8 @@ use std::{
     time::Duration,
 };
 
-use nsh_render_core::{EventSink, FrameOutlet, FrameSink, RenderOptions, Runtime as _, ViewHandle};
+use nsh_render_core::{EventSink, FrameOutlet, FrameSink};
+use nsh_render_runtime::{RenderOptions, Runtime as _, ViewHandle};
 
 use nsh_render_cpu::CpuRuntime;
 

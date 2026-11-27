@@ -7,36 +7,33 @@
 //! queue), `input` (native input), `frame` (CPU frames and the presenter
 //! gate), `presenter` (the frames a platform presenter receives, their
 //! delivery channel and the Windows shared-texture handshake), `source`
-//! (the frame-source seam the platform hosts are written against), `host`
-//! (the scene-driven runtime above it), `options` (backend-neutral device
-//! options), `presentation` (how frames reach the screen and what their
-//! texels mean), `stats` (what a worker reports), `readback` (texel
-//! readback requests), `error` (the error type) and [`protocol`] (the wire
+//! (the frame-source seam the platform hosts are written against), `event`
+//! (the channel every attached view reports through), `presentation` (how
+//! frames reach the screen and what their texels mean), `stats` (what a
+//! worker reports), `error` (the error type) and [`protocol`] (the wire
 //! names, error codes and payload constructors). The starter scene
-//! vocabulary lives in `nsh-render-scene`. The crate root re-exports every
-//! public item, so callers keep using `nsh_render_core::…` paths.
+//! vocabulary lives in `nsh-render-scene`, the hosted-runtime contract in
+//! `nsh-render-runtime`. The crate root re-exports every public item, so
+//! callers keep using `nsh_render_core::…` paths.
 
 mod error;
+mod event;
 mod frame;
-mod host;
 mod input;
-mod options;
 mod presentation;
 mod presenter;
 pub mod protocol;
-mod readback;
 mod source;
 mod stats;
 mod update;
 
 pub use error::RenderError;
+pub use event::{EventSink, RenderEvent};
 pub use frame::{FrameGate, PhysicalSize, RenderFrame};
-pub use host::{DEFAULT_UPDATE_CAPACITY, EventSink, RenderEvent, Runtime, UpdateSink, ViewHandle};
 pub use input::{
     ButtonMask, GesturePhase, Key, KeyPhase, Modifiers, PointerButton, PointerDevice, PointerId,
     PointerInput, PointerPhase, RenderInput,
 };
-pub use options::{AdapterPreference, RenderOptions};
 pub use presentation::{AlphaMode, ColorSpace, FrameFormat, PresentMode};
 #[cfg(target_vendor = "apple")]
 pub use presenter::SharedSurface;
@@ -45,12 +42,10 @@ pub use presenter::{
 };
 #[cfg(target_os = "windows")]
 pub use presenter::{SharedFrame, SharedHandles, TexturePool};
-pub use readback::{MAX_READBACK_BYTES, ReadbackRequest, ReadbackResult};
 pub use source::{
-    AttachedView, FrameClock, FrameKinds, FrameSource, RuntimeSource, SourceCapabilities,
-    SourceView, ViewBinding,
+    AttachedView, FrameClock, FrameKinds, FrameSource, SourceCapabilities, SourceView, ViewBinding,
 };
 pub use stats::RenderStats;
-pub use update::{RenderUpdate, UpdateQueue};
+pub use update::{DEFAULT_UPDATE_CAPACITY, RenderUpdate, UpdateQueue, UpdateSink};
 
 pub use protocol::{error_json, stats_json};

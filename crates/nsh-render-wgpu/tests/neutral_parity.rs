@@ -12,10 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsh_render_core::{
-    EventSink, FrameOutlet, FrameSink, RenderEvent, RenderOptions, Runtime as _, ViewHandle,
-};
+use nsh_render_core::{EventSink, FrameOutlet, FrameSink, RenderEvent};
 use nsh_render_cpu::CpuRuntime;
+use nsh_render_runtime::{RenderOptions, Runtime as _, ViewHandle};
 use nsh_render_wgpu::{NeutralScene, SceneEvents, WgpuDeviceDomain, WgpuOptions, WgpuRuntime};
 
 #[path = "../../nsh-render-cpu/tests/support/scene.rs"]

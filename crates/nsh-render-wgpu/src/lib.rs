@@ -65,9 +65,8 @@ use std::{
 };
 
 use crossbeam_channel::{Sender, TrySendError};
-use nsh_render_core::{
-    PhysicalSize, ReadbackRequest, ReadbackResult, RenderError, RenderUpdate, protocol::codes,
-};
+use nsh_render_core::{PhysicalSize, RenderError, RenderUpdate, protocol::codes};
+use nsh_render_runtime::{ReadbackRequest, ReadbackResult};
 
 use control::ViewportControl;
 

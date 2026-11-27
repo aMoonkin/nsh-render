@@ -1,6 +1,6 @@
 //! Requests to read a rectangle of texels back from a rendered texture.
 
-use crate::frame::PhysicalSize;
+use nsh_render_core::PhysicalSize;
 
 /// The largest payload one readback request may ask for, in bytes
 /// (`size.width * size.height * bytes_per_texel`). Larger requests are

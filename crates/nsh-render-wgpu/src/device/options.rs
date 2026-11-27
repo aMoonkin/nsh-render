@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 #[cfg(target_os = "windows")]
-use nsh_render_core::AdapterPreference;
-use nsh_render_core::RenderOptions;
+use nsh_render_runtime::AdapterPreference;
+use nsh_render_runtime::RenderOptions;
 
 use crate::capabilities::TargetPreference;
 use crate::device::AdapterLuid;

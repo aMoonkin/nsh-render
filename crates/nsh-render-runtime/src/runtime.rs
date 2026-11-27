@@ -1,72 +1,40 @@
-//! The scene-driven runtime above the frame-source seam.
+//! The content-driven runtime above the frame-source seam.
 //!
-//! [`crate::FrameSource`] is the display half of the contract: anything that
-//! can produce frames for a view. This module is the layer above it — a
-//! [`Runtime`] is a renderer of its own: it owns a device domain, spawns one
-//! worker per view and consumes the scene vocabulary (updates, input,
-//! picking) a bare frame source never sees. A platform host drives a
-//! [`FrameSource`], never a `Runtime` directly; [`crate::RuntimeSource`]
-//! adapts any `Runtime` and its scene factory into one.
+//! `nsh-render-core`'s [`FrameSource`](nsh_render_core::FrameSource) is the
+//! display half of the contract: anything that can produce frames for a
+//! view. This module is the layer above it — a [`Runtime`] is a renderer of
+//! its own: it owns a device domain, spawns one worker per view and
+//! consumes the ordered updates and input a bare frame source never sees. A
+//! platform host drives a `FrameSource`, never a `Runtime` directly;
+//! [`crate::RuntimeSource`] adapts any `Runtime` and its content factory
+//! into one.
 //!
 //! A runtime spawns one [`ViewHandle`] per view, ticks the runtime's shared
-//! clock and hands every frame to the application-provided sinks. The scene
-//! type is opaque here — the platform never calls into it.
+//! clock and hands every frame to the application-provided sinks. The
+//! content type is opaque here — the platform never calls into it.
 
 use std::sync::Arc;
 
-use serde_json::Value as JsonValue;
-
-use crate::{FrameOutlet, PhysicalSize, RenderError, RenderStats, RenderUpdate};
+use nsh_render_core::{EventSink, FrameOutlet, PhysicalSize, RenderUpdate};
 
 #[cfg(target_os = "windows")]
-use crate::AdapterLuid;
-
-/// A thread-safe destination for render events.
-pub type EventSink = Arc<dyn Fn(RenderEvent) + Send + Sync + 'static>;
-
-/// A thread-safe destination for a scene's business updates and input.
-///
-/// This is the scene layer's channel: a bare frame source has no use for it
-/// and its [`crate::AttachedView::updates`] is `None`.
-pub type UpdateSink = Arc<dyn Fn(RenderUpdate) + Send + Sync + 'static>;
-
-/// The bound a bare frame source reports for [`FrameSource::update_capacity`]
-/// — the same default the backends' workers use.
-///
-/// [`FrameSource::update_capacity`]: crate::FrameSource::update_capacity
-pub const DEFAULT_UPDATE_CAPACITY: usize = 4096;
-
-/// A message emitted by a scene or the render host.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub enum RenderEvent {
-    /// An application-defined event.
-    Business {
-        /// The event name.
-        name: Arc<str>,
-        /// Its data payload.
-        data: JsonValue,
-    },
-    /// A host or scene error.
-    Error(RenderError),
-    /// Counters, presenter facts and the last completed diagnostic
-    /// second's timings, after a submitted or displayed frame.
-    Stats(RenderStats),
-}
+use nsh_render_core::AdapterLuid;
 
 /// The renderer a platform host drives. One runtime owns the domain; every
 /// view gets a handle.
 pub trait Runtime: Clone + Send + Sync + 'static {
-    /// The application's scene. The host never calls into it: it is opaque
-    /// to the platform.
-    type Scene: 'static;
+    /// The content the runtime renders. The host never calls into it: it is
+    /// opaque to the platform.
+    type Content: 'static;
 
     /// One view's worker.
     type Handle: ViewHandle;
 
-    /// Starts a scene that shares this runtime's domain. The outlet is the
-    /// view's end of the frame-source seam: the worker presents through it.
-    fn spawn(&self, scene: Self::Scene, outlet: FrameOutlet, events: EventSink) -> Self::Handle;
+    /// Starts a content instance that shares this runtime's domain. The
+    /// outlet is the view's end of the frame-source seam: the worker
+    /// presents through it.
+    fn spawn(&self, content: Self::Content, outlet: FrameOutlet, events: EventSink)
+    -> Self::Handle;
 
     /// A process-unique identifier useful for diagnostics and cache scoping.
     fn id(&self) -> u64;
@@ -102,7 +70,7 @@ pub trait Runtime: Clone + Send + Sync + 'static {
 
 /// One view's worker.
 pub trait ViewHandle: Clone + Send + Sync + 'static {
-    /// Queues a business update.
+    /// Queues an ordered update.
     fn update(&self, update: RenderUpdate);
 
     /// Reports whether the viewport is visible. While it is not, the

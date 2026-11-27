@@ -1,25 +1,38 @@
 //! One dependency for applications that embed a Native Shell render view.
 //!
-//! The backend-neutral contract is re-exported at the crate root and the
-//! enabled backend, component and platform crates under modules. An
-//! application depends on this facade alone: this is the only crate that
-//! knows which backend belongs to which platform.
+//! The bridge contract is re-exported at the crate root and the enabled
+//! backend, component and platform crates under modules. An application
+//! depends on this facade alone: this is the only crate that knows which
+//! backend belongs to which platform.
 //!
 //! The platform crates compile as empty crates on other targets, so they
-//! are unconditional dependencies and platforms need no features. The wgpu
-//! backend and the component host rules are feature-gated because they are
-//! only meaningful on their own targets.
+//! are unconditional dependencies and platforms need no features. The
+//! built-in renderer is a mode: `renderer` (on by default) enables the
+//! backend, today `wgpu`, which pulls in the hosting contract, the starter
+//! scene vocabulary and the raw wgpu re-export. Built with no default
+//! features, the facade is the bridge contract alone: the graph contains
+//! no runtime, scene or backend crate, and [`register_source`] is the only
+//! registration entry point.
 
 pub use nsh_render_core::*;
 
 pub use nsh_render_core as core;
 
+#[cfg(feature = "wgpu")]
 pub use nsh_render_scene as scene;
 
 /// The starter scene vocabulary, minus its draw list: the root [`Frame`] is
 /// the presenter's frame and the draw list is [`scene::Frame`].
+#[cfg(feature = "wgpu")]
 pub use nsh_render_scene::{
     Draw, DrawId, Light, Lines, Material, Mesh, Pick, PickResult, Scene, Shading, View,
+};
+
+/// The hosting contract a clock-driven backend implements.
+#[cfg(feature = "wgpu")]
+pub use nsh_render_runtime::{
+    AdapterPreference, MAX_READBACK_BYTES, ReadbackRequest, ReadbackResult, RenderOptions, Runtime,
+    RuntimeSource, ViewHandle,
 };
 
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
@@ -29,6 +42,7 @@ pub use nsh_render_wgpu as backend;
 ///
 /// Scene code takes its GPU types from here, so it cannot pull a second,
 /// incompatible wgpu version into the build.
+#[cfg(feature = "wgpu")]
 pub use wgpu;
 
 #[cfg(feature = "component")]
@@ -136,6 +150,20 @@ pub fn register_source<S: FrameSource>(
 pub mod prelude {
     pub use nsh_render_core::*;
 
+    #[cfg(feature = "wgpu")]
+    pub use nsh_render_runtime::{
+        AdapterPreference, MAX_READBACK_BYTES, ReadbackRequest, ReadbackResult, RenderOptions,
+        Runtime, RuntimeSource, ViewHandle,
+    };
+
+    /// The starter scene vocabulary, minus its draw list: the root `Frame`
+    /// is the presenter's frame and the draw list is
+    /// `nsh_render::scene::Frame`.
+    #[cfg(feature = "wgpu")]
+    pub use nsh_render_scene::{
+        Draw, DrawId, Light, Lines, Material, Mesh, Pick, PickResult, Scene, Shading, View,
+    };
+
     #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
     pub use nsh_render_wgpu::*;
 }
@@ -144,6 +172,7 @@ pub mod prelude {
 mod tests {
     use crate::prelude::*;
 
+    #[cfg(feature = "wgpu")]
     #[test]
     fn the_prelude_covers_the_contract_and_the_raw_wgpu_crate() {
         let _mode: PresentMode = PresentMode::SharedTexture;
@@ -153,5 +182,11 @@ mod tests {
             depth_or_array_layers: 1,
         };
         assert_eq!(extent.width, 1);
+    }
+
+    #[test]
+    fn the_prelude_covers_the_bridge_contract_without_a_renderer() {
+        let _clock: FrameClock = FrameClock::Pushing;
+        let _capacity: usize = DEFAULT_UPDATE_CAPACITY;
     }
 }

@@ -12,8 +12,9 @@ use std::{
 
 use nsh_render_core::{
     EventSink, Frame, FrameOutlet, PhysicalSize, RenderError, RenderEvent, RenderFrame,
-    RenderOptions, RenderUpdate, Runtime, ViewHandle, protocol::codes,
+    RenderUpdate, protocol::codes,
 };
+use nsh_render_runtime::{RenderOptions, Runtime, ViewHandle};
 use nsh_render_scene::{DrawId, Frame as DrawFrame, Pick, PickResult, Scene, View};
 
 use crate::raster;
@@ -124,7 +125,7 @@ impl DomainInner {
 }
 
 impl<S: Scene + Send> Runtime for CpuRuntime<S> {
-    type Scene = S;
+    type Content = S;
     type Handle = CpuHandle;
 
     fn spawn(&self, scene: S, frames: FrameOutlet, events: EventSink) -> CpuHandle {

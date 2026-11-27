@@ -281,6 +281,24 @@ NSH_RENDER_FORCE_HIDDEN=180,destroy nsh run -v examples/dcc-demo   # macOS: hide
 NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo           # log the scene's CPU pick at a position
 ```
 
+### Continuous integration
+
+GitHub Actions runs this matrix on every pull request and every push to
+`main`. The Linux and Windows jobs run `scripts/verify.sh --quick --portable`
+and the native Windows check on hosted runners; the macOS half -- the
+workspace tests against a real Metal device, the macOS presenter and the full
+clippy pass -- runs on a self-hosted runner on a Mac mini, registered with the
+`nsh-mac` label.
+
+That runner only accepts the repository owner's commits
+(`github.actor == github.repository_owner`): a self-hosted runner executes
+whatever code its workflow checks out, so a pull request from a fork stays on
+the hosted runners.
+
+The runner runs as a dedicated standard account, `nshci`: it has no
+administrator rights, cannot log in over SSH, and cannot read the developer's
+home directory.
+
 ## Repository layout
 
 | Crate | Role |

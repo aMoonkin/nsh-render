@@ -259,6 +259,21 @@ NSH_RENDER_FORCE_HIDDEN=180,destroy nsh run -v examples/dcc-demo   # macOS: hide
 NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo           # log the scene's CPU pick at a position
 ```
 
+### 持续集成
+
+每个 pull request 和每次推送到 `main`，GitHub Actions 都会跑这套矩阵：Linux 和
+Windows 在托管 runner 上跑 `scripts/verify.sh --quick --portable` 和 Windows 的
+原生编译检查；macOS 那一半——需要真实 Metal 设备的 workspace 测试、macOS
+presenter 和完整 clippy——跑在 Mac mini 上的 self-hosted runner（标签
+`nsh-mac`）。
+
+这个 runner 只接受仓库 owner 的提交（`github.actor == github.repository_owner`）：
+self-hosted runner 会执行它检出的任何代码，所以 fork 的 pull request 只留在托管
+runner 上。
+
+runner 本身以专用标准账号 `nshci` 运行：没有管理员权限、不能通过 SSH 登录，也读不到
+开发者的家目录。
+
 ## 仓库结构
 
 | Crate | 职责 |

@@ -18,11 +18,9 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  # Hosted macOS runners are not available to this repository, so the half
-  # of the verification that needs no GPU and no platform SDK runs on Linux.
-  # `--portable` skips exactly the tests that need a device: the macOS and
-  # Windows presenters and the wgpu backend's device tests stay with
-  # `scripts/verify.sh` on a developer Mac.
+  # Hosted macOS runners are not available to this private repository, so the
+  # half of the verification that needs no GPU and no platform SDK runs on
+  # Linux. `--portable` skips exactly the tests that need a device.
   verify:
     name: Verify (Linux)
     runs-on: ubuntu-latest
@@ -32,9 +30,9 @@ jobs:
         with:
           submodules: recursive
 
-      # `rust-toolchain.toml` pins the channel, and rustup overrides any
-      # other installed toolchain with it, so the components have to be
-      # installed for the pinned channel rather than for `stable`.
+      # `rust-toolchain.toml` pins the channel, and rustup overrides any other
+      # installed toolchain with it, so the components have to be installed
+      # for the pinned channel rather than for `stable`.
       - name: Read the pinned toolchain
         id: rust
         run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
@@ -53,9 +51,9 @@ jobs:
       - name: Verify
         run: scripts/verify.sh --quick --portable
 
-  # Cross-compiling the Windows target from macOS checks it but never
-  # links it, and it builds the test targets for another operating system.
-  # A native check compiles every test target on the platform it runs on.
+  # Cross-compiling the Windows target from macOS checks it but never links
+  # it, and it builds the test targets for another operating system. A native
+  # check compiles every test target on the platform it runs on.
   windows:
     name: Windows crates
     runs-on: windows-latest
@@ -85,3 +83,40 @@ jobs:
         run: >-
           cargo check -p nsh-render -p nsh-render-wgpu -p nsh-render-windows
           -p nsh-render-component --all-targets
+
+  # The development Mac is registered as a self-hosted runner: it is the only
+  # machine with a Metal device, so the workspace tests and the macOS
+  # presenter are verified here. `--quick` keeps the cross-target directories
+  # off the shared build host.
+  macos:
+    name: Verify (macOS)
+    runs-on: [self-hosted, nsh-mac]
+    timeout-minutes: 45
+    # A self-hosted runner executes the code it is handed, so only the
+    # repository owner's own pushes and pull requests may reach this machine.
+    if: >-
+      github.actor == github.repository_owner &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    env:
+      # `actions/checkout` cleans the workspace between runs; keeping the
+      # build cache outside it lets dependencies survive.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/../target
+    steps:
+      - name: Check out the workspace and the NSH submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Read the pinned toolchain
+        id: rust
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust.outputs.channel }}
+          components: clippy, rustfmt
+
+      - name: Verify
+        run: scripts/verify.sh --quick

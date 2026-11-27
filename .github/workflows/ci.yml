@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  # The authoritative gate: the same script a contributor runs locally.
+  verify:
+    name: Verify (macOS)
+    runs-on: macos-14
+    steps:
+      - name: Check out the workspace and the NSH submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust with the cross-compilation targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc, wasm32-unknown-unknown
+
+      # cc-rs wants an `llvm-ar` for the WebAssembly target; the runner's
+      # Xcode does not put one on PATH, and `scripts/verify.sh` looks for
+      # Homebrew's LLVM first.
+      - name: Install LLVM
+        run: brew install llvm
+
+      - name: Cache cargo and the target directories
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Verify
+        run: scripts/verify.sh
+
+  # The half that has no GPU or platform dependency runs anywhere, so it
+  # is worth guarding on the two other operating systems too.
+  portable:
+    name: Portable crates (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Test the portable crates
+        run: cargo test -p nsh-render-core -p nsh-render-cpu -p nsh-render-component
+
+      - name: Lint the portable crates
+        run: >-
+          cargo clippy -p nsh-render-core -p nsh-render-cpu -p nsh-render-component
+          --all-targets -- -D warnings
+
+  # Cross-compiling from macOS checks the Windows target but never links
+  # it; a native check compiles every test target on the platform it runs
+  # on.
+  windows:
+    name: Windows crates
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Check every target of the Windows-facing crates
+        run: >-
+          cargo check -p nsh-render -p nsh-render-wgpu -p nsh-render-windows
+          -p nsh-render-component --all-targets

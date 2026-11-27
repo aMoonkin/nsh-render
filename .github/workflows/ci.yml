@@ -18,69 +18,44 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  # The authoritative gate: the same script a contributor runs locally.
+  # Hosted macOS runners are not available to this repository, so the half
+  # of the verification that needs no GPU and no platform SDK runs on Linux.
+  # `--portable` skips exactly the tests that need a device: the macOS and
+  # Windows presenters and the wgpu backend's device tests stay with
+  # `scripts/verify.sh` on a developer Mac.
   verify:
-    name: Verify (macOS)
-    runs-on: macos-14
+    name: Verify (Linux)
+    runs-on: ubuntu-latest
     steps:
       - name: Check out the workspace and the NSH submodule
         uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: Install Rust with the cross-compilation targets
+      # `rust-toolchain.toml` pins the channel, and rustup overrides any
+      # other installed toolchain with it, so the components have to be
+      # installed for the pinned channel rather than for `stable`.
+      - name: Read the pinned toolchain
+        id: rust
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: ${{ steps.rust.outputs.channel }}
           components: clippy, rustfmt
-          targets: x86_64-pc-windows-msvc, wasm32-unknown-unknown
 
-      # cc-rs wants an `llvm-ar` for the WebAssembly target; the runner's
-      # Xcode does not put one on PATH, and `scripts/verify.sh` looks for
-      # Homebrew's LLVM first.
-      - name: Install LLVM
-        run: brew install llvm
-
-      - name: Cache cargo and the target directories
+      - name: Cache cargo and the target directory
         uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
 
       - name: Verify
-        run: scripts/verify.sh
+        run: scripts/verify.sh --quick --portable
 
-  # The half that has no GPU or platform dependency runs anywhere, so it
-  # is worth guarding on the two other operating systems too.
-  portable:
-    name: Portable crates (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-
-      - name: Test the portable crates
-        run: cargo test -p nsh-render-core -p nsh-render-cpu -p nsh-render-component
-
-      - name: Lint the portable crates
-        run: >-
-          cargo clippy -p nsh-render-core -p nsh-render-cpu -p nsh-render-component
-          --all-targets -- -D warnings
-
-  # Cross-compiling from macOS checks the Windows target but never links
-  # it; a native check compiles every test target on the platform it runs
-  # on.
+  # Cross-compiling the Windows target from macOS checks it but never
+  # links it, and it builds the test targets for another operating system.
+  # A native check compiles every test target on the platform it runs on.
   windows:
     name: Windows crates
     runs-on: windows-latest
@@ -89,13 +64,22 @@ jobs:
         with:
           submodules: recursive
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Read the pinned toolchain
+        id: rust
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          toolchain: ${{ steps.rust.outputs.channel }}
 
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+
+      - name: Test the portable crates
+        run: cargo test -p nsh-render-core -p nsh-render-cpu -p nsh-render-component
 
       - name: Check every target of the Windows-facing crates
         run: >-

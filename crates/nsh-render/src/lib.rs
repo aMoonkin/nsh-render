@@ -11,8 +11,8 @@
 //! backend, today `wgpu`, which pulls in the hosting contract, the starter
 //! scene vocabulary and the raw wgpu re-export. Built with no default
 //! features, the facade is the bridge contract alone: the graph contains
-//! no runtime, scene or backend crate, and [`register_source`] is the only
-//! registration entry point.
+//! no runtime, scene or backend crate, and `register_source` (where the
+//! platform has a native presenter) is the only registration entry point.
 
 pub use nsh_render_core::*;
 

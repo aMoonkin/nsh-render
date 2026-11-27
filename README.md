@@ -295,6 +295,10 @@ That runner only accepts the repository owner's commits
 whatever code its workflow checks out, so a pull request from a fork stays on
 the hosted runners.
 
+The runner runs as a dedicated standard account, `nshci`: it has no
+administrator rights, cannot log in over SSH, and cannot read the developer's
+home directory.
+
 ## Repository layout
 
 | Crate | Role |

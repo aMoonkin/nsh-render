@@ -104,6 +104,76 @@ check_platform_contract_only() {
     fi
 }
 
+# I6: the bridge contract's sources never name the scene vocabulary.
+# Comments and doc comments are stripped first, so prose may say "scene
+# layer" without tripping the guard; string contents are blanked too.
+check_bridge_vocabulary_free() {
+    python3 - <<'PY'
+import pathlib
+import re
+import sys
+
+IDENTIFIERS = re.compile(r"\b(Scene|DrawId|Mesh|Material|Shading|PickResult)\b")
+
+
+def strip_comments_and_strings(text):
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        two = text[i : i + 2]
+        if two == "//":
+            newline = text.find("\n", i)
+            i = n if newline == -1 else newline
+        elif two == "/*":
+            end = text.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+        elif text[i] == '"':
+            # Keep the quotes, blank the contents: a string is never an
+            # identifier, but it may contain "//".
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append('""')
+            i = j + 1
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+violations = []
+for path in sorted(pathlib.Path("crates/nsh-render-core/src").rglob("*.rs")):
+    for lineno, line in enumerate(strip_comments_and_strings(path.read_text()).splitlines(), 1):
+        match = IDENTIFIERS.search(line)
+        if match:
+            violations.append(f"{path}:{lineno}: {match.group(1)}")
+if violations:
+    print("the bridge contract names the scene vocabulary:", file=sys.stderr)
+    print("\n".join(violations), file=sys.stderr)
+    sys.exit(1)
+print("the bridge contract never names the scene vocabulary")
+PY
+}
+
+# I7: the renderer is removable — a facade built with no default features
+# has no runtime, scene or backend crate in its dependency graph.
+check_renderer_removable() {
+    local tree crate violations=0
+    tree=$(cargo tree -p nsh-render --no-default-features --prefix none 2>/dev/null \
+        | awk '{print $1}' | sort -u)
+    for crate in nsh-render-runtime nsh-render-scene nsh-render-scene-wgpu \
+        nsh-render-wgpu nsh-render-cpu wgpu; do
+        if printf '%s\n' "$tree" | grep -qx "$crate"; then
+            echo "the no-features facade graph contains $crate"
+            violations=1
+        fi
+    done
+    if [ "$violations" = 1 ]; then
+        return 1
+    fi
+    echo "the no-features facade graph has no renderer crate"
+}
+
 check_dependency_direction() {
     local violations=0
     # The contract crate depends only on serde_json.
@@ -244,6 +314,8 @@ fi
 
 step "platform contract only" check_platform_contract_only
 step "dependency direction" check_dependency_direction
+step "bridge vocabulary free" check_bridge_vocabulary_free
+step "renderer removable" check_renderer_removable
 
 if [ "$LIST_ONLY" = 1 ]; then
     exit 0

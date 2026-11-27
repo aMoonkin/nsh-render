@@ -2,79 +2,14 @@
 
 # nsh-render
 
-给 [Native Shell](vendor/nsh) 应用用的渲染视口。用法有两种：用后端中立的
-`Scene` 词汇描述一帧，由框架绘制；或者把已有的渲染器注册成 `FrameSource`，把它
-的帧交给 NSH。两种用法共用同一个宿主：原生视图、渲染 worker、帧目标、输入和呈
-现都由 NSH 负责。
+给 [Native Shell](vendor/nsh) 应用用的渲染视口。用法有两种：把已有的渲染器注
+册成 `FrameSource`，把它的帧交给 NSH；或者用内置的 `Scene` 词汇描述一帧，由框
+架绘制。两种用法共用同一个宿主：原生视图、渲染 worker、帧目标、输入和呈现都
+由 NSH 负责。
 
 这些 crate 是 0.1.0，没有发布，应用按路径依赖本仓库。Rust API 和组件的 wire 协
 议随时会变。macOS 是开发和验证的平台；Windows 在每次完整 verify 时交叉编译，在
 另一台机器上人工检查；web presenter 还是 MVP。
-
-## 描述场景
-
-场景收到按序到达的更新（属性、命令、动画、输入），每帧被问一次画什么：清屏色、
-一个相机、一盏方向光、三角网格（flat 或 lambert 材质）和线段。`Frame::draw` 返
-回 `DrawId`，`Frame::pick(request_id, position)` 记录一次拾取，结果从
-`Scene::picked` 回来。
-
-```rust
-use nsh_render::prelude::*;
-use nsh_render::scene::Frame; // the draw list, not the presenter's frame
-
-const IDENTITY: [[f32; 4]; 4] = [
-    [1.0, 0.0, 0.0, 0.0],
-    [0.0, 1.0, 0.0, 0.0],
-    [0.0, 0.0, 1.0, 0.0],
-    [0.0, 0.0, 0.0, 1.0],
-];
-
-struct MyScene {
-    cube: Mesh,
-    grid: Lines,
-    camera: [[f32; 4]; 4],
-}
-
-impl Scene for MyScene {
-    fn update(&mut self, update: RenderUpdate) -> Result<(), RenderError> {
-        // Props, commands, animation and input.
-        Ok(())
-    }
-
-    fn frame(&mut self, view: &View, frame: &mut Frame) -> Result<(), RenderError> {
-        frame.clear([0.05, 0.05, 0.07, 1.0]);
-        frame.set_camera(self.camera);
-        frame.set_light([0.4, 0.8, 0.3], [1.0, 1.0, 1.0, 1.0], 0.2);
-        frame.draw(
-            &self.cube,
-            &Material {
-                base_color: [0.9, 0.45, 0.2, 1.0],
-                shading: Shading::Lambert,
-            },
-            IDENTITY,
-        );
-        frame.draw_lines(&self.grid, [0.3, 0.3, 0.35, 1.0], IDENTITY);
-        Ok(())
-    }
-}
-
-// Business events a scene raises, such as a selection change.
-impl SceneEvents for MyScene {}
-```
-
-实现 `Scene`，然后在应用的 `#[native_components(...)]` 函数里用
-`register_component` 注册：
-
-```rust
-let mut options = RenderOptions::default();
-options.sample_count = 4; // a request; the backend may grant less
-
-nsh_render::register_component(components, "app.viewport", options, MyScene::new);
-```
-
-TSX 侧把视口声明成原生组件：
-`nativeComponent("app.viewport", { props, events })`。`examples/dcc-demo` 完整
-走了这条路。
 
 ## 自带渲染器
 
@@ -146,6 +81,71 @@ nsh_render::register_source(components, "app.viewport", MyEngine);
 返回 `None` 则宿主丢弃它们。拾取归 source 自己：契约里的 `Pick` 和 `DrawId`
 属于场景词汇。两个契约互不相交：`FrameSource` 看不到场景、draw id 和后端类型，
 场景词汇也不提设备和平台。
+
+## 描述场景
+
+场景收到按序到达的更新（属性、命令、动画、输入），每帧被问一次画什么：清屏色、
+一个相机、一盏方向光、三角网格（flat 或 lambert 材质）和线段。`Frame::draw` 返
+回 `DrawId`，`Frame::pick(request_id, position)` 记录一次拾取，结果从
+`Scene::picked` 回来。
+
+```rust
+use nsh_render::prelude::*;
+use nsh_render::scene::Frame; // the draw list, not the presenter's frame
+
+const IDENTITY: [[f32; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+struct MyScene {
+    cube: Mesh,
+    grid: Lines,
+    camera: [[f32; 4]; 4],
+}
+
+impl Scene for MyScene {
+    fn update(&mut self, update: RenderUpdate) -> Result<(), RenderError> {
+        // Props, commands, animation and input.
+        Ok(())
+    }
+
+    fn frame(&mut self, view: &View, frame: &mut Frame) -> Result<(), RenderError> {
+        frame.clear([0.05, 0.05, 0.07, 1.0]);
+        frame.set_camera(self.camera);
+        frame.set_light([0.4, 0.8, 0.3], [1.0, 1.0, 1.0, 1.0], 0.2);
+        frame.draw(
+            &self.cube,
+            &Material {
+                base_color: [0.9, 0.45, 0.2, 1.0],
+                shading: Shading::Lambert,
+            },
+            IDENTITY,
+        );
+        frame.draw_lines(&self.grid, [0.3, 0.3, 0.35, 1.0], IDENTITY);
+        Ok(())
+    }
+}
+
+// Business events a scene raises, such as a selection change.
+impl SceneEvents for MyScene {}
+```
+
+实现 `Scene`，然后在应用的 `#[native_components(...)]` 函数里用
+`register_component` 注册：
+
+```rust
+let mut options = RenderOptions::default();
+options.sample_count = 4; // a request; the backend may grant less
+
+nsh_render::register_component(components, "app.viewport", options, MyScene::new);
+```
+
+TSX 侧把视口声明成原生组件：
+`nativeComponent("app.viewport", { props, events })`。`examples/dcc-demo` 完整
+走了这条路。
 
 ## 平台
 
@@ -282,7 +282,9 @@ runner 本身以专用标准账号 `nshci` 运行：没有管理员权限、不�
 | Crate | 职责 |
 | --- | --- |
 | `crates/nsh-render` | Facade：重导出契约，把后端和平台配对（`register_component`、`register_wgpu`、`register_source`） |
-| `crates/nsh-render-core` | 后端中立的契约：场景词汇、frame-source 与 presenter 接缝、选项、输入、统计、wire 协议 |
+| `crates/nsh-render-core` | 桥接契约：frame-source 与 presenter 接缝、更新、输入、统计、wire 协议 |
+| `crates/nsh-render-runtime` | 托管契约：`Runtime`、`RuntimeSource`、选项、回读 |
+| `crates/nsh-render-scene` | 起步场景词汇：`Scene` 及其绘制清单 |
 | `crates/nsh-render-wgpu` | wgpu 后端：设备域、worker、目标池、presenter、拾取、恢复 |
 | `crates/nsh-render-scene-wgpu` | 把场景词汇录到 wgpu 上，原生 worker 与 web presenter 共用 |
 | `crates/nsh-render-cpu` | 软件后端及其基准图测试 |

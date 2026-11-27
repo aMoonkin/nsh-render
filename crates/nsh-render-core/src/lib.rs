@@ -1,9 +1,22 @@
-//! Backend-neutral contracts for application-controlled native render views.
+//! The bridge contract between a renderer and a Native Shell window.
 //!
-//! The crate deliberately knows nothing about wgpu, a window system or NSH's
-//! engine. Rendering backends and platform presenters build on these types.
+//! nsh-render is a bridge: an application that already owns a renderer
+//! (Vulkan, Metal, a custom engine) hands the library frames, and the
+//! library puts them on screen. This crate is the contract the two sides
+//! meet at. The native view, composition, the zero-copy transport and its
+//! fence, DPI, visibility, back pressure, input, statistics and lifecycle
+//! are the library's side of it; the renderer's side is one trait,
+//! [`FrameSource`]. The crate deliberately depends on `serde_json` alone:
+//! no rendering API, no window system, no NSH engine.
 //!
-//! Each role lives in its own module: `update` (business updates and their
+//! The library also ships a renderer of its own — the starter scene
+//! vocabulary in `nsh-render-scene`, drawn by the wgpu or software backend
+//! through the hosting contract in `nsh-render-runtime`. That renderer is
+//! the reference consumer of this contract, crossing the seam through
+//! `RuntimeSource` like any other source; nothing it can do is closed to
+//! an external engine.
+//!
+//! Each role lives in its own module: `update` (ordered updates and their
 //! queue), `input` (native input), `frame` (CPU frames and the presenter
 //! gate), `presenter` (the frames a platform presenter receives, their
 //! delivery channel and the Windows shared-texture handshake), `source`
@@ -11,10 +24,8 @@
 //! (the channel every attached view reports through), `presentation` (how
 //! frames reach the screen and what their texels mean), `stats` (what a
 //! worker reports), `error` (the error type) and [`protocol`] (the wire
-//! names, error codes and payload constructors). The starter scene
-//! vocabulary lives in `nsh-render-scene`, the hosted-runtime contract in
-//! `nsh-render-runtime`. The crate root re-exports every public item, so
-//! callers keep using `nsh_render_core::…` paths.
+//! names, error codes and payload constructors). The crate root re-exports
+//! every public item, so callers keep using `nsh_render_core::…` paths.
 
 mod error;
 mod event;

@@ -2,10 +2,10 @@
 
 # nsh-render
 
-A render viewport for [Native Shell](vendor/nsh) applications. Describe a
-frame with the backend-neutral `Scene` vocabulary and the framework draws it,
-or register a renderer you already own as a `FrameSource` and hand NSH its
-frames. Both run on the same host: NSH owns the native view, the render
+A render viewport for [Native Shell](vendor/nsh) applications. Register a
+renderer you already own as a `FrameSource` and hand NSH its frames, or
+describe a frame with the built-in `Scene` vocabulary and the framework
+draws it. Both run on the same host: NSH owns the native view, the render
 worker, the frame targets, input and presentation.
 
 The crates are 0.1.0 and unpublished; applications depend on this repository
@@ -13,73 +13,6 @@ by path. The Rust API and the component's wire protocol change without notice.
 macOS is where the code is developed and verified; Windows is cross-compiled
 on every full verify run and checked by hand on a second machine; the web
 presenter is an MVP.
-
-## Describe a scene
-
-A scene receives ordered updates (props, commands, animation and input) and,
-once per frame, describes what to draw: a clear color, one camera, one
-directional light, triangle meshes with a flat or lambert material, and line
-segments. `Frame::draw` returns a `DrawId`,
-`Frame::pick(request_id, position)` records a pick, and the answer arrives in
-`Scene::picked`.
-
-```rust
-use nsh_render::prelude::*;
-use nsh_render::scene::Frame; // the draw list, not the presenter's frame
-
-const IDENTITY: [[f32; 4]; 4] = [
-    [1.0, 0.0, 0.0, 0.0],
-    [0.0, 1.0, 0.0, 0.0],
-    [0.0, 0.0, 1.0, 0.0],
-    [0.0, 0.0, 0.0, 1.0],
-];
-
-struct MyScene {
-    cube: Mesh,
-    grid: Lines,
-    camera: [[f32; 4]; 4],
-}
-
-impl Scene for MyScene {
-    fn update(&mut self, update: RenderUpdate) -> Result<(), RenderError> {
-        // Props, commands, animation and input.
-        Ok(())
-    }
-
-    fn frame(&mut self, view: &View, frame: &mut Frame) -> Result<(), RenderError> {
-        frame.clear([0.05, 0.05, 0.07, 1.0]);
-        frame.set_camera(self.camera);
-        frame.set_light([0.4, 0.8, 0.3], [1.0, 1.0, 1.0, 1.0], 0.2);
-        frame.draw(
-            &self.cube,
-            &Material {
-                base_color: [0.9, 0.45, 0.2, 1.0],
-                shading: Shading::Lambert,
-            },
-            IDENTITY,
-        );
-        frame.draw_lines(&self.grid, [0.3, 0.3, 0.35, 1.0], IDENTITY);
-        Ok(())
-    }
-}
-
-// Business events a scene raises, such as a selection change.
-impl SceneEvents for MyScene {}
-```
-
-Implement `Scene`, then register it inside the app's
-`#[native_components(...)]` function with `register_component`:
-
-```rust
-let mut options = RenderOptions::default();
-options.sample_count = 4; // a request; the backend may grant less
-
-nsh_render::register_component(components, "app.viewport", options, MyScene::new);
-```
-
-The TSX side declares the viewport with
-`nativeComponent("app.viewport", { props, events })`. `examples/dcc-demo` uses
-this mode end to end.
 
 ## Bring your own renderer
 
@@ -157,6 +90,73 @@ order — the same stream the scene vocabulary's scenes receive; return
 `Pick` and `DrawId` belong to the scene vocabulary. The two contracts never
 meet: a `FrameSource` sees no scene, draw id or backend type, and the scene
 vocabulary names no device or platform.
+
+## Describe a scene
+
+A scene receives ordered updates (props, commands, animation and input) and,
+once per frame, describes what to draw: a clear color, one camera, one
+directional light, triangle meshes with a flat or lambert material, and line
+segments. `Frame::draw` returns a `DrawId`,
+`Frame::pick(request_id, position)` records a pick, and the answer arrives in
+`Scene::picked`.
+
+```rust
+use nsh_render::prelude::*;
+use nsh_render::scene::Frame; // the draw list, not the presenter's frame
+
+const IDENTITY: [[f32; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+struct MyScene {
+    cube: Mesh,
+    grid: Lines,
+    camera: [[f32; 4]; 4],
+}
+
+impl Scene for MyScene {
+    fn update(&mut self, update: RenderUpdate) -> Result<(), RenderError> {
+        // Props, commands, animation and input.
+        Ok(())
+    }
+
+    fn frame(&mut self, view: &View, frame: &mut Frame) -> Result<(), RenderError> {
+        frame.clear([0.05, 0.05, 0.07, 1.0]);
+        frame.set_camera(self.camera);
+        frame.set_light([0.4, 0.8, 0.3], [1.0, 1.0, 1.0, 1.0], 0.2);
+        frame.draw(
+            &self.cube,
+            &Material {
+                base_color: [0.9, 0.45, 0.2, 1.0],
+                shading: Shading::Lambert,
+            },
+            IDENTITY,
+        );
+        frame.draw_lines(&self.grid, [0.3, 0.3, 0.35, 1.0], IDENTITY);
+        Ok(())
+    }
+}
+
+// Business events a scene raises, such as a selection change.
+impl SceneEvents for MyScene {}
+```
+
+Implement `Scene`, then register it inside the app's
+`#[native_components(...)]` function with `register_component`:
+
+```rust
+let mut options = RenderOptions::default();
+options.sample_count = 4; // a request; the backend may grant less
+
+nsh_render::register_component(components, "app.viewport", options, MyScene::new);
+```
+
+The TSX side declares the viewport with
+`nativeComponent("app.viewport", { props, events })`. `examples/dcc-demo` uses
+this mode end to end.
 
 ## Platforms
 
@@ -308,7 +308,9 @@ home directory.
 | Crate | Role |
 | --- | --- |
 | `crates/nsh-render` | Facade: re-exports the contract and pairs a backend with a platform (`register_component`, `register_wgpu`, `register_source`) |
-| `crates/nsh-render-core` | The backend-neutral contract: scene vocabulary, frame-source and presenter seams, options, input, statistics, wire protocol |
+| `crates/nsh-render-core` | The bridge contract: the frame-source and presenter seams, updates, input, statistics, wire protocol |
+| `crates/nsh-render-runtime` | The hosting contract: `Runtime`, `RuntimeSource`, options, readback |
+| `crates/nsh-render-scene` | The starter scene vocabulary: `Scene` and its draw list |
 | `crates/nsh-render-wgpu` | The wgpu backend: device domain, workers, target pools, presenters, picking, recovery |
 | `crates/nsh-render-scene-wgpu` | The scene vocabulary recorded on wgpu, shared by the native worker and the web presenter |
 | `crates/nsh-render-cpu` | Software backend and its golden-image test |

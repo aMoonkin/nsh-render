@@ -31,6 +31,7 @@ jobs:
       - name: Install Rust with the cross-compilation targets
         uses: dtolnay/rust-toolchain@stable
         with:
+          components: clippy, rustfmt
           targets: x86_64-pc-windows-msvc, wasm32-unknown-unknown
 
       # cc-rs wants an `llvm-ar` for the WebAssembly target; the runner's
@@ -62,6 +63,8 @@ jobs:
           submodules: recursive
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -87,6 +90,8 @@ jobs:
           submodules: recursive
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
         with:

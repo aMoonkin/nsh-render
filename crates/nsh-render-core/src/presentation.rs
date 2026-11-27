@@ -1,4 +1,4 @@
-//! How a finished frame reaches the screen.
+//! How a finished frame reaches the screen, and what its texels mean.
 
 /// How the finished frame reaches the screen.
 ///
@@ -18,4 +18,61 @@ pub enum PresentMode {
     DmaBuf,
     /// A full-frame copy to the CPU, then a CGImage/bitmap.
     Readback,
+}
+
+/// The texel layout of a frame's presentation representation.
+///
+/// A CPU readback frame ([`crate::RenderFrame`]) is always
+/// [`FrameFormat::Rgba8`]; the variants exist so a source can declare the
+/// layout of a zero-copy representation a host has to open.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FrameFormat {
+    /// One byte per channel, red first: the portable readback layout.
+    #[default]
+    Rgba8,
+    /// One byte per channel, blue first: the Apple presentation layout.
+    Bgra8,
+}
+
+/// The color space of the final target's texels.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ColorSpace {
+    /// Standard sRGB, what every current presenter shows.
+    #[default]
+    Srgb,
+    /// Linear values shown without conversion.
+    Linear,
+}
+
+impl ColorSpace {
+    /// The label capability reports and the `targetChanged` event carry.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Srgb => "srgb",
+            Self::Linear => "linear",
+        }
+    }
+}
+
+/// How the final target's alpha composes with what is behind the viewport.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AlphaMode {
+    /// The target covers the viewport; alpha is ignored.
+    #[default]
+    Opaque,
+    /// The target composites over the window with premultiplied alpha.
+    Premultiplied,
+}
+
+impl AlphaMode {
+    /// The label capability reports and the `targetChanged` event carry.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Opaque => "opaque",
+            Self::Premultiplied => "premultiplied",
+        }
+    }
 }

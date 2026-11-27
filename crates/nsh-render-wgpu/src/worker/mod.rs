@@ -18,7 +18,7 @@ use crate::present::PoolDecision;
 use crate::present::TargetPool;
 use crate::texel_readback::TexelReadbackService;
 use crate::{
-    EventSink, FrameSink, OverloadLatch, RenderEvent, WgpuDeviceDomain, WgpuOptions, WgpuScene,
+    EventSink, FrameOutlet, OverloadLatch, RenderEvent, WgpuDeviceDomain, WgpuOptions, WgpuScene,
     emit_overload_recovered, event,
 };
 
@@ -53,7 +53,7 @@ pub(crate) struct Worker<S> {
     pub(crate) scene: S,
     pub(crate) domain: WgpuDeviceDomain,
     pub(crate) rx: Receiver<WorkerMessage>,
-    pub(crate) frame_sink: FrameSink,
+    pub(crate) outlet: FrameOutlet,
     pub(crate) event_sink: EventSink,
     pub(crate) options: WgpuOptions,
     pub(crate) diagnostics: Diagnostics,
@@ -125,7 +125,7 @@ impl<S: WgpuScene> Worker<S> {
         scene: S,
         domain: WgpuDeviceDomain,
         rx: Receiver<WorkerMessage>,
-        frame_sink: FrameSink,
+        outlet: FrameOutlet,
         event_sink: EventSink,
         shared: WorkerShared,
     ) -> Self {
@@ -141,7 +141,7 @@ impl<S: WgpuScene> Worker<S> {
             scene,
             domain,
             rx,
-            frame_sink,
+            outlet,
             event_sink,
             options,
             diagnostics: Diagnostics::from_env(),

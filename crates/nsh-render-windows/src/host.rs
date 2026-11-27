@@ -1,4 +1,4 @@
-//! The NSH native-component host: delayed worker spawn, props and the
+//! The NSH native-component host: delayed source attach, props and the
 //! Direct2D/DirectComposition presenter wiring.
 
 use std::{
@@ -19,8 +19,9 @@ use nsh_render_component::{
     gated_frame_sink,
 };
 use nsh_render_core::{
-    AdapterLuid, EventSink, Frame, Modifiers, PhysicalSize, RenderError, RenderEvent, RenderInput,
-    Runtime, SceneUpdate, SharedFrame, TexturePool, ViewHandle,
+    AdapterLuid, AttachedView, EventSink, Frame, FrameClock, FrameDelivery, FrameOutlet,
+    FrameSource, Modifiers, PhysicalSize, RenderError, RenderEvent, RenderInput, SceneUpdate,
+    TexturePool, ViewBinding,
     protocol::{codes, events},
 };
 use serde_json::{Value as JsonValue, json};
@@ -36,21 +37,23 @@ use nsh_platform_windows::windows::Win32::Graphics::DirectComposition::{
     IDCompositionDesktopDevice, IDCompositionVisual2,
 };
 
-pub(crate) struct WindowsHost<R: Runtime> {
-    /// Set false before the worker shuts down: no frame callback may
+pub(crate) struct WindowsHost<S: FrameSource> {
+    /// Set false before the source's view shuts down: no frame callback may
     /// invalidate the window after that.
     alive: Arc<AtomicBool>,
-    /// The newest frame the worker's callback accepted, taken by the next
-    /// `draw`.
-    latest: Arc<Mutex<Option<Frame>>>,
+    /// The newest delivery the source's callback accepted, taken by the
+    /// next `draw`. Holding the delivery holds the frame's release lease;
+    /// replacing or consuming it is the release the source waits on.
+    latest: Arc<Mutex<Option<FrameDelivery>>>,
     /// `draw`'s side: the trait hands out `&self` there, so the cached
     /// bitmap, the resize bookkeeping and the capture request live in a
     /// cell, touched from the window's thread only.
     state: RefCell<PresenterState>,
-    /// The domain's clock (one thread per domain, shared by its viewports)
-    /// and the id `Drop` releases it by.
-    clock: Arc<DomainClockDriver>,
-    domain_id: u64,
+    /// The source's clock (one thread per driven source, shared by its
+    /// viewports) and the id `Drop` releases it by. A pushing source owns
+    /// its loop and has no clock here.
+    clock: Option<Arc<DomainClockDriver>>,
+    source_id: u64,
     /// The mouse the window's views forwarded, as the scene hears it.
     pointer: RefCell<PointerAdapter>,
     /// Whether the window composes the viewport instead of drawing it into
@@ -59,39 +62,35 @@ pub(crate) struct WindowsHost<R: Runtime> {
     /// The viewport's content when it is composed, made by the first
     /// placement: the visuals the window stacks and the surface they show.
     composed: RefCell<Option<ComposedPresenter>>,
-    /// The runtime this viewport's worker belongs to, kept so the first
+    /// The frame source this viewport belongs to, kept so the first
     /// `draw` can pin it to the host's adapter before any device exists.
-    runtime: R,
-    /// Everything needed to spawn the worker, taken by the first `draw`:
-    /// the host adapter's LUID is only knowable from a live device context,
-    /// so the worker — and with it the runtime's device — starts on the
-    /// first paint, not at registration.
-    spawn: RefCell<Option<Box<dyn FnOnce() -> R::Handle>>>,
-    /// The worker, once the first `draw` spawned it.
-    handle: RefCell<Option<R::Handle>>,
-    /// Worker-bound messages received before the worker existed, replayed
-    /// in order right after the spawn.
+    source: Arc<S>,
+    /// Everything needed to attach the source's view, taken by the first
+    /// `draw`: the host adapter's LUID is only knowable from a live device
+    /// context, so the view — and with it the source's device — starts on
+    /// the first paint, not at registration.
+    attach: RefCell<Option<Box<dyn FnOnce() -> AttachedView>>>,
+    /// The attached view, once the first `draw` made it.
+    attached: RefCell<Option<AttachedView>>,
+    /// Source-bound messages received before the view existed, replayed
+    /// in order right after the attach.
     pending: RefCell<PreSpawnQueue>,
     /// Set once the pending queue overflow was reported.
     pending_overflow_warned: bool,
-    /// The host's event sink, used to report a pre-spawn overflow with the
-    /// same protocol events as the worker.
+    /// The host's event sink, used to report a pre-attach overflow with the
+    /// same protocol events as the source.
     events: EventSink,
 }
 
-impl<R: Runtime> WindowsHost<R> {
-    pub(crate) fn new(
-        context: ComponentContext,
-        runtime: R,
-        make_scene: &dyn Fn() -> R::Scene,
-    ) -> Self {
+impl<S: FrameSource> WindowsHost<S> {
+    pub(crate) fn new(context: ComponentContext, source: Arc<S>) -> Self {
         let alive = Arc::new(AtomicBool::new(true));
-        let latest: Arc<Mutex<Option<Frame>>> = Arc::new(Mutex::new(None));
+        let latest: Arc<Mutex<Option<FrameDelivery>>> = Arc::new(Mutex::new(None));
         let frame_sink = gated_frame_sink(alive.clone(), {
             let context = context.clone();
             let latest = latest.clone();
-            move |frame: Frame| {
-                *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
+            move |delivery: FrameDelivery| {
+                *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(delivery);
                 context.redraw();
             }
         });
@@ -100,30 +99,43 @@ impl<R: Runtime> WindowsHost<R> {
             move |name, data| context.emit(name, data)
         });
         let events = event_sink.clone();
-        let spawn = {
-            let runtime = runtime.clone();
-            let scene = make_scene();
-            move || runtime.spawn(scene, frame_sink, event_sink)
+        let attach = {
+            let source = source.clone();
+            // The size and scale the attach binds are placeholders: the
+            // first `consume` reports the window's real ones, as it does
+            // for every later change.
+            move || {
+                source.attach(ViewBinding {
+                    outlet: FrameOutlet::new(frame_sink),
+                    events: event_sink,
+                    size: PhysicalSize::new(1, 1),
+                    scale: 1.0,
+                })
+            }
         };
-        // One clock per device runtime: every viewport of a runtime must feed
+        // One clock per driven source: every viewport of a source must feed
         // the workers the same time base, or the rate window and the tick
         // interval of one viewport would see another's epochs. The thread
-        // stops with the last viewport of the runtime and is never joined,
-        // so dropping a viewport never blocks the window.
-        let domain_id = runtime.id();
-        let clock = clock_for(&runtime);
+        // stops with the last viewport of the source and is never joined,
+        // so dropping a viewport never blocks the window. A pushing source
+        // owns its loop and is never ticked.
+        let source_id = source.id();
+        let clock = match source.clock() {
+            FrameClock::Driven => Some(clock_for(&source)),
+            _ => None,
+        };
         // `NSH_RENDER_CAPTURE` writes one presented frame as a PNG: with no
         // desktop session it is the only way to verify a real run.
         // `NSH_RENDER_CAPTURE_AFTER=<serial>` delays the capture past the
         // first frames (default 8), so a run can capture a settled or a
         // recovered viewport instead of the startup one.
         let capture = CaptureRequest::from_env();
-        let pending_capacity = runtime.update_capacity();
+        let pending_capacity = source.update_capacity();
         Self {
             alive,
             latest,
             clock,
-            domain_id,
+            source_id,
             pointer: RefCell::new(PointerAdapter::new()),
             compose: std::env::var_os("NSH_RENDER_NO_COMPOSE").is_none(),
             composed: RefCell::new(None),
@@ -131,34 +143,34 @@ impl<R: Runtime> WindowsHost<R> {
                 capture,
                 ..PresenterState::default()
             }),
-            runtime,
-            spawn: RefCell::new(Some(Box::new(spawn))),
-            handle: RefCell::new(None),
+            source,
+            attach: RefCell::new(Some(Box::new(attach))),
+            attached: RefCell::new(None),
             pending: RefCell::new(PreSpawnQueue::new(pending_capacity)),
             pending_overflow_warned: false,
             events,
         }
     }
 
-    /// Spawns the worker on the first `draw`: the host adapter's LUID is
-    /// only knowable from the live device context, and the domain must be
-    /// pinned to it before the worker creates the device. A pin that
+    /// Attaches the source's view on the first `draw`: the host adapter's
+    /// LUID is only knowable from the live device context, and the source
+    /// must be pinned to it before the view creates a device. A pin that
     /// disagrees with an earlier viewport's keeps the device where it is;
     /// this viewport's frames then take the readback path (a shared texture
     /// cannot cross adapters).
     pub(crate) fn ensure_worker(&self, dc: &ID2D1DeviceContext) {
-        if self.handle.borrow().is_some() {
+        if self.attached.borrow().is_some() {
             return;
         }
-        let Some(spawn) = self.spawn.borrow_mut().take() else {
+        let Some(attach) = self.attach.borrow_mut().take() else {
             return;
         };
         match host_adapter_luid(dc) {
             Some(luid) => {
-                let pinned = self.runtime.pin_adapter(luid);
+                let pinned = self.source.pin_adapter(luid);
                 if pinned != luid {
                     log::warn!(
-                        "nsh-render-windows: the host adapter {luid:?} differs from the domain's \
+                        "nsh-render-windows: the host adapter {luid:?} differs from the source's \
                          pinned adapter {pinned:?}; this viewport presents through CPU readback"
                     );
                 }
@@ -168,43 +180,35 @@ impl<R: Runtime> WindowsHost<R> {
                  presentation stays disabled for this viewport"
             ),
         }
-        let handle = spawn();
+        let attached = attach();
         let (pending, dropped) = {
             let mut queue = self.pending.borrow_mut();
             let messages = queue.drain();
             (messages, queue.dropped())
         };
         for message in pending {
-            match message {
-                PreSpawnMessage::Update(update) => handle.update(update),
-                PreSpawnMessage::Continuous(continuous) => handle.set_continuous(continuous),
-                PreSpawnMessage::FrameRate(rate) => handle.set_frame_rate(rate),
-            }
+            deliver_message(&attached, message);
         }
         if dropped > 0 {
             // The window never painted while the queue filled: report the
-            // episode once, with the same event the worker's latch uses.
+            // episode once, with the same event the source's latch uses.
             (self.events)(RenderEvent::Business {
                 name: events::OVERLOAD_RECOVERED.into(),
                 data: json!({ "dropped": dropped }),
             });
         }
-        *self.handle.borrow_mut() = Some(handle);
+        *self.attached.borrow_mut() = Some(attached);
     }
 
-    /// Delivers a worker-bound message, or queues it for the spawn replay
-    /// when the first `draw` has not spawned the worker yet.
+    /// Delivers a source-bound message, or queues it for the attach replay
+    /// when the first `draw` has not attached the view yet.
     fn deliver(&mut self, message: PreSpawnMessage) {
-        match self.handle.get_mut() {
-            Some(handle) => match message {
-                PreSpawnMessage::Update(update) => handle.update(update),
-                PreSpawnMessage::Continuous(continuous) => handle.set_continuous(continuous),
-                PreSpawnMessage::FrameRate(rate) => handle.set_frame_rate(rate),
-            },
+        match self.attached.get_mut() {
+            Some(attached) => deliver_message(attached, message),
             None => {
                 if !self.pending.borrow_mut().push(message) && !self.pending_overflow_warned {
                     self.pending_overflow_warned = true;
-                    let capacity = self.runtime.update_capacity();
+                    let capacity = self.source.update_capacity();
                     log::warn!(
                         "nsh-render-windows: the window never painted and {capacity} messages \
                          are queued; dropping further ones until the first draw"
@@ -335,7 +339,7 @@ impl<R: Runtime> WindowsHost<R> {
     }
 
     /// Takes the newest delivered frame as `state`'s content at `physical`
-    /// pixels and `scale`: the readback bitmap, or the worker's shared frame
+    /// pixels and `scale`: the readback bitmap, or the source's shared frame
     /// copied into the window's own snapshot, which releases the slot.
     pub(crate) fn consume(
         &self,
@@ -346,21 +350,23 @@ impl<R: Runtime> WindowsHost<R> {
     ) {
         let resized = (physical, scale.to_bits());
         if state.resized != Some(resized) {
-            if let Some(handle) = self.handle.borrow().as_ref() {
-                handle.set_scale_factor(scale);
-                handle.resize(physical);
+            if let Some(attached) = self.attached.borrow().as_ref() {
+                attached.view.set_scale_factor(scale);
+                attached.view.resize(physical);
             }
             state.resized = Some(resized);
         }
         self.track_host(dc, state);
         // The newest delivered frame becomes what the next frame shows. A
         // device restart changes the generation: the old generation's content
-        // is dropped first, so a failed hand-over never shows it.
-        let frame = self.latest.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let Some(frame) = frame else {
+        // is dropped first, so a failed hand-over never shows it. The
+        // delivery is dropped at the end of this call: that drop is the
+        // release a frame source's backpressure waits on.
+        let delivery = self.latest.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(delivery) = delivery else {
             return;
         };
-        match frame {
+        match &delivery.frame {
             Frame::Readback(frame) => {
                 if state
                     .bitmap
@@ -373,7 +379,7 @@ impl<R: Runtime> WindowsHost<R> {
                 // pool opened earlier is dead (the worker rebuilt it) and must
                 // not be redrawn.
                 state.shared = None;
-                if let Some(bitmap) = frame_bitmap(dc, &frame, scale) {
+                if let Some(bitmap) = frame_bitmap(dc, frame, scale) {
                     state.bitmap = Some(CachedBitmap {
                         bitmap,
                         generation: frame.generation,
@@ -381,16 +387,10 @@ impl<R: Runtime> WindowsHost<R> {
                 }
                 let capture = state.capture.take_if(|capture| capture.wants(frame.serial));
                 if let Some(capture) = capture {
-                    capture_frame(capture.path(), &frame);
+                    capture_frame(capture.path(), frame);
                 }
             }
-            Frame::Shared(SharedFrame {
-                pool,
-                slot,
-                value,
-                size: frame_size,
-                ..
-            }) => {
+            Frame::Shared(shared) => {
                 // A capture needs pixels and a shared frame has none: a capture
                 // run presents through readback instead, so the frame can be
                 // dumped. One pool rebuild, once.
@@ -402,12 +402,20 @@ impl<R: Runtime> WindowsHost<R> {
                              presents through CPU readback"
                         );
                     }
-                    pool.reject(false);
+                    shared.pool.reject(false);
                 } else {
                     // The previous generation's readback bitmap is stale once a
                     // shared frame arrives.
                     state.bitmap = None;
-                    self.prepare_shared(dc, state, &pool, slot, value, frame_size, scale);
+                    self.prepare_shared(
+                        dc,
+                        state,
+                        &shared.pool,
+                        shared.slot,
+                        shared.value,
+                        shared.size,
+                        scale,
+                    );
                 }
             }
             _ => {}
@@ -441,20 +449,37 @@ pub(crate) fn host_adapter_luid(dc: &ID2D1DeviceContext) -> Option<AdapterLuid> 
     host_devices(dc).map(|host| host.luid)
 }
 
-impl<R: Runtime> Drop for WindowsHost<R> {
+/// Delivers one source-bound message to an attached view: control
+/// messages go to the view's control channel, business updates to the
+/// scene layer's when the source has one.
+fn deliver_message(attached: &AttachedView, message: PreSpawnMessage) {
+    match message {
+        PreSpawnMessage::Update(update) => {
+            if let Some(updates) = &attached.updates {
+                updates(update);
+            }
+        }
+        PreSpawnMessage::Continuous(continuous) => attached.view.set_continuous(continuous),
+        PreSpawnMessage::FrameRate(rate) => attached.view.set_frame_rate(rate),
+    }
+}
+
+impl<S: FrameSource> Drop for WindowsHost<S> {
     fn drop(&mut self) {
         // No frame callback may invalidate the window after this.
         self.alive.store(false, Ordering::Release);
-        release_clock(self.domain_id, &self.clock);
-        // A worker that was never spawned (the window never painted) has
+        if let Some(clock) = &self.clock {
+            release_clock(self.source_id, clock);
+        }
+        // A view that was never attached (the window never painted) has
         // nothing to shut down.
-        if let Some(handle) = self.handle.get_mut().take() {
-            handle.shutdown();
+        if let Some(attached) = self.attached.get_mut().take() {
+            attached.view.shutdown();
         }
     }
 }
 
-impl<R: Runtime> NativeComponent for WindowsHost<R> {
+impl<S: FrameSource> NativeComponent for WindowsHost<S> {
     fn composed(&self) -> bool {
         self.compose
     }
@@ -469,11 +494,9 @@ impl<R: Runtime> NativeComponent for WindowsHost<R> {
 
     fn placed(&mut self, at: Option<Placement>) {
         // The window is presenting this viewport: the clock keeps ticking.
-        *self
-            .clock
-            .last_draw
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        if let Some(clock) = &self.clock {
+            *clock.last_draw.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
         let mut slot = self.composed.borrow_mut();
         let Some(composed) = slot.as_mut() else {
             return;
@@ -485,13 +508,11 @@ impl<R: Runtime> NativeComponent for WindowsHost<R> {
     }
 
     fn draw(&self, dc: &ID2D1DeviceContext, size: (f32, f32)) {
-        // The window is painting: the domain's clock keeps ticking for
+        // The window is painting: the source's clock keeps ticking for
         // [`IDLE`].
-        *self
-            .clock
-            .last_draw
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        if let Some(clock) = &self.clock {
+            *clock.last_draw.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
         self.ensure_worker(dc);
         let mut state = self.state.borrow_mut();
         // The context's DPI names the window's scale: 96 DPI is scale 1.

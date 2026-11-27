@@ -2,246 +2,215 @@
 
 # nsh-render
 
-A work-in-progress native rendering extension for [Native Shell](vendor/nsh). It
-lets an application describe one frame as a backend-neutral `Scene` — or
-implement a Rust `WgpuScene` — while NSH owns the native component, render
-worker, target pool, input transport and presentation.
+A render viewport for [Native Shell](vendor/nsh) applications. Describe a
+frame with the backend-neutral `Scene` vocabulary and the framework draws it,
+or register a renderer you already own as a `FrameSource` and hand NSH its
+frames. Both run on the same host: NSH owns the native view, the render
+worker, the frame targets, input and presentation.
 
-## Current vertical slice
+The crates are 0.1.0 and unpublished; applications depend on this repository
+by path. The Rust API and the component's wire protocol change without notice.
+macOS is where the code is developed and verified; Windows is cross-compiled
+on every full verify run and checked by hand on a second machine; the web
+presenter is an MVP.
 
-- Backend-neutral `SceneUpdate`, native input, bounded update queue and frames.
-- A backend-neutral scene vocabulary (`nsh_render_core::scene`): a `Scene`
-  describes one frame as a draw list — meshes with flat or lambert
-  materials, line segments, a camera, a light and a clear color — in plain
-  arrays, never a rendering API. `nsh-render-cpu` is a deterministic
-  software implementation of the same seam: one worker thread per view,
-  depth-tested rasterisation into premultiplied RGBA8, and a committed
-  golden-image test proving the vocabulary renders without a GPU backend.
-  The same scene also runs on wgpu through `NeutralScene`. Its renderer,
-  `nsh-render-scene-wgpu`, owns one pipeline per shading mode, a line
-  pipeline, a depth buffer, the per-draw uniform slot and the mesh cache,
-  takes only raw wgpu handles, and builds on wasm32 and Windows; the native
-  worker and the web presenter share it. A test renders the scene on both
-  backends and compares the pixels within a tolerance.
-- Backend-neutral `RenderOptions` (requested sample count and adapter
-  preference) that `register_component` turns into the backend's device
-  options, so an application registers a viewport without naming a device
-  domain; `register_component` takes a neutral `scene::Scene` and wraps it in
-  `NeutralScene` internally. A scene with business events (a click selects an
-  object) implements `SceneEvents` next to `Scene`. `register_wgpu` stays the
-  backend-specific escape hatch for a custom `WgpuScene`. On
-  Windows the wgpu backend defaults to D3D12 because the composition
-  presenter opens the renderer's shared textures through its D3D11/D2D
-  device; `WgpuOptions::backends` overrides that policy.
-- An AppView-scoped `WgpuDeviceDomain`: lazy initialization on a scene worker,
-  shared Device/Queue and a type-checked resource cache for pipelines, buffers
-  and other application resources.
-- A wgpu worker per view with ordered scene updates, three render/readback
-  targets, backpressure and frame statistics.
-- A declared coalescing contract: props and animated values coalesce by
-  name (the latest write wins) while commands and input keep their order.
-  A burst of drops from a full channel or update queue collapses into one
-  error per overload episode, recovery emits `overloadRecovered` with the
-  dropped count, and `reset()` clears pending updates and notifies the
-  scene so the app can resend its state.
-- A vsync-driven frame clock: each visible view arms an
-  `NSView.displayLink` (macOS 14+), the device domain de-duplicates the
-  callbacks of one vsync and fans one tick out to every visible worker.
-  On-demand (the default) renders at most one frame per tick and only when
-  dirty; continuous mode renders every tick. An invisible (hidden,
-  minimized, occluded, off screen, zero-sized) viewport receives no ticks
-  and does no work; a pointer update lands on screen within one vsync. A
-  frame-rate cap is set per domain (`WgpuOptions::frame_rate`) and per
-  viewport (the `frameRate` prop overrides it). If the clock ever stalls,
-  a dirty worker renders anyway after about 50 ms, so a dead display link
-  cannot wedge the viewport.
-- macOS `NativeComponent` registration with full input forwarding: left,
-  right, middle and numbered mouse buttons with their held state,
-  modifiers, keyboard on the ANSI keymap (no text input), the trackpad
-  pinch gesture, pointer enter/leave, capture, and a cancellation of every
-  held button when the window loses key status — plus resize and DPI.
-- Bounded device recovery: a lost device, a failed frame completion or a
-  failing `setup`/`render` restarts the worker's device generation
-  (`teardown` → backoff → fresh adapter/device → `setup` → rebuilt target
-  pool) with exponential backoff and a terminal error after the attempts run
-  out. The scene's CPU state survives, frames of a superseded generation are
-  dropped at the presenter, and the app sees the cause as `error`, then
-  `deviceReady` again and `deviceRecovered`.
-- Metal targets render directly into retained, sRGB-tagged IOSurfaces shown as
-  `CALayer.contents`; that path performs no per-frame CPU readback or pixel
-  copy. Non-Metal/failed surface allocation falls back to asynchronous RGBA8
-  readback into an sRGB `CGImage`.
-- The final target's capabilities are negotiable and queryable: the app
-  states a `TargetPreference`, the domain resolves it once into the
-  `TargetCapabilities` it grants (`WgpuContext::capabilities`), and any gap
-  is reported once per viewport as a `targetChanged` event with the
-  requested values, the granted capabilities and the reasons — never a
-  silent substitution. The demo requests 4× MSAA through `RenderOptions`
-  (`sample_count`), which is not implemented, and its status line shows the
-  granted 1×.
-- `frameStats` carries the runtime facts: which presenter is live
-  (`iosurface`, `sharedTexture`, `dmaBuf` or `readback`), the target's size
-  and bytes, the target pool's occupancy, and per-second update, encode and
-  present timings — so a fallback to CPU readback can never be mistaken for
-  the zero-copy path.
-- `examples/dcc-demo` in the standard NSH layout (a TSX app plus a
-  `native/` Rust crate, detailed below): two viewports sharing one Metal
-  device, pipeline and mesh buffers while keeping independent camera
-  uniforms, depth and targets.
+## Describe a scene
 
-Linux, mobile and direct native backends are subsequent work. The Windows
-presenter shares D3D12 textures with the window's D3D11 device and shows them
-through a DirectComposition visual, so the frames reach the screen without a
-CPU copy; CPU readback stays as the fallback. The crates are version 0.1: the
-public Rust API only changes additively within a minor version, and any
-breaking change is listed with a migration path. The TSX wire protocol (prop,
-command and event names and their payloads) is a live contract and does not
-change silently. The demo's
-native click selection is a runtime pick: the scene records the click on
-the next frame, the backend renders an id pass only for that frame and
-reads the one texel back asynchronously — a real GPU pick, still without
-ray casting or a BVH. The scene keeps its CPU ray test as the fallback the
-web host uses.
+A scene receives ordered updates (props, commands, animation and input) and,
+once per frame, describes what to draw: a clear color, one camera, one
+directional light, triangle meshes with a flat or lambert material, and line
+segments. `Frame::draw` returns a `DrawId`,
+`Frame::pick(request_id, position)` records a pick, and the answer arrives in
+`Scene::picked`.
 
-The crate and module boundaries, the GPU lifetime rules and the wire
-protocol are recorded in [docs/architecture.md](docs/architecture.md). The
-engineering roadmap from this slice to a reliable render component is in
-[docs/roadmap.md](docs/roadmap.md).
+```rust
+use nsh_render::prelude::*;
+use nsh_render::scene::Frame; // the draw list, not the presenter's frame
 
-### Statistics
+const IDENTITY: [[f32; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
 
-`frameStats` is the runtime truth, and its counters mean:
+struct MyScene {
+    cube: Mesh,
+    grid: Lines,
+    camera: [[f32; 4]; 4],
+}
 
-- `ticks` counts vsync ticks received; `rendered` the frames they produced;
-  `skippedInvisible`/`skippedCapped`/`skippedBusy` the ticks that produced
-  none, by reason.
-- `submitted` and `rendered` advance together today (every rendered frame is
-  submitted in the same turn); `displayed` counts hand-offs to the platform
-  presenter, not frames the compositor painted — on Windows a newer frame may
-  replace an undrawn one before the next paint.
-- `coalesced` counts updates the update queue folded because a newer write to
-  the same state superseded them.
-- The `*_ms` timings are averages and worst cases over the same completed
-  one-second window as the `pacing` log line and `effectiveRate`.
+impl Scene for MyScene {
+    fn update(&mut self, update: SceneUpdate) -> Result<(), RenderError> {
+        // Props, commands, animation and input.
+        Ok(())
+    }
 
-### Windows visibility
+    fn frame(&mut self, view: &View, frame: &mut Frame) -> Result<(), RenderError> {
+        frame.clear([0.05, 0.05, 0.07, 1.0]);
+        frame.set_camera(self.camera);
+        frame.set_light([0.4, 0.8, 0.3], [1.0, 1.0, 1.0, 1.0], 0.2);
+        frame.draw(
+            &self.cube,
+            &Material {
+                base_color: [0.9, 0.45, 0.2, 1.0],
+                shading: Shading::Lambert,
+            },
+            IDENTITY,
+        );
+        frame.draw_lines(&self.grid, [0.3, 0.3, 0.35, 1.0], IDENTITY);
+        Ok(())
+    }
+}
 
-macOS reports each view's visibility, so a hidden or occluded viewport
-receives no ticks and does no work. NSH's Windows host has no per-view
-visibility callback, so the Windows clock is a **domain-wide paint gate**:
-one clock thread per device domain ticks while any viewport of the domain
-painted within the last 500 ms. A covered viewport of a painting domain can
-still receive ticks; per-view visibility needs a host callback and is future
-work.
+// Business events a scene raises, such as a selection change.
+impl SceneEvents for MyScene {}
+```
 
-## DCC example
+Implement `Scene`, then register it inside the app's
+`#[native_components(...)]` function with `register_component`:
 
-The demo follows the standard NSH application layout.
-`examples/dcc-demo/App.tsx` builds the workspace — header, two stacked
-viewports, a right-hand property and display panel with buttons, and a
-status bar — and declares the viewport with
-`nativeComponent<Props, Events>("dcc.viewport", ...)`.
-`examples/dcc-demo/native/` is the app's Rust crate, and its only render
-dependency is the `nsh-render` facade. Its root `native/src/lib.rs`
-declares `#[native_module("dcc-demo/native")]`, the app's UI set, which
-registers the `WebHost` class the web build presents through (see below),
-and `#[native_components(macos)]`, which calls
-`nsh_render::register_component(components, "dcc.viewport", options,
-|| scene::Scene::new(Picking::Runtime))` with backend-neutral
-`RenderOptions` and the neutral scene; the facade builds the device domain
-the views share and wraps the scene in `NeutralScene`. The facade is the one crate that pairs a backend
-with a platform: the platform crates depend only on the `nsh-render-core`
-contract, and the wgpu backend implements that contract, so neither knows
-the other. `native/src/scene.rs` holds the scene both presentation paths
-share: the cube and ground grid, the orbit camera, input handling, the
-picking mode and the frame's draw list. It owns no GPU resources and has no
-shader; the adapter's `SceneEvents` implementation forwards the events the
-scene queues. The names the TSX side and the scene share (props, commands,
-events) live in `native/src/protocol.rs`. `native/src/hosts/web.rs` renders
-the same scene through `WebRenderHost::render_scene`; the native path needs
-no app host module, because the facade's registration drives the neutral
-scene directly. The native viewports pick through the runtime
-(`Picking::Runtime`): the scene records the click with `Frame::pick`, the
-backend renders an id pass for that frame and reads one texel back, and
-`Scene::picked` maps the `DrawId` to the cube. The web host uses the
-scene's CPU ray fallback (`Picking::Local`), because its pointer protocol
-carries deltas rather than positions; `NSH_RENDER_PICK_AT` also exercises
-that fallback.
+```rust
+let mut options = RenderOptions::default();
+options.sample_count = 4; // a request; the backend may grant less
 
-The two halves speak the native-component protocol. The `turntable`,
-`paused`, `frameRate` and `shading` props arrive as `SceneUpdate::Prop`;
-`paused` also stops the view's continuous redraw, so a paused viewport
-presents only the frames its updates cause, and `frameRate` caps this
-viewport's frame rate (overriding the domain's `WgpuOptions::frame_rate`
-fallback). `ref.command("resetCamera")` arrives as `SceneUpdate::Command`.
-Pointer and wheel input arrive as `SceneUpdate::Input` without a JavaScript
-round trip. The scene queues `selectionChanged` and `cameraChange`; the
-adapter drains them through the host's sink. Results go back with `cx.emit`:
-`deviceReady` (domain id,
-backend and device generation), `deviceRecovered` (generation, attempts
-and cause, after a restart), `overloadRecovered` (how many updates an
-overload episode dropped), `selectionChanged`, `cameraChange`,
-`frameStats` (submitted/displayed/coalesced/rendered frames, received
-ticks and the per-skip-reason counters, the tick interval and the measured
-effective rate — the status line shows the rate) and `error`. Pixels never
-pass through JavaScript; the presenter shows them. In the demo log both
-viewports report the same device domain id and the Metal backend, and both
-log "render target presentation: IOSurface (BGRA8Unorm)".
+nsh_render::register_component(components, "app.viewport", options, MyScene::new);
+```
 
-## Frame clock and visibility (macOS)
+The TSX side declares the viewport with
+`nativeComponent("app.viewport", { props, events })`. `examples/dcc-demo` uses
+this mode end to end.
 
-Each visible viewport arms one `NSView.displayLink` (macOS 14 or later is
-required) and the shared device domain is the single logical clock: the
-domain de-duplicates the link callbacks that belong to the same vsync —
-every view on a display fires its own — and fans one tick, with one
-timestamp, out to every visible worker. Between ticks a worker blocks on
-its channel instead of polling, so an idle on-demand viewport costs no
-wakeups and an invisible one (hidden, minimized, fully occluded, off
-screen, in a hidden app, or zero-sized) receives no ticks and does no
-rendering or GPU work at all; the first tick after it shows renders again.
-On-demand (the default) renders at most one frame per tick and only when
-dirty; `paused: false` runs continuous mode, which renders every tick.
-Pointer input marks the worker dirty and the following tick draws it, so
-input is answered within one vsync — not within the frame already being
-shown. A tick whose frame finds every target slot still held by the
-display side is not dropped: the render stays pending and is retried on
-the completion poll's cadence (4 ms), so a slot freed mid-vsync is used
-at once and only a newer tick supersedes it. Once a second, each active
-worker logs a `pacing` line at `-v`: the counters' deltas, which slot
-state blocked the busy ticks and the average and worst-case time of each
-phase from tick to reusable slot.
+## Bring your own renderer
 
-Two levels of frame-rate cap exist: `WgpuOptions::frame_rate` is the
-domain-level fallback, and a viewport's `frameRate` prop overrides it. The
-domain asks AppKit for the highest rate among the visible viewports, and a
-worker also skips a tick that arrives sooner than its own cap. Skips are
-counted in `frameStats` (`skippedInvisible`, `skippedCapped`,
-`skippedBusy`, alongside `ticks`, `rendered`, the tick interval and the
-measured `effectiveRate`). A lost or replaced device reaches even a hidden
-worker at once through a wake message, so device recovery keeps working
-while hidden.
+A `FrameSource` produces `Frame` values for a view: CPU pixels on any
+platform, an IOSurface on Apple platforms, a shared D3D12 texture on Windows.
+The host owns the view and the presenter; the source owns the device, its
+resources and, unless it asks to be driven, its loop. Registration is
+`register_source`.
 
-## Web MVP: WebGPU in WebAssembly
+```rust
+use std::sync::Arc;
 
-NSH's web runtime has no native components, so
-`nativeComponent("dcc.viewport")` stays an empty box there. The web MVP
-presents the same scene through NSH's `<Image>` instead.
-`native/src/hosts/web.rs` registers a `WebHost` class in the app's UI set;
-the class renders one offscreen frame per call with wgpu's WebGPU backend
-(`crates/nsh-render-web`), reads it back into RGBA8 pixels and answers a
-`data:image/png;base64,` URL.
-`App.tsx` keeps one instance per viewport and, once per animation frame while
-the turntable runs (or when input, layout or prop changes make the scene
-dirty), awaits `render(width, height, time)` and sets the answer as the
-image's `src`. The image view keeps showing the last decoded frame until the
-next one has decoded, so the presentation does not blank between frames. The
-scene is the shared `native/src/scene.rs`, and the web presenter draws it
-with the same `SceneRenderer` as the native worker, so geometry, camera and
-shading modes match the native path.
+use nsh_render::{
+    AttachedView, FrameClock, FrameSource, PhysicalSize, SourceCapabilities, SourceView,
+    ViewBinding,
+};
 
-This is the WebGPU-in-WebAssembly variant; the CPU rasterizer fallback was
-not needed. Headless Chrome on the development machine provides a real
-Metal-backed WebGPU adapter.
+struct MyEngine; // a Vulkan, Metal or custom renderer
+
+impl FrameSource for MyEngine {
+    fn capabilities(&self) -> SourceCapabilities {
+        // CPU frames everywhere; IOSURFACE or SHARED_TEXTURE where the platform
+        // can present them.
+        SourceCapabilities::default()
+    }
+
+    fn clock(&self) -> FrameClock {
+        FrameClock::Pushing
+    }
+
+    fn id(&self) -> u64 {
+        1
+    }
+
+    fn attach(&self, binding: ViewBinding) -> AttachedView {
+        // The engine's loop for this view:
+        //   1. wait until the view is visible and non-empty,
+        //   2. take a lease with `binding.outlet.acquire()` (none: skip),
+        //   3. render into an image it owns,
+        //   4. call `binding.outlet.deliver(lease, frame)`.
+        AttachedView {
+            view: Arc::new(MyView),
+            updates: None,
+        }
+    }
+}
+
+struct MyView;
+
+impl SourceView for MyView {
+    fn set_visible(&self, visible: bool) {}
+    fn set_continuous(&self, continuous: bool) {}
+    fn set_frame_rate(&self, rate: Option<u32>) {}
+    fn set_scale_factor(&self, scale: f32) {}
+    fn resize(&self, size: PhysicalSize) {}
+    fn shutdown(&self) {}
+}
+```
+
+```rust
+nsh_render::register_source(components, "app.viewport", MyEngine);
+```
+
+`FrameClock::Driven` means the host calls `tick(now, interval)` and the source
+draws then; the wgpu backend works this way. `Pushing` means the source keeps
+its own loop: it takes a lease before producing a frame and delivers when the
+frame is ready, so it never runs more than the pool's slots ahead of the
+presenter. Hidden and zero-sized views receive no work.
+
+A bare frame source receives no business updates or input (`updates: None`)
+and does no picking; those belong to the scene layer. The two contracts never
+meet: a `FrameSource` sees no scene, draw id or backend type, and the scene
+vocabulary names no device or platform.
+
+## Platforms
+
+- macOS: the wgpu backend renders with Metal into retained IOSurfaces shown as
+  the layer's contents; CPU readback is the fallback. Each view has its own
+  display link with visibility scheduling and frame-rate caps.
+- Windows: the wgpu backend renders with D3D12 into shared textures composited
+  through a DirectComposition visual; CPU readback is the fallback. A
+  paint-gated clock paces the worker.
+- Web: each viewport renders an offscreen WebGPU frame read back as a PNG data
+  URL.
+- Tests: the `nsh-render-cpu` software rasteriser draws the same scene
+  vocabulary.
+
+Input is pointer, modifiers and keyboard, plus trackpad pinch on macOS; there
+is no text input. Runtime picking, `frameStats` statistics, device-loss
+recovery and PNG capture work on the native platforms.
+
+## Limitations
+
+- No Linux presenter. `FrameKinds::DMA_BUF` is declared; no `Frame` carries
+  one and nothing presents it.
+- No mobile targets.
+- The frame-source seam has one real implementation, the wgpu backend. The
+  others are test fixtures; no Vulkan, Metal or custom engine has been
+  integrated.
+- The scene vocabulary is small: no MSAA (a 4x request is granted 1x and
+  reported as a downgrade), textures, blending, multiple passes or custom
+  shaders. `register_wgpu` with a `WgpuScene` is the escape hatch.
+- No CI and no published performance data; `scripts/verify.sh` is the check.
+- Windows is verified by hand and the machine is not always available.
+  Visibility is a domain-wide paint gate, so a covered viewport keeps
+  rendering while its domain paints; a composed viewport does not rebuild its
+  device after a device loss.
+- The web presenter gives every viewport its own WebGPU device and sends each
+  frame as a PNG.
+
+## Running the demo
+
+The workspace uses the `vendor/nsh` submodule and its pinned Rust 1.98.1
+toolchain. With `nsh` on `PATH`:
+
+```sh
+nsh run examples/dcc-demo
+```
+
+Or through the vendored CLI:
+
+```sh
+cargo run --manifest-path vendor/nsh/Cargo.toml -p nsh-cli -- run "$PWD/examples/dcc-demo"
+```
+
+The same command runs the demo on Windows. Drag or Alt+drag to orbit,
+middle-drag to pan, wheel or trackpad pinch to zoom, and click the cube to
+select it. The panel resets the camera, pauses the turntable and switches
+between Lambert and flat shading.
+
+### Web
 
 ```sh
 AR_wasm32_unknown_unknown="$HOME/.rustup/toolchains/1.98.1-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-ar" \
@@ -249,147 +218,87 @@ CC_wasm32_unknown_unknown=clang \
   nsh run --target web examples/dcc-demo
 ```
 
-Prerequisites: the `wasm32-unknown-unknown` rust target, the `llvm-tools`
-rustup component (it provides the `llvm-ar` above; recent Apple clang already
-compiles C to wasm32) and `wasm-bindgen-cli` matching the runtime's recorded
-version (`cargo install wasm-bindgen-cli --version 0.2.130` today). The AR/CC
-overrides point the CLI at that archiver and a wasm-capable clang. The
-command builds the web runtime (wasm-bindgen included), serves the app and
-prints its address; open it in a browser with WebGPU.
+This needs the `wasm32-unknown-unknown` target, the `llvm-tools` rustup
+component (which provides the `llvm-ar` above) and a `wasm-bindgen-cli`
+matching the vendored CLI (`0.2.129` today).
 
-What is real: WebGPU rendering of the same cube and grid, material and
-normal color modes, orbit by drag, wheel zoom and two-finger pinch zoom
-(the viewport's `onWheel` zooms on a mouse wheel or touchpad scroll; browsers
-other than Safari report a touchpad pinch as Ctrl + wheel, which arrives
-with `modifiers.control` set and zooms the same way), the panel buttons
-(reset camera, pause/resume turntable, color mode), click selection and the
-live status line (camera, frame count, render size, measured frame rate).
-
-What is limited: each viewport owns its WebGPU device (no shared device
-domain); every frame crosses as a PNG data URL, so the frame rate is lower
-than the IOSurface path — about 53 fps per viewport at 924×313 on the
-development machine; and WebGPU is required — without it the class rejects
-with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` and the status line shows the
-error.
-
-### Opening the demo from another machine
-
-WebGPU requires a secure context, and browsers do not treat
-`http://<the-machine's-LAN-IP>:8791/` as one, unlike the loopback
-`http://127.0.0.1:8791/`. Opened at the LAN address the page loads, but
-the viewports stay empty and the status line reports
-`Render error · ERR_FEATURE_UNAVAILABLE_ON_PLATFORM: no WebGPU adapter: …
-webgpu found no adapters`. Browsers without WebGPU, or a platform with no
-GPU adapter at all, show the same error.
-
-Two ways to reach the demo from another machine:
-
-- Put an HTTPS endpoint in front of the dev server. A self-signed
-  certificate is enough: the browser warns once, and after the warning is
-  accepted WebGPU works. The reverse proxy can be any implementation; it
-  must forward to `http://127.0.0.1:<the dev server's port>` and pass the
-  WebSocket upgrade the development session uses, otherwise the page never
-  connects.
-- Tunnel to the dev server's loopback port over SSH:
-
-  ```sh
-  ssh -N -L 18791:127.0.0.1:8791 user@host
-  ```
-
-  then open `http://127.0.0.1:18791/`. Loopback is a secure context, so no
-  certificate is involved.
-
-## Run
-
-The workspace uses the `vendor/nsh` submodule and its pinned Rust 1.98.1
-toolchain. With the `nsh` CLI on your PATH:
+WebGPU requires a secure context: a loopback address is one, a LAN address is
+not. From another machine, tunnel to the server's loopback port:
 
 ```sh
-nsh run examples/dcc-demo
+ssh -N -L 18791:127.0.0.1:8791 user@host
 ```
 
-or through the vendored CLI directly:
+Then open `http://127.0.0.1:18791/`.
+
+## Verification
 
 ```sh
-cargo run --manifest-path vendor/nsh/Cargo.toml -p nsh-cli -- run "$PWD/examples/dcc-demo"
+scripts/verify.sh          # the full local matrix
+scripts/verify.sh --quick  # fmt, clippy, tests and docs only
 ```
 
-Alt+drag (or plain-drag) in the viewport to orbit, middle-drag to pan, use
-the wheel or a trackpad pinch to zoom, click the cube to select it, and use
-the NSH panel to reset the camera, pause the turntable or switch
-material/normal colors.
+`verify.sh` runs formatting, clippy with `-D warnings`, the workspace tests,
+the docs build, the demo host check, the facade feature matrix, the Windows
+and wasm cross-checks and the dependency-direction check. Each step logs under
+`target/verify/`.
 
-## Test
+The rendering tests need no window:
 
 ```sh
-scripts/verify.sh          # the full local matrix; exits non-zero on failure
-scripts/verify.sh --quick  # host-only: fmt, clippy, tests, docs
+cargo test -p nsh-render-cpu --test golden           # the software backend against a committed image
+cargo test -p nsh-render-wgpu --test neutral_parity  # wgpu and the software backend draw the same scene
+cargo test -p nsh-render-wgpu --test pick_parity     # both backends pick the same draw
 ```
 
-`scripts/verify.sh` runs formatting, clippy with `-D warnings`, the workspace
-tests, documentation, the demo host check, the Windows and wasm cross-checks,
-the demo's wasm check and the dependency-direction check (including that
-`nsh-render-cpu` depends on the contract and not on `nsh-render-wgpu`).
-Every step logs under `target/verify/`. The software backend's golden test
-compares its pixels with
-`crates/nsh-render-cpu/tests/golden/cube_on_grid_320x200.png` within a
-tolerance; regenerate it only after an intentional rendering change with
+After an intentional rendering change, regenerate the image with
 `NSH_RENDER_CPU_UPDATE_GOLDEN=1 cargo test -p nsh-render-cpu --test golden`.
 
-On a machine with an unlocked GUI session, `scripts/smoke-macos.sh` launches
-the demo host through a temporary `.app` and captures the window to
-`target/verify/smoke-macos.png`; it reports SKIP (exit 2) when the screen is
-locked.
-
-To exercise the real AppKit renderer and capture the window through the same
-`cacheDisplayInRect:` mechanism used by NSH's native tests:
+Two scripts run the real thing; both need an unlocked GUI session.
 
 ```sh
-mkdir -p "$PWD/target"
-NSH_RENDER_CAPTURE="$PWD/target/dcc-demo.png" cargo run --manifest-path vendor/nsh/Cargo.toml -p nsh-cli -- run "$PWD/examples/dcc-demo"
+scripts/smoke-macos.sh   # the demo in a temporary .app, captured to target/verify/smoke-macos.png
+scripts/smoke-web.sh     # headless Chrome over CDP, captured to target/verify/smoke-web.png
 ```
 
-The capture is written after the 8th presented frame
-(`NSH_RENDER_CAPTURE_AFTER=<serial>` delays it, so a run can capture a
-settled or recovered viewport instead of the startup frames). It exercises
-the real wgpu/Metal pipeline and AppKit composition, unlike a headless
-screenshot.
+`smoke-macos.sh` exits with status 2 when the screen is locked.
 
-Two diagnostic switches exercise device recovery in a real run (both are off
-by default; the worker reads them once at spawn):
+To capture the real Metal pipeline and AppKit composition:
 
 ```sh
-# Destroy the device right after frame 30 is submitted; the log then shows
-# the ERR_NSH_RENDER_DEVICE_LOST error, a second deviceReady with the new
-# generation, and deviceRecovered — and the viewport keeps drawing.
-NSH_RENDER_FORCE_DEVICE_LOST=30 nsh run -v examples/dcc-demo
-
-# Fail the worker's second setup call (the first recovery retry) once.
-NSH_RENDER_FORCE_SETUP_FAILURE=2 nsh run -v examples/dcc-demo
+NSH_RENDER_CAPTURE="$PWD/target/dcc-demo.png" \
+  cargo run --manifest-path vendor/nsh/Cargo.toml -p nsh-cli -- run "$PWD/examples/dcc-demo"
 ```
 
-A third switch (macOS only, off by default) exercises visibility
-scheduling:
+The capture is written after the eighth presented frame;
+`NSH_RENDER_CAPTURE_AFTER=<serial>` delays it. Four diagnostic switches
+exercise recovery, visibility and picking:
 
 ```sh
-# Every 180 ticks the viewport reports itself hidden for 180 ticks and
-# visible again: the log shows the flips, the frame counters freeze while
-# hidden (so does the CPU), and rendering resumes on its own. With the
-# `,destroy` suffix the device is also destroyed at the first hide, and
-# the hidden worker still recovers — the log shows deviceRecovered while
-# no frames are drawn. The count advances with fired link ticks, so the
-# window must be showing (a minimized, covered or locked screen fires
-# none).
-NSH_RENDER_FORCE_HIDDEN=180,destroy nsh run -v examples/dcc-demo
+NSH_RENDER_FORCE_DEVICE_LOST=30 nsh run -v examples/dcc-demo       # destroy the device after frame 30
+NSH_RENDER_FORCE_SETUP_FAILURE=2 nsh run -v examples/dcc-demo      # fail the first recovery retry
+NSH_RENDER_FORCE_HIDDEN=180,destroy nsh run -v examples/dcc-demo   # macOS: hide for 180 of every 360 ticks
+NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo           # log the scene's CPU pick at a position
 ```
 
-A fourth switch exercises click picking without an actual click, for
-unattended verification:
+## Repository layout
 
-```sh
-# Runs the scene's local CPU ray pick at the normalized position (0.5,
-# 0.45) on the first recorded frame and logs the id
-# (`NSH_RENDER_PICK_AT picked id 1 at [x, y] ...` — 1 is the cube, 0 empty
-# space). This is the scene-level fallback, independent of runtime picking.
-NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo
-```
+| Crate | Role |
+| --- | --- |
+| `crates/nsh-render` | Facade: re-exports the contract and pairs a backend with a platform (`register_component`, `register_wgpu`, `register_source`) |
+| `crates/nsh-render-core` | The backend-neutral contract: scene vocabulary, frame-source and presenter seams, options, input, statistics, wire protocol |
+| `crates/nsh-render-wgpu` | The wgpu backend: device domain, workers, target pools, presenters, picking, recovery |
+| `crates/nsh-render-scene-wgpu` | The scene vocabulary recorded on wgpu, shared by the native worker and the web presenter |
+| `crates/nsh-render-cpu` | Software backend and its golden-image test |
+| `crates/nsh-render-component` | Platform-independent host rules: props, capture, event forwarding, pointer adapter |
+| `crates/nsh-render-macos` | macOS component: view, presenter, display-link clock, input |
+| `crates/nsh-render-windows` | Windows component: presenters, DirectComposition, clock thread |
+| `crates/nsh-render-web` | Offscreen WebGPU presenter |
+| `examples/dcc-demo` | The demo: a TSX workspace and the `native/` Rust crate |
+
+## Documentation
+
+[docs/architecture.md](docs/architecture.md) covers the crate boundaries, the
+frame-source contract, the scene vocabulary, GPU lifetime and the wire
+protocol; [docs/roadmap.md](docs/roadmap.md) tracks each planned piece.
+[examples/dcc-demo](examples/dcc-demo) is the demo.

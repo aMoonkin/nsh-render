@@ -171,7 +171,7 @@ fn spawn_rig(options: WgpuOptions) -> Rig {
         updates: updates.clone(),
         dropped: dropped.clone(),
     };
-    let handle = domain.spawn(scene, frame_sink, event_sink);
+    let handle = domain.spawn(scene, FrameOutlet::new(frame_sink), event_sink);
     handle.resize(PhysicalSize::new(64, 64));
     Rig {
         domain,
@@ -532,7 +532,7 @@ fn spawn_rig_on(domain: &WgpuDeviceDomain) -> Rig {
         updates: updates.clone(),
         dropped: dropped.clone(),
     };
-    let handle = domain.spawn(scene, frame_sink, event_sink);
+    let handle = domain.spawn(scene, FrameOutlet::new(frame_sink), event_sink);
     handle.resize(PhysicalSize::new(64, 64));
     Rig {
         domain: domain.clone(),
@@ -686,7 +686,7 @@ fn spawn_gated_rig(capacity: usize) -> (Rig, Arc<AtomicBool>, Arc<AtomicBool>) {
         gate: gate.clone(),
         entered: entered.clone(),
     };
-    let handle = domain.spawn(scene, frame_sink, event_sink);
+    let handle = domain.spawn(scene, FrameOutlet::new(frame_sink), event_sink);
     (
         Rig {
             domain,

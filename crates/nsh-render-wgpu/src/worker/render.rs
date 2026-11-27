@@ -112,7 +112,11 @@ impl<S: WgpuScene> Worker<S> {
                     // so its slot is free at once; a zero-copy frame keeps
                     // the slot until the display side releases it.
                     let retains_slot = !matches!(slot.backing, TargetBacking::Readback { .. });
-                    (self.frame_sink)(frame);
+                    // The pool's slot rules already bounded production to
+                    // what the presenter released, so the frame presents
+                    // without drawing an outlet credit; the delivery's
+                    // lease still reports the host's hold.
+                    self.outlet.present(frame);
                     let presented_at = Instant::now();
                     if let Some(submitted_at) = submitted_at {
                         self.pacing

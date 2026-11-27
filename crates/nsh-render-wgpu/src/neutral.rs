@@ -68,7 +68,7 @@ struct PendingPick {
 ///
 /// ```ignore
 /// let runtime = WgpuRuntime::<NeutralScene<MyScene>>::neutral(domain);
-/// let handle = runtime.spawn(NeutralScene::new(MyScene::new()), frames, events);
+/// let handle = runtime.spawn(NeutralScene::new(MyScene::new()), outlet, events);
 /// ```
 pub struct NeutralScene<S> {
     scene: S,

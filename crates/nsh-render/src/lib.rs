@@ -49,7 +49,9 @@ pub use nsh_render_web as web;
 /// what it wants from the device as backend-neutral [`RenderOptions`]; the
 /// facade builds the backend's device domain from them, so no application
 /// code names one. [`register_wgpu`] stays the backend-specific escape hatch
-/// for a custom `WgpuScene` or options `RenderOptions` cannot express.
+/// for a custom `WgpuScene` or options `RenderOptions` cannot express, and
+/// [`register_source`] is the bring-your-own-renderer entry point below the
+/// scene layer.
 ///
 /// On a target without a native presenter (WebAssembly) this entry point
 /// does not exist.
@@ -61,15 +63,19 @@ pub fn register_component<S, F>(
     make_scene: F,
 ) where
     S: nsh_render_core::scene::Scene + nsh_render_wgpu::SceneEvents + Send,
-    F: Fn() -> S + 'static,
+    F: Fn() -> S + Send + Sync + 'static,
 {
     let domain =
         nsh_render_wgpu::WgpuDeviceDomain::new(nsh_render_wgpu::WgpuOptions::from(options));
+    let capabilities = domain.frame_capabilities();
     native::register(
         components,
         name,
-        nsh_render_wgpu::WgpuRuntime::<nsh_render_wgpu::NeutralScene<S>>::neutral(domain),
-        move || nsh_render_wgpu::NeutralScene::new(make_scene()),
+        RuntimeSource::new(
+            nsh_render_wgpu::WgpuRuntime::<nsh_render_wgpu::NeutralScene<S>>::neutral(domain),
+            capabilities,
+            move || nsh_render_wgpu::NeutralScene::new(make_scene()),
+        ),
     );
 }
 
@@ -88,14 +94,33 @@ pub fn register_wgpu<S, F>(
     make_scene: F,
 ) where
     S: nsh_render_wgpu::WgpuScene,
-    F: Fn() -> S + 'static,
+    F: Fn() -> S + Send + Sync + 'static,
 {
+    let capabilities = domain.frame_capabilities();
     native::register(
         components,
         name,
-        nsh_render_wgpu::WgpuRuntime::<S>::new(domain),
-        make_scene,
+        RuntimeSource::new(
+            nsh_render_wgpu::WgpuRuntime::<S>::new(domain),
+            capabilities,
+            make_scene,
+        ),
     );
+}
+
+/// Registers `name` as an NSH native component over a bare frame source.
+///
+/// The bring-your-own-renderer entry point: `source` implements
+/// [`FrameSource`] — it declares its [`SourceCapabilities`] and clock mode,
+/// attaches one view per mount and presents frames through the view's
+/// [`FrameOutlet`]. The scene vocabulary never appears at this seam.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn register_source<S: FrameSource>(
+    components: &native::Components,
+    name: &'static str,
+    source: S,
+) {
+    native::register(components, name, source);
 }
 
 /// The contract and the enabled backend's public items, for one glob

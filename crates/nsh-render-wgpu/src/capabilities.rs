@@ -11,45 +11,10 @@
 
 use serde_json::{Value as JsonValue, json};
 
-/// The color space of the final target's texels.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ColorSpace {
-    /// Standard sRGB, what every current presenter shows.
-    #[default]
-    Srgb,
-    /// Linear values shown without conversion.
-    Linear,
-}
-
-impl ColorSpace {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Srgb => "srgb",
-            Self::Linear => "linear",
-        }
-    }
-}
-
-/// How the final target's alpha composes with what is behind the viewport.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum AlphaMode {
-    /// The target covers the viewport; alpha is ignored.
-    #[default]
-    Opaque,
-    /// The target composites over the window with premultiplied alpha.
-    Premultiplied,
-}
-
-impl AlphaMode {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Opaque => "opaque",
-            Self::Premultiplied => "premultiplied",
-        }
-    }
-}
+// The colour and alpha vocabulary is the display half of the contract, so
+// it lives in `nsh-render-core` next to `PresentMode`; this module re-exports
+// it, and the negotiation types below stay the backend's.
+pub use nsh_render_core::{AlphaMode, ColorSpace};
 
 /// The application's preference for the final render target.
 ///
@@ -153,14 +118,16 @@ pub(crate) fn resolve(
     let mut reasons = Vec::new();
     let color_space = match preference.color_space {
         ColorSpace::Srgb => ColorSpace::Srgb,
-        ColorSpace::Linear => {
+        // Any non-sRGB space, including one this build does not know.
+        _ => {
             reasons.push("color-space-not-supported-by-the-presenter");
             ColorSpace::Srgb
         }
     };
     let alpha = match preference.alpha {
         AlphaMode::Opaque => AlphaMode::Opaque,
-        AlphaMode::Premultiplied => {
+        // Any non-opaque mode, including one this build does not know.
+        _ => {
             reasons.push("alpha-needs-a-transparent-host-window");
             AlphaMode::Opaque
         }

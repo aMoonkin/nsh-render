@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use nsh_render_core::RenderError;
+use nsh_render_core::{FrameFormat, FrameKinds, PresentMode, RenderError, SourceCapabilities};
 
 use crate::capabilities::{self, TargetCapabilities};
 use crate::clock::{DomainClock, FrameRateListener};
@@ -18,7 +18,7 @@ use crate::device::context::WgpuContext;
 use crate::device::lock;
 use crate::device::loss::LostNotice;
 use crate::device::options::WgpuOptions;
-use crate::{EventSink, FrameSink, WgpuHandle, WgpuScene};
+use crate::{EventSink, FrameOutlet, WgpuHandle, WgpuScene};
 
 /// One AppView's shared adapter, device, queue and typed resource cache.
 ///
@@ -123,13 +123,33 @@ impl WgpuDeviceDomain {
     }
 
     /// Starts a scene that shares this domain's device and resource cache.
+    /// The worker presents the scene's frames through `outlet`.
     pub fn spawn<S: WgpuScene>(
         &self,
         scene: S,
-        frame_sink: FrameSink,
+        outlet: FrameOutlet,
         event_sink: EventSink,
     ) -> WgpuHandle {
-        crate::spawn(self.clone(), scene, frame_sink, event_sink)
+        crate::spawn(self.clone(), scene, outlet, event_sink)
+    }
+
+    /// What this domain's workers can deliver for a view on this platform,
+    /// as the frame-source seam declares it: the platform's zero-copy path
+    /// preferred, CPU readback always available, the granted target format
+    /// and color space. The representation a frame actually took stays
+    /// live in `RenderStats.present_mode`.
+    pub fn frame_capabilities(&self) -> SourceCapabilities {
+        let granted = self.capabilities();
+        let format = match granted.format {
+            wgpu::TextureFormat::Bgra8Unorm => FrameFormat::Bgra8,
+            _ => FrameFormat::Rgba8,
+        };
+        SourceCapabilities::new(
+            platform_kinds(),
+            platform_preferred(),
+            format,
+            granted.color_space,
+        )
     }
 
     /// Pins the domain's device to the host window's adapter; returns the
@@ -310,5 +330,38 @@ impl WgpuDeviceDomain {
             event_sink,
             scale_factor: Arc::new(std::sync::atomic::AtomicU32::new(1.0_f32.to_bits())),
         }
+    }
+}
+
+/// The frame representations this platform's workers may deliver: the
+/// zero-copy path when one exists, CPU readback always.
+fn platform_kinds() -> FrameKinds {
+    #[cfg(target_vendor = "apple")]
+    {
+        FrameKinds::IOSURFACE.union(FrameKinds::READBACK)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        FrameKinds::SHARED_TEXTURE.union(FrameKinds::READBACK)
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
+    {
+        FrameKinds::READBACK
+    }
+}
+
+/// The representation this platform's workers prefer.
+fn platform_preferred() -> PresentMode {
+    #[cfg(target_vendor = "apple")]
+    {
+        PresentMode::IoSurface
+    }
+    #[cfg(target_os = "windows")]
+    {
+        PresentMode::SharedTexture
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
+    {
+        PresentMode::Readback
     }
 }

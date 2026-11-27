@@ -142,7 +142,7 @@ fn spawn_rig(fail_setups: usize) -> Rig {
         fail_setups,
         setup_calls: 0,
     };
-    let handle = domain.spawn(scene, frame_sink, event_sink);
+    let handle = domain.spawn(scene, FrameOutlet::new(frame_sink), event_sink);
     handle.resize(PhysicalSize::new(64, 64));
     handle.set_continuous(true);
     Rig {

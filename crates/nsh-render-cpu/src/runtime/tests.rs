@@ -7,8 +7,9 @@ use std::{
 };
 
 use nsh_render_core::{
-    DrawId, EventSink, FrameSink, PhysicalSize, PickResult, RenderError, RenderOptions,
-    Runtime as _, SceneUpdate, ViewHandle,
+    DrawId, EventSink, FrameClock, FrameKinds, FrameOutlet, FrameSink, FrameSource as _,
+    PhysicalSize, PickResult, PresentMode, RenderError, RenderOptions, Runtime as _, RuntimeSource,
+    SceneUpdate, SourceCapabilities, ViewBinding, ViewHandle,
     scene::{Frame as DrawFrame, Material, Mesh, Scene, Shading, View},
 };
 
@@ -129,7 +130,7 @@ impl Rig {
                 mesh,
                 picks,
             },
-            frames,
+            FrameOutlet::new(frames),
             events,
         );
         handle.resize(SIZE);
@@ -252,4 +253,116 @@ fn a_hidden_view_answers_none_instead_of_nothing() {
     assert_eq!(results[0].request_id, 21);
     assert_eq!(results[0].draw, None, "a hidden view cannot draw a frame");
     assert_eq!(rig.probe.frames(), 0, "a hidden view delivers no pixels");
+}
+
+/// A scene counting its frames and the prop names it heard, for the
+/// frame-source seam test.
+struct CountingScene {
+    frames: Arc<Mutex<usize>>,
+    heard: Arc<Mutex<Vec<String>>>,
+}
+
+impl Scene for CountingScene {
+    fn update(&mut self, update: SceneUpdate) -> Result<(), RenderError> {
+        if let SceneUpdate::Prop { name, .. } = update {
+            self.heard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(name.to_string());
+        }
+        Ok(())
+    }
+
+    fn frame(&mut self, _view: &View, _frame: &mut DrawFrame) -> Result<(), RenderError> {
+        *self.frames.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_scene_driven_runtime_crosses_the_frame_source_seam() {
+    let frames = Arc::new(Mutex::new(0));
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let source = RuntimeSource::new(
+        CpuRuntime::<CountingScene>::new(RenderOptions::default()),
+        SourceCapabilities::default(),
+        {
+            let frames = frames.clone();
+            let heard = heard.clone();
+            move || CountingScene {
+                frames: frames.clone(),
+                heard: heard.clone(),
+            }
+        },
+    );
+    // The declaration: a scene-driven source is always driven, and the
+    // software backend offers the portable readback capabilities.
+    assert_eq!(source.clock(), FrameClock::Driven);
+    let capabilities = source.capabilities();
+    assert!(capabilities.kinds.contains(FrameKinds::READBACK));
+    assert_eq!(capabilities.preferred, PresentMode::Readback);
+
+    // A host attaches a view: frames, the control channel and the scene's
+    // update channel all flow through the seam, never naming the runtime.
+    let presented = Arc::new(Mutex::new(0));
+    let frames_sink: FrameSink = {
+        let presented = presented.clone();
+        Arc::new(move |_| {
+            *presented.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        })
+    };
+    let events: EventSink = Arc::new(|_| {});
+    let attached = source.attach(ViewBinding {
+        outlet: FrameOutlet::new(frames_sink),
+        events,
+        size: SIZE,
+        scale: 1.0,
+    });
+    let updates = attached
+        .updates
+        .expect("a scene-driven source carries the scene's updates");
+    updates(SceneUpdate::Prop {
+        name: Arc::from("theme"),
+        value: None,
+    });
+
+    // The host drives the source's clock, never the runtime's.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut now = 0.0_f64;
+    let presented_count =
+        |presented: &Arc<Mutex<usize>>| *presented.lock().unwrap_or_else(|e| e.into_inner());
+    while Instant::now() < deadline {
+        now += 1.0 / 60.0;
+        source.tick(now, 1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(5));
+        let heard_any = !heard.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if presented_count(&presented) > 0 && heard_any {
+            break;
+        }
+    }
+    assert!(
+        presented_count(&presented) > 0,
+        "the attached view presented a frame"
+    );
+    assert_eq!(
+        heard.lock().unwrap_or_else(|e| e.into_inner()).as_slice(),
+        ["theme"],
+        "the scene heard the update the sink carried"
+    );
+
+    // A hidden view receives no work: the source stops ticking its worker.
+    attached.view.set_visible(false);
+    std::thread::sleep(Duration::from_millis(50));
+    let before = presented_count(&presented);
+    for _ in 0..10 {
+        now += 1.0 / 60.0;
+        source.tick(now, 1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        presented_count(&presented),
+        before,
+        "a hidden view presents nothing"
+    );
+    attached.view.shutdown();
 }

@@ -272,8 +272,8 @@ mod worker {
     };
 
     use nsh_render::{
-        EventSink, FrameSink, PhysicalSize, PointerButton, PointerInput, PointerPhase, RenderEvent,
-        RenderInput, Runtime as _, SceneUpdate,
+        EventSink, FrameOutlet, FrameSink, PhysicalSize, PointerButton, PointerInput, PointerPhase,
+        RenderEvent, RenderInput, Runtime as _, SceneUpdate,
         backend::{NeutralScene, WgpuDeviceDomain, WgpuHandle, WgpuOptions, WgpuRuntime},
     };
     use serde_json::Value as JsonValue;
@@ -309,7 +309,7 @@ mod worker {
             };
             let handle = runtime.spawn(
                 NeutralScene::new(Scene::new(Picking::Runtime)),
-                frame_sink,
+                FrameOutlet::new(frame_sink),
                 event_sink,
             );
             handle.resize(PhysicalSize::new(320, 240));

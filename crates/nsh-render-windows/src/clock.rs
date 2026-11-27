@@ -1,4 +1,4 @@
-//! One clock thread per device domain, paced on the compositor.
+//! One clock thread per driven frame source, paced on the compositor.
 
 use std::{
     collections::HashMap,
@@ -11,32 +11,32 @@ use std::{
 };
 
 use nsh_platform_windows::windows::Win32::Graphics::Dwm::DwmFlush;
-use nsh_render_core::Runtime;
+use nsh_render_core::FrameSource;
 
 /// How long after the last `draw` the clock keeps ticking.
 const IDLE: Duration = Duration::from_millis(500);
 
-/// One runtime's clock: the thread that ticks its workers and the paint
-/// signal that gates it.
+/// One source's clock: the thread that ticks it and the paint signal that
+/// gates it.
 pub(crate) struct DomainClockDriver {
-    /// Set false when the domain's last viewport dropped: the thread exits
+    /// Set false when the source's last viewport dropped: the thread exits
     /// on its next turn.
     alive: AtomicBool,
-    /// When any viewport of the domain last called `draw`: [`IDLE`] later
+    /// When any viewport of the source last called `draw`: [`IDLE`] later
     /// the clock stops ticking.
     pub(crate) last_draw: Mutex<Option<Instant>>,
     /// Viewports sharing this clock.
     users: AtomicUsize,
 }
 
-/// The clocks of the process, by domain id.
+/// The clocks of the process, by source id.
 static CLOCKS: OnceLock<Mutex<HashMap<u64, Arc<DomainClockDriver>>>> = OnceLock::new();
 
-/// The clock of `runtime`, started on the first viewport that asks.
-pub(crate) fn clock_for<R: Runtime>(runtime: &R) -> Arc<DomainClockDriver> {
+/// The clock of `source`, started on the first viewport that asks.
+pub(crate) fn clock_for<S: FrameSource>(source: &Arc<S>) -> Arc<DomainClockDriver> {
     let clocks = CLOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut clocks = clocks.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(shared) = clocks.get(&runtime.id()) {
+    if let Some(shared) = clocks.get(&source.id()) {
         shared.users.fetch_add(1, Ordering::Relaxed);
         return shared.clone();
     }
@@ -46,17 +46,17 @@ pub(crate) fn clock_for<R: Runtime>(runtime: &R) -> Arc<DomainClockDriver> {
         users: AtomicUsize::new(1),
     });
     let thread_shared = shared.clone();
-    let thread_runtime = runtime.clone();
+    let thread_source = source.clone();
     thread::Builder::new()
-        .name(format!("nsh-render clock {}", runtime.id()))
-        .spawn(move || clock_loop(thread_runtime, thread_shared))
+        .name(format!("nsh-render clock {}", source.id()))
+        .spawn(move || clock_loop(thread_source, thread_shared))
         .expect("create the render clock thread");
-    clocks.insert(runtime.id(), shared.clone());
+    clocks.insert(source.id(), shared.clone());
     shared
 }
 
 /// Gives back one viewport's share of the clock; the last one stops it.
-pub(crate) fn release_clock(domain_id: u64, shared: &Arc<DomainClockDriver>) {
+pub(crate) fn release_clock(source_id: u64, shared: &Arc<DomainClockDriver>) {
     if shared.users.fetch_sub(1, Ordering::AcqRel) != 1 {
         return;
     }
@@ -68,14 +68,14 @@ pub(crate) fn release_clock(domain_id: u64, shared: &Arc<DomainClockDriver>) {
     // of its own rather than sharing the one that is stopping.
     let mut clocks = clocks.lock().unwrap_or_else(|e| e.into_inner());
     if shared.users.load(Ordering::Acquire) == 0 {
-        clocks.remove(&domain_id);
+        clocks.remove(&source_id);
         shared.alive.store(false, Ordering::Release);
     }
 }
 
-/// Drives the runtime's clock: paces on the compositor and ticks every
-/// worker while a viewport of the runtime paints.
-fn clock_loop<R: Runtime>(runtime: R, shared: Arc<DomainClockDriver>) {
+/// Drives the source's clock: paces on the compositor and ticks the source
+/// while a viewport of it paints.
+fn clock_loop<S: FrameSource>(source: Arc<S>, shared: Arc<DomainClockDriver>) {
     let start = Instant::now();
     let mut previous = 0.0_f64;
     while shared.alive.load(Ordering::Acquire) {
@@ -95,7 +95,7 @@ fn clock_loop<R: Runtime>(runtime: R, shared: Arc<DomainClockDriver>) {
             .unwrap_or_else(|e| e.into_inner())
             .is_some_and(|at| at.elapsed() < IDLE);
         if painting {
-            runtime.tick(now, interval);
+            source.tick(now, interval);
         }
     }
 }

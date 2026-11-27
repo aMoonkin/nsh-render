@@ -3,7 +3,7 @@
 //! web host's pointer method takes. Renaming a protocol name is one edit.
 
 /// The native component `App.tsx` declares with `nativeComponent`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) const COMPONENT: &str = "dcc.viewport";
 
 /// The prop that runs or pauses the turntable.

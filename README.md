@@ -180,7 +180,7 @@ recovery and PNG capture work on the native platforms.
 - No Linux presenter. `FrameKinds::DMA_BUF` is declared; no `Frame` carries
   one and nothing presents it.
 - No mobile targets.
-- The frame-source seam has one real implementation, the wgpu backend. The
+- The frame-source interface has one real implementation, the wgpu backend. The
   others are test fixtures; no Vulkan, Metal or custom engine has been
   integrated.
 - The scene vocabulary is small: no MSAA (a 4x request is granted 1x and
@@ -308,7 +308,7 @@ home directory.
 | Crate | Role |
 | --- | --- |
 | `crates/nsh-render` | Facade: re-exports the contract and pairs a backend with a platform (`register_component`, `register_wgpu`, `register_source`) |
-| `crates/nsh-render-core` | The bridge contract: the frame-source and presenter seams, updates, input, statistics, wire protocol |
+| `crates/nsh-render-core` | The bridge contract: the frame-source and presenter interfaces, updates, input, statistics, wire protocol |
 | `crates/nsh-render-runtime` | The hosting contract: `Runtime`, `RuntimeSource`, options, readback |
 | `crates/nsh-render-scene` | The starter scene vocabulary: `Scene` and its draw list |
 | `crates/nsh-render-wgpu` | The wgpu backend: device domain, workers, target pools, presenters, picking, recovery |

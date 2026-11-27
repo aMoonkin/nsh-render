@@ -164,7 +164,7 @@ TSX 侧把视口声明成原生组件：
 - 没有 Linux presenter。`FrameKinds::DMA_BUF` 已经声明，但没有 `Frame` 携带
   它，也没有东西呈现它。
 - 没有移动端目标。
-- frame-source 接缝只有一个真实实现：wgpu 后端。其余实现都是测试夹具，还没接过
+- frame-source 接口只有一个真实实现：wgpu 后端。其余实现都是测试夹具，还没接过
   Vulkan、Metal 或自研引擎。
 - 场景词汇很小：没有 MSAA（请求 4x 会被授予 1x，并报告为降级）、纹理、混合、多
   pass、自定义着色器。逃生门是 `register_wgpu` 配 `WgpuScene`。
@@ -282,7 +282,7 @@ runner 本身以专用标准账号 `nshci` 运行：没有管理员权限、不�
 | Crate | 职责 |
 | --- | --- |
 | `crates/nsh-render` | Facade：重导出契约，把后端和平台配对（`register_component`、`register_wgpu`、`register_source`） |
-| `crates/nsh-render-core` | 桥接契约：frame-source 与 presenter 接缝、更新、输入、统计、wire 协议 |
+| `crates/nsh-render-core` | 桥接契约：frame-source 与 presenter 接口、更新、输入、统计、wire 协议 |
 | `crates/nsh-render-runtime` | 托管契约：`Runtime`、`RuntimeSource`、选项、回读 |
 | `crates/nsh-render-scene` | 起步场景词汇：`Scene` 及其绘制清单 |
 | `crates/nsh-render-wgpu` | wgpu 后端：设备域、worker、目标池、presenter、拾取、恢复 |

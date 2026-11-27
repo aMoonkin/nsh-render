@@ -1,4 +1,4 @@
-//! The update channel at the frame-source seam, proven without a scene: a
+//! The update channel at the frame-source interface, proven without a scene: a
 //! bare source attaches with `updates: Some`, and the host rules both
 //! platform hosts share — prop interpretation, the forwarding rule and the
 //! JS `pointer` command — deliver a prop, a command and pointer input to

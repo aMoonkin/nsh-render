@@ -258,7 +258,7 @@ fn a_hidden_view_answers_none_instead_of_nothing() {
 }
 
 /// A scene counting its frames and the prop names it heard, for the
-/// frame-source seam test.
+/// frame-source interface test.
 struct CountingScene {
     frames: Arc<Mutex<usize>>,
     heard: Arc<Mutex<Vec<String>>>,
@@ -282,7 +282,7 @@ impl Scene for CountingScene {
 }
 
 #[test]
-fn a_scene_driven_runtime_crosses_the_frame_source_seam() {
+fn a_scene_driven_runtime_reaches_the_frame_source_interface() {
     let frames = Arc::new(Mutex::new(0));
     let heard = Arc::new(Mutex::new(Vec::new()));
     let source = RuntimeSource::new(
@@ -305,7 +305,7 @@ fn a_scene_driven_runtime_crosses_the_frame_source_seam() {
     assert_eq!(capabilities.preferred, PresentMode::Readback);
 
     // A host attaches a view: frames, the control channel and the scene's
-    // update channel all flow through the seam, never naming the runtime.
+    // update channel all flow through the interface, never naming the runtime.
     let presented = Arc::new(Mutex::new(0));
     let frames_sink: FrameSink = {
         let presented = presented.clone();

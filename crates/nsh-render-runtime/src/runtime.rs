@@ -1,4 +1,4 @@
-//! The content-driven runtime above the frame-source seam.
+//! The content-driven runtime above the frame-source interface.
 //!
 //! `nsh-render-core`'s [`FrameSource`](nsh_render_core::FrameSource) is the
 //! display half of the contract: anything that can produce frames for a
@@ -31,7 +31,7 @@ pub trait Runtime: Clone + Send + Sync + 'static {
     type Handle: ViewHandle;
 
     /// Starts a content instance that shares this runtime's domain. The
-    /// outlet is the view's end of the frame-source seam: the worker
+    /// outlet is the view's end of the frame-source interface: the worker
     /// presents through it.
     fn spawn(&self, content: Self::Content, outlet: FrameOutlet, events: EventSink)
     -> Self::Handle;

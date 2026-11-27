@@ -1,4 +1,4 @@
-//! The frame-source seam, proven without a GPU backend: a driven and a
+//! The frame-source interface, proven without a GPU backend: a driven and a
 //! pushing test source, both producing CPU readback frames, are accepted
 //! by the presenter path the platform hosts build ([`gated_frame_sink`]).
 //!

@@ -134,7 +134,7 @@ impl WgpuDeviceDomain {
     }
 
     /// What this domain's workers can deliver for a view on this platform,
-    /// as the frame-source seam declares it: the platform's zero-copy path
+    /// as the frame-source interface declares it: the platform's zero-copy path
     /// preferred, CPU readback always available, the granted target format
     /// and color space. The representation a frame actually took stays
     /// live in `RenderStats.present_mode`.

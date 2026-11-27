@@ -135,7 +135,7 @@ pub fn register_wgpu<S, F>(
 /// The bring-your-own-renderer entry point: `source` implements
 /// [`FrameSource`] — it declares its [`SourceCapabilities`] and clock mode,
 /// attaches one view per mount and presents frames through the view's
-/// [`FrameOutlet`]. The scene vocabulary never appears at this seam.
+/// [`FrameOutlet`]. The scene vocabulary never appears at this interface.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn register_source<S: FrameSource>(
     components: &native::Components,

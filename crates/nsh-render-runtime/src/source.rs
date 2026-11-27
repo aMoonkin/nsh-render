@@ -1,5 +1,5 @@
-//! The bridge every content-driven backend crosses into the frame-source
-//! seam: a [`Runtime`] and its content factory as a
+//! The adapter from the hosting contract to the frame-source interface: a
+//! [`Runtime`] and its content factory, presented as a
 //! [`FrameSource`](nsh_render_core::FrameSource).
 
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use crate::{Runtime, ViewHandle};
 /// as a [`FrameSource`].
 ///
 /// This is the bridge every content-driven backend crosses, so the platform
-/// hosts see exactly one seam: `attach` spawns the runtime's worker for the
+/// hosts see exactly one interface: `attach` spawns the runtime's worker for the
 /// view, the worker presents through the binding's outlet, and the
 /// runtime's clock, caps and diagnostics answer the `FrameSource` queries.
 /// A content-driven runtime is always [`FrameClock::Driven`].

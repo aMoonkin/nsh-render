@@ -581,7 +581,7 @@ impl scene::Scene for Scene {
     }
 
     fn frame(&mut self, view: &View, frame: &mut DrawFrame) -> Result<(), RenderError> {
-        // The native path has no clock in the seam; the web host supplies
+        // The native host owns the clock; the web host supplies
         // its animation frame's delta before calling this.
         #[cfg(not(target_arch = "wasm32"))]
         {

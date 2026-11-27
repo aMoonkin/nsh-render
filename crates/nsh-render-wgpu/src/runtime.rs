@@ -1,4 +1,4 @@
-//! The backend's implementation of the platform seam: a typed runtime over
+//! The backend's implementation of the platform interface: a typed runtime over
 //! one device domain, and the worker handle as a contract [`ViewHandle`].
 
 use std::{marker::PhantomData, sync::Arc};

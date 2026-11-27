@@ -3,7 +3,7 @@
 //!
 //! Both runtimes drive the exact same `nsh_render_scene` draw list
 //! (the phase-B cube-on-a-grid fixture, shared by path with the software
-//! golden test) through their real host seam. The images are compared per
+//! golden test) through their real host interface. The images are compared per
 //! pixel within a tolerance: the two rasterisers differ at triangle edges
 //! and on line coverage, so this is not a hash equality test.
 

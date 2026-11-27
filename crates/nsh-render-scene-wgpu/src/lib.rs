@@ -11,7 +11,7 @@
 //! raw wgpu handles, so the native render worker (`nsh-render-wgpu`) and the
 //! web presenter (`nsh-render-web`) share this one implementation. The scene
 //! type stays backend-neutral; wgpu types appear only on this side of the
-//! seam.
+//! interface.
 
 use std::{
     collections::{HashMap, hash_map::DefaultHasher},

@@ -1,7 +1,7 @@
 //! The hosting contract between the `nsh-render` facade and a clock-driven,
 //! worker-per-view backend.
 //!
-//! `nsh-render-core`'s frame-source seam is the display half of the
+//! `nsh-render-core`'s frame-source interface is the display half of the
 //! contract: anything that can produce frames for a view. This crate is the
 //! layer above it — a [`Runtime`] is a renderer of its own: it owns a
 //! device domain, spawns one worker per view and consumes the ordered

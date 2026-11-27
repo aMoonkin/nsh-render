@@ -11,13 +11,13 @@ view, composition, the zero-copy transport and its fence, DPI, visibility,
 back pressure, input, statistics and lifecycle are the library's side of
 the contract. The renderer's side is one trait, `FrameSource`.
 
-The library also ships a renderer of its own. An application with no
-renderer implements `Scene`, a small draw vocabulary (procedural meshes,
-line segments, one directional light, flat or Lambert shading, picking),
-and the framework's wgpu or software backend draws it. This renderer is a
-starter and the reference consumer of the bridge contract. It crosses the
-seam through `RuntimeSource` like any other source, and nothing it can do
-is closed to an external engine.
+The library also ships a renderer of its own. An application with no renderer
+implements `Scene`, a small draw vocabulary (procedural meshes, line segments,
+one directional light, flat or Lambert shading, picking), and the framework's
+wgpu or software backend draws it. This renderer is a starter and the
+reference consumer of the bridge contract. It reaches the hosts through
+`RuntimeSource` like any other source, and nothing it can do is closed to an
+external engine.
 
 Two consumers, one contract. The platform presenters on macOS and Windows
 are written against the bridge contract alone and do not know the scene
@@ -72,9 +72,9 @@ nsh-render-web   ──> nsh-render-core, nsh-render-scene, nsh-render-scene-wgp
   bring-your-own-renderer `FrameSource` below the scene layer.
 - **`nsh-render-core`** is the bridge contract and the wire vocabulary. It
   depends only on `serde_json`; it does not depend on wgpu, NSH or a
-  platform. It owns the frame-source seam (`FrameSource`, `FrameClock`,
+  platform. It owns the frame-source interface (`FrameSource`, `FrameClock`,
   `SourceCapabilities`, `FrameKinds`, `SourceView`, `ViewBinding`,
-  `AttachedView`), the presenter seam (`Frame`, `FrameDelivery`,
+  `AttachedView`), the presenter interface (`Frame`, `FrameDelivery`,
   `FrameOutlet`, `FrameSink`, `SharedSurface`, `SharedFrame`, `TexturePool`,
   `AdapterLuid`, `SharedHandles`, `TARGET_SLOTS`), the ordered update
   channel every source may take (`RenderUpdate`, `UpdateSink`,
@@ -95,7 +95,7 @@ nsh-render-web   ──> nsh-render-core, nsh-render-scene, nsh-render-scene-wgp
   position.
 - **`nsh-render-wgpu`** owns the wgpu device domain, the scene worker, the
   GPU-side target pool and texel readback. It implements the contract's
-  seams: `WgpuRuntime<S>` is a `Runtime`, `WgpuHandle` is a `ViewHandle`
+  interfaces: `WgpuRuntime<S>` is a `Runtime`, `WgpuHandle` is a `ViewHandle`
   and (on Windows) `SharedTexturePool` is a `TexturePool`; workers emit
   `nsh_render_core::Frame` directly, and
   `WgpuDeviceDomain::frame_capabilities` declares the platform's
@@ -114,7 +114,7 @@ nsh-render-web   ──> nsh-render-core, nsh-render-scene, nsh-render-scene-wgp
   shared by the native worker and the web presenter; it never depends on
   `nsh-render-wgpu` or a platform crate.
 - **`nsh-render-cpu`** is the deterministic software backend. It
-  implements the same host seam with one worker thread per view, consumes
+  implements the same host interface with one worker thread per view, consumes
   the backend-neutral `scene::Frame` draw list, rasterises it into
   premultiplied RGBA8 with a depth buffer, answers picks from a second
   rasterisation into a `u32` id buffer, and delivers
@@ -235,10 +235,10 @@ crates/nsh-render-web/src/      lib.rs (WebGPU offscreen presenter: start_frame,
 neutral scene vocabulary, picking, and the backends that rasterise it
 (`nsh-render-scene-wgpu`, `nsh-render-cpu`), driven by `nsh-render-wgpu`'s
 device domain and workers. The second is a way to display frames, and the
-frame-source seam (`nsh-render-core/src/source.rs`) is its public
+frame-source interface (`nsh-render-core/src/source.rs`) is its public
 contract: a `FrameSource` produces `nsh_render_core::Frame` values for a
 view, and a platform host shows them. The scene vocabulary sits above the
-seam and never leaks into it: a user who brings their own renderer
+interface and never leaks into it: a user who brings their own renderer
 (Vulkan, Metal, a custom engine) implements the contract and never meets
 a `Scene`, a `DrawId` or a `WgpuScene`. A platform crate
 never names a backend type, so `register<S: FrameSource>` and the host
@@ -308,7 +308,7 @@ the Windows consumed fence, the Apple surface's in-use flag, the readback
 completion. A pushing source has no such pool, so the outlet's credits
 are its brake.
 
-### The content-driven layer above the seam
+### The content-driven layer above the interface
 
 `Runtime` and `ViewHandle` live in `nsh-render-runtime` as the
 content-driven layer: `spawn` creates one view's worker, `tick` drives the
@@ -350,13 +350,13 @@ A Vulkan, Metal or custom-engine user, step by step:
    renders on `tick` instead and presents with `outlet.present`.
 4. Register it: `nsh_render::register_source(components, name, source)`.
 
-The seam is proven without a GPU backend
+The interface is proven without a GPU backend
 (`crates/nsh-render-component/tests/frame_source.rs`): a driven and a
 pushing source depending on nothing but the contract produce CPU frames
 through the same gated sink the platform hosts build, exercising
 capabilities, backpressure, release, hidden views, resize and both clock
-modes; a `RuntimeSource`-wrapped `CpuRuntime` crosses the seam in
-`crates/nsh-render-cpu/src/runtime/tests.rs`.
+modes; a `RuntimeSource`-wrapped `CpuRuntime` reaches the host through the same
+interface in `crates/nsh-render-cpu/src/runtime/tests.rs`.
 
 Deliberately not in version 1: a `Frame` variant for Linux external
 memory (the `DMA_BUF` kind is declared; the variant arrives with the
@@ -383,7 +383,7 @@ directional light, meshes with a flat or lambert material, and line
 segments. Math crosses as plain `[[f32; 4]; 4]` and `[f32; 3]` arrays, so
 the module names no rendering API, no GPU object and no platform.
 
-Two implementations prove the seam. `nsh-render-scene-wgpu` records the
+Two implementations prove the interface. `nsh-render-scene-wgpu` records the
 list on wgpu — one pipeline per shading mode, a line pipeline, a depth
 buffer, a per-draw uniform slot and a per-generation mesh cache — and
 builds on native and wasm alike; `nsh-render-cpu` rasterises it on the CPU
@@ -435,7 +435,7 @@ statement: the platform can copy, and each pool asks for the usage it
 actually needs.
 
 Deliberately absent: custom shaders, textures, MSAA, blending and several
-passes per frame. These are rendering features, not seam concerns: roadmap
+passes per frame. These are rendering features, not part of this interface: roadmap
 items 8-10 own the ones already planned (capability negotiation, hover
 pick/box select and the input model), and custom shaders stay the escape
 hatch's job. An application that needs them today writes a `WgpuScene` and
@@ -596,14 +596,14 @@ The web presenter is verified with `nsh run --target web` (wasm target,
   there. The facade is the one place that pairs them.
 - Platform hosts consume `FrameSource` and nothing above it: the scene
   vocabulary (`Scene`, `DrawId`, `WgpuScene`) must not appear below the
-  seam, and a bare source's host drops the business updates it has no
+  interface, and a bare source's host drops the business updates it has no
   update sink for.
 - A pushing source takes a credit before producing (`FrameOutlet::acquire`)
   and a driven source's own target pool is its production brake; a hidden
   or zero-sized view receives no work from either.
 - `nsh-render-scene/src/lib.rs` describes what to draw, never how: it must
   not mention wgpu, a platform, a GPU, pipelines, buffers or passes, and
-  math crosses the seam as plain `[[f32; 4]; 4]` / `[f32; 3]` arrays.
+  the draw list carries math as plain `[[f32; 4]; 4]` / `[f32; 3]` arrays.
   Clipping, rasterisation and shading belong to `nsh-render-scene-wgpu` and
   `nsh-render-cpu`. The two backends must agree on the semantics the
   vocabulary promises: premultiplied output, depth-tested meshes, lines

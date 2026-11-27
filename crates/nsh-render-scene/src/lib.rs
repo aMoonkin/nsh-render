@@ -8,7 +8,7 @@
 //! clipping, rasterisation and shading belong to the backends and may
 //! differ between them, while the draw list stays the same.
 //!
-//! Math crosses the seam as plain arrays in column-major order: a model or
+//! The draw list carries math as plain arrays in column-major order: a model or
 //! view-projection matrix `m` transforms a column vector `m * [x, y, z, 1]`
 //! — the layout glam's `to_cols_array_2d` and a shader's `mat4x4` literal
 //! both use.

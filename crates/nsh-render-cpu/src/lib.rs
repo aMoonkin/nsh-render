@@ -1,6 +1,6 @@
 //! A deterministic software backend for the backend-neutral scene vocabulary.
 //!
-//! [`CpuRuntime`] implements the host seam (`nsh_render_runtime::Runtime`
+//! [`CpuRuntime`] implements the host interface (`nsh_render_runtime::Runtime`
 //! and `ViewHandle`) with one worker thread per view. The worker rasterises the
 //! scene's draw list — clear color, depth-tested meshes with flat or
 //! lambert shading, and line segments after them — into premultiplied RGBA8

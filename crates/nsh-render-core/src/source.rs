@@ -1,11 +1,11 @@
-//! The frame-source seam: anything that can produce frames for a view.
+//! The frame-source interface: anything that can produce frames for a view.
 //!
 //! `nsh-render` has two halves. The first is a way to display frames, and
 //! this module is its public contract: a [`FrameSource`] produces
 //! [`crate::Frame`] values for a view, and a platform host shows them. The
 //! second is a renderer of its own — the neutral scene vocabulary, picking,
 //! and the backends that rasterise it. The scene vocabulary sits above the
-//! seam and never leaks into it: a user who brings their own renderer
+//! interface and never leaks into it: a user who brings their own renderer
 //! (Vulkan, Metal, a custom engine) implements this contract and never
 //! meets a scene, a draw id or a backend type.
 //!
@@ -304,7 +304,7 @@ pub struct AttachedView {
 
 /// Anything that can produce frames for a view.
 ///
-/// This is the seam the platform hosts are written against: they know a
+/// This is the interface the platform hosts are written against: they know a
 /// source by this contract and never by its renderer. A content-driven
 /// backend crosses it through `nsh-render-runtime`'s `RuntimeSource`; a
 /// renderer of its own implements it directly.

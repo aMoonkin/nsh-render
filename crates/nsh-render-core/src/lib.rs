@@ -12,15 +12,15 @@
 //! The library also ships a renderer of its own — the starter scene
 //! vocabulary in `nsh-render-scene`, drawn by the wgpu or software backend
 //! through the hosting contract in `nsh-render-runtime`. That renderer is
-//! the reference consumer of this contract, crossing the seam through
-//! `RuntimeSource` like any other source; nothing it can do is closed to
+//! the reference consumer of this contract: it reaches the hosts through
+//! `RuntimeSource` like any other source, and nothing it can do is closed to
 //! an external engine.
 //!
 //! Each role lives in its own module: `update` (ordered updates and their
 //! queue), `input` (native input), `frame` (CPU frames and the presenter
 //! gate), `presenter` (the frames a platform presenter receives, their
 //! delivery channel and the Windows shared-texture handshake), `source`
-//! (the frame-source seam the platform hosts are written against), `event`
+//! (the frame-source interface the platform hosts are written against), `event`
 //! (the channel every attached view reports through), `presentation` (how
 //! frames reach the screen and what their texels mean), `stats` (what a
 //! worker reports), `error` (the error type) and [`protocol`] (the wire

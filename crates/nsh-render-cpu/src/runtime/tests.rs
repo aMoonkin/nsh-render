@@ -7,10 +7,12 @@ use std::{
 };
 
 use nsh_render_core::{
-    DrawId, EventSink, FrameClock, FrameKinds, FrameOutlet, FrameSink, FrameSource as _,
-    PhysicalSize, PickResult, PresentMode, RenderError, RenderOptions, RenderUpdate, Runtime as _,
-    RuntimeSource, SourceCapabilities, ViewBinding, ViewHandle,
-    scene::{Frame as DrawFrame, Material, Mesh, Scene, Shading, View},
+    EventSink, FrameClock, FrameKinds, FrameOutlet, FrameSink, FrameSource as _, PhysicalSize,
+    PresentMode, RenderError, RenderOptions, RenderUpdate, Runtime as _, RuntimeSource,
+    SourceCapabilities, ViewBinding, ViewHandle,
+};
+use nsh_render_scene::{
+    DrawId, Frame as DrawFrame, Material, Mesh, PickResult, Scene, Shading, View,
 };
 
 use super::{CpuHandle, CpuRuntime};

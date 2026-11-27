@@ -86,15 +86,18 @@ deps_of() {
         | sed '1d' | awk '{print $1}' | sort -u
 }
 
-# The platform crates and the component rules know the contract only: the
-# facade is what pairs them with a backend.
+# The platform crates and the component rules know the bridge contract
+# only: the facade is what pairs them with a renderer. They must not depend
+# on the hosting contract, the scene vocabulary or any backend (I3).
 check_platform_contract_only() {
-    local package violations=0
+    local package dep violations=0
     for package in nsh-render-component nsh-render-macos nsh-render-windows; do
-        if printf '%s\n' "$(deps_of "$package")" | grep -qx nsh-render-wgpu; then
-            echo "$package depends on the backend nsh-render-wgpu"
-            violations=1
-        fi
+        for dep in nsh-render-runtime nsh-render-scene nsh-render-wgpu nsh-render-cpu; do
+            if printf '%s\n' "$(deps_of "$package")" | grep -qx "$dep"; then
+                echo "$package depends on $dep"
+                violations=1
+            fi
+        done
     done
     if [ "$violations" = 1 ]; then
         return 1
@@ -109,6 +112,20 @@ check_dependency_direction() {
             echo "nsh-render-core depends on $dep"
             violations=1
         fi
+    done
+    # The hosting contract and the starter vocabulary each depend on the
+    # bridge contract alone, and never on each other (I2).
+    local contract
+    for contract in nsh-render-runtime nsh-render-scene; do
+        if ! has_package "$contract"; then
+            continue
+        fi
+        for dep in $(deps_of "$contract"); do
+            if [ "$dep" != nsh-render-core ]; then
+                echo "$contract depends on $dep"
+                violations=1
+            fi
+        done
     done
     # The backends, the component rules and every platform crate build on
     # the contract and never on the facade.
@@ -134,7 +151,7 @@ check_dependency_direction() {
     # contract and wgpu only, never on the wgpu backend or a platform crate.
     for dep in $(deps_of nsh-render-scene-wgpu); do
         case "$dep" in
-            nsh-render-core|wgpu) ;;
+            nsh-render-core|nsh-render-scene|wgpu) ;;
             *)
                 echo "nsh-render-scene-wgpu depends on $dep"
                 violations=1
@@ -159,7 +176,7 @@ check_dependency_direction() {
     # contract, the backend, the component rules and every platform crate.
     local facade_deps
     facade_deps=$(deps_of nsh-render)
-    for dep in nsh-render-core nsh-render-wgpu nsh-render-component \
+    for dep in nsh-render-core nsh-render-scene nsh-render-wgpu nsh-render-component \
         nsh-render-macos nsh-render-windows nsh-render-web; do
         if ! printf '%s\n' "$facade_deps" | grep -qx "$dep"; then
             echo "nsh-render does not depend on $dep"
@@ -176,15 +193,15 @@ check_dependency_direction() {
 # dependencies, which includes the read-only `vendor/nsh` submodule; its
 # committed files are not ours to reformat.
 step "format" cargo fmt -p nsh-render -p nsh-render-core -p nsh-render-cpu \
-    -p nsh-render-scene-wgpu -p nsh-render-wgpu -p nsh-render-component \
-    -p nsh-render-macos -p nsh-render-windows -p nsh-render-web \
-    -p nsh-dcc-demo-native -- --check
+    -p nsh-render-scene -p nsh-render-scene-wgpu -p nsh-render-wgpu \
+    -p nsh-render-component -p nsh-render-macos -p nsh-render-windows \
+    -p nsh-render-web -p nsh-dcc-demo-native -- --check
 step "clippy" cargo clippy --workspace --all-targets -- -D warnings
 if [ "$PORTABLE" = 1 ]; then
     # A hosted runner has no Metal or DX12 device, so the crates that
     # create one keep their tests on a developer machine.
     step "tests (portable)" cargo test -p nsh-render-core \
-        -p nsh-render-cpu -p nsh-render-component
+        -p nsh-render-scene -p nsh-render-cpu -p nsh-render-component
 else
     step "tests" cargo test --workspace
 fi

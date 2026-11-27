@@ -1566,6 +1566,7 @@ dependencies = [
  "nsh-render-component",
  "nsh-render-core",
  "nsh-render-macos",
+ "nsh-render-scene",
  "nsh-render-web",
  "nsh-render-wgpu",
  "nsh-render-windows",
@@ -1593,6 +1594,7 @@ name = "nsh-render-cpu"
 version = "0.1.0"
 dependencies = [
  "nsh-render-core",
+ "nsh-render-scene",
  "png",
 ]
 
@@ -1616,10 +1618,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-render-scene"
+version = "0.1.0"
+dependencies = [
+ "nsh-render-core",
+]
+
+[[package]]
 name = "nsh-render-scene-wgpu"
 version = "0.1.0"
 dependencies = [
  "nsh-render-core",
+ "nsh-render-scene",
  "wgpu",
 ]
 
@@ -1629,6 +1639,7 @@ version = "0.1.0"
 dependencies = [
  "nsh-core",
  "nsh-render-core",
+ "nsh-render-scene",
  "nsh-render-scene-wgpu",
  "png",
  "wgpu",
@@ -1643,6 +1654,7 @@ dependencies = [
  "log",
  "nsh-render-core",
  "nsh-render-cpu",
+ "nsh-render-scene",
  "nsh-render-scene-wgpu",
  "objc2-core-foundation",
  "objc2-io-surface",

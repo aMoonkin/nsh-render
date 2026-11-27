@@ -1,7 +1,7 @@
 //! Runtime picking answers the same scene identically on wgpu and on the
 //! software backend.
 //!
-//! Both runtimes drive the same `nsh_render_core::scene` draw list (the
+//! Both runtimes drive the same `nsh_render_scene` draw list (the
 //! cube-on-a-grid fixture the golden and neutral-parity tests share) and
 //! the same three picks: the cube's centre, a background corner and a
 //! position outside the view. The answer is the draw id the frame handed
@@ -18,11 +18,11 @@ use std::{
 };
 
 use nsh_render_core::{
-    DrawId, EventSink, FrameOutlet, FrameSink, PickResult, RenderError, RenderEvent, RenderOptions,
-    Runtime as _, ViewHandle,
-    scene::{Frame as SceneFrame, Scene, View},
+    EventSink, FrameOutlet, FrameSink, RenderError, RenderEvent, RenderOptions, Runtime as _,
+    ViewHandle,
 };
 use nsh_render_cpu::CpuRuntime;
+use nsh_render_scene::{DrawId, Frame as SceneFrame, PickResult, Scene, View};
 use nsh_render_wgpu::{NeutralScene, SceneEvents, WgpuDeviceDomain, WgpuOptions, WgpuRuntime};
 
 #[path = "../../nsh-render-cpu/tests/support/scene.rs"]

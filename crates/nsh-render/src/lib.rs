@@ -14,6 +14,14 @@ pub use nsh_render_core::*;
 
 pub use nsh_render_core as core;
 
+pub use nsh_render_scene as scene;
+
+/// The starter scene vocabulary, minus its draw list: the root [`Frame`] is
+/// the presenter's frame and the draw list is [`scene::Frame`].
+pub use nsh_render_scene::{
+    Draw, DrawId, Light, Lines, Material, Mesh, Pick, PickResult, Scene, Shading, View,
+};
+
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
 pub use nsh_render_wgpu as backend;
 
@@ -37,7 +45,7 @@ pub use nsh_render_web as web;
 /// Registers `name` as an NSH native component that draws a neutral scene.
 ///
 /// The name an application writes. `make_scene` returns the application's
-/// [`nsh_render_core::scene::Scene`] — the backend-neutral draw vocabulary —
+/// [`nsh_render_scene::Scene`] — the backend-neutral draw vocabulary —
 /// and the facade wraps it in the wgpu backend's `NeutralScene`, so the
 /// application states what to draw and never names a rendering API. A scene
 /// that also produces business events implements
@@ -62,7 +70,7 @@ pub fn register_component<S, F>(
     options: RenderOptions,
     make_scene: F,
 ) where
-    S: nsh_render_core::scene::Scene + nsh_render_wgpu::SceneEvents + Send,
+    S: nsh_render_scene::Scene + nsh_render_wgpu::SceneEvents + Send,
     F: Fn() -> S + Send + Sync + 'static,
 {
     let domain =

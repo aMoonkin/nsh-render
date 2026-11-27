@@ -1,6 +1,6 @@
 //! The backend-neutral scene vocabulary on the wgpu render worker.
 //!
-//! [`NeutralScene`] adapts any [`nsh_render_core::scene::Scene`] to
+//! [`NeutralScene`] adapts any [`nsh_render_scene::Scene`] to
 //! [`WgpuScene`]: it owns the application's scene, asks it for one draw list
 //! per frame and records that list through
 //! [`nsh_render_scene_wgpu::SceneRenderer`]. The renderer owns the
@@ -16,20 +16,19 @@
 //!
 //! # Picking
 //!
-//! A frame may record picks ([`nsh_render_core::scene::Frame::pick`]). The
+//! A frame may record picks ([`nsh_render_scene::Frame::pick`]). The
 //! renderer draws the id pass only for such a frame, and this adapter reads
 //! one texel per pick through the worker's existing texel-readback service
 //! ([`WgpuTarget::readback`]). The service is owned by the device
 //! generation, so an answer of a superseded generation is never delivered;
 //! a result is additionally checked against the current context generation
-//! before it is handed to [`nsh_render_core::scene::Scene::picked`].
+//! before it is handed to [`nsh_render_scene::Scene::picked`].
 
 use std::sync::Arc;
 
-use nsh_render_core::{
-    DrawId, PhysicalSize, PickResult, ReadbackRequest, ReadbackResult, RenderError,
-    scene::{self, Frame as SceneFrame},
-};
+use nsh_render_core::{PhysicalSize, ReadbackRequest, ReadbackResult, RenderError};
+use nsh_render_scene as scene;
+use nsh_render_scene::{DrawId, Frame as SceneFrame, PickResult};
 use nsh_render_scene_wgpu::SceneRenderer;
 use serde_json::Value as JsonValue;
 
@@ -39,7 +38,7 @@ use crate::{WgpuContext, WgpuDeviceDomain, WgpuRuntime, WgpuScene, WgpuTarget};
 ///
 /// The draw vocabulary has no event channel: it says what to draw, not that
 /// a click selected an object or that the camera moved. A scene implements
-/// this trait next to [`nsh_render_core::scene::Scene`] and queues its
+/// this trait next to [`nsh_render_scene::Scene`] and queues its
 /// events; [`NeutralScene`] drains the queue after each update and frame
 /// and hands every event to the worker's event sink.
 ///
@@ -62,7 +61,7 @@ struct PendingPick {
     generation: u64,
 }
 
-/// A [`nsh_render_core::scene::Scene`] rendered by the wgpu backend.
+/// A [`nsh_render_scene::Scene`] rendered by the wgpu backend.
 ///
 /// Wrap an application scene and hand it to a runtime:
 ///

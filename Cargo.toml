@@ -3,6 +3,7 @@ members = [
     "crates/nsh-render",
     "crates/nsh-render-core",
     "crates/nsh-render-cpu",
+    "crates/nsh-render-scene",
     "crates/nsh-render-scene-wgpu",
     "crates/nsh-render-wgpu",
     "crates/nsh-render-component",
@@ -38,6 +39,7 @@ nsh-platform-windows = { path = "vendor/nsh/crates/nsh-platform-windows", defaul
 nsh-render = { path = "crates/nsh-render" }
 nsh-render-core = { path = "crates/nsh-render-core" }
 nsh-render-cpu = { path = "crates/nsh-render-cpu" }
+nsh-render-scene = { path = "crates/nsh-render-scene" }
 nsh-render-scene-wgpu = { path = "crates/nsh-render-scene-wgpu" }
 nsh-render-wgpu = { path = "crates/nsh-render-wgpu" }
 nsh-render-component = { path = "crates/nsh-render-component" }

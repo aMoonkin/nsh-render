@@ -1,7 +1,7 @@
 //! The neutral scene vocabulary renders the same picture on wgpu and on the
 //! software backend.
 //!
-//! Both runtimes drive the exact same `nsh_render_core::scene` draw list
+//! Both runtimes drive the exact same `nsh_render_scene` draw list
 //! (the phase-B cube-on-a-grid fixture, shared by path with the software
 //! golden test) through their real host seam. The images are compared per
 //! pixel within a tolerance: the two rasterisers differ at triangle edges

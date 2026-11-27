@@ -1,6 +1,6 @@
 //! The software backend's golden image: a lit cube on a grid at 320×200.
 //!
-//! The scene is written only against `nsh_render_core::scene`, driven
+//! The scene is written only against `nsh_render_scene`, driven
 //! through the real host seam (`CpuRuntime` + `ViewHandle`), and compared
 //! with a committed PNG per pixel within a tolerance — not by hash, so a
 //! floating-point difference between architectures does not fail the build.

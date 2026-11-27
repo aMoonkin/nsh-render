@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 nsh-render-core = { path = "../nsh-render-core" }
+nsh-render-scene = { path = "../nsh-render-scene" }
 nsh-render-wgpu = { path = "../nsh-render-wgpu", optional = true }
 nsh-render-component = { path = "../nsh-render-component", optional = true }
 

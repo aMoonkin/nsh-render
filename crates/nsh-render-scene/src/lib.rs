@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use crate::{PhysicalSize, RenderError, RenderUpdate};
+use nsh_render_core::{PhysicalSize, RenderError, RenderUpdate};
 
 /// What a render runtime asks the application for.
 ///

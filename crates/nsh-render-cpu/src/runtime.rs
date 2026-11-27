@@ -11,11 +11,10 @@ use std::{
 };
 
 use nsh_render_core::{
-    DrawId, EventSink, Frame, FrameOutlet, PhysicalSize, Pick, PickResult, RenderError,
-    RenderEvent, RenderFrame, RenderOptions, RenderUpdate, Runtime, ViewHandle,
-    protocol::codes,
-    scene::{Frame as DrawFrame, Scene, View},
+    EventSink, Frame, FrameOutlet, PhysicalSize, RenderError, RenderEvent, RenderFrame,
+    RenderOptions, RenderUpdate, Runtime, ViewHandle, protocol::codes,
 };
+use nsh_render_scene::{DrawId, Frame as DrawFrame, Pick, PickResult, Scene, View};
 
 use crate::raster;
 

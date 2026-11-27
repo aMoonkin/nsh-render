@@ -9,14 +9,12 @@
 //! delivery channel and the Windows shared-texture handshake), `source`
 //! (the frame-source seam the platform hosts are written against), `host`
 //! (the scene-driven runtime above it), `options` (backend-neutral device
-//! options), `scene` (the backend-neutral draw vocabulary), `presentation`
-//! (how frames reach the screen and what their texels mean), `stats` (what
-//! a worker reports), `readback` (texel readback requests), `error` (the
-//! error type) and [`protocol`] (the wire names, error codes and payload
-//! constructors). The crate root re-exports every public item, so callers
-//! keep using `nsh_render_core::…` paths; the one exception is the draw
-//! list, re-exported as [`DrawFrame`] so it does not shadow the presenter's
-//! [`Frame`].
+//! options), `presentation` (how frames reach the screen and what their
+//! texels mean), `stats` (what a worker reports), `readback` (texel
+//! readback requests), `error` (the error type) and [`protocol`] (the wire
+//! names, error codes and payload constructors). The starter scene
+//! vocabulary lives in `nsh-render-scene`. The crate root re-exports every
+//! public item, so callers keep using `nsh_render_core::…` paths.
 
 mod error;
 mod frame;
@@ -27,7 +25,6 @@ mod presentation;
 mod presenter;
 pub mod protocol;
 mod readback;
-pub mod scene;
 mod source;
 mod stats;
 mod update;
@@ -49,10 +46,6 @@ pub use presenter::{
 #[cfg(target_os = "windows")]
 pub use presenter::{SharedFrame, SharedHandles, TexturePool};
 pub use readback::{MAX_READBACK_BYTES, ReadbackRequest, ReadbackResult};
-pub use scene::Frame as DrawFrame;
-pub use scene::{
-    Draw, DrawId, Light, Lines, Material, Mesh, Pick, PickResult, Scene, Shading, View,
-};
 pub use source::{
     AttachedView, FrameClock, FrameKinds, FrameSource, RuntimeSource, SourceCapabilities,
     SourceView, ViewBinding,

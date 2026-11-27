@@ -1,7 +1,7 @@
 //! The frame-source seam: anything that can produce frames for a view.
 //!
 //! `nsh-render` has two halves. The first is a renderer of its own — the
-//! neutral [`crate::scene`] vocabulary, picking, and the backends that
+//! neutral scene vocabulary, picking, and the backends that
 //! rasterise it. The second is a way to display frames, and this module is
 //! its public contract: a [`FrameSource`] produces [`crate::Frame`] values
 //! for a view, and a platform host shows them. The scene vocabulary sits

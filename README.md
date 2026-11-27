@@ -2,10 +2,152 @@
 
 # nsh-render
 
-A work-in-progress native rendering extension for [Native Shell](vendor/nsh). It
-lets an application describe one frame as a backend-neutral `Scene` — or
-implement a Rust `WgpuScene` — while NSH owns the native component, render
-worker, target pool, input transport and presentation.
+A work-in-progress native rendering extension for [Native Shell](vendor/nsh).
+It has two roles, and an application picks one: describe a frame with the
+backend-neutral `Scene` vocabulary and let NSH render it, or bring your own
+renderer and hand NSH frames through the `FrameSource` seam. Either way NSH
+owns the native component, the render worker, the target pool, input transport
+and presentation.
+
+## Two ways to use it
+
+| You have… | Implement | Register with |
+|---|---|---|
+| no renderer, or want the framework's | a `Scene`: what one frame draws | `register_component` |
+| your own renderer (Vulkan, Metal, a custom engine) | a `FrameSource`: where frames come from | `register_source` |
+
+Both need one dependency (`nsh-render`) and one registration call inside the app's
+`#[native_components(...)]` function. The two contracts do not meet: a
+`FrameSource` never mentions a scene, a draw id or a backend type, and the scene
+vocabulary never mentions a device, a swap chain or a platform.
+
+### Simple mode: describe a scene
+
+`Scene` describes one frame — a clear color, one camera, one directional light,
+triangle meshes with a flat or lambert material, and line segments — and the
+framework renders it (wgpu on the native platforms, a software rasteriser in the
+tests). Picking is part of the vocabulary: `frame.pick(request_id, position)`
+records a pick, and the answer arrives in `Scene::picked` with the `DrawId` under
+that position.
+
+```rust
+use nsh_render::prelude::*;
+
+const IDENTITY: [[f32; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+struct MyScene {
+    cube: Mesh,
+    grid: Lines,
+    camera: [[f32; 4]; 4],
+}
+
+impl Scene for MyScene {
+    fn update(&mut self, update: SceneUpdate) -> Result<(), RenderError> {
+        // Props, commands, animation and input arrive here, in order.
+        Ok(())
+    }
+
+    fn frame(&mut self, view: &View, frame: &mut Frame) -> Result<(), RenderError> {
+        frame.clear([0.05, 0.05, 0.07, 1.0]);
+        frame.set_camera(self.camera);
+        frame.set_light([0.4, 0.8, 0.3], [1.0, 1.0, 1.0, 1.0], 0.2);
+        frame.draw(
+            &self.cube,
+            &Material {
+                base_color: [0.9, 0.45, 0.2, 1.0],
+                shading: Shading::Lambert,
+            },
+            IDENTITY,
+        );
+        frame.draw_lines(&self.grid, [0.3, 0.3, 0.35, 1.0], IDENTITY);
+        Ok(())
+    }
+}
+```
+
+```rust
+let mut options = RenderOptions::default();
+options.sample_count = 4; // a request: the backend may grant less
+nsh_render::register_component(components, "app.viewport", options, MyScene::new);
+```
+
+`examples/dcc-demo` is this mode end to end.
+
+### Bring your own renderer
+
+A `FrameSource` produces `nsh_render::Frame` values for a view: CPU pixels on any
+platform, an IOSurface on Apple platforms, a shared NT texture on Windows. The
+host owns the view and the presenter; the source owns the device, the resources
+and — unless it asks to be driven — its own loop.
+
+```rust
+use std::sync::Arc;
+
+use nsh_render::{
+    AttachedView, FrameClock, FrameSource, PhysicalSize, SourceCapabilities, SourceView,
+    ViewBinding,
+};
+
+struct MyEngine; // your Vulkan/Metal/custom renderer
+
+impl FrameSource for MyEngine {
+    fn capabilities(&self) -> SourceCapabilities {
+        // CPU frames everywhere; IOSURFACE or SHARED_TEXTURE where the
+        // platform can present them.
+        SourceCapabilities::default()
+    }
+
+    fn clock(&self) -> FrameClock {
+        FrameClock::Pushing // your renderer owns the loop
+    }
+
+    fn id(&self) -> u64 {
+        1
+    }
+
+    fn attach(&self, binding: ViewBinding) -> AttachedView {
+        // Start (or retarget) the engine's loop at this view. Each frame it:
+        //   1. waits until the view is visible and non-empty,
+        //   2. takes a lease with `binding.outlet.acquire()` (none: skip),
+        //   3. renders into an image it owns,
+        //   4. hands both to `binding.outlet.deliver(lease, frame)`.
+        AttachedView {
+            view: Arc::new(MyView),
+            updates: None,
+        }
+    }
+}
+
+struct MyView;
+
+impl SourceView for MyView {
+    fn set_visible(&self, visible: bool) {}
+    fn set_continuous(&self, continuous: bool) {}
+    fn set_frame_rate(&self, rate: Option<u32>) {}
+    fn set_scale_factor(&self, scale: f32) {}
+    fn resize(&self, size: PhysicalSize) {}
+    fn shutdown(&self) {}
+}
+```
+
+```rust
+nsh_render::register_source(components, "app.viewport", MyEngine::new());
+```
+
+- `FrameClock::Driven` means NSH ticks you (`tick(now, interval)`), which is what
+  the built-in wgpu backend does. `Pushing` means the platform only reports
+  visible or hidden, size and scale, and your loop produces when it has a frame.
+- The lease is the backpressure: a pushing source never runs more than the pool's
+  slots ahead of the presenter, and a hidden or zero-sized view receives no work.
+- A bare frame source gets no business updates or input (`updates: None`) and no
+  picking; those belong to the scene layer.
+- Capabilities, leases and the release rule are the contract; the details are in
+  `docs/architecture.md` ("Frame sources").
 
 ## Current vertical slice
 

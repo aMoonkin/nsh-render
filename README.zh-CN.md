@@ -2,9 +2,140 @@
 
 # nsh-render
 
-一个进行中的原生渲染扩展，为 [Native Shell](vendor/nsh) 提供原生渲染能力。它让应用用
-与后端无关的 `Scene` 描述一帧（或实现自己的 Rust `WgpuScene`），而原生组件、渲染 worker、
-目标池、输入传输和呈现都由 NSH 负责。
+一个进行中的原生渲染扩展，为 [Native Shell](vendor/nsh) 提供原生渲染能力。它有两种用法，应用选其一：用与后端无关的 `Scene` 描述一帧、让框架负责渲染；或者自带渲染器，
+通过 `FrameSource` 接缝把帧交给 NSH。无论哪种，原生组件、渲染 worker、目标池、输入传输和呈现
+都由 NSH 负责。
+
+## 两种用法
+
+| 你手上是… | 实现 | 注册 |
+|---|---|---|
+| 没有渲染器，或者想用框架自带的 | `Scene`：一帧画什么 | `register_component` |
+| 自带渲染器（Vulkan、Metal、自研引擎） | `FrameSource`：帧从哪里来 | `register_source` |
+
+两种都只需要一个依赖（`nsh-render`），以及在应用的 `#[native_components(...)]` 函数里一次注册调用。
+两个契约互不相交：`FrameSource` 里不会出现场景、draw id 或任何后端类型；场景词汇里也不会出现设备、
+交换链或平台。
+
+### 简单模式：描述一个场景
+
+`Scene` 描述一帧要画什么——清屏色、一个相机、一盏方向光、带 flat 或 lambert 材质的三角网格、线段——
+由框架负责渲染（原生平台上是 wgpu，测试里是软件光栅器）。拾取也是词汇的一部分：
+`frame.pick(request_id, position)` 记录一次拾取，答案经 `Scene::picked` 带回落点下的 `DrawId`。
+
+```rust
+use nsh_render::prelude::*;
+
+const IDENTITY: [[f32; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+struct MyScene {
+    cube: Mesh,
+    grid: Lines,
+    camera: [[f32; 4]; 4],
+}
+
+impl Scene for MyScene {
+    fn update(&mut self, update: SceneUpdate) -> Result<(), RenderError> {
+        // 属性、命令、动画和输入按顺序到这里。
+        Ok(())
+    }
+
+    fn frame(&mut self, view: &View, frame: &mut Frame) -> Result<(), RenderError> {
+        frame.clear([0.05, 0.05, 0.07, 1.0]);
+        frame.set_camera(self.camera);
+        frame.set_light([0.4, 0.8, 0.3], [1.0, 1.0, 1.0, 1.0], 0.2);
+        frame.draw(
+            &self.cube,
+            &Material {
+                base_color: [0.9, 0.45, 0.2, 1.0],
+                shading: Shading::Lambert,
+            },
+            IDENTITY,
+        );
+        frame.draw_lines(&self.grid, [0.3, 0.3, 0.35, 1.0], IDENTITY);
+        Ok(())
+    }
+}
+```
+
+```rust
+let mut options = RenderOptions::default();
+options.sample_count = 4; // 是一个请求：后端可以授予更少
+nsh_render::register_component(components, "app.viewport", options, MyScene::new);
+```
+
+`examples/dcc-demo` 从头到尾就是这个模式。
+
+### 自带渲染器
+
+`FrameSource` 为每个视图产出 `nsh_render::Frame`：任何平台都可以是 CPU 像素，Apple 平台上是
+IOSurface，Windows 上是共享 NT 纹理。宿主拥有视图和 presenter；源拥有设备、资源，以及（除非它选择
+被驱动）自己的循环。
+
+```rust
+use std::sync::Arc;
+
+use nsh_render::{
+    AttachedView, FrameClock, FrameSource, PhysicalSize, SourceCapabilities, SourceView,
+    ViewBinding,
+};
+
+struct MyEngine; // 你自己的 Vulkan/Metal/自研渲染器
+
+impl FrameSource for MyEngine {
+    fn capabilities(&self) -> SourceCapabilities {
+        // 任何平台都能交 CPU 帧；IOSURFACE / SHARED_TEXTURE 取决于平台
+        // 是否支持呈现。
+        SourceCapabilities::default()
+    }
+
+    fn clock(&self) -> FrameClock {
+        FrameClock::Pushing // 由你的渲染器拥有循环
+    }
+
+    fn id(&self) -> u64 {
+        1
+    }
+
+    fn attach(&self, binding: ViewBinding) -> AttachedView {
+        // 把引擎的循环启动（或改指向）这个视图。每一帧它：
+        //   1. 等到视图可见且非空，
+        //   2. 调 `binding.outlet.acquire()` 取一个 lease（没有就跳过），
+        //   3. 渲染进自己拥有的图像，
+        //   4. 把 lease 和帧一起交给 `binding.outlet.deliver(lease, frame)`。
+        AttachedView {
+            view: Arc::new(MyView),
+            updates: None,
+        }
+    }
+}
+
+struct MyView;
+
+impl SourceView for MyView {
+    fn set_visible(&self, visible: bool) {}
+    fn set_continuous(&self, continuous: bool) {}
+    fn set_frame_rate(&self, rate: Option<u32>) {}
+    fn set_scale_factor(&self, scale: f32) {}
+    fn resize(&self, size: PhysicalSize) {}
+    fn shutdown(&self) {}
+}
+```
+
+```rust
+nsh_render::register_source(components, "app.viewport", MyEngine::new());
+```
+
+- `FrameClock::Driven` 表示由 NSH 驱动你（`tick(now, interval)`），内置的 wgpu 后端就是这样；
+  `Pushing` 表示平台只报告可见/隐藏、尺寸和缩放，你的循环有帧就交。
+- lease 就是背压：pushing 源最多只能领先 presenter 一个池子的槽位数；隐藏或零尺寸的视图不会收到任何工作。
+- 裸的 frame source 不会收到业务更新或输入（`updates: None`），也没有拾取；那些属于场景层。
+- 能力、lease 和释放规则就是契约，细节见 `docs/architecture.md` 的 “Frame sources” 一节。
 
 ## 当前垂直切片
 

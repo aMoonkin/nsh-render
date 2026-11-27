@@ -182,7 +182,8 @@ recovery and PNG capture work on the native platforms.
 - The scene vocabulary is small: no MSAA (a 4x request is granted 1x and
   reported as a downgrade), textures, blending, multiple passes or custom
   shaders. `register_wgpu` with a `WgpuScene` is the escape hatch.
-- No CI and no published performance data; `scripts/verify.sh` is the check.
+- No published performance data, and CI runs only the portable half of
+  `scripts/verify.sh`; the GPU and platform tests still need a developer Mac.
 - Windows is verified by hand and the machine is not always available.
   Visibility is a domain-wide paint gate, so a covered viewport keeps
   rendering while its domain paints; a composed viewport does not rebuild its

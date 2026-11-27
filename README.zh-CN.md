@@ -165,7 +165,8 @@ nsh_render::register_source(components, "app.viewport", MyEngine);
   Vulkan、Metal 或自研引擎。
 - 场景词汇很小：没有 MSAA（请求 4x 会被授予 1x，并报告为降级）、纹理、混合、多
   pass、自定义着色器。逃生门是 `register_wgpu` 配 `WgpuScene`。
-- 没有 CI，也没有公布的性能数据，检查靠 `scripts/verify.sh`。
+- 没有公布的性能数据；CI 只跑 `scripts/verify.sh` 的可移植部分，GPU 和平台相关
+  的测试仍需在开发用的 Mac 上跑。
 - Windows 靠人工验证，机器不总在。可见性是 domain 级的 paint gate，所以被遮挡
   的视口在 domain 仍在绘制时照样渲染；组合视口在设备丢失后不会重建自己的设备。
 - Web presenter 给每个视口单独的 WebGPU 设备，每帧发一张 PNG。

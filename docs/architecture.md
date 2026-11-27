@@ -376,11 +376,12 @@ statement: the platform can copy, and each pool asks for the usage it
 actually needs.
 
 Deliberately absent: custom shaders, textures, MSAA, blending and several
-passes per frame. These are rendering features, not seam concerns: roadmap
-items 8-10 own the ones already planned (capability negotiation, hover
-pick/box select and the input model), and custom shaders stay the escape
-hatch's job. An application that needs them today writes a `WgpuScene` and
-registers it with `register_wgpu`.
+passes per frame. These are rendering features, not seam concerns: the
+roadmap's capability-negotiation and scene-layer milestones own the ones
+already planned (capability negotiation; hover picking, box select and the
+input model), and custom shaders stay the escape hatch's job. An application
+that needs them today writes a `WgpuScene` and registers it with
+`register_wgpu`.
 
 ## GPU lifetime and ownership
 

@@ -122,6 +122,7 @@ impl FrameSource for MyEngine {
         //   4. call `binding.outlet.deliver(lease, frame)`.
         AttachedView {
             view: Arc::new(MyView),
+            // `Some(sink)` to receive the view's props, commands and input.
             updates: None,
         }
     }
@@ -149,8 +150,11 @@ its own loop: it takes a lease before producing a frame and delivers when the
 frame is ready, so it never runs more than the pool's slots ahead of the
 presenter. Hidden and zero-sized views receive no work.
 
-A bare frame source receives no business updates or input (`updates: None`)
-and does no picking; those belong to the scene layer. The two contracts never
+The `updates` field is the bridge's update channel, open to any source:
+return a sink and the host forwards the view's props, commands and input in
+order — the same stream the scene vocabulary's scenes receive; return
+`None` and the host drops them. Picking is the source's own: the contract's
+`Pick` and `DrawId` belong to the scene vocabulary. The two contracts never
 meet: a `FrameSource` sees no scene, draw id or backend type, and the scene
 vocabulary names no device or platform.
 

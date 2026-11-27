@@ -135,8 +135,8 @@ impl NativeComponent for MacHost {
 }
 
 impl MacHost {
-    /// Forwards a business update to the scene layer, when the source has
-    /// one: a bare frame source receives the control channel only.
+    /// Forwards a business update to the view's update channel, when the
+    /// source took one: a `None` attachment receives the control channel only.
     fn update(&self, update: RenderUpdate) {
         if let Some(updates) = &self.attached.updates {
             updates(update);

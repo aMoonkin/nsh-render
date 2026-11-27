@@ -9,8 +9,10 @@ use crate::input::{PointerPhase, RenderInput};
 
 /// A thread-safe destination for a view's ordered updates and input.
 ///
-/// This is the scene layer's channel: a bare frame source has no use for it
-/// and its [`crate::AttachedView::updates`] is `None`.
+/// This is the bridge's update channel, open to any source: the host
+/// forwards the view's props, commands and input to whatever
+/// [`crate::AttachedView::updates`] returns, and drops them when that is
+/// `None`.
 pub type UpdateSink = Arc<dyn Fn(RenderUpdate) + Send + Sync + 'static>;
 
 /// The bound a bare frame source reports for [`FrameSource::update_capacity`]
@@ -19,7 +21,7 @@ pub type UpdateSink = Arc<dyn Fn(RenderUpdate) + Send + Sync + 'static>;
 /// [`FrameSource::update_capacity`]: crate::FrameSource::update_capacity
 pub const DEFAULT_UPDATE_CAPACITY: usize = 4096;
 
-/// An ordered business update delivered to a scene before its next frame.
+/// An ordered update delivered to a view's update channel.
 ///
 /// Props and animated values are *state*: a later write to the same name
 /// supersedes an earlier one, so adjacent writes of one name may coalesce

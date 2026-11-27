@@ -1,13 +1,13 @@
 //! The frame-source seam: anything that can produce frames for a view.
 //!
-//! `nsh-render` has two halves. The first is a renderer of its own — the
-//! neutral scene vocabulary, picking, and the backends that
-//! rasterise it. The second is a way to display frames, and this module is
-//! its public contract: a [`FrameSource`] produces [`crate::Frame`] values
-//! for a view, and a platform host shows them. The scene vocabulary sits
-//! above the seam and never leaks into it: a user who brings their own
-//! renderer (Vulkan, Metal, a custom engine) implements this contract and
-//! never meets a scene, a draw id or a backend type.
+//! `nsh-render` has two halves. The first is a way to display frames, and
+//! this module is its public contract: a [`FrameSource`] produces
+//! [`crate::Frame`] values for a view, and a platform host shows them. The
+//! second is a renderer of its own — the neutral scene vocabulary, picking,
+//! and the backends that rasterise it. The scene vocabulary sits above the
+//! seam and never leaks into it: a user who brings their own renderer
+//! (Vulkan, Metal, a custom engine) implements this contract and never
+//! meets a scene, a draw id or a backend type.
 //!
 //! # The two roles
 //!
@@ -18,7 +18,9 @@
 //! - **The host** owns the view, the presenter and — for a driven source —
 //!   the clock. It asks for the capabilities before paying for a handoff,
 //!   hands the source a [`FrameOutlet`] per view, reports visibility, size
-//!   and scale through the [`SourceView`], and drives the shutdown.
+//!   and scale through the [`SourceView`], forwards the view's ordered
+//!   updates to the attached view's [`UpdateSink`] when one was returned,
+//!   and drives the shutdown.
 //!
 //! # The two clock owners
 //!
@@ -38,6 +40,16 @@
 //! A hidden or zero-sized view receives no work either way: the host
 //! reports it through [`SourceView::set_visible`] and
 //! [`SourceView::resize`], and a source produces nothing for it.
+//!
+//! # The update channel
+//!
+//! [`AttachedView::updates`] is the bridge's ordered update channel, open
+//! to every source: return a sink and the host forwards the view's props,
+//! commands and input to it — the same stream the built-in renderer's
+//! scenes receive; return `None` and the host drops them. A source that
+//! picks its own content takes the input it needs from this channel. The
+//! channel's coalescing and quota rules belong to the receiver;
+//! [`crate::UpdateQueue`] is the reference implementation.
 //!
 //! # A minimal pushing source
 //!
@@ -75,7 +87,8 @@
 //!         let _ = view;
 //!         AttachedView {
 //!             view: Arc::new(EngineView),
-//!             // A bare frame source has no business-update channel.
+//!             // `Some(sink)` to receive the view's props, commands and
+//!             // input; `None` has the host drop them.
 //!             updates: None,
 //!         }
 //!     }
@@ -93,11 +106,10 @@
 //! }
 //! ```
 //!
-//! Deliberately not in this version: input and business updates for a bare
-//! frame source (the scene-driven layer owns those), a `Frame` variant for
-//! Linux external memory (declared in [`FrameKinds`] already, produced when
-//! the Linux presenter lands), HDR/wide-gamut formats, and per-view
-//! capability renegotiation after attach.
+//! Deliberately not in this version: a `Frame` variant for Linux external
+//! memory (declared in [`FrameKinds`] already, produced when the Linux
+//! presenter lands), HDR/wide-gamut formats, and per-view capability
+//! renegotiation after attach.
 
 use std::sync::Arc;
 
@@ -278,13 +290,14 @@ pub struct ViewBinding {
     pub scale: f32,
 }
 
-/// One attached view: its control channel, and for a scene-driven source
-/// its business-update channel.
+/// One attached view: its control channel and, when the source asks for
+/// it, its update channel.
 pub struct AttachedView {
     /// The view's control channel; the host drives it until shutdown.
     pub view: Arc<dyn SourceView>,
-    /// The scene layer's update channel: props, commands and input for the
-    /// view's scene. `None` for a bare frame source — a host drops business
+    /// The view's update channel: props, commands and input, in order. Open
+    /// to any source — the host forwards the same stream to whatever sink
+    /// `attach` returned, scene or not. `None` has the host drop the
     /// updates it cannot deliver.
     pub updates: Option<UpdateSink>,
 }

@@ -29,8 +29,8 @@ pub(crate) struct NativeRenderViewIvars {
     /// The source's control channel for this view: size, scale and
     /// visibility flow through it.
     pub(crate) view: RefCell<Option<Arc<dyn SourceView>>>,
-    /// The scene layer's update channel, when the source has one: input
-    /// and business updates for the view's scene.
+    /// The view's update channel, when the source took one: input and
+    /// business updates for whatever the attach returned.
     pub(crate) updates: RefCell<Option<UpdateSink>>,
     pub(crate) clock: RefCell<Option<Box<dyn ClockControl>>>,
     /// The capture request, taken by the first frame it matches.

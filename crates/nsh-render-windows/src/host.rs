@@ -451,7 +451,7 @@ pub(crate) fn host_adapter_luid(dc: &ID2D1DeviceContext) -> Option<AdapterLuid> 
 
 /// Delivers one source-bound message to an attached view: control
 /// messages go to the view's control channel, business updates to the
-/// scene layer's when the source has one.
+/// view's update channel when the source has one.
 fn deliver_message(attached: &AttachedView, message: PreSpawnMessage) {
     match message {
         PreSpawnMessage::Update(update) => {
@@ -548,7 +548,7 @@ impl<S: FrameSource> NativeComponent for WindowsHost<S> {
         // The host's mouse events reach the view tree, not a native
         // component (`ComponentItem::hit` leaves them to the view), so the
         // TSX side forwards them back as one `pointer` command per event
-        // and this converts them into the scene's input protocol.
+        // and this converts them into the update channel's input protocol.
         if name == "pointer" {
             let updates = self.pointer.borrow_mut().updates(args);
             for input in updates {

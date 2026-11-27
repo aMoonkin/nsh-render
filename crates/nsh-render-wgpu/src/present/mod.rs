@@ -304,6 +304,8 @@ fn surface_slot_free(shown: Option<usize>, index: usize, in_use: bool) -> bool {
 fn slot_available(backing: &TargetBacking, shown: Option<usize>, index: usize) -> bool {
     #[cfg(not(target_vendor = "apple"))]
     let _ = shown;
+    #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
+    let _ = index;
     match backing {
         TargetBacking::Readback { .. } => true,
         #[cfg(target_vendor = "apple")]

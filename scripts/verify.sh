@@ -10,6 +10,7 @@
 # Usage:
 #   scripts/verify.sh            # everything (about a couple of minutes warm)
 #   scripts/verify.sh --quick    # host-only: fmt, clippy, tests, docs
+#   scripts/verify.sh --portable # tests of the crates that need no GPU
 #   scripts/verify.sh --list     # print the steps without running them
 #
 # The wasm build needs an `llvm-ar` for cc-rs; the Homebrew LLVM provides
@@ -21,9 +22,11 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
 QUICK=0
 LIST_ONLY=0
+PORTABLE=0
 for arg in "$@"; do
     case "$arg" in
         --quick) QUICK=1 ;;
+        --portable) PORTABLE=1 ;;
         --list) LIST_ONLY=1 ;;
         -h|--help)
             sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -177,7 +180,14 @@ step "format" cargo fmt -p nsh-render -p nsh-render-core -p nsh-render-cpu \
     -p nsh-render-macos -p nsh-render-windows -p nsh-render-web \
     -p nsh-dcc-demo-native -- --check
 step "clippy" cargo clippy --workspace --all-targets -- -D warnings
-step "tests" cargo test --workspace
+if [ "$PORTABLE" = 1 ]; then
+    # A hosted runner has no Metal or DX12 device, so the crates that
+    # create one keep their tests on a developer machine.
+    step "tests (portable)" cargo test -p nsh-render-core \
+        -p nsh-render-cpu -p nsh-render-component
+else
+    step "tests" cargo test --workspace
+fi
 step "docs" env "RUSTDOCFLAGS=-D warnings" cargo doc --workspace --no-deps
 step "demo host check" cargo check -p nsh-dcc-demo-native
 step "facade no features" cargo check -p nsh-render --no-default-features

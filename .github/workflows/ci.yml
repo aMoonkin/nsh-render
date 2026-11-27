@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  # Hosted macOS runners are not available to this repository, so the half
+  # of the verification that needs no GPU and no platform SDK runs on Linux.
+  # `--portable` skips exactly the tests that need a device: the macOS and
+  # Windows presenters and the wgpu backend's device tests stay with
+  # `scripts/verify.sh` on a developer Mac.
+  verify:
+    name: Verify (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the workspace and the NSH submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # `rust-toolchain.toml` pins the channel, and rustup overrides any
+      # other installed toolchain with it, so the components have to be
+      # installed for the pinned channel rather than for `stable`.
+      - name: Read the pinned toolchain
+        id: rust
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust.outputs.channel }}
+          components: clippy, rustfmt
+
+      - name: Cache cargo and the target directory
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Verify
+        run: scripts/verify.sh --quick --portable
+
+  # Cross-compiling the Windows target from macOS checks it but never
+  # links it, and it builds the test targets for another operating system.
+  # A native check compiles every test target on the platform it runs on.
+  windows:
+    name: Windows crates
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Read the pinned toolchain
+        id: rust
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust.outputs.channel }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Test the portable crates
+        run: cargo test -p nsh-render-core -p nsh-render-cpu -p nsh-render-component
+
+      - name: Check every target of the Windows-facing crates
+        run: >-
+          cargo check -p nsh-render -p nsh-render-wgpu -p nsh-render-windows
+          -p nsh-render-component --all-targets

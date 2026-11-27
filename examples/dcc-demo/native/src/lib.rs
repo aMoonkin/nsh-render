@@ -6,7 +6,7 @@ mod protocol;
 mod scene;
 
 use nsh_core::prelude::*;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use nsh_render::RenderOptions;
 
 /// The crate's UI set, which `App.tsx` imports as `dcc-demo/native`. On

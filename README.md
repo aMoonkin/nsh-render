@@ -155,9 +155,13 @@ the generated hosts call; the application names no `nsh-platform-*` crate
 and imports nothing extra — `nsh-core` is already its dependency for
 `#[native_module]`.
 
-The TSX side declares the viewport with
-`nativeComponent("app.viewport", { props, events })`. `examples/dcc-demo` uses
-this mode end to end.
+The TSX side declares the viewport with `renderComponent("app.viewport", {
+props, events })` from `ts/render-component.ts`. That helper adds the host's
+own props (`paused`, `frameRate`) and events (`deviceReady`,
+`deviceRecovered`, `overloadRecovered`, `targetChanged`, `frameStats`,
+`error`) to the list, so the shared protocol is written once instead of in
+every application. `examples/dcc-demo` uses this mode end to end; the
+`nsh check` and `nsh build` commands type-check and bundle it.
 
 ## Platforms
 
@@ -320,6 +324,8 @@ home directory.
 | `crates/nsh-render-windows` | Windows component: presenters, DirectComposition, clock thread |
 | `crates/nsh-render-web` | Offscreen WebGPU presenter |
 | `examples/dcc-demo` | The demo: a TSX workspace and the `native/` Rust crate |
+| `examples/minimal-source` | A bridge-only app: one viewport, a pushing CPU source |
+| `ts/render-component.ts` | The viewport protocol every application shares, as one module |
 
 ## Documentation
 

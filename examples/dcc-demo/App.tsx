@@ -14,90 +14,27 @@ import {
   View,
 } from "nsh";
 import { Button as BaseButton } from "nsh/base";
+import { renderComponent } from "../../ts/render-component";
 import { WebHost, type WebFrame } from "dcc-demo/native";
 
 type Shading = "material" | "normals";
 
 type ViewportProps = {
   turntable?: boolean;
-  paused?: boolean;
   shading?: Shading;
-  /** This viewport's frame-rate cap; without it the domain's fallback applies. */
-  frameRate?: number;
 };
 
 type ViewportEvents = {
-  deviceReady: {
-    domainId: number;
-    backend: string;
-    adapter: string;
-    generation: number;
-    /** The Windows adapter LUID the device landed on, when known. */
-    adapterLuid?: { high: number; low: number };
-    /** Whether frames reach the screen without a CPU copy. */
-    zeroCopy?: boolean;
-  };
-  deviceRecovered: { generation: number; attempts: number; cause: string };
-  overloadRecovered: { dropped: number };
-  targetChanged: {
-    requested: { colorSpace: string; alpha: string; sampleCount: number };
-    granted: {
-      format: string;
-      colorSpace: string;
-      alpha: string;
-      sampleCount: number;
-      maxSize: number;
-      copySource: boolean;
-    };
-    reasons: string[];
-  };
   selectionChanged: { ids: string[] };
   cameraChange: { yaw: number; pitch: number; distance: number };
-  frameStats: {
-    submitted: number;
-    displayed: number;
-    coalesced: number;
-    ticks: number;
-    rendered: number;
-    skippedInvisible: number;
-    skippedCapped: number;
-    skippedBusy: number;
-    tickTimestamp: number;
-    tickInterval: number;
-    effectiveRate: number;
-    presentMode: "iosurface" | "sharedTexture" | "dmaBuf" | "readback";
-    generation: number;
-    targetWidth: number;
-    targetHeight: number;
-    targetBytes: number;
-    poolSlots: number;
-    poolInFlight: number;
-    readbackBytes: number;
-    updateMs: number;
-    updateMsMax: number;
-    encodeMs: number;
-    encodeMsMax: number;
-    presentMs: number;
-    presentMsMax: number;
-    slotCycleMs: number;
-    slotCycleMsMax: number;
-  };
-  error: { code: string; message: string };
 };
 
-/** The viewport component; its scene is native/src/scene.rs. */
-const Viewport = nativeComponent<ViewportProps, ViewportEvents>("dcc.viewport", {
-  props: ["turntable", "paused", "shading", "frameRate"],
-  events: [
-    "deviceReady",
-    "deviceRecovered",
-    "overloadRecovered",
-    "targetChanged",
-    "selectionChanged",
-    "cameraChange",
-    "frameStats",
-    "error",
-  ],
+/** The viewport component; its scene is native/src/scene.rs. The host's props
+ * and events (`paused`, `frameRate`, `deviceReady`, `frameStats`, ...) come
+ * from the helper, which `ts/render-component.ts` writes once. */
+const Viewport = renderComponent<ViewportProps, ViewportEvents>("dcc.viewport", {
+  props: ["turntable", "shading"],
+  events: ["selectionChanged", "cameraChange"],
 });
 
 /** The web runtime has no native components: the same scene renders in

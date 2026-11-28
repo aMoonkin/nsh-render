@@ -141,9 +141,11 @@ nsh_render::components!(fn register(components: &nsh_render::native::Components)
 入口；应用不点名任何 `nsh-platform-*` crate，也无需额外导入——
 `nsh-core` 因 `#[native_module]` 已是它的依赖。
 
-TSX 侧把视口声明成原生组件：
-`nativeComponent("app.viewport", { props, events })`。`examples/dcc-demo` 完整
-走了这条路。
+TSX 侧用 `ts/render-component.ts` 里的
+`renderComponent("app.viewport", { props, events })` 声明视口。它把宿主自己的
+props（`paused`、`frameRate`）和事件（`deviceReady`、`deviceRecovered`、
+`overloadRecovered`、`targetChanged`、`frameStats`、`error`）并进声明，共享协议
+只写一次。`examples/dcc-demo` 完整走了这条路。
 
 ## 平台
 
@@ -291,6 +293,8 @@ runner 本身以专用标准账号 `nshci` 运行：没有管理员权限、不�
 | `crates/nsh-render-windows` | Windows 组件：presenter、DirectComposition、时钟线程 |
 | `crates/nsh-render-web` | 离屏 WebGPU presenter |
 | `examples/dcc-demo` | 示例：一个 TSX 工作区加上 `native/` 里的 Rust crate |
+| `examples/minimal-source` | 只走桥接的应用：一个视口、一个 pushing 的 CPU 源 |
+| `ts/render-component.ts` | 每个应用共用的视口协议，一个模块 |
 
 ## 文档
 

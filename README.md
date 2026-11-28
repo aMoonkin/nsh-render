@@ -146,15 +146,22 @@ impl Scene for MyScene {
 impl SceneEvents for MyScene {}
 ```
 
-Implement `Scene`, then register it inside the app's
-`#[native_components(...)]` function with `register_component`:
+Implement `Scene`, then register it on both native platforms with one
+`components!` body at the crate's root:
 
 ```rust
-let mut options = RenderOptions::default();
-options.sample_count = 4; // a request; the backend may grant less
+nsh_render::components!(fn register(components: &nsh_render::native::Components) {
+    let mut options = RenderOptions::default();
+    options.sample_count = 4; // a request; the backend may grant less
 
-nsh_render::register_component(components, "app.viewport", options, MyScene::new);
+    nsh_render::register_component(components, "app.viewport", options, MyScene::new);
+});
 ```
+
+The macro stamps the two per-platform `#[native_components(...)]` entries
+the generated hosts call; the application names no `nsh-platform-*` crate
+and imports nothing extra — `nsh-core` is already its dependency for
+`#[native_module]`.
 
 The TSX side declares the viewport with
 `nativeComponent("app.viewport", { props, events })`. `examples/dcc-demo` uses
@@ -309,7 +316,7 @@ home directory.
 
 | Crate | Role |
 | --- | --- |
-| `crates/nsh-render` | Facade: re-exports the contract and pairs a backend with a platform (`register_component`, `register_wgpu`, `register_source`) |
+| `crates/nsh-render` | Facade: re-exports the contract and pairs a backend with a platform (`components!`, `register_component`, `register_wgpu`, `register_source`) |
 | `crates/nsh-render-core` | The bridge contract: the frame-source and presenter interfaces, updates, input, statistics, wire protocol |
 | `crates/nsh-render-runtime` | The hosting contract: `Runtime`, `RuntimeSource`, options, readback |
 | `crates/nsh-render-scene` | The starter scene vocabulary: `Scene` and its draw list |

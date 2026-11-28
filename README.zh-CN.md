@@ -133,15 +133,20 @@ impl Scene for MyScene {
 impl SceneEvents for MyScene {}
 ```
 
-实现 `Scene`，然后在应用的 `#[native_components(...)]` 函数里用
-`register_component` 注册：
+实现 `Scene`，然后在 crate 根部用一个 `components!` 主体在两个原生平台上注册：
 
 ```rust
-let mut options = RenderOptions::default();
-options.sample_count = 4; // a request; the backend may grant less
+nsh_render::components!(fn register(components: &nsh_render::native::Components) {
+    let mut options = RenderOptions::default();
+    options.sample_count = 4; // a request; the backend may grant less
 
-nsh_render::register_component(components, "app.viewport", options, MyScene::new);
+    nsh_render::register_component(components, "app.viewport", options, MyScene::new);
+});
 ```
+
+宏会展开成生成宿主调用的两个按平台划分的 `#[native_components(...)]`
+入口；应用不点名任何 `nsh-platform-*` crate，也无需额外导入——
+`nsh-core` 因 `#[native_module]` 已是它的依赖。
 
 TSX 侧把视口声明成原生组件：
 `nativeComponent("app.viewport", { props, events })`。`examples/dcc-demo` 完整
@@ -281,7 +286,7 @@ runner 本身以专用标准账号 `nshci` 运行：没有管理员权限、不�
 
 | Crate | 职责 |
 | --- | --- |
-| `crates/nsh-render` | Facade：重导出契约，把后端和平台配对（`register_component`、`register_wgpu`、`register_source`） |
+| `crates/nsh-render` | Facade：重导出契约，把后端和平台配对（`components!`、`register_component`、`register_wgpu`、`register_source`） |
 | `crates/nsh-render-core` | 桥接契约：frame-source 与 presenter 接口、更新、输入、统计、wire 协议 |
 | `crates/nsh-render-runtime` | 托管契约：`Runtime`、`RuntimeSource`、选项、回读 |
 | `crates/nsh-render-scene` | 起步场景词汇：`Scene` 及其绘制清单 |

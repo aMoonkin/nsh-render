@@ -13,6 +13,11 @@
 //! features, the facade is the bridge contract alone: the graph contains
 //! no runtime, scene or backend crate, and `register_source` (where the
 //! platform has a native presenter) is the only registration entry point.
+//!
+//! Registration itself is one [`components!`] invocation at the
+//! application crate's root: it writes both native platforms' entries
+//! from a single body, so the crate keeps no per-platform registration
+//! functions and depends on no `nsh-platform-*` crate.
 
 pub use nsh_render_core::*;
 
@@ -55,6 +60,49 @@ pub use nsh_render_windows as native;
 
 #[cfg(target_arch = "wasm32")]
 pub use nsh_render_web as web;
+
+/// Registers the application's render components on both native platforms
+/// with one body.
+///
+/// ```rust,ignore
+/// nsh_render::components!(fn register(components: &nsh_render::native::Components) {
+///     nsh_render::register_source(components, "app.viewport", MyEngine);
+/// });
+/// ```
+///
+/// The body is the whole registration: the macro stamps the two
+/// per-platform entries NSH's generated hosts call on every view —
+/// `#[native_components(macos)]` and `#[native_components(windows)]`, one
+/// on `nsh_render::native::Components` each — and nothing on other
+/// targets. Invoke it once, at the crate's root (`lib.rs`), as
+/// `#[native_components]` itself requires: the hosts find the entries
+/// there, and the attribute's own compile check says so when they are
+/// not.
+///
+/// Nothing has to be imported for the macro itself: the entries carry
+/// NSH's attribute by its qualified path (`nsh_core::element`), so an
+/// application that does not import NSH's prelude still compiles. The
+/// crate needs its `nsh-core` dependency regardless (for
+/// `#[native_module]`), and the body calls whichever registration entry
+/// point it needs — [`register_source`], [`register_component`] or
+/// [`register_wgpu`] — through `nsh_render`.
+#[macro_export]
+macro_rules! components {
+    (fn $name:ident($arg:ident : & nsh_render::native::Components) $body:block) => {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        fn $name($arg: &$crate::native::Components) $body
+
+        #[nsh_core::element::native_components(macos)]
+        fn __nsh_render_components_macos(components: &$crate::native::Components) {
+            $name(components)
+        }
+
+        #[nsh_core::element::native_components(windows)]
+        fn __nsh_render_components_windows(components: &$crate::native::Components) {
+            $name(components)
+        }
+    };
+}
 
 /// Registers `name` as an NSH native component that draws a neutral scene.
 ///

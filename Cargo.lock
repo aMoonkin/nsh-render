@@ -1454,8 +1454,6 @@ dependencies = [
  "glam",
  "log",
  "nsh-core",
- "nsh-platform-macos",
- "nsh-platform-windows",
  "nsh-render",
  "serde_json",
 ]

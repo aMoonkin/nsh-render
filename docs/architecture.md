@@ -70,6 +70,10 @@ nsh-render-web   ──> nsh-render-core, nsh-render-scene, nsh-render-scene-wgp
   `WgpuRuntime<NeutralScene<S>>`; `register_wgpu` is the backend-typed
   escape hatch for a custom `WgpuScene`; `register_source` registers a
   bring-your-own-renderer `FrameSource` below the scene layer.
+  `components!` is the registration macro: one body at the application
+  crate's root, expanded into the two per-platform `#[native_components]`
+  entries the generated hosts call, so the crate names no `nsh-platform-*`
+  crate.
 - **`nsh-render-core`** is the bridge contract and the wire vocabulary. It
   depends only on `serde_json`; it does not depend on wgpu, NSH or a
   platform. It owns the frame-source interface (`FrameSource`, `FrameClock`,
@@ -365,7 +369,8 @@ A Vulkan, Metal or custom-engine user, step by step:
    with `outlet.acquire()` (skip, coalesce or wait when it returns
    `None`), render, and hand both to `outlet.deliver`. A driven source
    renders on `tick` instead and presents with `outlet.present`.
-4. Register it: `nsh_render::register_source(components, name, source)`.
+4. Register it in the crate's one `components!` body:
+   `nsh_render::register_source(components, name, source)`.
 
 The interface is proven without a GPU backend
 (`crates/nsh-render-component/tests/frame_source.rs`): a driven and a

@@ -10,19 +10,11 @@ license.workspace = true
 path = "src/lib.rs"
 
 # One render dependency: `nsh-render` re-exports the contract and picks the
-# backend and presenter for the target.
+# backend and presenter for the target. `nsh-core` backs `#[native_module]`
+# and the `components!` registration entries.
 [dependencies]
 glam.workspace = true
 log.workspace = true
 nsh-core.workspace = true
 nsh-render.workspace = true
 serde_json.workspace = true
-
-# The vendor platform crates whose `Components` types appear in the
-# `#[native_components(...)]` registrations; the render platform crates
-# come through `nsh-render`.
-[target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos.workspace = true
-
-[target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows.workspace = true

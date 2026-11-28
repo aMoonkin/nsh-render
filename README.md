@@ -94,8 +94,8 @@ A scene receives ordered updates (props, commands, animation and input) and,
 once per frame, describes what to draw: a clear color, one camera, one
 directional light, triangle meshes with a flat or lambert material, and line
 segments. `Frame::draw` returns a `DrawId`,
-`Frame::pick(request_id, position)` records a pick, and the answer arrives in
-`Scene::picked`.
+`Frame::pick(position)` records a pick and returns the id the frame assigned,
+and the answer arrives in `Scene::picked`.
 
 ```rust
 use nsh_render::prelude::*;

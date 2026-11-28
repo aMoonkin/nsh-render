@@ -20,7 +20,7 @@ use std::{
 use nsh_render_core::{EventSink, FrameOutlet, FrameSink, RenderError, RenderEvent};
 use nsh_render_cpu::CpuRuntime;
 use nsh_render_runtime::{RenderOptions, Runtime as _, ViewHandle};
-use nsh_render_scene::{DrawId, Frame as SceneFrame, PickResult, Scene, View};
+use nsh_render_scene::{DrawId, Frame as SceneFrame, PickId, PickResult, Scene, View};
 use nsh_render_wgpu::{NeutralScene, WgpuDeviceDomain, WgpuOptions, WgpuRuntime};
 
 #[path = "../../nsh-render-cpu/tests/support/scene.rs"]
@@ -29,8 +29,9 @@ mod fixture;
 use fixture::{CubeOnGrid, SIZE};
 
 /// The picks every backend answers: the cube's centre, a background
-/// corner, and a position outside the view.
-const REQUESTS: [(u64, [f32; 2]); 3] = [(1, [160.0, 100.0]), (2, [8.0, 8.0]), (3, [400.0, 300.0])];
+/// corner, and a position outside the view. The frame assigns their ids
+/// (0, 1, 2 on the first frame), and both workers seed from 0.
+const POSITIONS: [[f32; 2]; 3] = [[160.0, 100.0], [8.0, 8.0], [400.0, 300.0]];
 
 /// The fixture scene plus the same three picks on its first frame.
 struct PickProbe {
@@ -54,8 +55,8 @@ impl Scene for PickProbe {
         self.inner.frame(view, frame)?;
         if !self.recorded {
             self.recorded = true;
-            for (request_id, position) in REQUESTS {
-                frame.pick(request_id, position);
+            for position in POSITIONS {
+                frame.pick(position);
             }
         }
         Ok(())
@@ -80,18 +81,22 @@ fn picking_answers_the_same_draw_on_both_backends() {
     );
     assert_eq!(
         answers(&wgpu),
-        [(1, Some(DrawId(0))), (2, None), (3, None)],
+        [
+            (PickId(0), Some(DrawId(0))),
+            (PickId(1), None),
+            (PickId(2), None)
+        ],
         "the centre is the cube; the corner and the outside are not"
     );
 }
 
-/// Request id and answer per pick, sorted by request id.
-fn answers(results: &[PickResult]) -> Vec<(u64, Option<DrawId>)> {
-    let mut answers: Vec<(u64, Option<DrawId>)> = results
+/// Pick id and answer per pick, sorted by id.
+fn answers(results: &[PickResult]) -> Vec<(PickId, Option<DrawId>)> {
+    let mut answers: Vec<(PickId, Option<DrawId>)> = results
         .iter()
-        .map(|result| (result.request_id, result.draw))
+        .map(|result| (result.id, result.draw))
         .collect();
-    answers.sort_by_key(|(request_id, _)| *request_id);
+    answers.sort_by_key(|(id, _)| id.0);
     answers
 }
 
@@ -125,7 +130,7 @@ fn pick_on_wgpu() -> Vec<PickResult> {
     handle.set_continuous(true);
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut now = 0.0_f64;
-    while Instant::now() < deadline && answer_count(&results) < REQUESTS.len() {
+    while Instant::now() < deadline && answer_count(&results) < POSITIONS.len() {
         now += 1.0 / 60.0;
         domain.tick(now, 1.0 / 60.0);
         std::thread::sleep(Duration::from_millis(5));
@@ -137,7 +142,7 @@ fn pick_on_wgpu() -> Vec<PickResult> {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .clone();
-    assert_eq!(results.len(), REQUESTS.len(), "{results:?}");
+    assert_eq!(results.len(), POSITIONS.len(), "{results:?}");
     results
 }
 
@@ -155,7 +160,7 @@ fn pick_on_cpu() -> Vec<PickResult> {
     handle.set_scale_factor(1.0);
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut now = 0.0_f64;
-    while Instant::now() < deadline && answer_count(&results) < REQUESTS.len() {
+    while Instant::now() < deadline && answer_count(&results) < POSITIONS.len() {
         now += 1.0 / 60.0;
         runtime.tick(now, 1.0 / 60.0);
         std::thread::sleep(Duration::from_millis(5));
@@ -165,7 +170,7 @@ fn pick_on_cpu() -> Vec<PickResult> {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .clone();
-    assert_eq!(results.len(), REQUESTS.len(), "{results:?}");
+    assert_eq!(results.len(), POSITIONS.len(), "{results:?}");
     results
 }
 

@@ -12,7 +12,7 @@ use nsh_render_core::{
 };
 use nsh_render_runtime::{RenderOptions, Runtime as _, RuntimeSource, ViewHandle};
 use nsh_render_scene::{
-    DrawId, Frame as DrawFrame, Material, Mesh, PickResult, Scene, Shading, View,
+    DrawId, Frame as DrawFrame, Material, Mesh, PickId, PickResult, Scene, Shading, View,
 };
 
 use super::{CpuHandle, CpuRuntime};
@@ -76,7 +76,7 @@ impl Probe {
 struct PickScene {
     probe: Arc<Probe>,
     mesh: Mesh,
-    picks: Vec<(u64, [f32; 2])>,
+    picks: Vec<[f32; 2]>,
 }
 
 impl Scene for PickScene {
@@ -94,8 +94,8 @@ impl Scene for PickScene {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(id);
-        for (request_id, position) in &self.picks {
-            frame.pick(*request_id, *position);
+        for position in &self.picks {
+            frame.pick(*position);
         }
         Ok(())
     }
@@ -116,7 +116,7 @@ struct Rig {
 }
 
 impl Rig {
-    fn spawn(mesh: Mesh, picks: Vec<(u64, [f32; 2])>) -> Self {
+    fn spawn(mesh: Mesh, picks: Vec<[f32; 2]>) -> Self {
         let runtime = CpuRuntime::new(RenderOptions::default());
         let probe = Arc::new(Probe::default());
         let frames: FrameSink = {
@@ -168,33 +168,34 @@ impl Drop for Rig {
 
 #[test]
 fn a_pick_on_a_draw_answers_the_id_the_draw_got() {
-    let rig = Rig::spawn(full_view(), vec![(11, [160.0, 120.0])]);
+    let rig = Rig::spawn(full_view(), vec![[160.0, 120.0]]);
     rig.tick_until(|probe| !probe.results().is_empty(), "the pick answer");
 
     let draws = rig.probe.draws();
     let results = rig.probe.results();
-    assert_eq!(draws, [DrawId(0)], "the frame hands out the first id");
+    assert_eq!(draws, [DrawId(0)], "the frame hands out the first draw id");
     assert_eq!(
         results,
         [PickResult {
-            request_id: 11,
+            id: PickId(0),
             position: [160.0, 120.0],
             draw: Some(draws[0]),
-        }]
+        }],
+        "the first frame's first pick is id 0"
     );
 }
 
 #[test]
 fn a_pick_on_the_background_answers_none() {
     // The mesh covers the left half only; the pick is on the right.
-    let rig = Rig::spawn(left_half(), vec![(3, [240.0, 120.0])]);
+    let rig = Rig::spawn(left_half(), vec![[240.0, 120.0]]);
     rig.tick_until(|probe| !probe.results().is_empty(), "the pick answer");
     assert_eq!(rig.probe.results()[0].draw, None);
 }
 
 #[test]
 fn a_pick_outside_the_view_answers_none() {
-    let rig = Rig::spawn(full_view(), vec![(4, [-1.0, 120.0]), (5, [320.0, 120.0])]);
+    let rig = Rig::spawn(full_view(), vec![[-1.0, 120.0], [320.0, 120.0]]);
     rig.tick_until(|probe| probe.results().len() == 2, "both pick answers");
     let results = rig.probe.results();
     assert_eq!(results.len(), 2);
@@ -204,15 +205,15 @@ fn a_pick_outside_the_view_answers_none() {
 
 #[test]
 fn two_picks_in_one_frame_answer_both() {
-    let rig = Rig::spawn(full_view(), vec![(7, [160.0, 120.0]), (8, [16.0, 16.0])]);
+    let rig = Rig::spawn(full_view(), vec![[160.0, 120.0], [16.0, 16.0]]);
     rig.tick_until(|probe| probe.results().len() == 2, "both pick answers");
     let results = rig.probe.results();
     assert_eq!(
         results
             .iter()
-            .map(|result| (result.request_id, result.draw))
+            .map(|result| (result.id, result.draw))
             .collect::<Vec<_>>(),
-        [(7, Some(DrawId(0))), (8, Some(DrawId(0)))]
+        [(PickId(0), Some(DrawId(0))), (PickId(1), Some(DrawId(0)))]
     );
 }
 
@@ -220,12 +221,12 @@ fn two_picks_in_one_frame_answer_both() {
 fn a_scaled_view_converts_logical_points_to_texels() {
     // The view is 320x240 physical at scale 2, so 160x120 logical: the
     // centre is (80, 60), which lands on texel (160, 120).
-    let rig = Rig::spawn(full_view(), vec![(9, [80.0, 60.0])]);
+    let rig = Rig::spawn(full_view(), vec![[80.0, 60.0]]);
     rig.handle.set_scale_factor(2.0);
     rig.tick_until(|probe| !probe.results().is_empty(), "the pick answer");
     assert_eq!(rig.probe.results()[0].draw, Some(DrawId(0)));
 
-    let off = Rig::spawn(full_view(), vec![(10, [180.0, 60.0])]);
+    let off = Rig::spawn(full_view(), vec![[180.0, 60.0]]);
     off.handle.set_scale_factor(2.0);
     off.tick_until(|probe| !probe.results().is_empty(), "the pick answer");
     assert_eq!(
@@ -237,7 +238,7 @@ fn a_scaled_view_converts_logical_points_to_texels() {
 
 #[test]
 fn a_hidden_view_answers_none_instead_of_nothing() {
-    let rig = Rig::spawn(full_view(), vec![(21, [160.0, 120.0])]);
+    let rig = Rig::spawn(full_view(), vec![[160.0, 120.0]]);
     rig.handle.set_visible(false);
     // The scene records the pick in `frame`, which the worker reaches on
     // this update's turn; a hidden view gets no ticks.
@@ -252,7 +253,7 @@ fn a_hidden_view_answers_none_instead_of_nothing() {
     }
     let results = rig.probe.results();
     assert_eq!(results.len(), 1, "the pick is answered once");
-    assert_eq!(results[0].request_id, 21);
+    assert_eq!(results[0].id, PickId(0));
     assert_eq!(results[0].draw, None, "a hidden view cannot draw a frame");
     assert_eq!(rig.probe.frames(), 0, "a hidden view delivers no pixels");
 }

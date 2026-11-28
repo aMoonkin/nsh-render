@@ -95,6 +95,15 @@ impl View {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DrawId(pub u32);
 
+/// The id a frame assigned to one of its picks.
+///
+/// Ids come from a per-view monotonic counter the worker seeds into each
+/// frame, so an id names one pick of one view for as long as the scene
+/// cares to correlate — unlike a [`DrawId`], it stays valid beyond its
+/// frame. The scene never allocates one: [`Frame::pick`] returns it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PickId(pub u64);
+
 /// A pick the frame owes, in logical points of the view.
 ///
 /// A scene records one with [`Frame::pick`]; the runtime answers it once on
@@ -103,8 +112,8 @@ pub struct DrawId(pub u32);
 /// [`View::scale`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pick {
-    /// A caller-chosen identifier, echoed back in the [`PickResult`].
-    pub request_id: u64,
+    /// The id [`Frame::pick`] assigned, echoed back in the [`PickResult`].
+    pub id: PickId,
     /// The position in logical points of the view.
     pub position: [f32; 2],
 }
@@ -112,8 +121,8 @@ pub struct Pick {
 /// What the runtime found under a pick's position.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PickResult {
-    /// The request identifier, echoed unchanged.
-    pub request_id: u64,
+    /// The pick's id, echoed unchanged.
+    pub id: PickId,
     /// The position the pick asked about, in logical points.
     pub position: [f32; 2],
     /// `None`: nothing under the position, or the view could not draw a
@@ -266,9 +275,10 @@ pub enum Draw {
 /// the calls were made in. The backend resolves depth per pixel.
 ///
 /// [`Frame::draw`] returns the mesh's [`DrawId`], dense from 0 in draw
-/// order. [`Frame::pick`] records a pick this frame owes; the backend
-/// answers it through [`Scene::picked`] once the frame is rendered, and
-/// renders an id pass only for a frame that owes at least one pick.
+/// order. [`Frame::pick`] records a pick this frame owes and returns the
+/// [`PickId`] it assigned; the backend answers it through [`Scene::picked`]
+/// once the frame is rendered, and renders an id pass only for a frame that
+/// owes at least one pick.
 #[derive(Debug, Clone)]
 pub struct Frame {
     clear: [f32; 4],
@@ -277,6 +287,11 @@ pub struct Frame {
     draws: Vec<Draw>,
     next_draw_id: u32,
     picks: Vec<Pick>,
+    /// The id the next [`Frame::pick`] assigns. A worker seeds it from its
+    /// per-view counter with [`Frame::seed_pick_ids`], so ids stay unique
+    /// across the view's frames; a frame no worker drives (a test's) starts
+    /// at 0.
+    next_pick_id: u64,
 }
 
 impl Default for Frame {
@@ -293,6 +308,7 @@ impl Default for Frame {
             draws: Vec::new(),
             next_draw_id: 0,
             picks: Vec::new(),
+            next_pick_id: 0,
         }
     }
 }
@@ -351,16 +367,29 @@ impl Frame {
     }
 
     /// Records a pick this frame owes: which draw is under `position`, in
-    /// logical points of the view.
+    /// logical points of the view. Returns the id the frame assigned;
+    /// [`Scene::picked`] echoes it in the answer, so a scene correlating
+    /// overlapping picks matches on it — and never allocates an id itself.
     ///
     /// The runtime answers every recorded pick exactly once through
     /// [`Scene::picked`], on the render worker. A frame that records no
     /// pick renders no id pass.
-    pub fn pick(&mut self, request_id: u64, position: [f32; 2]) {
-        self.picks.push(Pick {
-            request_id,
-            position,
-        });
+    pub fn pick(&mut self, position: [f32; 2]) -> PickId {
+        let id = PickId(self.next_pick_id);
+        self.next_pick_id += 1;
+        self.picks.push(Pick { id, position });
+        id
+    }
+
+    /// Seeds the counter [`Self::pick`] draws ids from.
+    ///
+    /// The worker owns one monotonic counter per view and seeds each frame
+    /// from it before the scene runs, then advances it by the frame's
+    /// [`picks().len()`](Self::picks) once the scene has described the
+    /// frame. [`Frame::new`] leaves the counter at 0, which is what a frame
+    /// without a worker (a test's) uses.
+    pub fn seed_pick_ids(&mut self, next: u64) {
+        self.next_pick_id = next;
     }
 
     /// The picks this frame owes, in the order they were recorded.

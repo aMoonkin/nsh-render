@@ -28,17 +28,16 @@
 use nsh_render_core::{PhysicalSize, RenderError};
 use nsh_render_runtime::{ReadbackRequest, ReadbackResult};
 use nsh_render_scene as scene;
-use nsh_render_scene::{DrawId, Frame as SceneFrame, PickResult};
+use nsh_render_scene::{DrawId, Frame as SceneFrame, PickId, PickResult};
 use nsh_render_scene_wgpu::SceneRenderer;
 
 use crate::{WgpuContext, WgpuDeviceDomain, WgpuRuntime, WgpuScene, WgpuTarget};
 
-/// One pick whose 1x1 id readback is in flight: the internal token the
-/// readback service echoes, the caller's request id, the logical position
-/// the caller asked about, and the generation of the frame that owed it.
+/// One pick whose 1x1 id readback is in flight: the id the frame assigned
+/// (the readback service echoes it as its token), the logical position the
+/// scene asked about, and the generation of the frame that owed it.
 struct PendingPick {
-    token: u64,
-    request_id: u64,
+    id: PickId,
     position: [f32; 2],
     generation: u64,
 }
@@ -56,8 +55,8 @@ pub struct NeutralScene<S> {
     renderer: Option<SceneRenderer>,
     /// Picks recorded by a frame whose id texel has not come back yet.
     pending_picks: Vec<PendingPick>,
-    /// The next internal readback token (the caller's request id may repeat).
-    next_pick_token: u64,
+    /// The per-view counter each frame's pick ids are seeded from.
+    next_pick_id: u64,
 }
 
 impl<S> NeutralScene<S> {
@@ -67,7 +66,7 @@ impl<S> NeutralScene<S> {
             scene,
             renderer: None,
             pending_picks: Vec::new(),
-            next_pick_token: 0,
+            next_pick_id: 0,
         }
     }
 
@@ -101,7 +100,10 @@ impl<S: scene::Scene + Send> WgpuScene for NeutralScene<S> {
     fn render(&mut self, cx: &WgpuContext, target: &mut WgpuTarget<'_>) -> Result<(), RenderError> {
         let view = scene::View::new(target.size, cx.scale_factor());
         let mut frame = SceneFrame::new();
+        // The frame assigns the pick ids, from this view's own counter.
+        frame.seed_pick_ids(self.next_pick_id);
         self.scene.frame(&view, &mut frame)?;
+        self.next_pick_id += frame.picks().len() as u64;
 
         // Answered on this thread: positions outside the view, and a frame
         // whose id pass the renderer could not produce, owe nothing but
@@ -130,25 +132,22 @@ impl<S: scene::Scene + Send> WgpuScene for NeutralScene<S> {
                             let Some(origin) = pick_origin(target.size, view.scale, pick.position)
                             else {
                                 immediate.push(PickResult {
-                                    request_id: pick.request_id,
+                                    id: pick.id,
                                     position: pick.position,
                                     draw: None,
                                 });
                                 continue;
                             };
-                            let token = self.next_pick_token;
-                            self.next_pick_token += 1;
                             target.readback(
                                 texture,
                                 ReadbackRequest {
-                                    request: token,
+                                    request: pick.id.0,
                                     origin,
                                     size: PhysicalSize::new(1, 1),
                                 },
                             );
                             issued.push(PendingPick {
-                                token,
-                                request_id: pick.request_id,
+                                id: pick.id,
                                 position: pick.position,
                                 generation: cx.generation,
                             });
@@ -157,7 +156,7 @@ impl<S: scene::Scene + Send> WgpuScene for NeutralScene<S> {
                     // No id target means no id pass ran; the answer is
                     // `None`, never a hang.
                     None => immediate.extend(pickable.iter().map(|pick| PickResult {
-                        request_id: pick.request_id,
+                        id: pick.id,
                         position: pick.position,
                         draw: None,
                     })),
@@ -176,7 +175,7 @@ impl<S: scene::Scene + Send> WgpuScene for NeutralScene<S> {
         let Some(index) = self
             .pending_picks
             .iter()
-            .position(|pending| pending.token == result.request)
+            .position(|pending| pending.id.0 == result.request)
         else {
             return;
         };
@@ -189,7 +188,7 @@ impl<S: scene::Scene + Send> WgpuScene for NeutralScene<S> {
         }
         let draw = pick_draw(&result);
         self.scene.picked(PickResult {
-            request_id: pending.request_id,
+            id: pending.id,
             position: pending.position,
             draw,
         });

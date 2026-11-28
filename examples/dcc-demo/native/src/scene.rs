@@ -19,8 +19,8 @@ use std::time::Instant;
 
 use glam::{Mat4, Vec3, Vec4};
 use nsh_render::{
-    DrawId, PhysicalSize, PickResult, PointerButton, PointerInput, PointerPhase, RenderError,
-    RenderInput, RenderUpdate,
+    DrawId, PhysicalSize, PickId, PickResult, PointerButton, PointerInput, PointerPhase,
+    RenderError, RenderInput, RenderUpdate,
     scene::{self, Frame as DrawFrame, Lines, Material, Mesh, Shading as SceneShading, View},
 };
 use serde_json::{Value as JsonValue, json};
@@ -346,11 +346,9 @@ pub(crate) struct Scene {
     pending_pick: Option<[f32; 2]>,
     /// Runtime-mode clicks waiting for the next frame to record them.
     pending_runtime_picks: Vec<[f32; 2]>,
-    /// The runtime picks waiting for an answer: the request id and the cube
-    /// id of the frame that recorded the request.
-    awaiting_runtime: Vec<(u64, Option<DrawId>)>,
-    /// The next runtime request id.
-    next_request_id: u64,
+    /// The runtime picks waiting for an answer: the id the frame assigned
+    /// and the cube id of the frame that recorded the pick.
+    awaiting_runtime: Vec<(PickId, Option<DrawId>)>,
     /// The `NSH_RENDER_PICK_AT` position waiting for the first frame.
     pick_at: Option<[f32; 2]>,
     /// Business events waiting for the host, in order.
@@ -376,7 +374,6 @@ impl Scene {
             pending_pick: None,
             pending_runtime_picks: Vec::new(),
             awaiting_runtime: Vec::new(),
-            next_request_id: 0,
             pick_at: pick_at_from_env(),
             events: Vec::new(),
         }
@@ -487,10 +484,8 @@ impl Scene {
     /// is also the frame whose cube id an answer is compared with.
     fn record_runtime_picks(&mut self, frame: &mut DrawFrame) {
         for position in std::mem::take(&mut self.pending_runtime_picks) {
-            let request_id = self.next_request_id;
-            self.next_request_id += 1;
-            frame.pick(request_id, position);
-            self.awaiting_runtime.push((request_id, self.cube_draw));
+            let id = frame.pick(position);
+            self.awaiting_runtime.push((id, self.cube_draw));
         }
     }
 
@@ -501,7 +496,7 @@ impl Scene {
         let Some(index) = self
             .awaiting_runtime
             .iter()
-            .position(|(request_id, _)| *request_id == result.request_id)
+            .position(|(id, _)| *id == result.id)
         else {
             return;
         };

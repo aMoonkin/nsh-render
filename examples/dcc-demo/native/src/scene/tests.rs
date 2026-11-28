@@ -182,7 +182,7 @@ fn a_runtime_click_is_recorded_as_a_pick_on_the_next_frame() {
     let cube = scene.cube_draw.expect("the frame drew the cube");
 
     scene.picked(PickResult {
-        request_id: picks[0].request_id,
+        id: picks[0].id,
         position: picks[0].position,
         draw: Some(cube),
     });
@@ -199,7 +199,7 @@ fn a_runtime_answer_off_the_cube_clears_the_selection() {
     let pick = frame.picks()[0];
 
     scene.picked(PickResult {
-        request_id: pick.request_id,
+        id: pick.id,
         position: pick.position,
         draw: None,
     });

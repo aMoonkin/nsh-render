@@ -30,7 +30,7 @@ pub use nsh_render_scene as scene;
 /// the presenter's frame and the draw list is [`scene::Frame`].
 #[cfg(feature = "wgpu")]
 pub use nsh_render_scene::{
-    Draw, DrawId, Light, Lines, Material, Mesh, Pick, PickResult, Scene, Shading, View,
+    Draw, DrawId, Light, Lines, Material, Mesh, Pick, PickId, PickResult, Scene, Shading, View,
 };
 
 /// The hosting contract a clock-driven backend implements.
@@ -211,7 +211,7 @@ pub mod prelude {
     /// `nsh_render::scene::Frame`.
     #[cfg(feature = "wgpu")]
     pub use nsh_render_scene::{
-        Draw, DrawId, Light, Lines, Material, Mesh, Pick, PickResult, Scene, Shading, View,
+        Draw, DrawId, Light, Lines, Material, Mesh, Pick, PickId, PickResult, Scene, Shading, View,
     };
 
     #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]

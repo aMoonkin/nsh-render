@@ -119,22 +119,36 @@ fn draw_hands_out_dense_ids_in_draw_order_and_lines_take_none() {
 }
 
 #[test]
-fn picks_round_trip_in_request_order() {
+fn picks_carry_the_id_the_frame_assigned() {
     let mut frame = Frame::new();
     assert!(frame.picks().is_empty());
-    frame.pick(7, [10.0, 20.0]);
-    frame.pick(9, [30.0, 40.0]);
+    let first = frame.pick([10.0, 20.0]);
+    let second = frame.pick([30.0, 40.0]);
+    assert_eq!((first, second), (PickId(0), PickId(1)));
     assert_eq!(
         frame.picks(),
         [
             Pick {
-                request_id: 7,
+                id: first,
                 position: [10.0, 20.0],
             },
             Pick {
-                request_id: 9,
+                id: second,
                 position: [30.0, 40.0],
             },
         ]
     );
+}
+
+#[test]
+fn a_worker_seeds_the_pick_counter_so_ids_stay_unique_across_frames() {
+    let mut frame = Frame::new();
+    frame.seed_pick_ids(40);
+    assert_eq!(frame.pick([1.0, 2.0]), PickId(40));
+    assert_eq!(frame.pick([3.0, 4.0]), PickId(41));
+    // The worker advances its counter by the frame's picks: the next frame
+    // of the same view continues where this one ended.
+    let mut next = Frame::new();
+    next.seed_pick_ids(40 + frame.picks().len() as u64);
+    assert_eq!(next.pick([5.0, 6.0]), PickId(42));
 }

@@ -82,7 +82,7 @@ presenter。
 
 场景收到按序到达的更新（属性、命令、动画、输入），每帧被问一次画什么：清屏色、
 一个相机、一盏方向光、三角网格（flat 或 lambert 材质）和线段。`Frame::draw` 返
-回 `DrawId`，`Frame::pick(request_id, position)` 记录一次拾取，结果从
+回 `DrawId`，`Frame::pick(position)` 记录一次拾取并返回 frame 分配的 id，结果从
 `Scene::picked` 回来。
 
 ```rust

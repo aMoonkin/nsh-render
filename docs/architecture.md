@@ -94,7 +94,7 @@ nsh-render-web   ──> nsh-render-core, nsh-render-scene, nsh-render-scene-wgp
   contract alone.
 - **`nsh-render-scene`** is the starter scene vocabulary: `Scene`, its
   draw list (`Frame`), `Mesh`, `Material`, `Shading`, `Lines`, `Light`,
-  `Draw`, `DrawId`, `Pick` and `PickResult`. It depends on the bridge
+  `Draw`, `DrawId`, `Pick`, `PickId` and `PickResult`. It depends on the bridge
   contract alone; a replacement vocabulary is a new crate at this
   position.
 - **`nsh-render-wgpu`** owns the wgpu device domain, the scene worker, the
@@ -189,7 +189,8 @@ crates/nsh-render-runtime/src/
 
 crates/nsh-render-scene/src/
   lib.rs              Scene, View, Frame (draw list), Mesh, Material,
-                      Shading, Lines, Light, Draw, DrawId, Pick, PickResult
+                      Shading, Lines, Light, Draw, DrawId, Pick, PickId,
+                      PickResult
 
 crates/nsh-render-cpu/src/
   lib.rs              crate documentation and exports
@@ -498,9 +499,12 @@ nsh_render::components!(fn register(components: &nsh_render::native::Components)
 A scene draws, and asks the frame which draw is under a position.
 `Frame::draw` returns the mesh's `DrawId` — dense from 0 in draw order and
 valid for that frame only; `draw_lines` returns none because line segments
-are not pickable. `Frame::pick(request_id, position)` records a pick in
-logical points of the view, and the runtime answers it exactly once by
-calling `Scene::picked(PickResult)` on the render worker. The scene is the
+are not pickable. `Frame::pick(position)` records a pick in logical points
+of the view and returns the `PickId` the frame assigned — drawn from a
+per-view monotonic counter the worker seeds into each frame, so the scene
+never allocates or correlates request ids itself — and the runtime answers
+it exactly once by calling `Scene::picked(PickResult)` on the render worker,
+echoing id and position. The scene is the
 consumer of a pick, so there is deliberately no `RenderEvent` variant: a
 JS-facing event would change the host wire protocol, and a scene that wants
 to tell its application about a selection queues a business event as it

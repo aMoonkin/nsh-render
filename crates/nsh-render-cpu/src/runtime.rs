@@ -147,6 +147,7 @@ impl<S: Scene + Send> Runtime for CpuRuntime<S> {
                     shutdown: worker_shutdown,
                     dirty: worker_dirty,
                     last_render_now: None,
+                    next_pick_id: 0,
                 }
                 .run()
             })
@@ -404,6 +405,8 @@ struct Worker<S> {
     shutdown: Arc<AtomicBool>,
     dirty: Arc<AtomicBool>,
     last_render_now: Option<f64>,
+    /// The per-view counter each frame's pick ids are seeded from.
+    next_pick_id: u64,
 }
 
 impl<S: Scene> Worker<S> {
@@ -487,11 +490,14 @@ impl<S: Scene> Worker<S> {
         let size = self.control.size();
         let view = View::new(size, self.control.scale_factor());
         let mut frame = DrawFrame::new();
+        // The frame assigns the pick ids, from this view's own counter.
+        frame.seed_pick_ids(self.next_pick_id);
         if let Err(error) = self.scene.frame(&view, &mut frame) {
             (self.events)(RenderEvent::Error(error));
             self.dirty.store(true, Ordering::Release);
             return;
         }
+        self.next_pick_id += frame.picks().len() as u64;
         let pixels = raster::rasterize(&frame, size);
         if !frame.picks().is_empty() {
             // The id buffer exists only for a frame that owes a pick, and
@@ -513,11 +519,13 @@ impl<S: Scene> Worker<S> {
         let size = self.control.size();
         let view = View::new(size, self.control.scale_factor());
         let mut frame = DrawFrame::new();
+        frame.seed_pick_ids(self.next_pick_id);
         if let Err(error) = self.scene.frame(&view, &mut frame) {
             (self.events)(RenderEvent::Error(error));
             self.dirty.store(true, Ordering::Release);
             return;
         }
+        self.next_pick_id += frame.picks().len() as u64;
         self.answer_picks(&frame, &view, None);
     }
 
@@ -528,7 +536,7 @@ impl<S: Scene> Worker<S> {
         for pick in frame.picks() {
             let draw = ids.and_then(|ids| sample(ids, view.size, view.scale, pick));
             self.scene.picked(PickResult {
-                request_id: pick.request_id,
+                id: pick.id,
                 position: pick.position,
                 draw,
             });

@@ -1,0 +1,5 @@
+{
+  "name": "NSH Render Vello Demo",
+  "id": "dev.nsh.render.vellodemo",
+  "rust": "native"
+}

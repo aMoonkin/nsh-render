@@ -37,7 +37,7 @@ fi
 
 echo "using $nsh"
 status=0
-for app in examples/dcc-demo examples/minimal-source; do
+for app in examples/dcc-demo examples/minimal-source examples/vello-source; do
     if "$nsh" check "$app"; then
         echo "checked $app"
     else

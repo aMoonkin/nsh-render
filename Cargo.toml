@@ -13,6 +13,7 @@ members = [
     "crates/nsh-render-windows",
     "examples/dcc-demo/native",
     "examples/minimal-source/native",
+    "examples/vello-source/native",
 ]
 resolver = "2"
 exclude = ["vendor/nsh"]

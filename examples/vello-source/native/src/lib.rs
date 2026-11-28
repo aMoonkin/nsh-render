@@ -1,0 +1,230 @@
+//! The vello demo: a CPU vector renderer drawing an animated scene into an
+//! NSH viewport.
+//!
+//! The renderer owns its own loop and its own pixels: `vello_cpu` rasterises
+//! a `RenderContext` into a `Pixmap`, the source reads those pixels back and
+//! hands them to NSH as a CPU frame. Nothing here touches a GPU, which is
+//! exactly what the frame-source interface promises: a source may produce
+//! pixels however it likes.
+//!
+//! Set `NSH_VELLO_TRACE` to a file path to append a line every thirtieth
+//! delivered frame (size and a pixel checksum): the demo's own probe for
+//! `nsh run`, where the host's stdout is not the terminal.
+
+#![cfg(any(target_os = "macos", target_os = "windows"))]
+
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use nsh_core::prelude::*;
+use nsh_render::{
+    AttachedView, Frame, FrameClock, FrameSource, PhysicalSize, RenderFrame, SourceCapabilities,
+    SourceView, ViewBinding,
+};
+use vello_cpu::kurbo::{Circle, Rect, Shape};
+use vello_cpu::peniko::color::{AlphaColor, Srgb};
+use vello_cpu::{Pixmap, RenderContext, Resources};
+
+/// A straight-alpha sRGB color as the renderer wants it.
+fn color(r: f32, g: f32, b: f32, a: f32) -> AlphaColor<Srgb> {
+    AlphaColor::new([r, g, b, a])
+}
+
+/// The source: one vector scene, recomputed per frame.
+pub struct Vello;
+
+impl FrameSource for Vello {
+    fn capabilities(&self) -> SourceCapabilities {
+        // CPU pixels: the portable declaration, and the whole story here.
+        SourceCapabilities::readback()
+    }
+
+    fn clock(&self) -> FrameClock {
+        // The loop below produces frames when it has one, never on a tick.
+        FrameClock::Pushing
+    }
+
+    fn attach(&self, binding: ViewBinding) -> AttachedView {
+        let view = Arc::new(VelloView {
+            size: Mutex::new(binding.size),
+            scale: Mutex::new(binding.scale),
+            visible: AtomicBool::new(true),
+            shutdown: AtomicBool::new(false),
+        });
+        let loop_view = view.clone();
+        thread::spawn(move || {
+            let mut resources = Resources::new();
+            let start = Instant::now();
+            let mut delivered: u64 = 0;
+            while !loop_view.shutdown.load(Ordering::Relaxed) {
+                let size = *loop_view.size.lock().unwrap();
+                let scale = *loop_view.scale.lock().unwrap();
+                if loop_view.visible.load(Ordering::Relaxed) && !size.is_empty() {
+                    let pixels = render(size, scale, start.elapsed().as_secs_f32(), &mut resources);
+                    if let Some(lease) = binding.outlet.acquire() {
+                        let checksum: u64 = pixels.iter().step_by(997).map(|b| *b as u64).sum();
+                        binding
+                            .outlet
+                            .deliver(lease, Frame::Readback(RenderFrame::new(pixels, size)));
+                        delivered += 1;
+                        if delivered % 30 == 1
+                            && let Some(path) = std::env::var_os("NSH_VELLO_TRACE")
+                        {
+                            use std::io::Write;
+                            if let Ok(mut file) = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(path)
+                            {
+                                let _ = writeln!(
+                                    file,
+                                    "vello: frame {delivered} {}x{} checksum {checksum}",
+                                    size.width, size.height
+                                );
+                            }
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(16));
+            }
+        });
+        AttachedView::new(view)
+    }
+}
+
+/// The view's half of the loop: what the host may change while frames run.
+struct VelloView {
+    size: Mutex<PhysicalSize>,
+    scale: Mutex<f32>,
+    visible: AtomicBool,
+    shutdown: AtomicBool,
+}
+
+impl SourceView for VelloView {
+    fn set_visible(&self, visible: bool) {
+        self.visible.store(visible, Ordering::Relaxed);
+    }
+
+    fn resize(&self, size: PhysicalSize) {
+        *self.size.lock().unwrap() = size;
+    }
+
+    fn set_scale_factor(&self, scale: f32) {
+        *self.scale.lock().unwrap() = scale;
+    }
+
+    fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Rasterises one frame of the scene and returns straight RGBA8.
+fn render(size: PhysicalSize, scale: f32, t: f32, resources: &mut Resources) -> Vec<u8> {
+    let width = size.width as u16;
+    let height = size.height as u16;
+    let mut ctx = RenderContext::new(width, height);
+    let bar_thickness = (3.0 * scale.max(1.0)) as f64;
+
+    ctx.set_paint(color(0.04, 0.05, 0.08, 1.0));
+    ctx.fill_rect(&Rect::new(0.0, 0.0, size.width as f64, size.height as f64));
+
+    // Three orbiting discs, each on its own phase.
+    let cx = size.width as f64 / 2.0;
+    let cy = size.height as f64 / 2.0;
+    let orbit = (size.width.min(size.height) as f64) * 0.22;
+    let radius = (size.width.min(size.height) as f64) * 0.16;
+    let colors = [
+        color(0.95, 0.35, 0.30, 0.85),
+        color(0.30, 0.75, 0.95, 0.85),
+        color(0.98, 0.78, 0.25, 0.85),
+    ];
+    for (i, shade) in colors.iter().enumerate() {
+        let phase = t * 0.9 + i as f32 * std::f32::consts::TAU / 3.0;
+        let x = cx + (phase.cos() as f64) * orbit;
+        let y = cy + (phase.sin() as f64) * orbit;
+        ctx.set_paint(*shade);
+        ctx.fill_path(&Circle::new((x, y), radius).into_path(0.01));
+    }
+
+    // A sweeping bar across the lower third.
+    let bar_top = size.height as f64 * 0.78;
+    let bar = Rect::new(
+        0.0,
+        bar_top,
+        (size.width as f64) * (((t * 0.35).sin() as f64 * 0.5) + 0.5),
+        bar_top + bar_thickness,
+    );
+    ctx.set_paint(color(0.35, 0.85, 0.65, 0.9));
+    ctx.fill_rect(&bar);
+
+    ctx.flush();
+    let mut pixmap = Pixmap::new(width, height);
+    ctx.render(&mut pixmap, resources);
+
+    // `Pixmap` stores premultiplied RGBA8; NSH frames are straight RGBA8.
+    let mut out = Vec::with_capacity(pixmap.data().len() * 4);
+    for pixel in pixmap.data() {
+        let (r, g, b, a) = (pixel.r, pixel.g, pixel.b, pixel.a);
+        if a == 0 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        } else if a == 255 {
+            out.extend_from_slice(&[r, g, b, a]);
+        } else {
+            let un = |c: u8| ((c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
+            out.extend_from_slice(&[un(r), un(g), un(b), a]);
+        }
+    }
+    out
+}
+
+/// The crate's UI set: no native module of its own, only the viewport.
+#[native_module("vello-source/native")]
+fn native(registry: &mut Registry) {
+    let _ = registry;
+}
+
+// One registration body for both native platforms.
+nsh_render::components!(
+    fn register(components: &nsh_render::native::Components) {
+        nsh_render::register_source(components, "vello.viewport", Vello);
+    }
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The spike: one frame of the scene rasterises to opaque RGBA8 of the
+    /// requested extent, with the animation's shapes actually drawn.
+    #[test]
+    fn one_frame_rasterises_to_opaque_pixels() {
+        let mut resources = Resources::new();
+        let size = PhysicalSize::new(96, 64);
+        let pixels = render(size, 1.0, 0.0, &mut resources);
+
+        assert_eq!(pixels.len(), 96 * 64 * 4, "RGBA8 of the requested extent");
+        assert!(
+            pixels.chunks(4).all(|p| p[3] == 255),
+            "the scene paints an opaque background"
+        );
+        assert!(
+            pixels
+                .chunks(4)
+                .any(|p| p[0] > 120 || p[1] > 120 || p[2] > 120),
+            "the shapes are visible over the background"
+        );
+    }
+
+    /// Time advances the scene: two frames a quarter second apart differ.
+    #[test]
+    fn time_changes_the_frame() {
+        let mut resources = Resources::new();
+        let size = PhysicalSize::new(96, 64);
+        let first = render(size, 1.0, 0.0, &mut resources);
+        let later = render(size, 1.0, 0.5, &mut resources);
+        assert_ne!(first, later, "the animation advances with time");
+    }
+}

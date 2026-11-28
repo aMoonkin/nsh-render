@@ -388,6 +388,10 @@ impl Frame {
     /// [`picks().len()`](Self::picks) once the scene has described the
     /// frame. [`Frame::new`] leaves the counter at 0, which is what a frame
     /// without a worker (a test's) uses.
+    ///
+    /// Hidden from the documentation: backends and the runtime call it, an
+    /// application never does.
+    #[doc(hidden)]
     pub fn seed_pick_ids(&mut self, next: u64) {
         self.next_pick_id = next;
     }

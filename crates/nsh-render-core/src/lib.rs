@@ -38,6 +38,11 @@ mod source;
 mod stats;
 mod update;
 
+/// The JSON value props, commands and business events carry. Re-exported so
+/// the crates and applications built on this contract name the channel's
+/// value type without taking their own serde_json dependency.
+pub use serde_json::Value as JsonValue;
+
 pub use error::RenderError;
 pub use event::{EventSink, RenderEvent};
 pub use frame::{FrameGate, PhysicalSize, RenderFrame};

@@ -107,7 +107,7 @@ nsh-render-web   ──> nsh-render-core, nsh-render-scene, nsh-render-scene-wgp
   `NeutralScene<S>` implements
   `WgpuScene` for any backend-neutral `scene::Scene`; it drives
   `nsh-render-scene-wgpu::SceneRenderer` and drains the scene's
-  `SceneEvents` queue through the worker's sink. The test-only parity check
+  `Scene::take_events` queue through the worker's sink. The test-only parity check
   renders the same scene on wgpu and `nsh-render-cpu` and compares the
   pixels.
 - **`nsh-render-scene-wgpu`** is the neutral draw vocabulary on wgpu:
@@ -210,7 +210,7 @@ crates/nsh-render-wgpu/src/
   clock.rs            DomainClock: vsync de-duplication, fan-out, rate aggregate
   device/             domain, adapter, context, options, cache, loss
   capabilities.rs     target capability preference/grant/negotiation
-  neutral.rs          NeutralScene: scene::Scene + SceneEvents as a WgpuScene
+  neutral.rs          NeutralScene: any scene::Scene as a WgpuScene
   present/            TargetPool, TargetSlot, TargetBacking, PresenterFacts,
                       PoolPlan/PoolDecision, readback/iosurface/shared_texture
   texel_readback.rs   one generation's staging buffers and pending readbacks
@@ -459,7 +459,7 @@ promises: premultiplied output, a depth-tested mesh pass, lines after
 meshes, no back-face culling. `nsh_render_wgpu::NeutralScene` adapts any
 `Scene` to the wgpu worker, and the facade's `register_component` wraps an
 application scene in it; a scene with business events (a click selects a
-draw) implements `SceneEvents` next to `Scene`.
+draw) queues them for `Scene::take_events`.
 
 In one screen, the complete minimum a scene application writes
 (`register_component` here; P1-4 renames it `register_scene`):

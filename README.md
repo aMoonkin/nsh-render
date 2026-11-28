@@ -136,9 +136,6 @@ impl Scene for MyScene {
         Ok(())
     }
 }
-
-// Business events a scene raises, such as a selection change.
-impl SceneEvents for MyScene {}
 ```
 
 Implement `Scene`, then register it on both native platforms with one

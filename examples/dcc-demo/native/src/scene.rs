@@ -396,11 +396,6 @@ impl Scene {
         self.click.take()
     }
 
-    /// Drains the events produced since the previous call, in order.
-    pub(crate) fn take_events(&mut self) -> Vec<(Arc<str>, JsonValue)> {
-        std::mem::take(&mut self.events)
-    }
-
     /// Advances the turntable by `dt` seconds, unless a drag holds the
     /// camera. The web host passes the animation frame's delta; the native
     /// path measures it in [`Self::frame`].
@@ -619,13 +614,9 @@ impl scene::Scene for Scene {
     fn picked(&mut self, result: PickResult) {
         self.apply_pick_result(result);
     }
-}
 
-/// The business events a host forwards on the scene's behalf.
-#[cfg(not(target_arch = "wasm32"))]
-impl nsh_render::backend::SceneEvents for Scene {
     fn take_events(&mut self) -> Vec<(Arc<str>, JsonValue)> {
-        Scene::take_events(self)
+        std::mem::take(&mut self.events)
     }
 }
 

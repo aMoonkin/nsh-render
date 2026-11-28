@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use nsh_render_core::{PhysicalSize, RenderError, RenderUpdate};
+use nsh_render_core::{JsonValue, PhysicalSize, RenderError, RenderUpdate};
 
 /// What a render runtime asks the application for.
 ///
@@ -53,6 +53,19 @@ pub trait Scene: 'static {
     /// The default ignores the answer.
     fn picked(&mut self, result: PickResult) {
         let _ = result;
+    }
+
+    /// Drains the business events produced since the previous call, in
+    /// order.
+    ///
+    /// The draw vocabulary has no event channel: it says what to draw, not
+    /// that a click selected an object or that the camera moved. A scene
+    /// queues its events here; the backend drains the queue after each
+    /// update and frame and hands every event to the worker's event sink.
+    /// The default produces no events, so a purely drawn scene writes
+    /// nothing.
+    fn take_events(&mut self) -> Vec<(Arc<str>, JsonValue)> {
+        Vec::new()
     }
 }
 

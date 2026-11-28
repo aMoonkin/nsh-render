@@ -112,9 +112,9 @@ macro_rules! components {
 /// [`nsh_render_scene::Scene`] — the backend-neutral draw vocabulary —
 /// and the facade wraps it in the wgpu backend's `NeutralScene`, so the
 /// application states what to draw and never names a rendering API. A scene
-/// that also produces business events implements
-/// [`nsh_render_wgpu::SceneEvents`] next to `Scene`; the adapter drains that
-/// queue and forwards the events through the host.
+/// that also produces business events overrides
+/// [`nsh_render_scene::Scene::take_events`]; the adapter drains that queue
+/// and forwards the events through the host.
 ///
 /// The backend behind it is the one the facade enabled, so a second backend
 /// changes this function rather than the call sites. The application states
@@ -134,7 +134,7 @@ pub fn register_component<S, F>(
     options: RenderOptions,
     make_scene: F,
 ) where
-    S: nsh_render_scene::Scene + nsh_render_wgpu::SceneEvents + Send,
+    S: nsh_render_scene::Scene + Send,
     F: Fn() -> S + Send + Sync + 'static,
 {
     let domain =

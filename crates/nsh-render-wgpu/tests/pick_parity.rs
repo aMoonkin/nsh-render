@@ -21,7 +21,7 @@ use nsh_render_core::{EventSink, FrameOutlet, FrameSink, RenderError, RenderEven
 use nsh_render_cpu::CpuRuntime;
 use nsh_render_runtime::{RenderOptions, Runtime as _, ViewHandle};
 use nsh_render_scene::{DrawId, Frame as SceneFrame, PickResult, Scene, View};
-use nsh_render_wgpu::{NeutralScene, SceneEvents, WgpuDeviceDomain, WgpuOptions, WgpuRuntime};
+use nsh_render_wgpu::{NeutralScene, WgpuDeviceDomain, WgpuOptions, WgpuRuntime};
 
 #[path = "../../nsh-render-cpu/tests/support/scene.rs"]
 mod fixture;
@@ -68,8 +68,6 @@ impl Scene for PickProbe {
             .push(result);
     }
 }
-
-impl SceneEvents for PickProbe {}
 
 #[test]
 fn picking_answers_the_same_draw_on_both_backends() {

@@ -124,9 +124,6 @@ impl Scene for MyScene {
         Ok(())
     }
 }
-
-// Business events a scene raises, such as a selection change.
-impl SceneEvents for MyScene {}
 ```
 
 实现 `Scene`，然后在 crate 根部用一个 `components!` 主体在两个原生平台上注册：

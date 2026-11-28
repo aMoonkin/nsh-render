@@ -220,13 +220,14 @@ check_dependency_direction() {
     # The web presenter is contract-only: built without its `renderer`
     # feature, the web crate carries no renderer crate — the web host
     # compiles without the built-in renderer, the same seam the native
-    # platforms compile through.
+    # platforms compile through. The component host rules are not a
+    # renderer: the web component registry reuses them.
     local web_dep
     for web_dep in $(cargo tree -p nsh-render-web --no-default-features \
         --depth 1 --edges normal --prefix none --target wasm32-unknown-unknown 2>/dev/null \
         | sed '1d' | awk '{print $1}' | sort -u); do
         case "$web_dep" in
-            nsh-render-core|nsh-core|png|wasm-bindgen|web-sys) ;;
+            nsh-render-core|nsh-render-component|nsh-core|png|wasm-bindgen|web-sys) ;;
             *)
                 echo "the web presenter depends on $web_dep"
                 violations=1

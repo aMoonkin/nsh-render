@@ -14,7 +14,9 @@
 //! - **The source** implements [`FrameSource`]. It declares what it can
 //!   deliver ([`SourceCapabilities`]) and who owns its clock
 //!   ([`FrameClock`]), and it attaches one [`SourceView`] per view through
-//!   [`FrameSource::attach`].
+//!   [`FrameSource::attach`]. Those three are the required methods;
+//!   everything else on the trait is a default — even [`FrameSource::id`],
+//!   the diagnostics label, which a bare source never writes by hand.
 //! - **The host** owns the view, the presenter and — for a driven source —
 //!   the clock. It asks for the capabilities before paying for a handoff,
 //!   hands the source a [`FrameOutlet`] per view, reports visibility, size
@@ -44,14 +46,19 @@
 //! # The update channel
 //!
 //! [`AttachedView::updates`] is the bridge's ordered update channel, open
-//! to every source: return a sink and the host forwards the view's props,
-//! commands and input to it — the same stream the built-in renderer's
-//! scenes receive; return `None` and the host drops them. A source that
-//! picks its own content takes the input it needs from this channel. The
+//! to every source: return a sink ([`AttachedView::with_updates`]) and the
+//! host forwards the view's props, commands and input to it — the same
+//! stream the built-in renderer's scenes receive; return none
+//! ([`AttachedView::new`]) and the host drops them. A source that picks
+//! its own content takes the input it needs from this channel. The
 //! channel's coalescing and quota rules belong to the receiver;
 //! [`crate::UpdateQueue`] is the reference implementation.
 //!
 //! # A minimal pushing source
+//!
+//! Six methods across two traits — three on [`FrameSource`], three on
+//! [`SourceView`] — and one registration: the loop refinements and the
+//! diagnostics label are the traits' defaults.
 //!
 //! ```
 //! use std::sync::Arc;
@@ -74,10 +81,6 @@
 //!         FrameClock::Pushing
 //!     }
 //!
-//!     fn id(&self) -> u64 {
-//!         1
-//!     }
-//!
 //!     fn attach(&self, view: ViewBinding) -> AttachedView {
 //!         // Retarget the engine's own loop at this view; the loop then:
 //!         //   1. waits until the view is visible and non-empty,
@@ -85,12 +88,9 @@
 //!         //   3. renders into a CPU buffer it owns,
 //!         //   4. hands both to `view.outlet.deliver(lease, frame)`.
 //!         let _ = view;
-//!         AttachedView {
-//!             view: Arc::new(EngineView),
-//!             // `Some(sink)` to receive the view's props, commands and
-//!             // input; `None` has the host drop them.
-//!             updates: None,
-//!         }
+//!         // `.with_updates(sink)` opens the view's ordered update channel
+//!         // (props, commands and input); `new` has the host drop them.
+//!         AttachedView::new(Arc::new(EngineView))
 //!     }
 //! }
 //!
@@ -98,9 +98,6 @@
 //!
 //! impl SourceView for EngineView {
 //!     fn set_visible(&self, _visible: bool) {}
-//!     fn set_continuous(&self, _continuous: bool) {}
-//!     fn set_frame_rate(&self, _rate: Option<u32>) {}
-//!     fn set_scale_factor(&self, _scale: f32) {}
 //!     fn resize(&self, _size: PhysicalSize) {}
 //!     fn shutdown(&self) {}
 //! }
@@ -111,7 +108,10 @@
 //! presenter lands), HDR/wide-gamut formats, and per-view capability
 //! renegotiation after attach.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use crate::{
     ColorSpace, DEFAULT_UPDATE_CAPACITY, EventSink, FrameFormat, PhysicalSize, PresentMode,
@@ -247,24 +247,18 @@ impl Default for SourceCapabilities {
 /// The methods are state, not messages — a host writes them and the source
 /// reads the same values, so no control change can be lost to a full
 /// channel. They arrive on whichever thread the host calls from.
+///
+/// The required three — [`set_visible`](Self::set_visible),
+/// [`resize`](Self::resize) and [`shutdown`](Self::shutdown) — gate
+/// production: a source that ignores them renders at the wrong size or
+/// never stops, the failures a default would hide. The three defaulted
+/// methods refine a loop, and the binding already carries the initial size
+/// and scale, so a source with no use for them writes nothing.
 pub trait SourceView: Send + Sync + 'static {
     /// Reports whether the viewport is visible. While it is not, the view
     /// receives no work: no ticks for a driven source, and a pushing source
     /// must not produce for it.
     fn set_visible(&self, visible: bool);
-
-    /// Enables or disables continuous production (`false`: on demand — a
-    /// driven source renders a tick only when dirty, a pushing source
-    /// presents only when its content changed).
-    fn set_continuous(&self, continuous: bool);
-
-    /// Sets the viewport's frame-rate cap in frames per second (`None`:
-    /// the source-level fallback).
-    fn set_frame_rate(&self, rate: Option<u32>);
-
-    /// Sets the viewport's scale factor: how many physical texels one
-    /// logical point covers.
-    fn set_scale_factor(&self, scale: f32);
 
     /// Changes the physical target size. A zero-sized view receives no
     /// work.
@@ -273,6 +267,27 @@ pub trait SourceView: Send + Sync + 'static {
     /// Detaches the view: the source stops producing for it, without
     /// joining its loop on the caller's thread.
     fn shutdown(&self);
+
+    /// Enables or disables continuous production (`false`: on demand — a
+    /// driven source renders a tick only when dirty, a pushing source
+    /// presents only when its content changed). The default is a no-op: a
+    /// source without an on-demand mode writes nothing.
+    fn set_continuous(&self, continuous: bool) {
+        let _ = continuous;
+    }
+
+    /// Sets the viewport's frame-rate cap in frames per second (`None`:
+    /// the source-level fallback). The default is a no-op.
+    fn set_frame_rate(&self, rate: Option<u32>) {
+        let _ = rate;
+    }
+
+    /// Sets the viewport's scale factor: how many physical texels one
+    /// logical point covers. The default is a no-op; [`ViewBinding::scale`]
+    /// carries the factor at attach.
+    fn set_scale_factor(&self, scale: f32) {
+        let _ = scale;
+    }
 }
 
 /// What a host hands a source when one view attaches.
@@ -302,6 +317,24 @@ pub struct AttachedView {
     pub updates: Option<UpdateSink>,
 }
 
+impl AttachedView {
+    /// Attaches the view with no update channel: the host drops the
+    /// updates it cannot deliver. [`Self::with_updates`] opens the channel.
+    pub fn new(view: Arc<dyn SourceView>) -> Self {
+        Self {
+            view,
+            updates: None,
+        }
+    }
+
+    /// Opens the view's ordered update channel: props, commands and input
+    /// reach `sink` in the order the view was sent them.
+    pub fn with_updates(mut self, updates: UpdateSink) -> Self {
+        self.updates = Some(updates);
+        self
+    }
+}
+
 /// Anything that can produce frames for a view.
 ///
 /// This is the interface the platform hosts are written against: they know a
@@ -323,8 +356,14 @@ pub trait FrameSource: Send + Sync + 'static {
     /// source's own threads or the tick.
     fn attach(&self, view: ViewBinding) -> AttachedView;
 
-    /// A process-unique identifier useful for diagnostics and log lines.
-    fn id(&self) -> u64;
+    /// A diagnostics label, useful in log lines and statistics. The
+    /// default hands out process-unique ids from a process-wide counter,
+    /// so a bare source never writes it by hand; a backend that already
+    /// owns a domain id keeps it.
+    fn id(&self) -> u64 {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    }
 
     /// One display callback from the platform's clock, in seconds on the
     /// platform's monotonic clock, with this vsync's period in seconds.

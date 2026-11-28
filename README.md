@@ -43,21 +43,14 @@ impl FrameSource for MyEngine {
         FrameClock::Pushing
     }
 
-    fn id(&self) -> u64 {
-        1
-    }
-
     fn attach(&self, binding: ViewBinding) -> AttachedView {
         // The engine's loop for this view:
         //   1. wait until the view is visible and non-empty,
         //   2. take a lease with `binding.outlet.acquire()` (none: skip),
         //   3. render into an image it owns,
         //   4. call `binding.outlet.deliver(lease, frame)`.
-        AttachedView {
-            view: Arc::new(MyView),
-            // `Some(sink)` to receive the view's props, commands and input.
-            updates: None,
-        }
+        // `.with_updates(sink)` receives the view's props, commands and input.
+        AttachedView::new(Arc::new(MyView))
     }
 }
 
@@ -65,9 +58,6 @@ struct MyView;
 
 impl SourceView for MyView {
     fn set_visible(&self, visible: bool) {}
-    fn set_continuous(&self, continuous: bool) {}
-    fn set_frame_rate(&self, rate: Option<u32>) {}
-    fn set_scale_factor(&self, scale: f32) {}
     fn resize(&self, size: PhysicalSize) {}
     fn shutdown(&self) {}
 }
@@ -77,16 +67,22 @@ impl SourceView for MyView {
 nsh_render::register_source(components, "app.viewport", MyEngine);
 ```
 
+Six methods across two traits — three on `FrameSource`, three on
+`SourceView` — are a complete source. `set_visible`, `resize` and
+`shutdown` are required because they gate production; `id` and the loop
+refinements (`set_continuous`, `set_frame_rate`, `set_scale_factor`) are
+defaults the library already answers better.
+
 `FrameClock::Driven` means the host calls `tick(now, interval)` and the source
 draws then; the wgpu backend works this way. `Pushing` means the source keeps
 its own loop: it takes a lease before producing a frame and delivers when the
 frame is ready, so it never runs more than the pool's slots ahead of the
 presenter. Hidden and zero-sized views receive no work.
 
-The `updates` field is the bridge's update channel, open to any source:
-return a sink and the host forwards the view's props, commands and input in
-order — the same stream the scene vocabulary's scenes receive; return
-`None` and the host drops them. Picking is the source's own: the contract's
+The update channel is open to any source: `AttachedView::new(view)
+.with_updates(sink)` receives the view's props, commands and input in
+order — the same stream the scene vocabulary's scenes receive; `new(view)`
+alone has the host drop them. Picking is the source's own: the contract's
 `Pick` and `DrawId` belong to the scene vocabulary. The two contracts never
 meet: a `FrameSource` sees no scene, draw id or backend type, and the scene
 vocabulary names no device or platform.

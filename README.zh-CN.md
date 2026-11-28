@@ -38,21 +38,14 @@ impl FrameSource for MyEngine {
         FrameClock::Pushing
     }
 
-    fn id(&self) -> u64 {
-        1
-    }
-
     fn attach(&self, binding: ViewBinding) -> AttachedView {
         // The engine's loop for this view:
         //   1. wait until the view is visible and non-empty,
         //   2. take a lease with `binding.outlet.acquire()` (none: skip),
         //   3. render into an image it owns,
         //   4. call `binding.outlet.deliver(lease, frame)`.
-        AttachedView {
-            view: Arc::new(MyView),
-            // `Some(sink)` to receive the view's props, commands and input.
-            updates: None,
-        }
+        // `.with_updates(sink)` receives the view's props, commands and input.
+        AttachedView::new(Arc::new(MyView))
     }
 }
 
@@ -60,9 +53,6 @@ struct MyView;
 
 impl SourceView for MyView {
     fn set_visible(&self, visible: bool) {}
-    fn set_continuous(&self, continuous: bool) {}
-    fn set_frame_rate(&self, rate: Option<u32>) {}
-    fn set_scale_factor(&self, scale: f32) {}
     fn resize(&self, size: PhysicalSize) {}
     fn shutdown(&self) {}
 }
@@ -72,15 +62,20 @@ impl SourceView for MyView {
 nsh_render::register_source(components, "app.viewport", MyEngine);
 ```
 
+两个 trait 共六个方法——`FrameSource` 三个、`SourceView` 三个——就是一个
+完整的源。`set_visible`、`resize`、`shutdown` 是必需方法，因为它们决定
+产出与否；`id` 和循环细化（`set_continuous`、`set_frame_rate`、
+`set_scale_factor`）都有默认值，由库来回答更合适。
+
 `FrameClock::Driven` 表示宿主调用 `tick(now, interval)` 时源才绘制，wgpu 后端
 就是这样。`Pushing` 表示源自己跑循环：产出前先取 lease，帧就绪后 deliver，最多
 领先 presenter 一个池子的槽位。视图隐藏或尺寸为零时收不到工作。
 
-`updates` 字段是桥接的更新通道，对任何 source 开放：返回一个 sink，宿主就把
-该视图的 props、命令和输入按序转发给它——场景词汇的 scene 收到的也是这条流；
-返回 `None` 则宿主丢弃它们。拾取归 source 自己：契约里的 `Pick` 和 `DrawId`
-属于场景词汇。两个契约互不相交：`FrameSource` 看不到场景、draw id 和后端类型，
-场景词汇也不提设备和平台。
+更新通道对任何 source 开放：`AttachedView::new(view).with_updates(sink)` 会
+收到该视图的 props、命令和输入——场景词汇的 scene 收到的也是这条流；
+只用 `new(view)` 则宿主丢弃它们。拾取归 source 自己：契约里的 `Pick` 和
+`DrawId` 属于场景词汇。两个契约互不相交：`FrameSource` 看不到场景、draw id
+和后端类型，场景词汇也不提设备和平台。
 
 ## 描述场景
 

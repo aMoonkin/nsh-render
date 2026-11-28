@@ -1,6 +1,8 @@
 //! The frame-source interface, proven without a GPU backend: a driven and a
 //! pushing test source, both producing CPU readback frames, are accepted
 //! by the presenter path the platform hosts build ([`gated_frame_sink`]).
+//! A third double writes only the six required methods — the shrunken
+//! seam — and still presents.
 //!
 //! The doubles stand in for a bring-your-own-renderer integration: they
 //! implement [`FrameSource`] directly, never name the scene vocabulary,
@@ -324,6 +326,42 @@ const SIZE: PhysicalSize = PhysicalSize {
     height: 2,
 };
 
+/// The shrunken seam: a source that writes only the six required methods —
+/// `capabilities`, `clock` and `attach` on `FrameSource`, and `set_visible`,
+/// `resize` and `shutdown` on `SourceView`. The diagnostics label (`id`)
+/// and the loop refinements (`set_continuous`, `set_frame_rate`,
+/// `set_scale_factor`) stay at the traits' defaults.
+struct SixMethodSource;
+
+struct SixMethodView;
+
+impl FrameSource for SixMethodSource {
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities::default()
+    }
+
+    fn clock(&self) -> FrameClock {
+        FrameClock::Pushing
+    }
+
+    fn attach(&self, binding: ViewBinding) -> AttachedView {
+        // The first frame goes out on attach: the pushing rule — credit
+        // first, then deliver — is the only bookkeeping the source owns.
+        if let Some(lease) = binding.outlet.acquire() {
+            binding.outlet.deliver(lease, frame(binding.size, 1));
+        }
+        AttachedView::new(Arc::new(SixMethodView))
+    }
+}
+
+impl SourceView for SixMethodView {
+    fn set_visible(&self, _visible: bool) {}
+
+    fn resize(&self, _size: PhysicalSize) {}
+
+    fn shutdown(&self) {}
+}
+
 #[test]
 fn a_bare_source_declares_the_portable_capabilities() {
     let capabilities = DrivenSource::new().capabilities();
@@ -440,4 +478,14 @@ fn a_shut_down_view_produces_no_more_frames() {
     rig.attached.view.shutdown();
     rig.source.pump();
     assert_eq!(rig.recording.accepted(), [(1, SIZE)]);
+}
+
+#[test]
+fn a_source_with_only_the_six_required_methods_presents() {
+    let rig = attach(SixMethodSource, SIZE);
+    assert_eq!(
+        rig.recording.accepted(),
+        [(1, SIZE)],
+        "the frame passed the gate to the presenter"
+    );
 }

@@ -50,7 +50,8 @@ fn capabilities_always_include_the_cpu_readback_fallback() {
 }
 
 /// A bare pushing source needs none of the scene layer: the defaults
-/// answer the host's domain queries.
+/// answer the host's domain queries, and `id` comes from the process-wide
+/// counter.
 #[test]
 fn a_bare_source_gets_the_contracts_defaults() {
     struct Bare;
@@ -60,9 +61,6 @@ fn a_bare_source_gets_the_contracts_defaults() {
         }
         fn clock(&self) -> FrameClock {
             FrameClock::Pushing
-        }
-        fn id(&self) -> u64 {
-            7
         }
         fn attach(&self, _view: ViewBinding) -> AttachedView {
             unreachable!("the test never attaches")
@@ -76,4 +74,6 @@ fn a_bare_source_gets_the_contracts_defaults() {
     source.remove_frame_rate_listener(0);
     assert_eq!(source.update_capacity(), DEFAULT_UPDATE_CAPACITY);
     assert!(!source.force_device_lost());
+    // The diagnostics label is a process-wide counter, unique per call.
+    assert_ne!(source.id(), source.id());
 }

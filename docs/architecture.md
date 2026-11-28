@@ -321,9 +321,11 @@ returns the control channel plus the view's update sink. The facade's
 `register_source` takes a bare `FrameSource` directly.
 
 `AttachedView.updates` is the bridge's update channel, open to every
-source: a source that returns a sink receives the view's props, commands
-and input in order — the same stream the built-in renderer's scenes
-receive — and a source that returns `None` has the host drop them.
+source: a source that returns a sink (`AttachedView::new(view)
+.with_updates(sink)`) receives the view's props, commands and input in
+order — the same stream the built-in renderer's scenes receive — and a
+source that returns none (`AttachedView::new(view)`) has the host drop
+them.
 
 `Frame` has one variant per presentation path: CPU pixels (`Readback`),
 an opaque Apple `SharedSurface` valid for the present call, or a Windows
@@ -336,14 +338,18 @@ A Vulkan, Metal or custom-engine user, step by step:
 1. Implement `FrameSource` for the engine: `capabilities` (start with
    `SourceCapabilities::default()` — CPU readback, RGBA8, sRGB — and add
    a zero-copy kind when a platform presenter for it exists), `clock`
-   (`Pushing` for an engine with its own loop, `Driven` to be ticked),
-   `id` and `attach`.
+   (`Pushing` for an engine with its own loop, `Driven` to be ticked) and
+   `attach` — the three required methods. `id` stays at its default, a
+   process-wide counter, because the label is diagnostics only.
 2. In `attach`, retarget the engine at the view: keep the binding's
-   `outlet`, `size` and `scale`, and return an `AttachedView` whose
-   `SourceView` applies visibility, continuous mode, the rate cap, scale
-   and resize to the engine's loop, with `updates: Some(sink)` to receive
-   the view's props, commands and input, or `None` to have the host drop
-   them.
+   `outlet`, `size` and `scale`, and return
+   `AttachedView::new(view).with_updates(sink)` to receive the view's
+   props, commands and input, or `AttachedView::new(view)` to have the
+   host drop them. The view implements the three required `SourceView`
+   methods — `set_visible`, `resize` and `shutdown`, the ones that gate
+   production — and may override the defaulted refinements
+   (`set_continuous`, `set_frame_rate`, `set_scale_factor`) when its loop
+   has a use for them.
 3. Per frame: wait until the view is visible and non-empty, take a credit
    with `outlet.acquire()` (skip, coalesce or wait when it returns
    `None`), render, and hand both to `outlet.deliver`. A driven source

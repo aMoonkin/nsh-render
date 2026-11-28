@@ -2,6 +2,11 @@
 //! gradient frames. The crate builds against the facade with no default
 //! features, so the graph holds the bridge contract alone; registration
 //! is one `components!` body.
+//!
+//! Off the native platforms there is nothing to register, so the crate
+//! compiles empty, like the platform crates.
+
+#![cfg(any(target_os = "macos", target_os = "windows"))]
 
 use std::sync::Arc;
 use std::sync::Mutex;

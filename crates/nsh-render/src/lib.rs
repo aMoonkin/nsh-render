@@ -84,8 +84,10 @@ pub use nsh_render_web as web;
 /// application that does not import NSH's prelude still compiles. The
 /// crate needs its `nsh-core` dependency regardless (for
 /// `#[native_module]`), and the body calls whichever registration entry
-/// point it needs — [`register_source`], [`register_component`] or
-/// [`register_wgpu`] — through `nsh_render`.
+/// point it needs — `register_source`, `register_component` or
+/// `register_wgpu` — through `nsh_render`. They are code spans rather
+/// than links because the entries do not exist on every target the
+/// documentation builds for.
 #[macro_export]
 macro_rules! components {
     (fn $name:ident($arg:ident : & nsh_render::native::Components) $body:block) => {

@@ -67,6 +67,61 @@ pub enum RenderUpdate {
     Input(RenderInput),
 }
 
+impl RenderUpdate {
+    /// Reads this update as a write to the prop `name`: `Some(Some(value))`
+    /// sets it, `Some(None)` removes it, and `None` means this update is
+    /// not a write to `name`.
+    ///
+    /// Names stay strings and values stay JSON, because that is what the
+    /// wire carries; the accessors are the daily convenience over matching
+    /// raw variants, not a schema.
+    pub fn prop(&self, name: &str) -> Option<Option<&JsonValue>> {
+        match self {
+            Self::Prop { name: prop, value } if &**prop == name => Some(value.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// Reads this update as the command `name`: its arguments, or `None`
+    /// when this update is not that command.
+    pub fn command(&self, name: &str) -> Option<&JsonValue> {
+        match self {
+            Self::Command {
+                name: command,
+                args,
+            } if &**command == name => Some(args),
+            _ => None,
+        }
+    }
+
+    /// The input this update carries, or `None` when it is not input.
+    pub fn input(&self) -> Option<&RenderInput> {
+        match self {
+            Self::Input(input) => Some(input),
+            _ => None,
+        }
+    }
+
+    /// Reads this update as the animated number `name`: its new value, or
+    /// `None` when this update is not that animated number.
+    pub fn animated_number(&self, name: &str) -> Option<f64> {
+        match self {
+            Self::AnimatedNumber { name: prop, value } if &**prop == name => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Reads this update as the animated color `name`: its new packed ARGB
+    /// value (`0xAARRGGBB`), or `None` when this update is not that
+    /// animated color.
+    pub fn animated_color(&self, name: &str) -> Option<u32> {
+        match self {
+            Self::AnimatedColor { name: prop, value } if &**prop == name => Some(*value),
+            _ => None,
+        }
+    }
+}
+
 /// A bounded queue that preserves business-update order.
 ///
 /// Coalescing follows the state/event split of [`RenderUpdate`], comparing

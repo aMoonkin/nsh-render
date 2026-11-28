@@ -301,3 +301,82 @@ fn overflow_is_an_error_not_a_dropped_update() {
     assert_eq!(error.code, "ERR_NSH_QUOTA_EXCEEDED");
     assert_eq!(queue.len(), 1);
 }
+
+#[test]
+fn the_prop_accessor_distinguishes_set_removed_and_absent() {
+    let set = RenderUpdate::Prop {
+        name: "turntable".into(),
+        value: Some(JsonValue::from(true)),
+    };
+    assert_eq!(set.prop("turntable"), Some(Some(&JsonValue::from(true))));
+    assert_eq!(set.prop("shading"), None, "a different prop name");
+
+    let removed = RenderUpdate::Prop {
+        name: "turntable".into(),
+        value: None,
+    };
+    assert_eq!(removed.prop("turntable"), Some(None));
+
+    let command = RenderUpdate::Command {
+        name: "turntable".into(),
+        args: JsonValue::Null,
+    };
+    assert_eq!(command.prop("turntable"), None, "a command is not a prop");
+}
+
+#[test]
+fn the_command_accessor_matches_the_name_and_returns_the_args() {
+    let reset = RenderUpdate::Command {
+        name: "resetCamera".into(),
+        args: JsonValue::from("now"),
+    };
+    assert_eq!(reset.command("resetCamera"), Some(&JsonValue::from("now")));
+    assert_eq!(reset.command("select"), None, "a different command name");
+    assert_eq!(
+        pointer(PointerPhase::Down, 0.0, 0.0).command("resetCamera"),
+        None
+    );
+}
+
+#[test]
+fn the_input_accessor_returns_only_input() {
+    let update = pointer(PointerPhase::Move, 10.0, 2.0);
+    let Some(RenderInput::Pointer(input)) = update.input() else {
+        panic!("the update carries a pointer");
+    };
+    assert_eq!(input.position, [10.0, 20.0]);
+    assert_eq!(input.delta, [2.0, 1.0]);
+
+    let prop = RenderUpdate::Prop {
+        name: "turntable".into(),
+        value: None,
+    };
+    assert_eq!(prop.input(), None);
+}
+
+#[test]
+fn the_animated_accessors_match_the_name_and_the_kind() {
+    let number = RenderUpdate::AnimatedNumber {
+        name: "spin".into(),
+        value: 2.5,
+    };
+    assert_eq!(number.animated_number("spin"), Some(2.5));
+    assert_eq!(number.animated_number("tint"), None, "a different name");
+    assert_eq!(
+        number.animated_color("spin"),
+        None,
+        "a number is not a color"
+    );
+
+    let color = RenderUpdate::AnimatedColor {
+        name: "tint".into(),
+        value: 0xFF0000FF,
+    };
+    assert_eq!(color.animated_color("tint"), Some(0xFF0000FF));
+    assert_eq!(color.animated_color("spin"), None, "a different name");
+    assert_eq!(
+        color.animated_number("tint"),
+        None,
+        "a color is not a number"
+    );
+}

@@ -406,32 +406,27 @@ impl Scene {
 
     /// Applies one ordered update and resolves any click it completed.
     fn apply(&mut self, update: RenderUpdate) {
-        match update {
-            RenderUpdate::Prop { name, value } => match &*name {
-                PROP_TURNTABLE => {
-                    self.view.turntable =
-                        value.as_ref().and_then(JsonValue::as_bool).unwrap_or(true)
-                }
-                PROP_SHADING => {
-                    self.view.shading = value
-                        .as_ref()
-                        .and_then(JsonValue::as_str)
-                        .and_then(Shading::from_name)
-                        .unwrap_or_default();
-                }
-                _ => {}
-            },
-            RenderUpdate::Command { name, .. } if &*name == COMMAND_RESET_CAMERA => {
-                self.camera.reset();
-                self.emit(EVENT_CAMERA_CHANGE, self.camera.event());
-            }
-            RenderUpdate::Input(RenderInput::Pointer(pointer)) => self.on_pointer(&pointer),
-            RenderUpdate::Input(RenderInput::Scroll { delta, .. }) => {
+        if let Some(value) = update.prop(PROP_TURNTABLE) {
+            self.view.turntable = value.and_then(JsonValue::as_bool).unwrap_or(true);
+        }
+        if let Some(value) = update.prop(PROP_SHADING) {
+            self.view.shading = value
+                .and_then(JsonValue::as_str)
+                .and_then(Shading::from_name)
+                .unwrap_or_default();
+        }
+        if update.command(COMMAND_RESET_CAMERA).is_some() {
+            self.camera.reset();
+            self.emit(EVENT_CAMERA_CHANGE, self.camera.event());
+        }
+        match update.input().copied() {
+            Some(RenderInput::Pointer(pointer)) => self.on_pointer(&pointer),
+            Some(RenderInput::Scroll { delta, .. }) => {
                 self.camera.distance *= (-delta[1] * 0.012).exp();
                 self.camera.update();
                 self.emit(EVENT_CAMERA_CHANGE, self.camera.event());
             }
-            RenderUpdate::Input(RenderInput::Pinch { magnification, .. }) => {
+            Some(RenderInput::Pinch { magnification, .. }) => {
                 // A pinch zooms like a precise scroll: the magnification
                 // ratio maps to an exponential distance change.
                 self.camera.distance *= (-magnification * 4.0).exp();

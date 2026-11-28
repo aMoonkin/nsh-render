@@ -285,6 +285,7 @@ else
 fi
 step "docs" env "RUSTDOCFLAGS=-D warnings" cargo doc --workspace --no-deps
 step "demo host check" cargo check -p nsh-dcc-demo-native
+step "app check" scripts/check-apps.sh
 step "facade no features" cargo check -p nsh-render --no-default-features
 step "facade wgpu only" cargo check -p nsh-render --no-default-features --features wgpu
 step "facade renderer only" \

@@ -245,12 +245,17 @@ Then open `http://127.0.0.1:18791/`.
 ```sh
 scripts/verify.sh          # the full local matrix
 scripts/verify.sh --quick  # fmt, clippy, tests and docs only
+scripts/check-apps.sh      # nsh check and nsh build for both examples
 ```
 
 `verify.sh` runs formatting, clippy with `-D warnings`, the workspace tests,
 the docs build, the demo host check, the facade feature matrix, the Windows
-and wasm cross-checks and the dependency-direction check. Each step logs under
-`target/verify/`.
+and wasm cross-checks, the dependency-direction check and the app check. Each
+step logs under `target/verify/`.
+
+The app check type-checks and bundles both examples with the NSH CLI. It finds
+the CLI in `$NSH`, on `PATH` or in `vendor/nsh/target/debug/`, and skips when
+there is none, because building the vendored CLI is a Rust build of its own.
 
 The rendering tests need no window:
 

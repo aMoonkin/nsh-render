@@ -218,11 +218,16 @@ ssh -N -L 18791:127.0.0.1:8791 user@host
 ```sh
 scripts/verify.sh          # the full local matrix
 scripts/verify.sh --quick  # fmt, clippy, tests and docs only
+scripts/check-apps.sh      # 用 nsh 检查并打包两个示例
 ```
 
 `verify.sh` 依次跑格式化、clippy（`-D warnings`）、workspace 测试、文档构建、
 demo host 检查、facade 的 feature 矩阵、Windows 和 wasm 交叉检查、依赖方向检
-查。每步的日志在 `target/verify/` 下。
+查，以及应用检查。每步的日志在 `target/verify/` 下。
+
+应用检查用 NSH CLI 对两个示例做类型检查和打包。CLI 依次从 `$NSH`、`PATH`、
+`vendor/nsh/target/debug/` 找；都没有就跳过，因为构建 vendored CLI 本身是一次
+完整的 Rust 构建。
 
 渲染测试不需要窗口：
 

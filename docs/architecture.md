@@ -63,7 +63,7 @@ nsh-render-web   ──> nsh-render-core, nsh-render-scene, nsh-render-scene-wgp
   raw `wgpu` re-export; built with no default features the facade is the
   bridge contract alone, with `register_source` as the only registration
   entry point. It is the only crate that pairs a backend with a platform:
-  `register_component` is the application-facing entry, takes
+  `register_scene` is the application-facing entry, takes
   backend-neutral `RenderOptions` and a neutral `scene::Scene`, builds the
   backend's device domain, wraps the scene in `NeutralScene` and hands the
   platform's `register` a `RuntimeSource` over
@@ -333,7 +333,7 @@ shared clock and `update` carries the view's ordered updates.
 wraps a `Runtime` and a content factory, reports `FrameClock::Driven`, and
 its `attach` spawns the worker, applies the binding's size and scale, and
 returns the control channel plus the view's update sink. The facade's
-`register_component` and `register_wgpu` build that bridge;
+`register_scene` and `register_wgpu` build that bridge;
 `register_source` takes a bare `FrameSource` directly.
 
 `AttachedView.updates` is the bridge's update channel, open to every
@@ -458,12 +458,11 @@ builds on native and wasm alike; `nsh-render-cpu` rasterises it on the CPU
 into `Frame::Readback`. Both agree on the semantics the vocabulary
 promises: premultiplied output, a depth-tested mesh pass, lines after
 meshes, no back-face culling. `nsh_render_wgpu::NeutralScene` adapts any
-`Scene` to the wgpu worker, and the facade's `register_component` wraps an
+`Scene` to the wgpu worker, and the facade's `register_scene` wraps an
 application scene in it; a scene with business events (a click selects a
 draw) queues them for `Scene::take_events`.
 
-In one screen, the complete minimum a scene application writes
-(`register_component` here; P1-4 renames it `register_scene`):
+In one screen, the complete minimum a scene application writes:
 
 ```rust
 use nsh_render::prelude::*;
@@ -489,7 +488,7 @@ impl Scene for Viewport {
 }
 
 nsh_render::components!(fn register(components: &nsh_render::native::Components) {
-    nsh_render::register_component(components, "app.viewport",
+    nsh_render::register_scene(components, "app.viewport",
         RenderOptions::default(), Viewport::new);
 });
 ```
@@ -642,7 +641,7 @@ or `readback`.
   and only a D3D12 texture can be shared with it, so the default never falls
   back to Vulkan. `WgpuOptions::backends` is the documented escape hatch;
   applications that never name `WgpuOptions` get the policy through
-  `register_component` and `RenderOptions`.
+  `register_scene` and `RenderOptions`.
 - Windows frames reach the screen through a shared D3D12 texture copied into
   a window-owned snapshot, or through CPU readback when the shared path is
   unavailable; a capture run selects readback because a shared frame has no

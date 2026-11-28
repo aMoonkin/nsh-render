@@ -84,7 +84,7 @@ pub use nsh_render_web as web;
 /// application that does not import NSH's prelude still compiles. The
 /// crate needs its `nsh-core` dependency regardless (for
 /// `#[native_module]`), and the body calls whichever registration entry
-/// point it needs — `register_source`, `register_component` or
+/// point it needs — `register_source`, `register_scene` or
 /// `register_wgpu` — through `nsh_render`. They are code spans rather
 /// than links because the entries do not exist on every target the
 /// documentation builds for.
@@ -128,7 +128,7 @@ macro_rules! components {
 /// On a target without a native presenter (WebAssembly) this entry point
 /// does not exist.
 #[cfg(all(feature = "wgpu", any(target_os = "macos", target_os = "windows")))]
-pub fn register_component<S, F>(
+pub fn register_scene<S, F>(
     components: &native::Components,
     name: &'static str,
     options: RenderOptions,
@@ -156,7 +156,7 @@ pub fn register_component<S, F>(
 /// The backend-specific entry point: a wgpu scene plus the device domain its
 /// views share. Use it when the application needs options beyond
 /// [`RenderOptions`] (the backend's limits, its target preference or its
-/// frame-rate fallback); [`register_component`] is the application-facing
+/// frame-rate fallback); [`register_scene`] is the application-facing
 /// name and builds the domain from backend-neutral options.
 #[cfg(all(feature = "wgpu", any(target_os = "macos", target_os = "windows")))]
 pub fn register_wgpu<S, F>(

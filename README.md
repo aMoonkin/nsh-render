@@ -146,7 +146,7 @@ nsh_render::components!(fn register(components: &nsh_render::native::Components)
     let mut options = RenderOptions::default();
     options.sample_count = 4; // a request; the backend may grant less
 
-    nsh_render::register_component(components, "app.viewport", options, MyScene::new);
+    nsh_render::register_scene(components, "app.viewport", options, MyScene::new);
 });
 ```
 
@@ -308,7 +308,7 @@ home directory.
 
 | Crate | Role |
 | --- | --- |
-| `crates/nsh-render` | Facade: re-exports the contract and pairs a backend with a platform (`components!`, `register_component`, `register_wgpu`, `register_source`) |
+| `crates/nsh-render` | Facade: re-exports the contract and pairs a backend with a platform (`components!`, `register_scene`, `register_wgpu`, `register_source`) |
 | `crates/nsh-render-core` | The bridge contract: the frame-source and presenter interfaces, updates, input, statistics, wire protocol |
 | `crates/nsh-render-runtime` | The hosting contract: `Runtime`, `RuntimeSource`, options, readback |
 | `crates/nsh-render-scene` | The starter scene vocabulary: `Scene` and its draw list |

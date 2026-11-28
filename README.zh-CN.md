@@ -133,7 +133,7 @@ nsh_render::components!(fn register(components: &nsh_render::native::Components)
     let mut options = RenderOptions::default();
     options.sample_count = 4; // a request; the backend may grant less
 
-    nsh_render::register_component(components, "app.viewport", options, MyScene::new);
+    nsh_render::register_scene(components, "app.viewport", options, MyScene::new);
 });
 ```
 
@@ -279,7 +279,7 @@ runner 本身以专用标准账号 `nshci` 运行：没有管理员权限、不�
 
 | Crate | 职责 |
 | --- | --- |
-| `crates/nsh-render` | Facade：重导出契约，把后端和平台配对（`components!`、`register_component`、`register_wgpu`、`register_source`） |
+| `crates/nsh-render` | Facade：重导出契约，把后端和平台配对（`components!`、`register_scene`、`register_wgpu`、`register_source`） |
 | `crates/nsh-render-core` | 桥接契约：frame-source 与 presenter 接口、更新、输入、统计、wire 协议 |
 | `crates/nsh-render-runtime` | 托管契约：`Runtime`、`RuntimeSource`、选项、回读 |
 | `crates/nsh-render-scene` | 起步场景词汇：`Scene` 及其绘制清单 |

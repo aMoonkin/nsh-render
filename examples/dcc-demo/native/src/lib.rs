@@ -34,7 +34,7 @@ nsh_render::components!(
     fn register(components: &nsh_render::native::Components) {
         let mut options = RenderOptions::default();
         options.sample_count = 4;
-        nsh_render::register_component(components, protocol::COMPONENT, options, || {
+        nsh_render::register_scene(components, protocol::COMPONENT, options, || {
             scene::Scene::new(scene::Picking::Runtime)
         });
     }

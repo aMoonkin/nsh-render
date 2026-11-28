@@ -195,6 +195,13 @@ impl FrameKinds {
 /// frame actually took stays in `RenderStats.present_mode` and, on Windows,
 /// in the pool handshake — a capability is a promise of possibility, not a
 /// claim about one delivered frame.
+///
+/// The standard platforms have constructors — [`Self::readback`],
+/// [`Self::iosurface`] and [`Self::shared_texture`] — and [`Self::with_format`]
+/// and [`Self::with_color_space`] carry deviations from them, so a
+/// capability stays a truthful statement. The constructors are plain values,
+/// available on every target: a source declares what it can deliver,
+/// whatever platform it builds on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct SourceCapabilities {
@@ -227,6 +234,46 @@ impl SourceCapabilities {
             format,
             color_space,
         }
+    }
+
+    /// The standard declaration of a CPU-readback source: RGBA8, sRGB —
+    /// [`Default::default()`] spelled as a capability.
+    pub fn readback() -> Self {
+        Self::default()
+    }
+
+    /// The macOS standard: an IOSurface preferred, BGRA8, sRGB (CPU
+    /// readback is always included).
+    pub fn iosurface() -> Self {
+        Self::new(
+            FrameKinds::IOSURFACE,
+            PresentMode::IoSurface,
+            FrameFormat::Bgra8,
+            ColorSpace::Srgb,
+        )
+    }
+
+    /// The Windows standard: a shared texture preferred, RGBA8, sRGB (CPU
+    /// readback is always included).
+    pub fn shared_texture() -> Self {
+        Self::new(
+            FrameKinds::SHARED_TEXTURE,
+            PresentMode::SharedTexture,
+            FrameFormat::Rgba8,
+            ColorSpace::Srgb,
+        )
+    }
+
+    /// Deviates from the constructor's texel format.
+    pub fn with_format(mut self, format: FrameFormat) -> Self {
+        self.format = format;
+        self
+    }
+
+    /// Deviates from the constructor's color space.
+    pub fn with_color_space(mut self, color_space: ColorSpace) -> Self {
+        self.color_space = color_space;
+        self
     }
 }
 

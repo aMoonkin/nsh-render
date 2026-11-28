@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use nsh_render_core::RenderError;
+use nsh_render_core::{RenderError, SourceCapabilities};
 
 use super::*;
 use crate::EventSink;
@@ -69,6 +69,21 @@ fn capabilities_track_the_domain_options() {
     let domain = WgpuDeviceDomain::new(WgpuOptions::default());
     assert_eq!(domain.capabilities().max_size, domain.options().max_side);
     assert!(domain.target_downgrades().is_empty());
+}
+
+/// The domain's frame-source declaration is the platform's standard
+/// capability constructor, on every platform: default options grant the
+/// standard format and color space, so no `with_*` deviation applies.
+#[test]
+fn frame_capabilities_match_the_platforms_standard_constructor() {
+    let domain = WgpuDeviceDomain::new(WgpuOptions::default());
+    #[cfg(target_vendor = "apple")]
+    let standard = SourceCapabilities::iosurface();
+    #[cfg(target_os = "windows")]
+    let standard = SourceCapabilities::shared_texture();
+    #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
+    let standard = SourceCapabilities::readback();
+    assert_eq!(domain.frame_capabilities(), standard);
 }
 
 #[test]

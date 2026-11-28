@@ -49,6 +49,42 @@ fn capabilities_always_include_the_cpu_readback_fallback() {
     assert_eq!(portable.color_space, ColorSpace::Srgb);
 }
 
+#[test]
+fn the_standard_platforms_have_capability_constructors() {
+    let readback = SourceCapabilities::readback();
+    assert_eq!(readback, SourceCapabilities::default());
+    assert_eq!(readback.kinds, FrameKinds::READBACK);
+
+    let iosurface = SourceCapabilities::iosurface();
+    assert_eq!(
+        iosurface.kinds,
+        FrameKinds::IOSURFACE.union(FrameKinds::READBACK)
+    );
+    assert_eq!(iosurface.preferred, PresentMode::IoSurface);
+    assert_eq!(iosurface.format, FrameFormat::Bgra8);
+    assert_eq!(iosurface.color_space, ColorSpace::Srgb);
+
+    let shared_texture = SourceCapabilities::shared_texture();
+    assert_eq!(
+        shared_texture.kinds,
+        FrameKinds::SHARED_TEXTURE.union(FrameKinds::READBACK)
+    );
+    assert_eq!(shared_texture.preferred, PresentMode::SharedTexture);
+    assert_eq!(shared_texture.format, FrameFormat::Rgba8);
+    assert_eq!(shared_texture.color_space, ColorSpace::Srgb);
+}
+
+#[test]
+fn the_with_modifiers_carry_deviations_from_a_standard() {
+    let capabilities = SourceCapabilities::readback()
+        .with_format(FrameFormat::Bgra8)
+        .with_color_space(ColorSpace::Linear);
+    assert_eq!(capabilities.kinds, FrameKinds::READBACK);
+    assert_eq!(capabilities.preferred, PresentMode::Readback);
+    assert_eq!(capabilities.format, FrameFormat::Bgra8);
+    assert_eq!(capabilities.color_space, ColorSpace::Linear);
+}
+
 /// A bare pushing source needs none of the scene layer: the defaults
 /// answer the host's domain queries, and `id` comes from the process-wide
 /// counter.

@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use nsh_render_core::{FrameFormat, FrameKinds, PresentMode, RenderError, SourceCapabilities};
+use nsh_render_core::{FrameFormat, RenderError, SourceCapabilities};
 
 use crate::capabilities::{self, TargetCapabilities};
 use crate::clock::{DomainClock, FrameRateListener};
@@ -134,22 +134,19 @@ impl WgpuDeviceDomain {
     }
 
     /// What this domain's workers can deliver for a view on this platform,
-    /// as the frame-source interface declares it: the platform's zero-copy path
-    /// preferred, CPU readback always available, the granted target format
-    /// and color space. The representation a frame actually took stays
+    /// as the frame-source interface declares it: the platform's standard
+    /// declaration (its zero-copy path preferred, CPU readback always
+    /// available), adjusted to the granted target format and color space.
+    /// The representation a frame actually took stays
     /// live in `RenderStats.present_mode`.
     pub fn frame_capabilities(&self) -> SourceCapabilities {
         let granted = self.capabilities();
-        let format = match granted.format {
-            wgpu::TextureFormat::Bgra8Unorm => FrameFormat::Bgra8,
-            _ => FrameFormat::Rgba8,
-        };
-        SourceCapabilities::new(
-            platform_kinds(),
-            platform_preferred(),
-            format,
-            granted.color_space,
-        )
+        platform_capabilities()
+            .with_format(match granted.format {
+                wgpu::TextureFormat::Bgra8Unorm => FrameFormat::Bgra8,
+                _ => FrameFormat::Rgba8,
+            })
+            .with_color_space(granted.color_space)
     }
 
     /// Pins the domain's device to the host window's adapter; returns the
@@ -333,35 +330,19 @@ impl WgpuDeviceDomain {
     }
 }
 
-/// The frame representations this platform's workers may deliver: the
-/// zero-copy path when one exists, CPU readback always.
-fn platform_kinds() -> FrameKinds {
+/// The standard capability declaration of this platform's workers: the
+/// zero-copy path where one exists, CPU readback always.
+fn platform_capabilities() -> SourceCapabilities {
     #[cfg(target_vendor = "apple")]
     {
-        FrameKinds::IOSURFACE.union(FrameKinds::READBACK)
+        SourceCapabilities::iosurface()
     }
     #[cfg(target_os = "windows")]
     {
-        FrameKinds::SHARED_TEXTURE.union(FrameKinds::READBACK)
+        SourceCapabilities::shared_texture()
     }
     #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
     {
-        FrameKinds::READBACK
-    }
-}
-
-/// The representation this platform's workers prefer.
-fn platform_preferred() -> PresentMode {
-    #[cfg(target_vendor = "apple")]
-    {
-        PresentMode::IoSurface
-    }
-    #[cfg(target_os = "windows")]
-    {
-        PresentMode::SharedTexture
-    }
-    #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
-    {
-        PresentMode::Readback
+        SourceCapabilities::readback()
     }
 }

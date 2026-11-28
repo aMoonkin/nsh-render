@@ -8,6 +8,8 @@
 
 #![cfg(any(target_os = "macos", target_os = "windows"))]
 
+use nsh_core::prelude::*;
+
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -93,6 +95,14 @@ fn gradient(size: PhysicalSize) -> Vec<u8> {
         }
     }
     pixels
+}
+
+/// The crate's UI set. This application has no native module of its own:
+/// the viewport is the native component registered below, and `App.tsx`
+/// imports nothing from here.
+#[native_module("minimal-source/native")]
+fn native(registry: &mut Registry) {
+    let _ = registry;
 }
 
 // One registration body for both native platforms.

@@ -1,7 +1,8 @@
-import { mount, nativeComponent, Text, View } from "nsh";
+import { mount, Text, View } from "nsh";
+import { renderComponent } from "../../ts/render-component";
 
 /** One viewport; native/src/lib.rs registers a pushing CPU gradient source. */
-const Viewport = nativeComponent("app.viewport", { props: [] });
+const Viewport = renderComponent("app.viewport");
 
 function App() {
   return (

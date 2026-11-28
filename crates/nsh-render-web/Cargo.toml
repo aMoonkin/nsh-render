@@ -1,17 +1,31 @@
 [package]
 name = "nsh-render-web"
-description = "Offscreen wgpu rendering and PNG readback for NSH's web (WebAssembly) runtime."
+description = "The web (WebAssembly) host of the frame-source interface, plus the built-in renderer on WebGPU."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 # Every dependency is WebAssembly-only; off it the crate is empty, like
-# NSH's other platform crates.
+# NSH's other platform crates. The presenter builds on the bridge contract
+# alone; the `renderer` feature adds the built-in renderer (the hosting
+# contract, the starter vocabulary, its wgpu renderer and wgpu itself).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 nsh-core.workspace = true
 nsh-render-core.workspace = true
-nsh-render-scene.workspace = true
-nsh-render-scene-wgpu.workspace = true
+nsh-render-runtime = { workspace = true, optional = true }
+nsh-render-scene = { workspace = true, optional = true }
+nsh-render-scene-wgpu = { workspace = true, optional = true }
 png.workspace = true
-wgpu = { workspace = true, features = ["webgpu"] }
+wgpu = { workspace = true, features = ["webgpu"], optional = true }
+wasm-bindgen.workspace = true
+web-sys.workspace = true
+
+[features]
+default = ["renderer"]
+renderer = [
+    "dep:nsh-render-runtime",
+    "dep:nsh-render-scene",
+    "dep:nsh-render-scene-wgpu",
+    "dep:wgpu",
+]

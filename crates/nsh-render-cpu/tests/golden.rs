@@ -125,12 +125,15 @@ fn render(scene: CubeOnGrid) -> Vec<u8> {
         .recv_timeout(Duration::from_secs(5))
         .expect("the CPU worker delivers a frame");
     handle.shutdown();
+    // The first frame of a fresh view: the outlet stamps the serial, and
+    // the software backend rebuilds no device, so the generation stands at
+    // its default.
+    assert_eq!((delivery.serial(), delivery.generation()), (1, 0));
     let frame = match delivery.frame {
         nsh_render_core::Frame::Readback(frame) => frame,
         _ => panic!("the software backend delivers readback frames"),
     };
     assert_eq!(frame.size, SIZE);
-    assert_eq!(frame.generation, 1);
     frame.pixels
 }
 

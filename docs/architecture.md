@@ -308,6 +308,17 @@ the Windows consumed fence, the Apple surface's in-use flag, the readback
 completion. A pushing source has no such pool, so the outlet's credits
 are its brake.
 
+The delivery also carries the frame's identity, stamped by the outlet as
+it is handed over: the serial is the outlet's per-view counter — the
+delivery order, which the outlet observes by construction — and the
+generation is the one last reported through
+`FrameOutlet::set_generation` (the default 0 stands for a source with no
+device to rebuild; the wgpu worker reports each fresh device generation
+at the rebuild). A frame never numbers itself: `RenderFrame` is pixels
+and an extent, and the gate's staleness rule is the library's
+bookkeeping, not the source's. `FrameGate` drops what goes backwards, so
+a frame from a superseded generation never reaches the presenter.
+
 ### The content-driven layer above the interface
 
 `Runtime` and `ViewHandle` live in `nsh-render-runtime` as the
@@ -470,8 +481,9 @@ A worker distinguishes four lifetimes:
 A restart reports the cause as an `error`, drops the `DeviceGeneration`
 (which drops buffers, fences and textures and closes the completion channel,
 so late callbacks go nowhere), backs off, acquires the domain's device,
-calls the scene's `teardown`/`setup` and reports `deviceReady` (first
-generation) or `deviceRecovered`.
+reports the fresh generation to the view's outlet
+(`FrameOutlet::set_generation`), calls the scene's `teardown`/`setup` and
+reports `deviceReady` (first generation) or `deviceRecovered`.
 
 ## Control plane and data plane
 

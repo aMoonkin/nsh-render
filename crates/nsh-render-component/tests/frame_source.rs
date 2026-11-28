@@ -13,7 +13,7 @@
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use nsh_render_component::gated_frame_sink;
@@ -23,15 +23,10 @@ use nsh_render_core::{
     SourceCapabilities, SourceView, TARGET_SLOTS, ViewBinding,
 };
 
-/// A solid-color CPU frame of `size`.
-fn frame(size: PhysicalSize, serial: u64) -> Frame {
+/// A solid-color CPU frame of `size`. The outlet stamps the serial.
+fn frame(size: PhysicalSize) -> Frame {
     let texels = size.width as usize * size.height as usize;
-    Frame::Readback(RenderFrame {
-        pixels: vec![0xAB; texels * 4],
-        size,
-        serial,
-        generation: 1,
-    })
+    Frame::Readback(RenderFrame::new(vec![0xAB; texels * 4], size))
 }
 
 /// The host side both platform hosts build: the liveness gate in front of
@@ -117,7 +112,6 @@ struct DrivenView {
     outlet: FrameOutlet,
     visible: AtomicBool,
     size: Mutex<PhysicalSize>,
-    serial: AtomicU64,
     shutdown: AtomicBool,
 }
 
@@ -140,8 +134,7 @@ impl DrivenView {
         if size.width == 0 || size.height == 0 {
             return;
         }
-        let serial = self.serial.fetch_add(1, Ordering::AcqRel) + 1;
-        self.outlet.present(frame(size, serial));
+        self.outlet.present(frame(size));
     }
 }
 
@@ -159,7 +152,6 @@ impl FrameSource for DrivenSource {
             outlet: view.outlet,
             visible: AtomicBool::new(true),
             size: Mutex::new(view.size),
-            serial: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
         });
         self.views
@@ -214,7 +206,6 @@ struct PushingView {
     outlet: FrameOutlet,
     visible: AtomicBool,
     size: Mutex<PhysicalSize>,
-    serial: AtomicU64,
     /// The pumps that found no credit: backpressure respected.
     starved: AtomicUsize,
     shutdown: AtomicBool,
@@ -259,8 +250,7 @@ impl PushingView {
             self.starved.fetch_add(1, Ordering::AcqRel);
             return;
         };
-        let serial = self.serial.fetch_add(1, Ordering::AcqRel) + 1;
-        self.outlet.deliver(lease, frame(size, serial));
+        self.outlet.deliver(lease, frame(size));
     }
 }
 
@@ -278,7 +268,6 @@ impl FrameSource for PushingSource {
             outlet: view.outlet,
             visible: AtomicBool::new(true),
             size: Mutex::new(view.size),
-            serial: AtomicU64::new(0),
             starved: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
         });
@@ -348,7 +337,7 @@ impl FrameSource for SixMethodSource {
         // The first frame goes out on attach: the pushing rule — credit
         // first, then deliver — is the only bookkeeping the source owns.
         if let Some(lease) = binding.outlet.acquire() {
-            binding.outlet.deliver(lease, frame(binding.size, 1));
+            binding.outlet.deliver(lease, frame(binding.size));
         }
         AttachedView::new(Arc::new(SixMethodView))
     }

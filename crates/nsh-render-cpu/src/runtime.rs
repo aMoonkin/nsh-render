@@ -19,10 +19,6 @@ use nsh_render_scene::{DrawId, Frame as DrawFrame, Pick, PickResult, Scene, View
 
 use crate::raster;
 
-/// The generation every software frame reports. The backend owns no device
-/// that could be lost or replaced, so the generation never changes.
-const GENERATION: u64 = 1;
-
 /// The bound on one view's pending updates, the same default the wgpu
 /// backend's `WgpuOptions` uses.
 const UPDATE_CAPACITY: usize = 4096;
@@ -150,7 +146,6 @@ impl<S: Scene + Send> Runtime for CpuRuntime<S> {
                     control: worker_control,
                     shutdown: worker_shutdown,
                     dirty: worker_dirty,
-                    serial: 0,
                     last_render_now: None,
                 }
                 .run()
@@ -408,7 +403,6 @@ struct Worker<S> {
     control: Arc<ViewControl>,
     shutdown: Arc<AtomicBool>,
     dirty: Arc<AtomicBool>,
-    serial: u64,
     last_render_now: Option<f64>,
 }
 
@@ -498,7 +492,6 @@ impl<S: Scene> Worker<S> {
             self.dirty.store(true, Ordering::Release);
             return;
         }
-        self.serial += 1;
         let pixels = raster::rasterize(&frame, size);
         if !frame.picks().is_empty() {
             // The id buffer exists only for a frame that owes a pick, and
@@ -506,12 +499,10 @@ impl<S: Scene> Worker<S> {
             let ids = raster::rasterize_ids(&frame, size);
             self.answer_picks(&frame, &view, Some(&ids));
         }
-        self.frames.present(Frame::Readback(RenderFrame {
-            pixels,
-            size,
-            serial: self.serial,
-            generation: GENERATION,
-        }));
+        // The backend rebuilds no device: the outlet stamps the serial and
+        // the default generation stands.
+        self.frames
+            .present(Frame::Readback(RenderFrame::new(pixels, size)));
         self.last_render_now = Some(now);
     }
 

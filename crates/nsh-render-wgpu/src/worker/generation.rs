@@ -36,9 +36,10 @@ pub(crate) fn stats_snapshot(
     stats
 }
 
-/// One frame completion of the current generation: slot index, frame serial,
-/// when the completion callback fired, and the map/submission result.
-pub(crate) type Completion = (usize, u64, Instant, Result<(), String>);
+/// One frame completion of the current generation: slot index, when the
+/// completion callback fired, and the map/submission result. The frame's
+/// identity is the outlet's to stamp, so a completion carries no serial.
+pub(crate) type Completion = (usize, Instant, Result<(), String>);
 
 /// Everything derived from one device generation: the target pool, the
 /// generation's texel readback service and the shared context, plus the

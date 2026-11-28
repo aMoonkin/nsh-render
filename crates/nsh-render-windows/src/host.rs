@@ -371,7 +371,7 @@ impl<S: FrameSource> WindowsHost<S> {
                 if state
                     .bitmap
                     .as_ref()
-                    .is_some_and(|cached| cached.generation != frame.generation)
+                    .is_some_and(|cached| cached.generation != delivery.generation())
                 {
                     state.bitmap = None;
                 }
@@ -382,10 +382,12 @@ impl<S: FrameSource> WindowsHost<S> {
                 if let Some(bitmap) = frame_bitmap(dc, frame, scale) {
                     state.bitmap = Some(CachedBitmap {
                         bitmap,
-                        generation: frame.generation,
+                        generation: delivery.generation(),
                     });
                 }
-                let capture = state.capture.take_if(|capture| capture.wants(frame.serial));
+                let capture = state
+                    .capture
+                    .take_if(|capture| capture.wants(delivery.serial()));
                 if let Some(capture) = capture {
                     capture_frame(capture.path(), frame);
                 }

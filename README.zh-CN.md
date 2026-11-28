@@ -71,6 +71,11 @@ nsh_render::register_source(components, "app.viewport", MyEngine);
 就是这样。`Pushing` 表示源自己跑循环：产出前先取 lease，帧就绪后 deliver，最多
 领先 presenter 一个池子的槽位。视图隐藏或尺寸为零时收不到工作。
 
+帧自身不带身份：每个 delivery 的身份由 outlet 盖上——视图的 serial，以及最近
+一次通过 `FrameOutlet::set_generation` 上报的 generation（只有会重建设备的渲染
+器才上报，在重建时）。源从不自己编号帧；属于已废弃设备代的帧永远到不了
+presenter。
+
 更新通道对任何 source 开放：`AttachedView::new(view).with_updates(sink)` 会
 收到该视图的 props、命令和输入——场景词汇的 scene 收到的也是这条流；
 只用 `new(view)` 则宿主丢弃它们。拾取归 source 自己：契约里的 `Pick` 和

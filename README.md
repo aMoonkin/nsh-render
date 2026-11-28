@@ -79,6 +79,12 @@ its own loop: it takes a lease before producing a frame and delivers when the
 frame is ready, so it never runs more than the pool's slots ahead of the
 presenter. Hidden and zero-sized views receive no work.
 
+A frame carries no identity of its own: the outlet stamps every delivery
+with the view's serial and with the generation last reported through
+`FrameOutlet::set_generation` — only a renderer that rebuilds its device
+reports one, at the rebuild. A source never numbers its own frames, and a
+frame from a superseded device generation never reaches the presenter.
+
 The update channel is open to any source: `AttachedView::new(view)
 .with_updates(sink)` receives the view's props, commands and input in
 order — the same stream the scene vocabulary's scenes receive; `new(view)`

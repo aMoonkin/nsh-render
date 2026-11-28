@@ -1,0 +1,18 @@
+[package]
+name = "nsh-minimal-source-native"
+description = "The minimal frame source: one pushing CPU gradient view."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# The facade with no default features: the bridge contract, the
+# `components!` macro and `register_source`, and no renderer in the graph
+# (a path dependency: `default-features` cannot override a workspace one).
+# `nsh-core` backs the `components!` registration entries.
+[dependencies]
+nsh-core.workspace = true
+nsh-render = { path = "../../../crates/nsh-render", default-features = false }

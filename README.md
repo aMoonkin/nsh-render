@@ -20,58 +20,53 @@ A `FrameSource` produces `Frame` values for a view: CPU pixels on any
 platform, an IOSurface on Apple platforms, a shared D3D12 texture on Windows.
 The host owns the view and the presenter; the source owns the device, its
 resources and, unless it asks to be driven, its loop. Registration is
-`register_source`.
+`register_source` inside one `components!` body.
 
 ```rust
 use std::sync::Arc;
-
 use nsh_render::{
-    AttachedView, FrameClock, FrameSource, PhysicalSize, SourceCapabilities, SourceView,
-    ViewBinding,
+    AttachedView, Frame, FrameClock, FrameSource, PhysicalSize, RenderFrame,
+    SourceCapabilities, SourceView, ViewBinding,
 };
 
-struct MyEngine; // a Vulkan, Metal or custom renderer
+struct Vulkan; // the engine the application already owns
 
-impl FrameSource for MyEngine {
-    fn capabilities(&self) -> SourceCapabilities {
-        // CPU frames everywhere; IOSURFACE or SHARED_TEXTURE where the platform
-        // can present them.
-        SourceCapabilities::default()
-    }
-
-    fn clock(&self) -> FrameClock {
-        FrameClock::Pushing
-    }
-
+impl FrameSource for Vulkan {
+    fn capabilities(&self) -> SourceCapabilities { SourceCapabilities::default() }
+    fn clock(&self) -> FrameClock { FrameClock::Pushing }
     fn attach(&self, binding: ViewBinding) -> AttachedView {
-        // The engine's loop for this view:
-        //   1. wait until the view is visible and non-empty,
-        //   2. take a lease with `binding.outlet.acquire()` (none: skip),
-        //   3. render into an image it owns,
-        //   4. call `binding.outlet.deliver(lease, frame)`.
-        // `.with_updates(sink)` receives the view's props, commands and input.
-        AttachedView::new(Arc::new(MyView))
+        AttachedView::new(VulkanView::retarget(binding)) // the loop owns the rest
     }
 }
 
-struct MyView;
+struct VulkanView;
 
-impl SourceView for MyView {
-    fn set_visible(&self, visible: bool) {}
-    fn resize(&self, size: PhysicalSize) {}
-    fn shutdown(&self) {}
+impl SourceView for VulkanView {
+    fn set_visible(&self, visible: bool) { /* pause the loop */ }
+    fn resize(&self, size: PhysicalSize) { /* rebuild the target */ }
+    fn shutdown(&self) { /* stop producing for this view */ }
 }
+
+nsh_render::components!(fn register(components: &nsh_render::native::Components) {
+    nsh_render::register_source(components, "app.viewport", Vulkan);
+});
 ```
 
+And the loop, inside the engine:
+
 ```rust
-nsh_render::register_source(components, "app.viewport", MyEngine);
+let Some(lease) = outlet.acquire() else { continue }; // backpressure
+let pixels = engine.render(size);
+outlet.deliver(lease, Frame::Readback(RenderFrame::new(pixels, size)));
 ```
 
 Six methods across two traits — three on `FrameSource`, three on
-`SourceView` — are a complete source. `set_visible`, `resize` and
+`SourceView` — two structs and one registration: no serial, no
+generation, no id, no platform cfg. `set_visible`, `resize` and
 `shutdown` are required because they gate production; `id` and the loop
 refinements (`set_continuous`, `set_frame_rate`, `set_scale_factor`) are
-defaults the library already answers better.
+defaults the library already answers better. `examples/minimal-source`
+runs this shape end to end against a CPU gradient.
 
 `FrameClock::Driven` means the host calls `tick(now, interval)` and the source
 draws then; the wgpu backend works this way. `Pushing` means the source keeps

@@ -15,57 +15,53 @@
 
 `FrameSource` 为视图产出 `Frame`：任何平台都可以交 CPU 像素，Apple 平台交
 IOSurface，Windows 交共享的 D3D12 纹理。宿主管视图和 presenter；源管设备、资源
-和自己的循环，除非它选择被驱动。注册用 `register_source`。
+和自己的循环，除非它选择被驱动。注册用 `components!` 主体里的
+`register_source`。
 
 ```rust
 use std::sync::Arc;
-
 use nsh_render::{
-    AttachedView, FrameClock, FrameSource, PhysicalSize, SourceCapabilities, SourceView,
-    ViewBinding,
+    AttachedView, Frame, FrameClock, FrameSource, PhysicalSize, RenderFrame,
+    SourceCapabilities, SourceView, ViewBinding,
 };
 
-struct MyEngine; // a Vulkan, Metal or custom renderer
+struct Vulkan; // the engine the application already owns
 
-impl FrameSource for MyEngine {
-    fn capabilities(&self) -> SourceCapabilities {
-        // CPU frames everywhere; IOSURFACE or SHARED_TEXTURE where the platform
-        // can present them.
-        SourceCapabilities::default()
-    }
-
-    fn clock(&self) -> FrameClock {
-        FrameClock::Pushing
-    }
-
+impl FrameSource for Vulkan {
+    fn capabilities(&self) -> SourceCapabilities { SourceCapabilities::default() }
+    fn clock(&self) -> FrameClock { FrameClock::Pushing }
     fn attach(&self, binding: ViewBinding) -> AttachedView {
-        // The engine's loop for this view:
-        //   1. wait until the view is visible and non-empty,
-        //   2. take a lease with `binding.outlet.acquire()` (none: skip),
-        //   3. render into an image it owns,
-        //   4. call `binding.outlet.deliver(lease, frame)`.
-        // `.with_updates(sink)` receives the view's props, commands and input.
-        AttachedView::new(Arc::new(MyView))
+        AttachedView::new(VulkanView::retarget(binding)) // the loop owns the rest
     }
 }
 
-struct MyView;
+struct VulkanView;
 
-impl SourceView for MyView {
-    fn set_visible(&self, visible: bool) {}
-    fn resize(&self, size: PhysicalSize) {}
-    fn shutdown(&self) {}
+impl SourceView for VulkanView {
+    fn set_visible(&self, visible: bool) { /* pause the loop */ }
+    fn resize(&self, size: PhysicalSize) { /* rebuild the target */ }
+    fn shutdown(&self) { /* stop producing for this view */ }
 }
+
+nsh_render::components!(fn register(components: &nsh_render::native::Components) {
+    nsh_render::register_source(components, "app.viewport", Vulkan);
+});
 ```
+
+循环在引擎内部：
 
 ```rust
-nsh_render::register_source(components, "app.viewport", MyEngine);
+let Some(lease) = outlet.acquire() else { continue }; // backpressure
+let pixels = engine.render(size);
+outlet.deliver(lease, Frame::Readback(RenderFrame::new(pixels, size)));
 ```
 
-两个 trait 共六个方法——`FrameSource` 三个、`SourceView` 三个——就是一个
-完整的源。`set_visible`、`resize`、`shutdown` 是必需方法，因为它们决定
-产出与否；`id` 和循环细化（`set_continuous`、`set_frame_rate`、
+两个 trait 共六个方法——`FrameSource` 三个、`SourceView` 三个——两个
+struct、一次注册：没有 serial，没有 generation，没有 id，没有按平台的
+cfg。`set_visible`、`resize`、`shutdown` 是必需方法，因为它们决定产出
+与否；`id` 和循环细化（`set_continuous`、`set_frame_rate`、
 `set_scale_factor`）都有默认值，由库来回答更合适。
+`examples/minimal-source` 以一个 CPU 渐变从头到尾跑通了这个形态。
 
 `FrameClock::Driven` 表示宿主调用 `tick(now, interval)` 时源才绘制，wgpu 后端
 就是这样。`Pushing` 表示源自己跑循环：产出前先取 lease，帧就绪后 deliver，最多

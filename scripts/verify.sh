@@ -271,7 +271,8 @@ check_dependency_direction() {
 step "format" cargo fmt -p nsh-render -p nsh-render-core -p nsh-render-cpu \
     -p nsh-render-runtime -p nsh-render-scene -p nsh-render-scene-wgpu \
     -p nsh-render-wgpu -p nsh-render-component -p nsh-render-macos \
-    -p nsh-render-windows -p nsh-render-web -p nsh-dcc-demo-native -- --check
+    -p nsh-render-windows -p nsh-render-web -p nsh-dcc-demo-native \
+    -p nsh-minimal-source-native -- --check
 step "clippy" cargo clippy --workspace --all-targets -- -D warnings
 if [ "$PORTABLE" = 1 ]; then
     # A hosted runner has no Metal or DX12 device, so the crates that

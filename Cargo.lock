@@ -1488,6 +1488,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-minimal-source-native"
+version = "0.1.0"
+dependencies = [
+ "nsh-core",
+ "nsh-render",
+]
+
+[[package]]
 name = "nsh-platform-apple"
 version = "0.6.0"
 dependencies = [

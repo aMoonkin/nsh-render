@@ -372,6 +372,51 @@ A Vulkan, Metal or custom-engine user, step by step:
 4. Register it in the crate's one `components!` body:
    `nsh_render::register_source(components, name, source)`.
 
+In one screen, the complete minimum a Vulkan application writes
+(`examples/minimal-source` is the runnable form, trading the Vulkan
+engine for a CPU gradient loop):
+
+```rust
+use std::sync::Arc;
+use nsh_render::{
+    AttachedView, Frame, FrameClock, FrameSource, PhysicalSize, RenderFrame,
+    SourceCapabilities, SourceView, ViewBinding,
+};
+
+struct Vulkan; // the engine the application already owns
+
+impl FrameSource for Vulkan {
+    fn capabilities(&self) -> SourceCapabilities { SourceCapabilities::default() }
+    fn clock(&self) -> FrameClock { FrameClock::Pushing }
+    fn attach(&self, binding: ViewBinding) -> AttachedView {
+        AttachedView::new(VulkanView::retarget(binding)) // the loop owns the rest
+    }
+}
+
+struct VulkanView;
+
+impl SourceView for VulkanView {
+    fn set_visible(&self, visible: bool) { /* pause the loop */ }
+    fn resize(&self, size: PhysicalSize) { /* rebuild the target */ }
+    fn shutdown(&self) { /* stop producing for this view */ }
+}
+
+nsh_render::components!(fn register(components: &nsh_render::native::Components) {
+    nsh_render::register_source(components, "app.viewport", Vulkan);
+});
+```
+
+And the loop, inside the engine:
+
+```rust
+let Some(lease) = outlet.acquire() else { continue }; // backpressure
+let pixels = engine.render(size);
+outlet.deliver(lease, Frame::Readback(RenderFrame::new(pixels, size)));
+```
+
+Six methods, two structs, one registration. No serial, no generation, no
+id, no platform cfg.
+
 The interface is proven without a GPU backend
 (`crates/nsh-render-component/tests/frame_source.rs`): a driven and a
 pushing source depending on nothing but the contract produce CPU frames
@@ -415,6 +460,38 @@ meshes, no back-face culling. `nsh_render_wgpu::NeutralScene` adapts any
 `Scene` to the wgpu worker, and the facade's `register_component` wraps an
 application scene in it; a scene with business events (a click selects a
 draw) implements `SceneEvents` next to `Scene`.
+
+In one screen, the complete minimum a scene application writes
+(`register_component` here; P1-4 renames it `register_scene`):
+
+```rust
+use nsh_render::prelude::*;
+use nsh_render::scene::Frame;
+
+const IDENTITY: [[f32; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0],
+];
+
+struct Viewport { cube: Mesh, camera: [[f32; 4]; 4] }
+
+impl Scene for Viewport {
+    fn frame(&mut self, view: &View, frame: &mut Frame) -> Result<(), RenderError> {
+        frame.clear([0.05, 0.05, 0.07, 1.0]);
+        frame.set_camera(self.camera);
+        frame.draw(&self.cube, &Material {
+            base_color: [0.9, 0.45, 0.2, 1.0],
+            shading: Shading::Lambert,
+        }, IDENTITY);
+        Ok(())
+    }
+}
+
+nsh_render::components!(fn register(components: &nsh_render::native::Components) {
+    nsh_render::register_component(components, "app.viewport",
+        RenderOptions::default(), Viewport::new);
+});
+```
 
 ### Picking
 

@@ -1,0 +1,5 @@
+{
+  "name": "NSH Render Minimal Source",
+  "id": "dev.nsh.render.minimalsource",
+  "rust": "native"
+}

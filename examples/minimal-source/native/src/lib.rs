@@ -7,6 +7,11 @@
 //! platforms the registration body reaches the platform's component
 //! registry; on the web it fills `nsh_render::Components`, and the crate's
 //! `#[native_module]` exports the host class TSX mounts.
+//!
+//! Every other target has neither a host nor a registry, so the crate
+//! compiles empty there, like the platform crates.
+
+#![cfg(any(target_os = "macos", target_os = "windows", target_arch = "wasm32"))]
 
 use nsh_core::prelude::*;
 

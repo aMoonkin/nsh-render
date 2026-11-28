@@ -771,6 +771,24 @@ bare-source path packages with `nsh package --target web
 examples/minimal-source`; the packaged page's `<Image>` presents the
 source's PNG frames.
 
+## Example crates
+
+An example under `examples/` is an NSH application and a Rust crate at once.
+`cargo check` sees only the crate: it does not know that the crate needs a
+`#[native_module]` (the app contract), nor that the TSX has to import and
+bundle. `scripts/check-apps.sh` runs `nsh check` and `nsh build` on both
+examples, and `scripts/verify.sh` calls it, so an app that would not start
+fails before a push rather than at run time.
+
+`components!` emits its registration entries for macOS, Windows and the web.
+On any other target nothing uses the application's own items, and `clippy -D
+warnings` reports them as dead code. An example whose contents are only
+reachable through those entries gates the whole crate,
+`#![cfg(any(target_os = "macos", target_os = "windows", target_arch =
+"wasm32"))]`, the way the platform crates do. The hosted Linux runner is
+what enforces this: no such toolchain is installed on the development Mac, so
+this class of break reaches CI and not the local run.
+
 ## Review checklist
 
 - GPU pass resources belong to the scene (a `WgpuScene`) or to the neutral

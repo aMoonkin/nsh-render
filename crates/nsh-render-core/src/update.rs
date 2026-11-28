@@ -7,7 +7,21 @@ use serde_json::Value as JsonValue;
 use crate::error::RenderError;
 use crate::input::{PointerPhase, RenderInput};
 
-/// An ordered business update delivered to a scene before its next frame.
+/// A thread-safe destination for a view's ordered updates and input.
+///
+/// This is the bridge's update channel, open to any source: the host
+/// forwards the view's props, commands and input to whatever
+/// [`crate::AttachedView::updates`] returns, and drops them when that is
+/// `None`.
+pub type UpdateSink = Arc<dyn Fn(RenderUpdate) + Send + Sync + 'static>;
+
+/// The bound a bare frame source reports for [`FrameSource::update_capacity`]
+/// — the same default the backends' workers use.
+///
+/// [`FrameSource::update_capacity`]: crate::FrameSource::update_capacity
+pub const DEFAULT_UPDATE_CAPACITY: usize = 4096;
+
+/// An ordered update delivered to a view's update channel.
 ///
 /// Props and animated values are *state*: a later write to the same name
 /// supersedes an earlier one, so adjacent writes of one name may coalesce
@@ -20,7 +34,7 @@ use crate::input::{PointerPhase, RenderInput};
 /// distance travelled accumulates).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub enum SceneUpdate {
+pub enum RenderUpdate {
     /// A native-component property changed. `None` removes it.
     Prop {
         /// The application-defined property name.
@@ -53,9 +67,64 @@ pub enum SceneUpdate {
     Input(RenderInput),
 }
 
+impl RenderUpdate {
+    /// Reads this update as a write to the prop `name`: `Some(Some(value))`
+    /// sets it, `Some(None)` removes it, and `None` means this update is
+    /// not a write to `name`.
+    ///
+    /// Names stay strings and values stay JSON, because that is what the
+    /// wire carries; the accessors are the daily convenience over matching
+    /// raw variants, not a schema.
+    pub fn prop(&self, name: &str) -> Option<Option<&JsonValue>> {
+        match self {
+            Self::Prop { name: prop, value } if &**prop == name => Some(value.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// Reads this update as the command `name`: its arguments, or `None`
+    /// when this update is not that command.
+    pub fn command(&self, name: &str) -> Option<&JsonValue> {
+        match self {
+            Self::Command {
+                name: command,
+                args,
+            } if &**command == name => Some(args),
+            _ => None,
+        }
+    }
+
+    /// The input this update carries, or `None` when it is not input.
+    pub fn input(&self) -> Option<&RenderInput> {
+        match self {
+            Self::Input(input) => Some(input),
+            _ => None,
+        }
+    }
+
+    /// Reads this update as the animated number `name`: its new value, or
+    /// `None` when this update is not that animated number.
+    pub fn animated_number(&self, name: &str) -> Option<f64> {
+        match self {
+            Self::AnimatedNumber { name: prop, value } if &**prop == name => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Reads this update as the animated color `name`: its new packed ARGB
+    /// value (`0xAARRGGBB`), or `None` when this update is not that
+    /// animated color.
+    pub fn animated_color(&self, name: &str) -> Option<u32> {
+        match self {
+            Self::AnimatedColor { name: prop, value } if &**prop == name => Some(*value),
+            _ => None,
+        }
+    }
+}
+
 /// A bounded queue that preserves business-update order.
 ///
-/// Coalescing follows the state/event split of [`SceneUpdate`], comparing
+/// Coalescing follows the state/event split of [`RenderUpdate`], comparing
 /// each new update with the last queued one only:
 ///
 /// - Two adjacent `Prop` updates of one name coalesce into the latest
@@ -70,7 +139,7 @@ pub enum SceneUpdate {
 /// unchanged and a full queue reports `ERR_NSH_QUOTA_EXCEEDED`.
 #[derive(Debug)]
 pub struct UpdateQueue {
-    updates: Vec<SceneUpdate>,
+    updates: Vec<RenderUpdate>,
     capacity: usize,
 }
 
@@ -90,15 +159,15 @@ impl UpdateQueue {
     }
 
     /// Appends an update or reports an explicit quota error.
-    pub fn push(&mut self, update: SceneUpdate) -> Result<(), RenderError> {
+    pub fn push(&mut self, update: RenderUpdate) -> Result<(), RenderError> {
         if let Some(last) = self.updates.last_mut() {
             match (last, &update) {
                 // Props are state: a later write to one name supersedes the
                 // earlier one, so two adjacent writes coalesce into the
                 // latest — a `None` (removal) is the latest write too.
                 (
-                    SceneUpdate::Prop { name, value },
-                    SceneUpdate::Prop {
+                    RenderUpdate::Prop { name, value },
+                    RenderUpdate::Prop {
                         name: next_name,
                         value: next_value,
                     },
@@ -108,8 +177,8 @@ impl UpdateQueue {
                 }
                 // Animated values are state the same way.
                 (
-                    SceneUpdate::AnimatedNumber { name, value },
-                    SceneUpdate::AnimatedNumber {
+                    RenderUpdate::AnimatedNumber { name, value },
+                    RenderUpdate::AnimatedNumber {
                         name: next_name,
                         value: next_value,
                     },
@@ -118,8 +187,8 @@ impl UpdateQueue {
                     return Ok(());
                 }
                 (
-                    SceneUpdate::AnimatedColor { name, value },
-                    SceneUpdate::AnimatedColor {
+                    RenderUpdate::AnimatedColor { name, value },
+                    RenderUpdate::AnimatedColor {
                         name: next_name,
                         value: next_value,
                     },
@@ -128,8 +197,8 @@ impl UpdateQueue {
                     return Ok(());
                 }
                 (
-                    SceneUpdate::Input(RenderInput::Pointer(previous)),
-                    SceneUpdate::Input(RenderInput::Pointer(next)),
+                    RenderUpdate::Input(RenderInput::Pointer(previous)),
+                    RenderUpdate::Input(RenderInput::Pointer(next)),
                 ) => {
                     // Two adjacent moves of one pointer coalesce only while the
                     // whole button/modifier/device context matches: a move of the
@@ -168,7 +237,7 @@ impl UpdateQueue {
     }
 
     /// Takes all pending updates in their original order.
-    pub fn drain(&mut self) -> Vec<SceneUpdate> {
+    pub fn drain(&mut self) -> Vec<RenderUpdate> {
         std::mem::take(&mut self.updates)
     }
 

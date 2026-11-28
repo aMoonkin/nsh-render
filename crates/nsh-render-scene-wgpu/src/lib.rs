@@ -1,6 +1,6 @@
 //! The backend-neutral scene vocabulary on wgpu.
 //!
-//! [`SceneRenderer`] records a [`nsh_render_core::scene::Frame`] draw list
+//! [`SceneRenderer`] records a [`nsh_render_scene::Frame`] draw list
 //! onto a wgpu color target: one pipeline per shading mode, one line
 //! pipeline, a depth buffer and a per-draw uniform slot (model matrix and
 //! color). Meshes upload once per device generation and are cached by
@@ -11,7 +11,7 @@
 //! raw wgpu handles, so the native render worker (`nsh-render-wgpu`) and the
 //! web presenter (`nsh-render-web`) share this one implementation. The scene
 //! type stays backend-neutral; wgpu types appear only on this side of the
-//! seam.
+//! interface.
 
 use std::{
     collections::{HashMap, hash_map::DefaultHasher},
@@ -19,10 +19,8 @@ use std::{
     num::NonZeroU64,
 };
 
-use nsh_render_core::{
-    PhysicalSize,
-    scene::{Draw, Frame as SceneFrame, Mesh, Shading},
-};
+use nsh_render_core::PhysicalSize;
+use nsh_render_scene::{Draw, Frame as SceneFrame, Mesh, Shading};
 use wgpu::util::DeviceExt;
 
 const SHADER: &str = include_str!("neutral.wgsl");

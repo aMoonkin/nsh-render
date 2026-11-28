@@ -1,0 +1,9 @@
+{
+  "name": "nsh-render",
+  "private": true,
+  "type": "module",
+  "types": "render-component.ts",
+  "exports": {
+    ".": "./render-component.ts"
+  }
+}

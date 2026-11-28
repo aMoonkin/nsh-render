@@ -22,21 +22,27 @@ impl PhysicalSize {
 }
 
 /// A complete premultiplied-RGBA frame ready for a platform presenter.
+///
+/// A frame carries no identity of its own: the [`crate::FrameOutlet`]
+/// stamps the serial and the generation when the frame is delivered.
 #[derive(Debug, Clone, Default)]
 pub struct RenderFrame {
     /// Tightly packed RGBA8 pixels.
     pub pixels: Vec<u8>,
     /// The frame's physical extent.
     pub size: PhysicalSize,
-    /// A monotonically increasing render serial.
-    pub serial: u64,
-    /// The device/context generation that produced the frame.
-    pub generation: u64,
+}
+
+impl RenderFrame {
+    /// A frame of `pixels`, tightly packed, with the physical extent `size`.
+    pub fn new(pixels: Vec<u8>, size: PhysicalSize) -> Self {
+        Self { pixels, size }
+    }
 }
 
 /// Presenter-side staleness check for `(serial, generation)` frames.
 ///
-/// Device recovery bumps the generation while the worker keeps serials
+/// Device recovery bumps the generation while the outlet keeps serials
 /// increasing, so a frame is current only when it belongs to the newest
 /// generation seen and does not go backwards within it. A frame from an
 /// older generation must never reach the presenter: `accept` drops it here.

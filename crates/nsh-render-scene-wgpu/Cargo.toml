@@ -11,4 +11,5 @@ license.workspace = true
 # wasm32 and on Windows.
 [dependencies]
 nsh-render-core.workspace = true
+nsh-render-scene.workspace = true
 wgpu.workspace = true

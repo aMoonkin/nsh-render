@@ -4,7 +4,7 @@
 //! The Windows view tree leaves mouse events to the view, so the TSX side
 //! forwards one `pointer` command per event:
 //! `{ phase, x, y, button, pressed, modifiers }`. The adapter turns that
-//! stream into the scene's ordered pointer phases, deltas included, so the
+//! stream into the update channel's ordered pointer phases, deltas included, so the
 //! TypeScript side keeps no drag state. A right press starts its gesture on
 //! the first move (the host opens the context menu instead of reporting the
 //! press); a lost release ends it as a cancel.
@@ -59,7 +59,7 @@ static UNKNOWN_PHASE_WARNED: AtomicBool = AtomicBool::new(false);
 /// The pointer adapter of one viewport.
 #[derive(Default)]
 pub struct PointerAdapter {
-    /// Where the pointer last was, for the scene's deltas.
+    /// Where the pointer last was, for the view's deltas.
     at: Option<[f32; 2]>,
     /// The button the current gesture runs for, if any.
     button: Option<PointerButton>,
@@ -76,7 +76,7 @@ impl PointerAdapter {
         self.button
     }
 
-    /// Converts one `pointer` command into the scene's pointer transitions.
+    /// Converts one `pointer` command into the view's pointer transitions.
     /// A malformed command or an unknown button is rejected (and warned
     /// about once) instead of becoming a wrong gesture.
     pub fn updates(&mut self, args: &JsonValue) -> Vec<PointerInput> {
@@ -226,7 +226,7 @@ fn pointer(
     }
 }
 
-/// The JS `{shift, control, alt, platform}` object as the scene's
+/// The JS `{shift, control, alt, platform}` object as the view's
 /// modifiers.
 fn pointer_modifiers(modifiers: Option<&JsonValue>) -> Modifiers {
     let held = |name: &str| {
@@ -243,7 +243,7 @@ fn pointer_modifiers(modifiers: Option<&JsonValue>) -> Modifiers {
     }
 }
 
-/// The JS `MouseButton` name as the scene's button. An unknown name is not
+/// The JS `MouseButton` name as the view's button. An unknown name is not
 /// a left button: it is rejected and warned about once.
 fn pointer_button(name: &str) -> Option<PointerButton> {
     match name {

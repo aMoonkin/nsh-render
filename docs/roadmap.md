@@ -243,7 +243,7 @@ side has consumed a frame, placement/clip/opacity, device loss and a
 readback fallback.
 
 **Today.** `crates/nsh-render-windows` registers a scene through the same
-`register_component` contract as macOS. Frames take one of two paths, and
+`register_scene` contract as macOS. Frames take one of two paths, and
 `frameStats.presentMode` names the one in use:
 
 - **Shared texture (`sharedTexture`).** When the worker's D3D12 device sits
@@ -336,7 +336,7 @@ detection. GTK and wgpu may not share a device or even a graphics API, so
 the readback path stays.
 
 **Today.** No Linux presenter crate exists, but the contract it will
-consume does: the frame-source seam (`FrameSource`, `SourceCapabilities`,
+consume does: the frame-source interface (`FrameSource`, `SourceCapabilities`,
 `FrameKinds` in `nsh-render-core/src/source.rs`; see *Frame sources* in
 `docs/architecture.md`) is what a Linux host crate registers against,
 `FrameKinds::DMA_BUF` is already declared, and `nsh-render-wgpu` attaches
@@ -492,7 +492,7 @@ the viewport, shared `paused`/`renderScale`/`frameRate` props, shared
 `onError`/`onFrameStats` events, generated TypeScript declarations, a
 capture API and a reset/recovery API.
 
-**Today.** `register_component` plus `#[native_components(macos)]` registers a
+**Today.** `register_scene` plus `#[native_components(macos)]` registers a
 scene factory as a native component (`crates/nsh-render-macos/src/host.rs`,
 `examples/dcc-demo/native/src/lib.rs`). The `paused` prop is already
 handled by the host rather than the scene, the host emits `error` and

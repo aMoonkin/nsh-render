@@ -1,0 +1,10 @@
+[package]
+name = "nsh-render-scene"
+description = "The starter scene vocabulary for nsh-render: what one frame draws, never how."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nsh-render-core.workspace = true

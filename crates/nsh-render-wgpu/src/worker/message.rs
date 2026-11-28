@@ -1,6 +1,6 @@
 //! The messages a worker's channel carries.
 
-use nsh_render_core::SceneUpdate;
+use nsh_render_core::RenderUpdate;
 use std::time::Instant;
 
 /// What a worker's channel carries. `Tick` and `Wake` are the clock's and
@@ -10,7 +10,7 @@ use std::time::Instant;
 /// worker and the clock read directly.
 #[derive(Debug)]
 pub(crate) enum WorkerMessage {
-    Update(SceneUpdate),
+    Update(RenderUpdate),
     /// One vsync of the domain's logical clock: the platform clock's
     /// timestamp and the vsync's period, both in seconds, and when the
     /// domain queued the tick (the pacing log's latency base).

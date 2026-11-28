@@ -38,8 +38,8 @@ impl WgpuScene for TestScene {
         Ok(())
     }
 
-    fn update(&mut self, _cx: &WgpuContext, update: SceneUpdate) -> Result<(), RenderError> {
-        if let SceneUpdate::Command { args, .. } = update {
+    fn update(&mut self, _cx: &WgpuContext, update: RenderUpdate) -> Result<(), RenderError> {
+        if let RenderUpdate::Command { args, .. } = update {
             self.updates
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -96,7 +96,7 @@ impl Rig {
     }
 
     fn update(&self, sequence: u64) {
-        self.handle.update(SceneUpdate::Command {
+        self.handle.update(RenderUpdate::Command {
             name: "seq".into(),
             args: sequence.into(),
         });

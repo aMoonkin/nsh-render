@@ -8,11 +8,13 @@ license.workspace = true
 
 [dependencies]
 nsh-render-core = { path = "../nsh-render-core" }
+nsh-render-runtime = { path = "../nsh-render-runtime", optional = true }
+nsh-render-scene = { path = "../nsh-render-scene", optional = true }
 nsh-render-wgpu = { path = "../nsh-render-wgpu", optional = true }
 nsh-render-component = { path = "../nsh-render-component", optional = true }
 
 # Re-exported for scene code: the one wgpu version the backend uses.
-wgpu.workspace = true
+wgpu = { workspace = true, optional = true }
 
 # The platform crates already compile as empty crates on other targets (all
 # their dependencies are target-gated), so they are unconditional
@@ -22,6 +24,16 @@ nsh-render-windows = { path = "../nsh-render-windows" }
 nsh-render-web = { path = "../nsh-render-web" }
 
 [features]
-default = ["wgpu", "component"]
-wgpu = ["dep:nsh-render-wgpu"]
+default = ["renderer", "component"]
+# The built-in-renderer mode. Today the only backend is wgpu; a second one
+# joins this list.
+renderer = ["wgpu"]
+# The wgpu backend: the hosting contract, the starter scene vocabulary, the
+# scene worker and the raw wgpu re-export it is built against.
+wgpu = [
+    "dep:nsh-render-runtime",
+    "dep:nsh-render-scene",
+    "dep:nsh-render-wgpu",
+    "dep:wgpu",
+]
 component = ["dep:nsh-render-component"]

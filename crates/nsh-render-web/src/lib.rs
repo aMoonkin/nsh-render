@@ -22,11 +22,9 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use nsh_render_core::{
-    PhysicalSize, RenderError,
-    protocol::codes,
-    scene::{self, Frame as SceneFrame},
-};
+use nsh_render_core::{PhysicalSize, RenderError, protocol::codes};
+use nsh_render_scene as scene;
+use nsh_render_scene::Frame as SceneFrame;
 use nsh_render_scene_wgpu::SceneRenderer;
 
 /// The offscreen target's format: RGBA8 bytes, exactly what `RenderFrame`

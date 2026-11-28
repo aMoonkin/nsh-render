@@ -1,9 +1,9 @@
 //! The neutral scene vocabulary renders the same picture on wgpu and on the
 //! software backend.
 //!
-//! Both runtimes drive the exact same `nsh_render_core::scene` draw list
+//! Both runtimes drive the exact same `nsh_render_scene` draw list
 //! (the phase-B cube-on-a-grid fixture, shared by path with the software
-//! golden test) through their real host seam. The images are compared per
+//! golden test) through their real host interface. The images are compared per
 //! pixel within a tolerance: the two rasterisers differ at triangle edges
 //! and on line coverage, so this is not a hash equality test.
 
@@ -12,19 +12,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsh_render_core::{
-    EventSink, FrameOutlet, FrameSink, RenderEvent, RenderOptions, Runtime as _, ViewHandle,
-};
+use nsh_render_core::{EventSink, FrameOutlet, FrameSink, RenderEvent};
 use nsh_render_cpu::CpuRuntime;
-use nsh_render_wgpu::{NeutralScene, SceneEvents, WgpuDeviceDomain, WgpuOptions, WgpuRuntime};
+use nsh_render_runtime::{RenderOptions, Runtime as _, ViewHandle};
+use nsh_render_wgpu::{NeutralScene, WgpuDeviceDomain, WgpuOptions, WgpuRuntime};
 
 #[path = "../../nsh-render-cpu/tests/support/scene.rs"]
 mod fixture;
 
 use fixture::{CubeOnGrid, SIZE};
-
-/// The fixture draws only; the neutral adapter's event hook stays empty.
-impl SceneEvents for CubeOnGrid {}
 
 /// The per-channel tolerance between the two rasterisers.
 const TOLERANCE: u8 = 24;

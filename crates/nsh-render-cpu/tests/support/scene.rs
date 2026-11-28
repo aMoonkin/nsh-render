@@ -3,10 +3,8 @@
 //! list. Not an integration test target: it lives one directory below
 //! `tests/` and is included with `#[path]`.
 
-use nsh_render_core::{
-    PhysicalSize, RenderError,
-    scene::{Frame, Lines, Material, Mesh, Scene, Shading, View},
-};
+use nsh_render_core::{PhysicalSize, RenderError};
+use nsh_render_scene::{Frame, Lines, Material, Mesh, Scene, Shading, View};
 
 pub const SIZE: PhysicalSize = PhysicalSize {
     width: 320,

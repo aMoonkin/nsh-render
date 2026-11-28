@@ -77,7 +77,9 @@ jobs:
           cache-on-failure: true
 
       - name: Test the portable crates
-        run: cargo test -p nsh-render-core -p nsh-render-cpu -p nsh-render-component
+        run: >-
+          cargo test -p nsh-render-core -p nsh-render-runtime -p nsh-render-scene
+          -p nsh-render-cpu -p nsh-render-component
 
       - name: Check every target of the Windows-facing crates
         run: >-

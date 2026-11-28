@@ -2,10 +2,10 @@
 
 # nsh-render
 
-A render viewport for [Native Shell](vendor/nsh) applications. Describe a
-frame with the backend-neutral `Scene` vocabulary and the framework draws it,
-or register a renderer you already own as a `FrameSource` and hand NSH its
-frames. Both run on the same host: NSH owns the native view, the render
+A render viewport for [Native Shell](vendor/nsh) applications. Register a
+renderer you already own as a `FrameSource` and hand NSH its frames, or
+describe a frame with the built-in `Scene` vocabulary and the framework
+draws it. Both run on the same host: NSH owns the native view, the render
 worker, the frame targets, input and presentation.
 
 The crates are 0.1.0 and unpublished; applications depend on this repository
@@ -14,14 +14,88 @@ macOS is where the code is developed and verified; Windows is cross-compiled
 on every full verify run and checked by hand on a second machine; the web
 presenter is an MVP.
 
+## Bring your own renderer
+
+A `FrameSource` produces `Frame` values for a view: CPU pixels on any
+platform, an IOSurface on Apple platforms, a shared D3D12 texture on Windows.
+The host owns the view and the presenter; the source owns the device, its
+resources and, unless it asks to be driven, its loop. Registration is
+`register_source` inside one `components!` body.
+
+```rust
+use std::sync::Arc;
+use nsh_render::{
+    AttachedView, Frame, FrameClock, FrameSource, PhysicalSize, RenderFrame,
+    SourceCapabilities, SourceView, ViewBinding,
+};
+
+struct Vulkan; // the engine the application already owns
+
+impl FrameSource for Vulkan {
+    fn capabilities(&self) -> SourceCapabilities { SourceCapabilities::default() }
+    fn clock(&self) -> FrameClock { FrameClock::Pushing }
+    fn attach(&self, binding: ViewBinding) -> AttachedView {
+        AttachedView::new(VulkanView::retarget(binding)) // the loop owns the rest
+    }
+}
+
+struct VulkanView;
+
+impl SourceView for VulkanView {
+    fn set_visible(&self, visible: bool) { /* pause the loop */ }
+    fn resize(&self, size: PhysicalSize) { /* rebuild the target */ }
+    fn shutdown(&self) { /* stop producing for this view */ }
+}
+
+nsh_render::components!(fn register(components: &nsh_render::native::Components) {
+    nsh_render::register_source(components, "app.viewport", Vulkan);
+});
+```
+
+And the loop, inside the engine:
+
+```rust
+let Some(lease) = outlet.acquire() else { continue }; // backpressure
+let pixels = engine.render(size);
+outlet.deliver(lease, Frame::Readback(RenderFrame::new(pixels, size)));
+```
+
+Six methods across two traits — three on `FrameSource`, three on
+`SourceView` — two structs and one registration: no serial, no
+generation, no id, no platform cfg. `set_visible`, `resize` and
+`shutdown` are required because they gate production; `id` and the loop
+refinements (`set_continuous`, `set_frame_rate`, `set_scale_factor`) are
+defaults the library already answers better. `examples/minimal-source`
+runs this shape end to end against a CPU gradient.
+
+`FrameClock::Driven` means the host calls `tick(now, interval)` and the source
+draws then; the wgpu backend works this way. `Pushing` means the source keeps
+its own loop: it takes a lease before producing a frame and delivers when the
+frame is ready, so it never runs more than the pool's slots ahead of the
+presenter. Hidden and zero-sized views receive no work.
+
+A frame carries no identity of its own: the outlet stamps every delivery
+with the view's serial and with the generation last reported through
+`FrameOutlet::set_generation` — only a renderer that rebuilds its device
+reports one, at the rebuild. A source never numbers its own frames, and a
+frame from a superseded device generation never reaches the presenter.
+
+The update channel is open to any source: `AttachedView::new(view)
+.with_updates(sink)` receives the view's props, commands and input in
+order — the same stream the scene vocabulary's scenes receive; `new(view)`
+alone has the host drop them. Picking is the source's own: the contract's
+`Pick` and `DrawId` belong to the scene vocabulary. The two contracts never
+meet: a `FrameSource` sees no scene, draw id or backend type, and the scene
+vocabulary names no device or platform.
+
 ## Describe a scene
 
 A scene receives ordered updates (props, commands, animation and input) and,
 once per frame, describes what to draw: a clear color, one camera, one
 directional light, triangle meshes with a flat or lambert material, and line
 segments. `Frame::draw` returns a `DrawId`,
-`Frame::pick(request_id, position)` records a pick, and the answer arrives in
-`Scene::picked`.
+`Frame::pick(position)` records a pick and returns the id the frame assigned,
+and the answer arrives in `Scene::picked`.
 
 ```rust
 use nsh_render::prelude::*;
@@ -41,7 +115,7 @@ struct MyScene {
 }
 
 impl Scene for MyScene {
-    fn update(&mut self, update: SceneUpdate) -> Result<(), RenderError> {
+    fn update(&mut self, update: RenderUpdate) -> Result<(), RenderError> {
         // Props, commands, animation and input.
         Ok(())
     }
@@ -62,97 +136,32 @@ impl Scene for MyScene {
         Ok(())
     }
 }
-
-// Business events a scene raises, such as a selection change.
-impl SceneEvents for MyScene {}
 ```
 
-Implement `Scene`, then register it inside the app's
-`#[native_components(...)]` function with `register_component`:
+Implement `Scene`, then register it on both native platforms with one
+`components!` body at the crate's root:
 
 ```rust
-let mut options = RenderOptions::default();
-options.sample_count = 4; // a request; the backend may grant less
+nsh_render::components!(fn register(components: &nsh_render::native::Components) {
+    let mut options = RenderOptions::default();
+    options.sample_count = 4; // a request; the backend may grant less
 
-nsh_render::register_component(components, "app.viewport", options, MyScene::new);
+    nsh_render::register_scene(components, "app.viewport", options, MyScene::new);
+});
 ```
 
-The TSX side declares the viewport with
-`nativeComponent("app.viewport", { props, events })`. `examples/dcc-demo` uses
-this mode end to end.
+The macro stamps the two per-platform `#[native_components(...)]` entries
+the generated hosts call; the application names no `nsh-platform-*` crate
+and imports nothing extra — `nsh-core` is already its dependency for
+`#[native_module]`.
 
-## Bring your own renderer
-
-A `FrameSource` produces `Frame` values for a view: CPU pixels on any
-platform, an IOSurface on Apple platforms, a shared D3D12 texture on Windows.
-The host owns the view and the presenter; the source owns the device, its
-resources and, unless it asks to be driven, its loop. Registration is
-`register_source`.
-
-```rust
-use std::sync::Arc;
-
-use nsh_render::{
-    AttachedView, FrameClock, FrameSource, PhysicalSize, SourceCapabilities, SourceView,
-    ViewBinding,
-};
-
-struct MyEngine; // a Vulkan, Metal or custom renderer
-
-impl FrameSource for MyEngine {
-    fn capabilities(&self) -> SourceCapabilities {
-        // CPU frames everywhere; IOSURFACE or SHARED_TEXTURE where the platform
-        // can present them.
-        SourceCapabilities::default()
-    }
-
-    fn clock(&self) -> FrameClock {
-        FrameClock::Pushing
-    }
-
-    fn id(&self) -> u64 {
-        1
-    }
-
-    fn attach(&self, binding: ViewBinding) -> AttachedView {
-        // The engine's loop for this view:
-        //   1. wait until the view is visible and non-empty,
-        //   2. take a lease with `binding.outlet.acquire()` (none: skip),
-        //   3. render into an image it owns,
-        //   4. call `binding.outlet.deliver(lease, frame)`.
-        AttachedView {
-            view: Arc::new(MyView),
-            updates: None,
-        }
-    }
-}
-
-struct MyView;
-
-impl SourceView for MyView {
-    fn set_visible(&self, visible: bool) {}
-    fn set_continuous(&self, continuous: bool) {}
-    fn set_frame_rate(&self, rate: Option<u32>) {}
-    fn set_scale_factor(&self, scale: f32) {}
-    fn resize(&self, size: PhysicalSize) {}
-    fn shutdown(&self) {}
-}
-```
-
-```rust
-nsh_render::register_source(components, "app.viewport", MyEngine);
-```
-
-`FrameClock::Driven` means the host calls `tick(now, interval)` and the source
-draws then; the wgpu backend works this way. `Pushing` means the source keeps
-its own loop: it takes a lease before producing a frame and delivers when the
-frame is ready, so it never runs more than the pool's slots ahead of the
-presenter. Hidden and zero-sized views receive no work.
-
-A bare frame source receives no business updates or input (`updates: None`)
-and does no picking; those belong to the scene layer. The two contracts never
-meet: a `FrameSource` sees no scene, draw id or backend type, and the scene
-vocabulary names no device or platform.
+The TSX side declares the viewport with `renderComponent("app.viewport", {
+props, events })` from `ts/render-component.ts`. That helper adds the host's
+own props (`paused`, `frameRate`) and events (`deviceReady`,
+`deviceRecovered`, `overloadRecovered`, `targetChanged`, `frameStats`,
+`error`) to the list, so the shared protocol is written once instead of in
+every application. `examples/dcc-demo` uses this mode end to end; the
+`nsh check` and `nsh build` commands type-check and bundle it.
 
 ## Platforms
 
@@ -176,7 +185,7 @@ recovery and PNG capture work on the native platforms.
 - No Linux presenter. `FrameKinds::DMA_BUF` is declared; no `Frame` carries
   one and nothing presents it.
 - No mobile targets.
-- The frame-source seam has one real implementation, the wgpu backend. The
+- The frame-source interface has one real implementation, the wgpu backend. The
   others are test fixtures; no Vulkan, Metal or custom engine has been
   integrated.
 - The scene vocabulary is small: no MSAA (a 4x request is granted 1x and
@@ -236,12 +245,17 @@ Then open `http://127.0.0.1:18791/`.
 ```sh
 scripts/verify.sh          # the full local matrix
 scripts/verify.sh --quick  # fmt, clippy, tests and docs only
+scripts/check-apps.sh      # nsh check and nsh build for both examples
 ```
 
 `verify.sh` runs formatting, clippy with `-D warnings`, the workspace tests,
 the docs build, the demo host check, the facade feature matrix, the Windows
-and wasm cross-checks and the dependency-direction check. Each step logs under
-`target/verify/`.
+and wasm cross-checks, the dependency-direction check and the app check. Each
+step logs under `target/verify/`.
+
+The app check type-checks and bundles both examples with the NSH CLI. It finds
+the CLI in `$NSH`, on `PATH` or in `vendor/nsh/target/debug/`, and skips when
+there is none, because building the vendored CLI is a Rust build of its own.
 
 The rendering tests need no window:
 
@@ -303,8 +317,10 @@ home directory.
 
 | Crate | Role |
 | --- | --- |
-| `crates/nsh-render` | Facade: re-exports the contract and pairs a backend with a platform (`register_component`, `register_wgpu`, `register_source`) |
-| `crates/nsh-render-core` | The backend-neutral contract: scene vocabulary, frame-source and presenter seams, options, input, statistics, wire protocol |
+| `crates/nsh-render` | Facade: re-exports the contract and pairs a backend with a platform (`components!`, `register_scene`, `register_wgpu`, `register_source`) |
+| `crates/nsh-render-core` | The bridge contract: the frame-source and presenter interfaces, updates, input, statistics, wire protocol |
+| `crates/nsh-render-runtime` | The hosting contract: `Runtime`, `RuntimeSource`, options, readback |
+| `crates/nsh-render-scene` | The starter scene vocabulary: `Scene` and its draw list |
 | `crates/nsh-render-wgpu` | The wgpu backend: device domain, workers, target pools, presenters, picking, recovery |
 | `crates/nsh-render-scene-wgpu` | The scene vocabulary recorded on wgpu, shared by the native worker and the web presenter |
 | `crates/nsh-render-cpu` | Software backend and its golden-image test |
@@ -313,6 +329,8 @@ home directory.
 | `crates/nsh-render-windows` | Windows component: presenters, DirectComposition, clock thread |
 | `crates/nsh-render-web` | Offscreen WebGPU presenter |
 | `examples/dcc-demo` | The demo: a TSX workspace and the `native/` Rust crate |
+| `examples/minimal-source` | A bridge-only app: one viewport, a pushing CPU source |
+| `ts/render-component.ts` | The viewport protocol every application shares, as one module |
 
 ## Documentation
 

@@ -39,17 +39,12 @@ mod tests {
 
     use super::*;
 
-    fn frame(serial: u64, generation: u64) -> Frame {
-        Frame::Readback(RenderFrame {
-            pixels: vec![0; 4],
-            size: PhysicalSize::new(1, 1),
-            serial,
-            generation,
-        })
+    fn frame() -> Frame {
+        Frame::Readback(RenderFrame::new(vec![0; 4], PhysicalSize::new(1, 1)))
     }
 
     #[test]
-    fn stale_generations_and_serials_never_reach_the_presenter() {
+    fn stale_generations_never_reach_the_presenter() {
         let alive = Arc::new(AtomicBool::new(true));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = gated_frame_sink(alive.clone(), {
@@ -61,14 +56,19 @@ mod tests {
             }
         });
         let outlet = FrameOutlet::new(sink);
-        outlet.present(frame(1, 1));
-        outlet.present(frame(2, 1));
-        outlet.present(frame(1, 1));
-        outlet.present(frame(3, 2));
-        outlet.present(frame(99, 1));
+        outlet.present(frame());
+        outlet.present(frame());
+        // The renderer rebuilt its device: the fresh generation's frames
+        // win, with serials still climbing.
+        outlet.set_generation(1);
+        outlet.present(frame());
+        // A late frame of the superseded generation — a producer that
+        // never heard of the rebuild — never reaches the presenter.
+        outlet.set_generation(0);
+        outlet.present(frame());
         assert_eq!(
             *seen.lock().unwrap_or_else(|e| e.into_inner()),
-            [(1, 1), (2, 1), (3, 2)]
+            [(1, 0), (2, 0), (3, 1)]
         );
     }
 
@@ -81,7 +81,7 @@ mod tests {
             move |_| *seen.lock().unwrap_or_else(|e| e.into_inner()) += 1
         });
         let outlet = FrameOutlet::new(sink);
-        outlet.present(frame(1, 1));
+        outlet.present(frame());
         assert_eq!(*seen.lock().unwrap_or_else(|e| e.into_inner()), 0);
     }
 }

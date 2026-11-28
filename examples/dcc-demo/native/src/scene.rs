@@ -19,8 +19,8 @@ use std::time::Instant;
 
 use glam::{Mat4, Vec3, Vec4};
 use nsh_render::{
-    DrawId, PhysicalSize, PickResult, PointerButton, PointerInput, PointerPhase, RenderError,
-    RenderInput, SceneUpdate,
+    DrawId, PhysicalSize, PickId, PickResult, PointerButton, PointerInput, PointerPhase,
+    RenderError, RenderInput, RenderUpdate,
     scene::{self, Frame as DrawFrame, Lines, Material, Mesh, Shading as SceneShading, View},
 };
 use serde_json::{Value as JsonValue, json};
@@ -346,11 +346,9 @@ pub(crate) struct Scene {
     pending_pick: Option<[f32; 2]>,
     /// Runtime-mode clicks waiting for the next frame to record them.
     pending_runtime_picks: Vec<[f32; 2]>,
-    /// The runtime picks waiting for an answer: the request id and the cube
-    /// id of the frame that recorded the request.
-    awaiting_runtime: Vec<(u64, Option<DrawId>)>,
-    /// The next runtime request id.
-    next_request_id: u64,
+    /// The runtime picks waiting for an answer: the id the frame assigned
+    /// and the cube id of the frame that recorded the pick.
+    awaiting_runtime: Vec<(PickId, Option<DrawId>)>,
     /// The `NSH_RENDER_PICK_AT` position waiting for the first frame.
     pick_at: Option<[f32; 2]>,
     /// Business events waiting for the host, in order.
@@ -376,7 +374,6 @@ impl Scene {
             pending_pick: None,
             pending_runtime_picks: Vec::new(),
             awaiting_runtime: Vec::new(),
-            next_request_id: 0,
             pick_at: pick_at_from_env(),
             events: Vec::new(),
         }
@@ -396,11 +393,6 @@ impl Scene {
         self.click.take()
     }
 
-    /// Drains the events produced since the previous call, in order.
-    pub(crate) fn take_events(&mut self) -> Vec<(Arc<str>, JsonValue)> {
-        std::mem::take(&mut self.events)
-    }
-
     /// Advances the turntable by `dt` seconds, unless a drag holds the
     /// camera. The web host passes the animation frame's delta; the native
     /// path measures it in [`Self::frame`].
@@ -413,33 +405,28 @@ impl Scene {
     }
 
     /// Applies one ordered update and resolves any click it completed.
-    fn apply(&mut self, update: SceneUpdate) {
-        match update {
-            SceneUpdate::Prop { name, value } => match &*name {
-                PROP_TURNTABLE => {
-                    self.view.turntable =
-                        value.as_ref().and_then(JsonValue::as_bool).unwrap_or(true)
-                }
-                PROP_SHADING => {
-                    self.view.shading = value
-                        .as_ref()
-                        .and_then(JsonValue::as_str)
-                        .and_then(Shading::from_name)
-                        .unwrap_or_default();
-                }
-                _ => {}
-            },
-            SceneUpdate::Command { name, .. } if &*name == COMMAND_RESET_CAMERA => {
-                self.camera.reset();
-                self.emit(EVENT_CAMERA_CHANGE, self.camera.event());
-            }
-            SceneUpdate::Input(RenderInput::Pointer(pointer)) => self.on_pointer(&pointer),
-            SceneUpdate::Input(RenderInput::Scroll { delta, .. }) => {
+    fn apply(&mut self, update: RenderUpdate) {
+        if let Some(value) = update.prop(PROP_TURNTABLE) {
+            self.view.turntable = value.and_then(JsonValue::as_bool).unwrap_or(true);
+        }
+        if let Some(value) = update.prop(PROP_SHADING) {
+            self.view.shading = value
+                .and_then(JsonValue::as_str)
+                .and_then(Shading::from_name)
+                .unwrap_or_default();
+        }
+        if update.command(COMMAND_RESET_CAMERA).is_some() {
+            self.camera.reset();
+            self.emit(EVENT_CAMERA_CHANGE, self.camera.event());
+        }
+        match update.input().copied() {
+            Some(RenderInput::Pointer(pointer)) => self.on_pointer(&pointer),
+            Some(RenderInput::Scroll { delta, .. }) => {
                 self.camera.distance *= (-delta[1] * 0.012).exp();
                 self.camera.update();
                 self.emit(EVENT_CAMERA_CHANGE, self.camera.event());
             }
-            SceneUpdate::Input(RenderInput::Pinch { magnification, .. }) => {
+            Some(RenderInput::Pinch { magnification, .. }) => {
                 // A pinch zooms like a precise scroll: the magnification
                 // ratio maps to an exponential distance change.
                 self.camera.distance *= (-magnification * 4.0).exp();
@@ -492,10 +479,8 @@ impl Scene {
     /// is also the frame whose cube id an answer is compared with.
     fn record_runtime_picks(&mut self, frame: &mut DrawFrame) {
         for position in std::mem::take(&mut self.pending_runtime_picks) {
-            let request_id = self.next_request_id;
-            self.next_request_id += 1;
-            frame.pick(request_id, position);
-            self.awaiting_runtime.push((request_id, self.cube_draw));
+            let id = frame.pick(position);
+            self.awaiting_runtime.push((id, self.cube_draw));
         }
     }
 
@@ -506,7 +491,7 @@ impl Scene {
         let Some(index) = self
             .awaiting_runtime
             .iter()
-            .position(|(request_id, _)| *request_id == result.request_id)
+            .position(|(id, _)| *id == result.id)
         else {
             return;
         };
@@ -575,13 +560,13 @@ impl Default for Scene {
 }
 
 impl scene::Scene for Scene {
-    fn update(&mut self, update: SceneUpdate) -> Result<(), RenderError> {
+    fn update(&mut self, update: RenderUpdate) -> Result<(), RenderError> {
         self.apply(update);
         Ok(())
     }
 
     fn frame(&mut self, view: &View, frame: &mut DrawFrame) -> Result<(), RenderError> {
-        // The native path has no clock in the seam; the web host supplies
+        // The native host owns the clock; the web host supplies
         // its animation frame's delta before calling this.
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -619,13 +604,9 @@ impl scene::Scene for Scene {
     fn picked(&mut self, result: PickResult) {
         self.apply_pick_result(result);
     }
-}
 
-/// The business events a host forwards on the scene's behalf.
-#[cfg(not(target_arch = "wasm32"))]
-impl nsh_render::backend::SceneEvents for Scene {
     fn take_events(&mut self) -> Vec<(Arc<str>, JsonValue)> {
-        Scene::take_events(self)
+        std::mem::take(&mut self.events)
     }
 }
 

@@ -86,19 +86,92 @@ deps_of() {
         | sed '1d' | awk '{print $1}' | sort -u
 }
 
-# The platform crates and the component rules know the contract only: the
-# facade is what pairs them with a backend.
+# The platform crates and the component rules know the bridge contract
+# only: the facade is what pairs them with a renderer. They must not depend
+# on the hosting contract, the scene vocabulary or any backend (I3).
 check_platform_contract_only() {
-    local package violations=0
+    local package dep violations=0
     for package in nsh-render-component nsh-render-macos nsh-render-windows; do
-        if printf '%s\n' "$(deps_of "$package")" | grep -qx nsh-render-wgpu; then
-            echo "$package depends on the backend nsh-render-wgpu"
+        for dep in nsh-render-runtime nsh-render-scene nsh-render-wgpu nsh-render-cpu; do
+            if printf '%s\n' "$(deps_of "$package")" | grep -qx "$dep"; then
+                echo "$package depends on $dep"
+                violations=1
+            fi
+        done
+    done
+    if [ "$violations" = 1 ]; then
+        return 1
+    fi
+}
+
+# I6: the bridge contract's sources never name the scene vocabulary.
+# Comments and doc comments are stripped first, so prose may say "scene
+# layer" without tripping the guard; string contents are blanked too.
+check_bridge_vocabulary_free() {
+    python3 - <<'PY'
+import pathlib
+import re
+import sys
+
+IDENTIFIERS = re.compile(r"\b(Scene|DrawId|Mesh|Material|Shading|PickResult)\b")
+
+
+def strip_comments_and_strings(text):
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        two = text[i : i + 2]
+        if two == "//":
+            newline = text.find("\n", i)
+            i = n if newline == -1 else newline
+        elif two == "/*":
+            end = text.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+        elif text[i] == '"':
+            # Keep the quotes, blank the contents: a string is never an
+            # identifier, but it may contain "//".
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append('""')
+            i = j + 1
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+violations = []
+for path in sorted(pathlib.Path("crates/nsh-render-core/src").rglob("*.rs")):
+    for lineno, line in enumerate(strip_comments_and_strings(path.read_text()).splitlines(), 1):
+        match = IDENTIFIERS.search(line)
+        if match:
+            violations.append(f"{path}:{lineno}: {match.group(1)}")
+if violations:
+    print("the bridge contract names the scene vocabulary:", file=sys.stderr)
+    print("\n".join(violations), file=sys.stderr)
+    sys.exit(1)
+print("the bridge contract never names the scene vocabulary")
+PY
+}
+
+# I7: the renderer is removable — a facade built with no default features
+# has no runtime, scene or backend crate in its dependency graph.
+check_renderer_removable() {
+    local tree crate violations=0
+    tree=$(cargo tree -p nsh-render --no-default-features --prefix none 2>/dev/null \
+        | awk '{print $1}' | sort -u)
+    for crate in nsh-render-runtime nsh-render-scene nsh-render-scene-wgpu \
+        nsh-render-wgpu nsh-render-cpu wgpu; do
+        if printf '%s\n' "$tree" | grep -qx "$crate"; then
+            echo "the no-features facade graph contains $crate"
             violations=1
         fi
     done
     if [ "$violations" = 1 ]; then
         return 1
     fi
+    echo "the no-features facade graph has no renderer crate"
 }
 
 check_dependency_direction() {
@@ -109,6 +182,20 @@ check_dependency_direction() {
             echo "nsh-render-core depends on $dep"
             violations=1
         fi
+    done
+    # The hosting contract and the starter vocabulary each depend on the
+    # bridge contract alone, and never on each other (I2).
+    local contract
+    for contract in nsh-render-runtime nsh-render-scene; do
+        if ! has_package "$contract"; then
+            continue
+        fi
+        for dep in $(deps_of "$contract"); do
+            if [ "$dep" != nsh-render-core ]; then
+                echo "$contract depends on $dep"
+                violations=1
+            fi
+        done
     done
     # The backends, the component rules and every platform crate build on
     # the contract and never on the facade.
@@ -130,11 +217,17 @@ check_dependency_direction() {
         echo "nsh-render-cpu depends on nsh-render-wgpu"
         violations=1
     fi
+    # The web presenter stays coupled to the starter vocabulary; it never
+    # picks up the hosting contract.
+    if printf '%s\n' "$(deps_of nsh-render-web)" | grep -qx nsh-render-runtime; then
+        echo "nsh-render-web depends on nsh-render-runtime"
+        violations=1
+    fi
     # The neutral renderer is portable and host-free: it depends on the
     # contract and wgpu only, never on the wgpu backend or a platform crate.
     for dep in $(deps_of nsh-render-scene-wgpu); do
         case "$dep" in
-            nsh-render-core|wgpu) ;;
+            nsh-render-core|nsh-render-scene|wgpu) ;;
             *)
                 echo "nsh-render-scene-wgpu depends on $dep"
                 violations=1
@@ -159,8 +252,8 @@ check_dependency_direction() {
     # contract, the backend, the component rules and every platform crate.
     local facade_deps
     facade_deps=$(deps_of nsh-render)
-    for dep in nsh-render-core nsh-render-wgpu nsh-render-component \
-        nsh-render-macos nsh-render-windows nsh-render-web; do
+    for dep in nsh-render-core nsh-render-runtime nsh-render-scene nsh-render-wgpu \
+        nsh-render-component nsh-render-macos nsh-render-windows nsh-render-web; do
         if ! printf '%s\n' "$facade_deps" | grep -qx "$dep"; then
             echo "nsh-render does not depend on $dep"
             violations=1
@@ -176,22 +269,27 @@ check_dependency_direction() {
 # dependencies, which includes the read-only `vendor/nsh` submodule; its
 # committed files are not ours to reformat.
 step "format" cargo fmt -p nsh-render -p nsh-render-core -p nsh-render-cpu \
-    -p nsh-render-scene-wgpu -p nsh-render-wgpu -p nsh-render-component \
-    -p nsh-render-macos -p nsh-render-windows -p nsh-render-web \
-    -p nsh-dcc-demo-native -- --check
+    -p nsh-render-runtime -p nsh-render-scene -p nsh-render-scene-wgpu \
+    -p nsh-render-wgpu -p nsh-render-component -p nsh-render-macos \
+    -p nsh-render-windows -p nsh-render-web -p nsh-dcc-demo-native \
+    -p nsh-minimal-source-native -- --check
 step "clippy" cargo clippy --workspace --all-targets -- -D warnings
 if [ "$PORTABLE" = 1 ]; then
     # A hosted runner has no Metal or DX12 device, so the crates that
     # create one keep their tests on a developer machine.
     step "tests (portable)" cargo test -p nsh-render-core \
-        -p nsh-render-cpu -p nsh-render-component
+        -p nsh-render-runtime -p nsh-render-scene -p nsh-render-cpu \
+        -p nsh-render-component
 else
     step "tests" cargo test --workspace
 fi
 step "docs" env "RUSTDOCFLAGS=-D warnings" cargo doc --workspace --no-deps
 step "demo host check" cargo check -p nsh-dcc-demo-native
+step "app check" scripts/check-apps.sh
 step "facade no features" cargo check -p nsh-render --no-default-features
 step "facade wgpu only" cargo check -p nsh-render --no-default-features --features wgpu
+step "facade renderer only" \
+    cargo check -p nsh-render --no-default-features --features renderer
 step "facade component only" \
     cargo check -p nsh-render --no-default-features --features component
 step "facade default" cargo check -p nsh-render
@@ -218,6 +316,8 @@ fi
 
 step "platform contract only" check_platform_contract_only
 step "dependency direction" check_dependency_direction
+step "bridge vocabulary free" check_bridge_vocabulary_free
+step "renderer removable" check_renderer_removable
 
 if [ "$LIST_ONLY" = 1 ]; then
     exit 0

@@ -1,7 +1,5 @@
-use nsh_render_core::{
-    PhysicalSize,
-    scene::{Frame, Lines, Material, Mesh, Shading},
-};
+use nsh_render_core::PhysicalSize;
+use nsh_render_scene::{Frame, Lines, Material, Mesh, Shading};
 
 use super::rasterize;
 

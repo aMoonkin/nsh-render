@@ -15,10 +15,15 @@
 //! target pool — the contract's driven model, whose pool slots already
 //! bound production — presents through [`FrameOutlet::present`], and the
 //! lease still reports the host's hold.
+//!
+//! A frame carries no identity of its own either: the outlet stamps each
+//! delivery with the view's serial and with the generation last reported
+//! through [`FrameOutlet::set_generation`], so the gate's staleness rule is
+//! the library's bookkeeping, never the source's.
 
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 #[cfg(any(target_vendor = "apple", target_os = "windows"))]
@@ -175,41 +180,25 @@ pub trait TexturePool: Send + Sync + 'static {
 /// `IOSurfaceRef` pointer and the presenter casts it to its own object
 /// type. The surface is neither retained nor released here; the producer
 /// keeps it alive across the present call and the platform presenter only
-/// reads it there.
+/// reads it there. Like every frame, it carries no identity: the
+/// [`FrameOutlet`] stamps the delivery that wraps it.
 #[cfg(target_vendor = "apple")]
 #[derive(Clone, Copy)]
 pub struct SharedSurface {
     ptr: NonNull<c_void>,
     size: PhysicalSize,
-    serial: u64,
-    generation: u64,
 }
 
 #[cfg(target_vendor = "apple")]
 impl SharedSurface {
     /// Wraps a live IOSurface for one frame.
     ///
-    /// The frame identity starts at zero; the renderer attaches it with
-    /// [`Self::with_identity`].
-    ///
     /// # Safety
     ///
     /// `ptr` is a live IOSurface for the duration of the present call; the
     /// surface is not retained here.
     pub unsafe fn from_raw(ptr: NonNull<c_void>, size: PhysicalSize) -> Self {
-        Self {
-            ptr,
-            size,
-            serial: 0,
-            generation: 0,
-        }
-    }
-
-    /// Records the frame's `(serial, generation)` identity.
-    pub fn with_identity(mut self, serial: u64, generation: u64) -> Self {
-        self.serial = serial;
-        self.generation = generation;
-        self
+        Self { ptr, size }
     }
 
     /// The raw `IOSurfaceRef` pointer.
@@ -220,16 +209,6 @@ impl SharedSurface {
     /// The frame's physical extent.
     pub fn size(&self) -> PhysicalSize {
         self.size
-    }
-
-    /// The frame serial.
-    pub fn serial(&self) -> u64 {
-        self.serial
-    }
-
-    /// The device generation that produced the frame.
-    pub fn generation(&self) -> u64 {
-        self.generation
     }
 }
 
@@ -244,6 +223,9 @@ unsafe impl Send for SharedSurface {}
 unsafe impl Sync for SharedSurface {}
 
 /// A shared D3D12 texture a Windows presenter opens through its NT handles.
+///
+/// Like every frame, it carries no identity: the [`FrameOutlet`] stamps the
+/// delivery that wraps it.
 #[cfg(target_os = "windows")]
 pub struct SharedFrame {
     /// The pool the texture belongs to: the presenter opens it once and
@@ -255,10 +237,6 @@ pub struct SharedFrame {
     pub value: u64,
     /// The frame's physical size.
     pub size: PhysicalSize,
-    /// The frame serial.
-    pub serial: u64,
-    /// The device generation that produced the frame.
-    pub generation: u64,
 }
 
 /// One frame handed to a platform presenter.
@@ -275,28 +253,6 @@ pub enum Frame {
 }
 
 impl Frame {
-    /// The frame serial regardless of its presentation representation.
-    pub fn serial(&self) -> u64 {
-        match self {
-            Self::Readback(frame) => frame.serial,
-            #[cfg(target_vendor = "apple")]
-            Self::Surface(surface) => surface.serial(),
-            #[cfg(target_os = "windows")]
-            Self::Shared(frame) => frame.serial,
-        }
-    }
-
-    /// The device generation that produced the frame.
-    pub fn generation(&self) -> u64 {
-        match self {
-            Self::Readback(frame) => frame.generation,
-            #[cfg(target_vendor = "apple")]
-            Self::Surface(surface) => surface.generation(),
-            #[cfg(target_os = "windows")]
-            Self::Shared(frame) => frame.generation,
-        }
-    }
-
     /// The frame's physical extent.
     pub fn size(&self) -> PhysicalSize {
         match self {
@@ -343,30 +299,42 @@ impl Drop for FrameLease {
 /// holds the lease with it. Dropping the delivery — replaced by a newer
 /// one, consumed into the presenter's own resource, or torn down with the
 /// host — is the release signal a pushing source waits on.
+///
+/// The delivery also owns the frame's identity: the [`FrameOutlet`] stamps
+/// the serial and the generation as it hands the frame over, so a source
+/// never numbers its own frames.
 pub struct FrameDelivery {
     /// The frame itself.
     pub frame: Frame,
+    /// The delivery's serial, stamped by the outlet: the order of this
+    /// view's deliveries.
+    serial: u64,
+    /// The generation the source last reported through
+    /// [`FrameOutlet::set_generation`].
+    generation: u64,
     /// Held for its drop, declared after the frame so the release follows
     /// the frame's own teardown; never read.
     _lease: FrameLease,
 }
 
 impl FrameDelivery {
-    fn new(frame: Frame, lease: FrameLease) -> Self {
+    fn new(frame: Frame, lease: FrameLease, serial: u64, generation: u64) -> Self {
         Self {
             frame,
+            serial,
+            generation,
             _lease: lease,
         }
     }
 
     /// The frame serial regardless of its presentation representation.
     pub fn serial(&self) -> u64 {
-        self.frame.serial()
+        self.serial
     }
 
     /// The device generation that produced the frame.
     pub fn generation(&self) -> u64 {
-        self.frame.generation()
+        self.generation
     }
 
     /// The frame's physical extent.
@@ -392,9 +360,17 @@ impl FrameDelivery {
 ///   [`Self::deliver`]. When `acquire` returns `None` the presenter holds
 ///   [`TARGET_SLOTS`] deliveries and the source must skip, coalesce or
 ///   wait — it must not produce anyway.
+///
+/// The outlet also owns the frame identity: every delivery is stamped with
+/// the view's serial — the order of this outlet's deliveries, which is the
+/// ordering the gate observes — and with the generation last reported
+/// through [`Self::set_generation`] (0 until then). A source never numbers
+/// its own frames.
 pub struct FrameOutlet {
     sink: FrameSink,
     ledger: Arc<ReleaseLedger>,
+    serial: AtomicU64,
+    generation: AtomicU64,
 }
 
 impl FrameOutlet {
@@ -403,7 +379,20 @@ impl FrameOutlet {
         Self {
             sink,
             ledger: Arc::new(ReleaseLedger::default()),
+            serial: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
         }
+    }
+
+    /// The generation stamped on every delivery from now on.
+    ///
+    /// Only a renderer that rebuilds its device calls this, at the
+    /// rebuild: the serial keeps climbing while the generation moves, so
+    /// the gate accepts the fresh device's frames and a late frame of the
+    /// superseded generation never reaches the presenter. The default is
+    /// 0: a source with no device to lose never calls it.
+    pub fn set_generation(&self, generation: u64) {
+        self.generation.store(generation, Ordering::Release);
     }
 
     /// The deliveries a pushing source may have in flight at once: the same
@@ -434,7 +423,12 @@ impl FrameOutlet {
     /// Hands `frame` to the presenter under `lease`; the lease — and with
     /// it the credit — returns when the host drops the delivery.
     pub fn deliver(&self, lease: FrameLease, frame: Frame) {
-        (self.sink)(FrameDelivery::new(frame, lease));
+        (self.sink)(FrameDelivery::new(
+            frame,
+            lease,
+            self.serial.fetch_add(1, Ordering::AcqRel) + 1,
+            self.generation.load(Ordering::Acquire),
+        ));
     }
 
     /// Hands `frame` to the presenter with a lease that is not drawn from
@@ -460,38 +454,23 @@ mod tests {
     use std::{ffi::c_void, ptr::NonNull};
 
     #[test]
-    fn a_readback_frame_reports_its_identity_and_extent() {
-        let frame = Frame::Readback(RenderFrame {
-            pixels: vec![0; 16],
-            size: PhysicalSize::new(2, 2),
-            serial: 7,
-            generation: 3,
-        });
-        assert_eq!(frame.serial(), 7);
-        assert_eq!(frame.generation(), 3);
+    fn a_readback_frame_reports_its_extent() {
+        let frame = Frame::Readback(RenderFrame::new(vec![0; 16], PhysicalSize::new(2, 2)));
         assert_eq!(frame.size(), PhysicalSize::new(2, 2));
     }
 
     #[cfg(target_vendor = "apple")]
     #[test]
-    fn a_surface_frame_keeps_the_identity_the_renderer_attached() {
+    fn a_surface_frame_reports_its_extent_and_raw_pointer() {
         let ptr = NonNull::new(0x1000 as *mut c_void).unwrap();
-        let surface =
-            unsafe { SharedSurface::from_raw(ptr, PhysicalSize::new(4, 5)) }.with_identity(11, 4);
+        let surface = unsafe { SharedSurface::from_raw(ptr, PhysicalSize::new(4, 5)) };
         let frame = Frame::Surface(surface);
-        assert_eq!(frame.serial(), 11);
-        assert_eq!(frame.generation(), 4);
         assert_eq!(frame.size(), PhysicalSize::new(4, 5));
         assert_eq!(surface.as_ptr(), ptr);
     }
 
-    fn frame(serial: u64) -> Frame {
-        Frame::Readback(RenderFrame {
-            pixels: vec![0; 4],
-            size: PhysicalSize::new(1, 1),
-            serial,
-            generation: 1,
-        })
+    fn frame() -> Frame {
+        Frame::Readback(RenderFrame::new(vec![0; 4], PhysicalSize::new(1, 1)))
     }
 
     fn holding_sink() -> (FrameSink, Arc<std::sync::Mutex<Vec<FrameDelivery>>>) {
@@ -508,7 +487,7 @@ mod tests {
     }
 
     #[test]
-    fn a_delivery_passes_its_frames_facts_through() {
+    fn a_delivery_carries_the_identity_the_outlet_stamps() {
         let serials = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink: FrameSink = Arc::new({
             let serials = serials.clone();
@@ -521,10 +500,19 @@ mod tests {
             }
         });
         let outlet = FrameOutlet::new(sink);
-        outlet.present(frame(9));
+        outlet.present(frame());
+        outlet.present(frame());
+        // A device rebuild reports its generation at the rebuild; the
+        // serial keeps climbing across it.
+        outlet.set_generation(2);
+        outlet.present(frame());
         assert_eq!(
             *serials.lock().unwrap_or_else(|e| e.into_inner()),
-            [(9, 1, PhysicalSize::new(1, 1))]
+            [
+                (1, 0, PhysicalSize::new(1, 1)),
+                (2, 0, PhysicalSize::new(1, 1)),
+                (3, 2, PhysicalSize::new(1, 1)),
+            ]
         );
     }
 
@@ -533,8 +521,8 @@ mod tests {
         let (sink, held) = holding_sink();
         let outlet = FrameOutlet::new(sink);
         assert_eq!(outlet.in_flight(), 0);
-        outlet.present(frame(1));
-        outlet.present(frame(2));
+        outlet.present(frame());
+        outlet.present(frame());
         assert_eq!(outlet.in_flight(), 2);
         held.lock().unwrap_or_else(|e| e.into_inner()).pop();
         assert_eq!(outlet.in_flight(), 1);
@@ -547,18 +535,18 @@ mod tests {
         let (sink, held) = holding_sink();
         let outlet = FrameOutlet::new(sink);
         assert_eq!(outlet.credits(), TARGET_SLOTS);
-        let mut serial = 0;
+        let mut delivered = 0;
         while let Some(lease) = outlet.acquire() {
-            serial += 1;
-            outlet.deliver(lease, frame(serial));
+            delivered += 1;
+            outlet.deliver(lease, frame());
         }
-        assert_eq!(serial, TARGET_SLOTS as u64);
+        assert_eq!(delivered, TARGET_SLOTS);
         assert_eq!(outlet.in_flight(), TARGET_SLOTS);
         // The presenter releases one: exactly one more credit exists.
         held.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let lease = outlet.acquire().expect("a released credit is available");
         assert!(outlet.acquire().is_none());
-        outlet.deliver(lease, frame(serial + 1));
+        outlet.deliver(lease, frame());
         assert_eq!(outlet.in_flight(), TARGET_SLOTS);
     }
 
@@ -568,7 +556,7 @@ mod tests {
         // host's hold.
         let (sink, held) = holding_sink();
         let outlet = FrameOutlet::new(sink);
-        outlet.present(frame(1));
+        outlet.present(frame());
         assert_eq!(outlet.in_flight(), 1);
         held.lock().unwrap_or_else(|e| e.into_inner()).clear();
         assert_eq!(outlet.in_flight(), 0);

@@ -1,24 +1,28 @@
-//! The frame-source seam: anything that can produce frames for a view.
+//! The frame-source interface: anything that can produce frames for a view.
 //!
-//! `nsh-render` has two halves. The first is a renderer of its own — the
-//! neutral [`crate::scene`] vocabulary, picking, and the backends that
-//! rasterise it. The second is a way to display frames, and this module is
-//! its public contract: a [`FrameSource`] produces [`crate::Frame`] values
-//! for a view, and a platform host shows them. The scene vocabulary sits
-//! above the seam and never leaks into it: a user who brings their own
-//! renderer (Vulkan, Metal, a custom engine) implements this contract and
-//! never meets a scene, a draw id or a backend type.
+//! `nsh-render` has two halves. The first is a way to display frames, and
+//! this module is its public contract: a [`FrameSource`] produces
+//! [`crate::Frame`] values for a view, and a platform host shows them. The
+//! second is a renderer of its own — the neutral scene vocabulary, picking,
+//! and the backends that rasterise it. The scene vocabulary sits above the
+//! interface and never leaks into it: a user who brings their own renderer
+//! (Vulkan, Metal, a custom engine) implements this contract and never
+//! meets a scene, a draw id or a backend type.
 //!
 //! # The two roles
 //!
 //! - **The source** implements [`FrameSource`]. It declares what it can
 //!   deliver ([`SourceCapabilities`]) and who owns its clock
 //!   ([`FrameClock`]), and it attaches one [`SourceView`] per view through
-//!   [`FrameSource::attach`].
+//!   [`FrameSource::attach`]. Those three are the required methods;
+//!   everything else on the trait is a default — even [`FrameSource::id`],
+//!   the diagnostics label, which a bare source never writes by hand.
 //! - **The host** owns the view, the presenter and — for a driven source —
 //!   the clock. It asks for the capabilities before paying for a handoff,
 //!   hands the source a [`FrameOutlet`] per view, reports visibility, size
-//!   and scale through the [`SourceView`], and drives the shutdown.
+//!   and scale through the [`SourceView`], forwards the view's ordered
+//!   updates to the attached view's [`UpdateSink`] when one was returned,
+//!   and drives the shutdown.
 //!
 //! # The two clock owners
 //!
@@ -39,7 +43,22 @@
 //! reports it through [`SourceView::set_visible`] and
 //! [`SourceView::resize`], and a source produces nothing for it.
 //!
+//! # The update channel
+//!
+//! [`AttachedView::updates`] is the bridge's ordered update channel, open
+//! to every source: return a sink ([`AttachedView::with_updates`]) and the
+//! host forwards the view's props, commands and input to it — the same
+//! stream the built-in renderer's scenes receive; return none
+//! ([`AttachedView::new`]) and the host drops them. A source that picks
+//! its own content takes the input it needs from this channel. The
+//! channel's coalescing and quota rules belong to the receiver;
+//! [`crate::UpdateQueue`] is the reference implementation.
+//!
 //! # A minimal pushing source
+//!
+//! Six methods across two traits — three on [`FrameSource`], three on
+//! [`SourceView`] — and one registration: the loop refinements and the
+//! diagnostics label are the traits' defaults.
 //!
 //! ```
 //! use std::sync::Arc;
@@ -62,10 +81,6 @@
 //!         FrameClock::Pushing
 //!     }
 //!
-//!     fn id(&self) -> u64 {
-//!         1
-//!     }
-//!
 //!     fn attach(&self, view: ViewBinding) -> AttachedView {
 //!         // Retarget the engine's own loop at this view; the loop then:
 //!         //   1. waits until the view is visible and non-empty,
@@ -73,11 +88,9 @@
 //!         //   3. renders into a CPU buffer it owns,
 //!         //   4. hands both to `view.outlet.deliver(lease, frame)`.
 //!         let _ = view;
-//!         AttachedView {
-//!             view: Arc::new(EngineView),
-//!             // A bare frame source has no business-update channel.
-//!             updates: None,
-//!         }
+//!         // `.with_updates(sink)` opens the view's ordered update channel
+//!         // (props, commands and input); `new` has the host drop them.
+//!         AttachedView::new(Arc::new(EngineView))
 //!     }
 //! }
 //!
@@ -85,25 +98,24 @@
 //!
 //! impl SourceView for EngineView {
 //!     fn set_visible(&self, _visible: bool) {}
-//!     fn set_continuous(&self, _continuous: bool) {}
-//!     fn set_frame_rate(&self, _rate: Option<u32>) {}
-//!     fn set_scale_factor(&self, _scale: f32) {}
 //!     fn resize(&self, _size: PhysicalSize) {}
 //!     fn shutdown(&self) {}
 //! }
 //! ```
 //!
-//! Deliberately not in this version: input and business updates for a bare
-//! frame source (the scene-driven layer owns those), a `Frame` variant for
-//! Linux external memory (declared in [`FrameKinds`] already, produced when
-//! the Linux presenter lands), HDR/wide-gamut formats, and per-view
-//! capability renegotiation after attach.
+//! Deliberately not in this version: a `Frame` variant for Linux external
+//! memory (declared in [`FrameKinds`] already, produced when the Linux
+//! presenter lands), HDR/wide-gamut formats, and per-view capability
+//! renegotiation after attach.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use crate::{
     ColorSpace, DEFAULT_UPDATE_CAPACITY, EventSink, FrameFormat, PhysicalSize, PresentMode,
-    Runtime, SceneUpdate, UpdateSink, ViewHandle,
+    UpdateSink,
 };
 
 #[cfg(target_os = "windows")]
@@ -183,6 +195,13 @@ impl FrameKinds {
 /// frame actually took stays in `RenderStats.present_mode` and, on Windows,
 /// in the pool handshake — a capability is a promise of possibility, not a
 /// claim about one delivered frame.
+///
+/// The standard platforms have constructors — [`Self::readback`],
+/// [`Self::iosurface`] and [`Self::shared_texture`] — and [`Self::with_format`]
+/// and [`Self::with_color_space`] carry deviations from them, so a
+/// capability stays a truthful statement. The constructors are plain values,
+/// available on every target: a source declares what it can deliver,
+/// whatever platform it builds on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct SourceCapabilities {
@@ -216,6 +235,46 @@ impl SourceCapabilities {
             color_space,
         }
     }
+
+    /// The standard declaration of a CPU-readback source: RGBA8, sRGB —
+    /// [`Default::default()`] spelled as a capability.
+    pub fn readback() -> Self {
+        Self::default()
+    }
+
+    /// The macOS standard: an IOSurface preferred, BGRA8, sRGB (CPU
+    /// readback is always included).
+    pub fn iosurface() -> Self {
+        Self::new(
+            FrameKinds::IOSURFACE,
+            PresentMode::IoSurface,
+            FrameFormat::Bgra8,
+            ColorSpace::Srgb,
+        )
+    }
+
+    /// The Windows standard: a shared texture preferred, RGBA8, sRGB (CPU
+    /// readback is always included).
+    pub fn shared_texture() -> Self {
+        Self::new(
+            FrameKinds::SHARED_TEXTURE,
+            PresentMode::SharedTexture,
+            FrameFormat::Rgba8,
+            ColorSpace::Srgb,
+        )
+    }
+
+    /// Deviates from the constructor's texel format.
+    pub fn with_format(mut self, format: FrameFormat) -> Self {
+        self.format = format;
+        self
+    }
+
+    /// Deviates from the constructor's color space.
+    pub fn with_color_space(mut self, color_space: ColorSpace) -> Self {
+        self.color_space = color_space;
+        self
+    }
 }
 
 impl Default for SourceCapabilities {
@@ -235,24 +294,18 @@ impl Default for SourceCapabilities {
 /// The methods are state, not messages — a host writes them and the source
 /// reads the same values, so no control change can be lost to a full
 /// channel. They arrive on whichever thread the host calls from.
+///
+/// The required three — [`set_visible`](Self::set_visible),
+/// [`resize`](Self::resize) and [`shutdown`](Self::shutdown) — gate
+/// production: a source that ignores them renders at the wrong size or
+/// never stops, the failures a default would hide. The three defaulted
+/// methods refine a loop, and the binding already carries the initial size
+/// and scale, so a source with no use for them writes nothing.
 pub trait SourceView: Send + Sync + 'static {
     /// Reports whether the viewport is visible. While it is not, the view
     /// receives no work: no ticks for a driven source, and a pushing source
     /// must not produce for it.
     fn set_visible(&self, visible: bool);
-
-    /// Enables or disables continuous production (`false`: on demand — a
-    /// driven source renders a tick only when dirty, a pushing source
-    /// presents only when its content changed).
-    fn set_continuous(&self, continuous: bool);
-
-    /// Sets the viewport's frame-rate cap in frames per second (`None`:
-    /// the source-level fallback).
-    fn set_frame_rate(&self, rate: Option<u32>);
-
-    /// Sets the viewport's scale factor: how many physical texels one
-    /// logical point covers.
-    fn set_scale_factor(&self, scale: f32);
 
     /// Changes the physical target size. A zero-sized view receives no
     /// work.
@@ -261,6 +314,27 @@ pub trait SourceView: Send + Sync + 'static {
     /// Detaches the view: the source stops producing for it, without
     /// joining its loop on the caller's thread.
     fn shutdown(&self);
+
+    /// Enables or disables continuous production (`false`: on demand — a
+    /// driven source renders a tick only when dirty, a pushing source
+    /// presents only when its content changed). The default is a no-op: a
+    /// source without an on-demand mode writes nothing.
+    fn set_continuous(&self, continuous: bool) {
+        let _ = continuous;
+    }
+
+    /// Sets the viewport's frame-rate cap in frames per second (`None`:
+    /// the source-level fallback). The default is a no-op.
+    fn set_frame_rate(&self, rate: Option<u32>) {
+        let _ = rate;
+    }
+
+    /// Sets the viewport's scale factor: how many physical texels one
+    /// logical point covers. The default is a no-op; [`ViewBinding::scale`]
+    /// carries the factor at attach.
+    fn set_scale_factor(&self, scale: f32) {
+        let _ = scale;
+    }
 }
 
 /// What a host hands a source when one view attaches.
@@ -278,23 +352,42 @@ pub struct ViewBinding {
     pub scale: f32,
 }
 
-/// One attached view: its control channel, and for a scene-driven source
-/// its business-update channel.
+/// One attached view: its control channel and, when the source asks for
+/// it, its update channel.
 pub struct AttachedView {
     /// The view's control channel; the host drives it until shutdown.
     pub view: Arc<dyn SourceView>,
-    /// The scene layer's update channel: props, commands and input for the
-    /// view's scene. `None` for a bare frame source — a host drops business
+    /// The view's update channel: props, commands and input, in order. Open
+    /// to any source — the host forwards the same stream to whatever sink
+    /// `attach` returned, scene or not. `None` has the host drop the
     /// updates it cannot deliver.
     pub updates: Option<UpdateSink>,
 }
 
+impl AttachedView {
+    /// Attaches the view with no update channel: the host drops the
+    /// updates it cannot deliver. [`Self::with_updates`] opens the channel.
+    pub fn new(view: Arc<dyn SourceView>) -> Self {
+        Self {
+            view,
+            updates: None,
+        }
+    }
+
+    /// Opens the view's ordered update channel: props, commands and input
+    /// reach `sink` in the order the view was sent them.
+    pub fn with_updates(mut self, updates: UpdateSink) -> Self {
+        self.updates = Some(updates);
+        self
+    }
+}
+
 /// Anything that can produce frames for a view.
 ///
-/// This is the seam the platform hosts are written against: they know a
-/// source by this contract and never by its renderer. A scene-driven
-/// backend crosses it through [`RuntimeSource`]; a renderer of its own
-/// implements it directly.
+/// This is the interface the platform hosts are written against: they know a
+/// source by this contract and never by its renderer. A content-driven
+/// backend crosses it through `nsh-render-runtime`'s `RuntimeSource`; a
+/// renderer of its own implements it directly.
 pub trait FrameSource: Send + Sync + 'static {
     /// What this source can deliver for a view on this platform.
     fn capabilities(&self) -> SourceCapabilities;
@@ -310,8 +403,14 @@ pub trait FrameSource: Send + Sync + 'static {
     /// source's own threads or the tick.
     fn attach(&self, view: ViewBinding) -> AttachedView;
 
-    /// A process-unique identifier useful for diagnostics and log lines.
-    fn id(&self) -> u64;
+    /// A diagnostics label, useful in log lines and statistics. The
+    /// default hands out process-unique ids from a process-wide counter,
+    /// so a bare source never writes it by hand; a backend that already
+    /// owns a domain id keeps it.
+    fn id(&self) -> u64 {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    }
 
     /// One display callback from the platform's clock, in seconds on the
     /// platform's monotonic clock, with this vsync's period in seconds.
@@ -359,133 +458,6 @@ pub trait FrameSource: Send + Sync + 'static {
     #[cfg(target_os = "windows")]
     fn pin_adapter(&self, luid: AdapterLuid) -> AdapterLuid {
         luid
-    }
-}
-
-/// A scene-driven [`Runtime`] paired with its scene factory, expressed as
-/// a [`FrameSource`].
-///
-/// This is the bridge every scene-driven backend crosses, so the platform
-/// hosts see exactly one seam: `attach` spawns the runtime's worker for the
-/// view, the worker presents through the binding's outlet, and the
-/// runtime's clock, caps and diagnostics answer the `FrameSource` queries.
-/// A scene-driven runtime is always [`FrameClock::Driven`].
-pub struct RuntimeSource<R: Runtime, F> {
-    runtime: R,
-    make_scene: F,
-    capabilities: SourceCapabilities,
-}
-
-impl<R: Runtime, F> RuntimeSource<R, F> {
-    /// Pairs `runtime` with the scene factory its views are spawned from
-    /// and the capabilities the backend can deliver on this platform.
-    pub fn new(runtime: R, capabilities: SourceCapabilities, make_scene: F) -> Self {
-        Self {
-            runtime,
-            make_scene,
-            capabilities,
-        }
-    }
-
-    /// The adapted runtime.
-    pub fn runtime(&self) -> &R {
-        &self.runtime
-    }
-}
-
-impl<R, F> FrameSource for RuntimeSource<R, F>
-where
-    R: Runtime,
-    F: Fn() -> R::Scene + Send + Sync + 'static,
-{
-    fn capabilities(&self) -> SourceCapabilities {
-        self.capabilities
-    }
-
-    fn clock(&self) -> FrameClock {
-        FrameClock::Driven
-    }
-
-    fn attach(&self, view: ViewBinding) -> AttachedView {
-        let ViewBinding {
-            outlet,
-            events,
-            size,
-            scale,
-        } = view;
-        let handle = self.runtime.spawn((self.make_scene)(), outlet, events);
-        handle.resize(size);
-        handle.set_scale_factor(scale);
-        let updates: UpdateSink = {
-            let handle = handle.clone();
-            Arc::new(move |update: SceneUpdate| handle.update(update))
-        };
-        AttachedView {
-            view: Arc::new(RuntimeView(handle)),
-            updates: Some(updates),
-        }
-    }
-
-    fn id(&self) -> u64 {
-        self.runtime.id()
-    }
-
-    fn tick(&self, now: f64, interval: f64) {
-        self.runtime.tick(now, interval);
-    }
-
-    fn max_frame_rate(&self) -> Option<u32> {
-        self.runtime.max_frame_rate()
-    }
-
-    fn add_frame_rate_listener(&self, listener: Arc<dyn Fn() + Send + Sync>) -> u64 {
-        self.runtime.add_frame_rate_listener(listener)
-    }
-
-    fn remove_frame_rate_listener(&self, id: u64) {
-        self.runtime.remove_frame_rate_listener(id);
-    }
-
-    fn update_capacity(&self) -> usize {
-        self.runtime.update_capacity()
-    }
-
-    fn force_device_lost(&self) -> bool {
-        self.runtime.force_device_lost()
-    }
-
-    #[cfg(target_os = "windows")]
-    fn pin_adapter(&self, luid: AdapterLuid) -> AdapterLuid {
-        self.runtime.pin_adapter(luid)
-    }
-}
-
-/// The [`SourceView`] over one runtime view's handle.
-struct RuntimeView<H>(H);
-
-impl<H: ViewHandle> SourceView for RuntimeView<H> {
-    fn set_visible(&self, visible: bool) {
-        self.0.set_visible(visible);
-    }
-
-    fn set_continuous(&self, continuous: bool) {
-        self.0.set_continuous(continuous);
-    }
-
-    fn set_frame_rate(&self, rate: Option<u32>) {
-        self.0.set_frame_rate(rate);
-    }
-
-    fn set_scale_factor(&self, scale: f32) {
-        self.0.set_scale_factor(scale);
-    }
-
-    fn resize(&self, size: PhysicalSize) {
-        self.0.resize(size);
-    }
-
-    fn shutdown(&self) {
-        self.0.shutdown();
     }
 }
 

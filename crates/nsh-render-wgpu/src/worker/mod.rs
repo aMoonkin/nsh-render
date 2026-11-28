@@ -82,6 +82,10 @@ pub(crate) struct Worker<S> {
     pub(crate) overload: Arc<OverloadLatch>,
     /// The worker's completed loop turns, shared with the handle.
     pub(crate) progress: Arc<AtomicU64>,
+    /// The submit-side frame counter: it names frames for the scene's
+    /// readback correlation and the forced-loss diagnostic. The delivered
+    /// identity is the outlet's to stamp, so this counter never leaves the
+    /// worker.
     pub(crate) serial: u64,
     pub(crate) stats: RenderStats,
     /// What is dirty, what tick is owed and the stall/rate bookkeeping.
@@ -190,6 +194,10 @@ impl<S: WgpuScene> Worker<S> {
         let cx = self
             .domain
             .acquire(self.previous_generation, self.event_sink.clone())?;
+        // The outlet stamps every delivery of this device generation with
+        // it: a frame of the superseded generation then never passes the
+        // gate. The serial keeps climbing across the rebuild.
+        self.outlet.set_generation(cx.generation);
         let scale = self.control.scale_factor();
         cx.set_scale_factor(scale);
         self.last_scale_factor = scale;

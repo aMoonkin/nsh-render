@@ -20,7 +20,7 @@ use nsh_render_component::{
 };
 use nsh_render_core::{
     AdapterLuid, AttachedView, EventSink, Frame, FrameClock, FrameDelivery, FrameOutlet,
-    FrameSource, Modifiers, PhysicalSize, RenderError, RenderEvent, RenderInput, SceneUpdate,
+    FrameSource, Modifiers, PhysicalSize, RenderError, RenderEvent, RenderInput, RenderUpdate,
     TexturePool, ViewBinding,
     protocol::{codes, events},
 };
@@ -371,7 +371,7 @@ impl<S: FrameSource> WindowsHost<S> {
                 if state
                     .bitmap
                     .as_ref()
-                    .is_some_and(|cached| cached.generation != frame.generation)
+                    .is_some_and(|cached| cached.generation != delivery.generation())
                 {
                     state.bitmap = None;
                 }
@@ -382,10 +382,12 @@ impl<S: FrameSource> WindowsHost<S> {
                 if let Some(bitmap) = frame_bitmap(dc, frame, scale) {
                     state.bitmap = Some(CachedBitmap {
                         bitmap,
-                        generation: frame.generation,
+                        generation: delivery.generation(),
                     });
                 }
-                let capture = state.capture.take_if(|capture| capture.wants(frame.serial));
+                let capture = state
+                    .capture
+                    .take_if(|capture| capture.wants(delivery.serial()));
                 if let Some(capture) = capture {
                     capture_frame(capture.path(), frame);
                 }
@@ -451,7 +453,7 @@ pub(crate) fn host_adapter_luid(dc: &ID2D1DeviceContext) -> Option<AdapterLuid> 
 
 /// Delivers one source-bound message to an attached view: control
 /// messages go to the view's control channel, business updates to the
-/// scene layer's when the source has one.
+/// view's update channel when the source has one.
 fn deliver_message(attached: &AttachedView, message: PreSpawnMessage) {
     match message {
         PreSpawnMessage::Update(update) => {
@@ -538,7 +540,7 @@ impl<S: FrameSource> NativeComponent for WindowsHost<S> {
             HostProp::FrameRate(rate) => self.deliver(PreSpawnMessage::FrameRate(rate)),
             HostProp::Unknown => {}
         }
-        self.deliver(PreSpawnMessage::Update(SceneUpdate::Prop {
+        self.deliver(PreSpawnMessage::Update(RenderUpdate::Prop {
             name: name.into(),
             value: value.cloned(),
         }));
@@ -548,38 +550,38 @@ impl<S: FrameSource> NativeComponent for WindowsHost<S> {
         // The host's mouse events reach the view tree, not a native
         // component (`ComponentItem::hit` leaves them to the view), so the
         // TSX side forwards them back as one `pointer` command per event
-        // and this converts them into the scene's input protocol.
+        // and this converts them into the update channel's input protocol.
         if name == "pointer" {
             let updates = self.pointer.borrow_mut().updates(args);
             for input in updates {
-                self.deliver(PreSpawnMessage::Update(SceneUpdate::Input(
+                self.deliver(PreSpawnMessage::Update(RenderUpdate::Input(
                     RenderInput::Pointer(input),
                 )));
             }
             return;
         }
-        self.deliver(PreSpawnMessage::Update(SceneUpdate::Command {
+        self.deliver(PreSpawnMessage::Update(RenderUpdate::Command {
             name: name.into(),
             args: args.clone(),
         }));
     }
 
     fn set_animated_number(&mut self, name: &str, value: f64) {
-        self.deliver(PreSpawnMessage::Update(SceneUpdate::AnimatedNumber {
+        self.deliver(PreSpawnMessage::Update(RenderUpdate::AnimatedNumber {
             name: name.into(),
             value,
         }));
     }
 
     fn set_animated_color(&mut self, name: &str, value: u32) {
-        self.deliver(PreSpawnMessage::Update(SceneUpdate::AnimatedColor {
+        self.deliver(PreSpawnMessage::Update(RenderUpdate::AnimatedColor {
             name: name.into(),
             value,
         }));
     }
 
     fn wheel(&mut self, event: &Wheel) -> bool {
-        self.deliver(PreSpawnMessage::Update(SceneUpdate::Input(
+        self.deliver(PreSpawnMessage::Update(RenderUpdate::Input(
             RenderInput::Scroll {
                 position: [event.x, event.y],
                 delta: [event.dx, event.dy],

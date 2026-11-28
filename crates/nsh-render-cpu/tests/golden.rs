@@ -1,7 +1,7 @@
 //! The software backend's golden image: a lit cube on a grid at 320×200.
 //!
-//! The scene is written only against `nsh_render_core::scene`, driven
-//! through the real host seam (`CpuRuntime` + `ViewHandle`), and compared
+//! The scene is written only against `nsh_render_scene`, driven
+//! through the real host interface (`CpuRuntime` + `ViewHandle`), and compared
 //! with a committed PNG per pixel within a tolerance — not by hash, so a
 //! floating-point difference between architectures does not fail the build.
 //!
@@ -19,7 +19,8 @@ use std::{
     time::Duration,
 };
 
-use nsh_render_core::{EventSink, FrameOutlet, FrameSink, RenderOptions, Runtime as _, ViewHandle};
+use nsh_render_core::{EventSink, FrameOutlet, FrameSink};
+use nsh_render_runtime::{RenderOptions, Runtime as _, ViewHandle};
 
 use nsh_render_cpu::CpuRuntime;
 
@@ -107,7 +108,7 @@ fn the_same_scene_renders_the_same_pixels() {
     assert_eq!(render(CubeOnGrid::new()), render(CubeOnGrid::new()));
 }
 
-/// Renders one frame through the real runtime seam.
+/// Renders one frame through the real runtime interface.
 fn render(scene: CubeOnGrid) -> Vec<u8> {
     let runtime = CpuRuntime::new(RenderOptions::default());
     assert_eq!(runtime.granted_sample_count(), 1);
@@ -124,12 +125,15 @@ fn render(scene: CubeOnGrid) -> Vec<u8> {
         .recv_timeout(Duration::from_secs(5))
         .expect("the CPU worker delivers a frame");
     handle.shutdown();
+    // The first frame of a fresh view: the outlet stamps the serial, and
+    // the software backend rebuilds no device, so the generation stands at
+    // its default.
+    assert_eq!((delivery.serial(), delivery.generation()), (1, 0));
     let frame = match delivery.frame {
         nsh_render_core::Frame::Readback(frame) => frame,
         _ => panic!("the software backend delivers readback frames"),
     };
     assert_eq!(frame.size, SIZE);
-    assert_eq!(frame.generation, 1);
     frame.pixels
 }
 

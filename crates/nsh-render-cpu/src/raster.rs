@@ -7,10 +7,8 @@
 //! picks pixel centers at `(x + 0.5, y + 0.5)`, so the same draw list at the
 //! same extent produces the same bytes.
 
-use nsh_render_core::{
-    PhysicalSize,
-    scene::{Draw, DrawId, Frame, Light, Material, Mesh, Shading},
-};
+use nsh_render_core::PhysicalSize;
+use nsh_render_scene::{Draw, DrawId, Frame, Light, Material, Mesh, Shading};
 
 type Mat4 = [[f32; 4]; 4];
 

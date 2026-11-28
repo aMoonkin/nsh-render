@@ -41,8 +41,8 @@ impl WgpuScene for TestScene {
         Ok(())
     }
 
-    fn update(&mut self, _cx: &WgpuContext, update: SceneUpdate) -> Result<(), RenderError> {
-        if let SceneUpdate::Command { args, .. } = update {
+    fn update(&mut self, _cx: &WgpuContext, update: RenderUpdate) -> Result<(), RenderError> {
+        if let RenderUpdate::Command { args, .. } = update {
             self.updates
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -194,7 +194,7 @@ fn recovered(rig: &Rig) -> Vec<JsonValue> {
 fn recovers_after_device_loss_and_keeps_update_order() {
     let rig = spawn_rig(fast_recovery(), Some(2), 0, 0);
     for sequence in 1..=3_u64 {
-        rig.handle.update(SceneUpdate::Command {
+        rig.handle.update(RenderUpdate::Command {
             name: "seq".into(),
             args: sequence.into(),
         });
@@ -202,7 +202,7 @@ fn recovers_after_device_loss_and_keeps_update_order() {
     wait_for("deviceRecovered", || !recovered(&rig).is_empty());
     // Updates sent across the restart keep their order.
     for sequence in 4..=6_u64 {
-        rig.handle.update(SceneUpdate::Command {
+        rig.handle.update(RenderUpdate::Command {
             name: "seq".into(),
             args: sequence.into(),
         });

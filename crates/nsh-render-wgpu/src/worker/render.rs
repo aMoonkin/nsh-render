@@ -32,7 +32,7 @@ impl<S: WgpuScene> Worker<S> {
     pub(crate) fn collect_completed(&mut self) -> Option<RenderError> {
         let generation = self.generation.as_mut()?;
         let mut cause = None;
-        while let Ok((index, serial, callback_at, result)) = generation.completed.try_recv() {
+        while let Ok((index, callback_at, result)) = generation.completed.try_recv() {
             let collected_at = Instant::now();
             // The stats facts for this completion: computed with its slot
             // still counted in flight, corrected below once it is freed.
@@ -76,12 +76,7 @@ impl<S: WgpuScene> Worker<S> {
                                     pixel.swap(0, 2);
                                 }
                             }
-                            Frame::Readback(RenderFrame {
-                                pixels,
-                                size: frame_size,
-                                serial,
-                                generation: generation.cx.generation,
-                            })
+                            Frame::Readback(RenderFrame::new(pixels, frame_size))
                         }
                         #[cfg(target_vendor = "apple")]
                         TargetBacking::IoSurface { surface } => {
@@ -92,9 +87,7 @@ impl<S: WgpuScene> Worker<S> {
                                 as *const objc2_io_surface::IOSurfaceRef
                                 as *mut std::ffi::c_void)
                             .expect("an IOSurface pointer is never null");
-                            let shared = unsafe { SharedSurface::from_raw(ptr, slot.size) }
-                                .with_identity(serial, generation.cx.generation);
-                            Frame::Surface(shared)
+                            Frame::Surface(unsafe { SharedSurface::from_raw(ptr, slot.size) })
                         }
                         #[cfg(target_os = "windows")]
                         TargetBacking::SharedTexture {
@@ -104,8 +97,6 @@ impl<S: WgpuScene> Worker<S> {
                             slot: *shared,
                             value: pool.slot_value(*shared),
                             size: slot.size,
-                            serial,
-                            generation: generation.cx.generation,
                         }),
                     };
                     // A readback frame reaches the presenter as CPU pixels,
@@ -115,7 +106,9 @@ impl<S: WgpuScene> Worker<S> {
                     // The pool's slot rules already bounded production to
                     // what the presenter released, so the frame presents
                     // without drawing an outlet credit; the delivery's
-                    // lease still reports the host's hold.
+                    // lease still reports the host's hold. The outlet stamps
+                    // the serial; the generation is the one the recovery
+                    // path last reported.
                     self.outlet.present(frame);
                     let presented_at = Instant::now();
                     if let Some(submitted_at) = submitted_at {
@@ -398,7 +391,6 @@ impl<S: WgpuScene> Worker<S> {
                     .map_async(wgpu::MapMode::Read, move |result| {
                         let _ = mapped.send((
                             index,
-                            serial,
                             Instant::now(),
                             result.map_err(|error| error.to_string()),
                         ));
@@ -407,13 +399,13 @@ impl<S: WgpuScene> Worker<S> {
             #[cfg(target_vendor = "apple")]
             TargetBacking::IoSurface { .. } => {
                 generation.cx.queue.on_submitted_work_done(move || {
-                    let _ = mapped.send((index, serial, Instant::now(), Ok(())));
+                    let _ = mapped.send((index, Instant::now(), Ok(())));
                 });
             }
             #[cfg(target_os = "windows")]
             TargetBacking::SharedTexture { .. } => {
                 generation.cx.queue.on_submitted_work_done(move || {
-                    let _ = mapped.send((index, serial, Instant::now(), Ok(())));
+                    let _ = mapped.send((index, Instant::now(), Ok(())));
                 });
             }
         }

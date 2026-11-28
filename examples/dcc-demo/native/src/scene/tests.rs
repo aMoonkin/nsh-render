@@ -4,7 +4,7 @@
 
 use nsh_render::{
     Modifiers, PhysicalSize, PickResult, PointerButton, PointerInput, PointerPhase, RenderInput,
-    SceneUpdate,
+    RenderUpdate,
     scene::{Frame as DrawFrame, Scene as _, Shading as SceneShading, View},
 };
 use serde_json::{Value as JsonValue, json};
@@ -41,12 +41,12 @@ fn click(scene: &mut Scene, position: [f32; 2]) {
     let mut down = press(PointerButton::Left, position);
     down.buttons.insert(PointerButton::Left);
     scene
-        .update(SceneUpdate::Input(RenderInput::Pointer(down)))
+        .update(RenderUpdate::Input(RenderInput::Pointer(down)))
         .expect("a pointer down applies");
     let mut up = PointerInput::new(PointerPhase::Up, position);
     up.button = Some(PointerButton::Left);
     scene
-        .update(SceneUpdate::Input(RenderInput::Pointer(up)))
+        .update(RenderUpdate::Input(RenderInput::Pointer(up)))
         .expect("a pointer up applies");
 }
 
@@ -182,7 +182,7 @@ fn a_runtime_click_is_recorded_as_a_pick_on_the_next_frame() {
     let cube = scene.cube_draw.expect("the frame drew the cube");
 
     scene.picked(PickResult {
-        request_id: picks[0].request_id,
+        id: picks[0].id,
         position: picks[0].position,
         draw: Some(cube),
     });
@@ -199,7 +199,7 @@ fn a_runtime_answer_off_the_cube_clears_the_selection() {
     let pick = frame.picks()[0];
 
     scene.picked(PickResult {
-        request_id: pick.request_id,
+        id: pick.id,
         position: pick.position,
         draw: None,
     });
@@ -222,7 +222,7 @@ fn the_ray_uses_the_current_camera() {
 fn resetting_the_camera_emits_camera_change() {
     let (mut scene, _) = ready_scene();
     scene
-        .update(SceneUpdate::Command {
+        .update(RenderUpdate::Command {
             name: std::sync::Arc::from(COMMAND_RESET_CAMERA),
             args: json!({}),
         })
@@ -240,7 +240,7 @@ fn scrolling_zooms_and_emits_camera_change() {
     let (mut scene, _) = ready_scene();
     let distance = scene.camera.distance;
     scene
-        .update(SceneUpdate::Input(RenderInput::Scroll {
+        .update(RenderUpdate::Input(RenderInput::Scroll {
             position: [160.0, 120.0],
             delta: [0.0, 10.0],
             precise: true,
@@ -273,7 +273,7 @@ mod worker {
 
     use nsh_render::{
         EventSink, FrameOutlet, FrameSink, PhysicalSize, PointerButton, PointerInput, PointerPhase,
-        RenderEvent, RenderInput, Runtime as _, SceneUpdate,
+        RenderEvent, RenderInput, RenderUpdate, Runtime as _,
         backend::{NeutralScene, WgpuDeviceDomain, WgpuHandle, WgpuOptions, WgpuRuntime},
     };
     use serde_json::Value as JsonValue;
@@ -333,7 +333,7 @@ mod worker {
         }
 
         /// Sends updates and ticks the worker until `expect` holds.
-        fn until(&self, updates: &[SceneUpdate], expect: impl Fn(&Rig) -> bool, what: &str) {
+        fn until(&self, updates: &[RenderUpdate], expect: impl Fn(&Rig) -> bool, what: &str) {
             for update in updates {
                 self.handle.update(update.clone());
             }
@@ -358,8 +358,8 @@ mod worker {
             up.button = Some(PointerButton::Left);
             self.until(
                 &[
-                    SceneUpdate::Input(RenderInput::Pointer(down)),
-                    SceneUpdate::Input(RenderInput::Pointer(up)),
+                    RenderUpdate::Input(RenderInput::Pointer(down)),
+                    RenderUpdate::Input(RenderInput::Pointer(up)),
                 ],
                 |rig| rig.event(EVENT_SELECTION_CHANGED).is_some(),
                 &format!("{EVENT_SELECTION_CHANGED} for a click at {position:?}"),
@@ -409,8 +409,8 @@ mod worker {
         drag.buttons.insert(PointerButton::Middle);
         rig.until(
             &[
-                SceneUpdate::Input(RenderInput::Pointer(down)),
-                SceneUpdate::Input(RenderInput::Pointer(drag)),
+                RenderUpdate::Input(RenderInput::Pointer(down)),
+                RenderUpdate::Input(RenderInput::Pointer(drag)),
             ],
             |rig| rig.event(EVENT_CAMERA_CHANGE).is_some(),
             &format!("{EVENT_CAMERA_CHANGE} for a middle drag"),

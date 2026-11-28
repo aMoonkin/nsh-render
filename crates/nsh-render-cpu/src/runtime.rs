@@ -11,17 +11,13 @@ use std::{
 };
 
 use nsh_render_core::{
-    DrawId, EventSink, Frame, FrameOutlet, PhysicalSize, Pick, PickResult, RenderError,
-    RenderEvent, RenderFrame, RenderOptions, Runtime, SceneUpdate, ViewHandle,
-    protocol::codes,
-    scene::{Frame as DrawFrame, Scene, View},
+    EventSink, Frame, FrameOutlet, PhysicalSize, RenderError, RenderEvent, RenderFrame,
+    RenderUpdate, protocol::codes,
 };
+use nsh_render_runtime::{RenderOptions, Runtime, ViewHandle};
+use nsh_render_scene::{DrawId, Frame as DrawFrame, Pick, PickResult, Scene, View};
 
 use crate::raster;
-
-/// The generation every software frame reports. The backend owns no device
-/// that could be lost or replaced, so the generation never changes.
-const GENERATION: u64 = 1;
 
 /// The bound on one view's pending updates, the same default the wgpu
 /// backend's `WgpuOptions` uses.
@@ -125,7 +121,7 @@ impl DomainInner {
 }
 
 impl<S: Scene + Send> Runtime for CpuRuntime<S> {
-    type Scene = S;
+    type Content = S;
     type Handle = CpuHandle;
 
     fn spawn(&self, scene: S, frames: FrameOutlet, events: EventSink) -> CpuHandle {
@@ -150,8 +146,8 @@ impl<S: Scene + Send> Runtime for CpuRuntime<S> {
                     control: worker_control,
                     shutdown: worker_shutdown,
                     dirty: worker_dirty,
-                    serial: 0,
                     last_render_now: None,
+                    next_pick_id: 0,
                 }
                 .run()
             })
@@ -256,7 +252,7 @@ impl CpuHandle {
 }
 
 impl ViewHandle for CpuHandle {
-    fn update(&self, update: SceneUpdate) {
+    fn update(&self, update: RenderUpdate) {
         self.send(WorkerMessage::Update(update));
     }
 
@@ -392,7 +388,7 @@ impl ViewControl {
 }
 
 enum WorkerMessage {
-    Update(SceneUpdate),
+    Update(RenderUpdate),
     Tick {
         now: f64,
     },
@@ -408,8 +404,9 @@ struct Worker<S> {
     control: Arc<ViewControl>,
     shutdown: Arc<AtomicBool>,
     dirty: Arc<AtomicBool>,
-    serial: u64,
     last_render_now: Option<f64>,
+    /// The per-view counter each frame's pick ids are seeded from.
+    next_pick_id: u64,
 }
 
 impl<S: Scene> Worker<S> {
@@ -493,12 +490,14 @@ impl<S: Scene> Worker<S> {
         let size = self.control.size();
         let view = View::new(size, self.control.scale_factor());
         let mut frame = DrawFrame::new();
+        // The frame assigns the pick ids, from this view's own counter.
+        frame.seed_pick_ids(self.next_pick_id);
         if let Err(error) = self.scene.frame(&view, &mut frame) {
             (self.events)(RenderEvent::Error(error));
             self.dirty.store(true, Ordering::Release);
             return;
         }
-        self.serial += 1;
+        self.next_pick_id += frame.picks().len() as u64;
         let pixels = raster::rasterize(&frame, size);
         if !frame.picks().is_empty() {
             // The id buffer exists only for a frame that owes a pick, and
@@ -506,12 +505,10 @@ impl<S: Scene> Worker<S> {
             let ids = raster::rasterize_ids(&frame, size);
             self.answer_picks(&frame, &view, Some(&ids));
         }
-        self.frames.present(Frame::Readback(RenderFrame {
-            pixels,
-            size,
-            serial: self.serial,
-            generation: GENERATION,
-        }));
+        // The backend rebuilds no device: the outlet stamps the serial and
+        // the default generation stands.
+        self.frames
+            .present(Frame::Readback(RenderFrame::new(pixels, size)));
         self.last_render_now = Some(now);
     }
 
@@ -522,11 +519,13 @@ impl<S: Scene> Worker<S> {
         let size = self.control.size();
         let view = View::new(size, self.control.scale_factor());
         let mut frame = DrawFrame::new();
+        frame.seed_pick_ids(self.next_pick_id);
         if let Err(error) = self.scene.frame(&view, &mut frame) {
             (self.events)(RenderEvent::Error(error));
             self.dirty.store(true, Ordering::Release);
             return;
         }
+        self.next_pick_id += frame.picks().len() as u64;
         self.answer_picks(&frame, &view, None);
     }
 
@@ -537,7 +536,7 @@ impl<S: Scene> Worker<S> {
         for pick in frame.picks() {
             let draw = ids.and_then(|ids| sample(ids, view.size, view.scale, pick));
             self.scene.picked(PickResult {
-                request_id: pick.request_id,
+                id: pick.id,
                 position: pick.position,
                 draw,
             });

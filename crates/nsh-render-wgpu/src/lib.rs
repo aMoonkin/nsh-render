@@ -65,9 +65,8 @@ use std::{
 };
 
 use crossbeam_channel::{Sender, TrySendError};
-use nsh_render_core::{
-    PhysicalSize, ReadbackRequest, ReadbackResult, RenderError, SceneUpdate, protocol::codes,
-};
+use nsh_render_core::{PhysicalSize, RenderError, RenderUpdate, protocol::codes};
+use nsh_render_runtime::{ReadbackRequest, ReadbackResult};
 
 use control::ViewportControl;
 
@@ -83,7 +82,7 @@ mod texel_readback;
 
 pub use capabilities::{AlphaMode, ColorSpace, TargetCapabilities, TargetPreference};
 pub use device::{AdapterLuid, RecoveryOptions, WgpuContext, WgpuDeviceDomain, WgpuOptions};
-pub use neutral::{NeutralScene, SceneEvents};
+pub use neutral::NeutralScene;
 pub use nsh_render_core::{EventSink, Frame, FrameOutlet, FrameSink, RenderEvent, TARGET_SLOTS};
 #[cfg(target_os = "windows")]
 pub use nsh_render_core::{SharedHandles, TexturePool};
@@ -142,7 +141,7 @@ pub trait WgpuScene: Send + 'static {
     fn setup(&mut self, cx: &WgpuContext) -> Result<(), RenderError>;
 
     /// Applies ordered business updates before the next frame.
-    fn update(&mut self, _cx: &WgpuContext, _update: SceneUpdate) -> Result<(), RenderError> {
+    fn update(&mut self, _cx: &WgpuContext, _update: RenderUpdate) -> Result<(), RenderError> {
         Ok(())
     }
 
@@ -267,7 +266,7 @@ impl WgpuHandle {
     }
 
     /// Queues a business update.
-    pub fn update(&self, update: SceneUpdate) {
+    pub fn update(&self, update: RenderUpdate) {
         self.send(WorkerMessage::Update(update));
     }
 

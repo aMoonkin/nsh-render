@@ -11,7 +11,7 @@ use nsh_core::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use nsh_render::PhysicalSize;
 use nsh_render::{
-    Modifiers, PointerButton, PointerInput, PointerPhase, RenderInput, SceneUpdate,
+    Modifiers, PointerButton, PointerInput, PointerPhase, RenderInput, RenderUpdate,
     scene::Scene as _,
 };
 use serde_json::json;
@@ -132,13 +132,13 @@ impl WebHost {
         if !matches!(phase, PointerPhase::Up) {
             input.buttons.insert(button);
         }
-        self.apply_update(SceneUpdate::Input(RenderInput::Pointer(input)));
+        self.apply_update(RenderUpdate::Input(RenderInput::Pointer(input)));
     }
 
     /// Zoom input, in wheel points, as the native path receives scrolls (a
     /// pinch reports its ratio as wheel points).
     pub fn scroll(&mut self, dy: f64) {
-        self.apply_update(SceneUpdate::Input(RenderInput::Scroll {
+        self.apply_update(RenderUpdate::Input(RenderInput::Scroll {
             position: [0.0, 0.0],
             delta: [0.0, dy as f32],
             precise: true,
@@ -148,7 +148,7 @@ impl WebHost {
 
     /// Starts or pauses the turntable.
     pub fn set_turntable(&mut self, on: bool) {
-        self.apply_update(SceneUpdate::Prop {
+        self.apply_update(RenderUpdate::Prop {
             name: Arc::from(PROP_TURNTABLE),
             value: Some(json!(on)),
         });
@@ -156,7 +156,7 @@ impl WebHost {
 
     /// Switches between `"material"` and `"normals"` shading.
     pub fn set_shading(&mut self, shading: String) {
-        self.apply_update(SceneUpdate::Prop {
+        self.apply_update(RenderUpdate::Prop {
             name: Arc::from(PROP_SHADING),
             value: Some(json!(shading)),
         });
@@ -165,7 +165,7 @@ impl WebHost {
     /// Resets the camera to its default, as the panel's command does on the
     /// native path.
     pub fn reset_camera(&mut self) {
-        self.apply_update(SceneUpdate::Command {
+        self.apply_update(RenderUpdate::Command {
             name: Arc::from(COMMAND_RESET_CAMERA),
             args: json!({}),
         });
@@ -174,7 +174,7 @@ impl WebHost {
     // Applies one update to the scene. The web pointer protocol reports no
     // absolute position, so a resolved click keeps the placeholder
     // selection instead of picking through the scene.
-    fn apply_update(&mut self, update: SceneUpdate) {
+    fn apply_update(&mut self, update: RenderUpdate) {
         if let Err(error) = self.scene.update(update) {
             log::warn!("the scene rejected an update: {error}");
         }

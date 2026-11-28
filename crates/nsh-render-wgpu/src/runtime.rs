@@ -1,9 +1,10 @@
-//! The backend's implementation of the platform seam: a typed runtime over
+//! The backend's implementation of the platform interface: a typed runtime over
 //! one device domain, and the worker handle as a contract [`ViewHandle`].
 
 use std::{marker::PhantomData, sync::Arc};
 
-use nsh_render_core::{EventSink, FrameOutlet, PhysicalSize, Runtime, SceneUpdate, ViewHandle};
+use nsh_render_core::{EventSink, FrameOutlet, PhysicalSize, RenderUpdate};
+use nsh_render_runtime::{Runtime, ViewHandle};
 
 use crate::{WgpuDeviceDomain, WgpuHandle, WgpuScene};
 
@@ -43,7 +44,7 @@ impl<S: WgpuScene> WgpuRuntime<S> {
 }
 
 impl<S: WgpuScene> Runtime for WgpuRuntime<S> {
-    type Scene = S;
+    type Content = S;
     type Handle = WgpuHandle;
 
     fn spawn(&self, scene: S, outlet: FrameOutlet, events: EventSink) -> WgpuHandle {
@@ -85,7 +86,7 @@ impl<S: WgpuScene> Runtime for WgpuRuntime<S> {
 }
 
 impl ViewHandle for WgpuHandle {
-    fn update(&self, update: SceneUpdate) {
+    fn update(&self, update: RenderUpdate) {
         WgpuHandle::update(self, update);
     }
 

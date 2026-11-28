@@ -7,10 +7,12 @@ use std::{
 };
 
 use nsh_render_core::{
-    DrawId, EventSink, FrameClock, FrameKinds, FrameOutlet, FrameSink, FrameSource as _,
-    PhysicalSize, PickResult, PresentMode, RenderError, RenderOptions, Runtime as _, RuntimeSource,
-    SceneUpdate, SourceCapabilities, ViewBinding, ViewHandle,
-    scene::{Frame as DrawFrame, Material, Mesh, Scene, Shading, View},
+    EventSink, FrameClock, FrameKinds, FrameOutlet, FrameSink, FrameSource as _, PhysicalSize,
+    PresentMode, RenderError, RenderUpdate, SourceCapabilities, ViewBinding,
+};
+use nsh_render_runtime::{RenderOptions, Runtime as _, RuntimeSource, ViewHandle};
+use nsh_render_scene::{
+    DrawId, Frame as DrawFrame, Material, Mesh, PickId, PickResult, Scene, Shading, View,
 };
 
 use super::{CpuHandle, CpuRuntime};
@@ -74,7 +76,7 @@ impl Probe {
 struct PickScene {
     probe: Arc<Probe>,
     mesh: Mesh,
-    picks: Vec<(u64, [f32; 2])>,
+    picks: Vec<[f32; 2]>,
 }
 
 impl Scene for PickScene {
@@ -92,8 +94,8 @@ impl Scene for PickScene {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(id);
-        for (request_id, position) in &self.picks {
-            frame.pick(*request_id, *position);
+        for position in &self.picks {
+            frame.pick(*position);
         }
         Ok(())
     }
@@ -114,7 +116,7 @@ struct Rig {
 }
 
 impl Rig {
-    fn spawn(mesh: Mesh, picks: Vec<(u64, [f32; 2])>) -> Self {
+    fn spawn(mesh: Mesh, picks: Vec<[f32; 2]>) -> Self {
         let runtime = CpuRuntime::new(RenderOptions::default());
         let probe = Arc::new(Probe::default());
         let frames: FrameSink = {
@@ -166,33 +168,34 @@ impl Drop for Rig {
 
 #[test]
 fn a_pick_on_a_draw_answers_the_id_the_draw_got() {
-    let rig = Rig::spawn(full_view(), vec![(11, [160.0, 120.0])]);
+    let rig = Rig::spawn(full_view(), vec![[160.0, 120.0]]);
     rig.tick_until(|probe| !probe.results().is_empty(), "the pick answer");
 
     let draws = rig.probe.draws();
     let results = rig.probe.results();
-    assert_eq!(draws, [DrawId(0)], "the frame hands out the first id");
+    assert_eq!(draws, [DrawId(0)], "the frame hands out the first draw id");
     assert_eq!(
         results,
         [PickResult {
-            request_id: 11,
+            id: PickId(0),
             position: [160.0, 120.0],
             draw: Some(draws[0]),
-        }]
+        }],
+        "the first frame's first pick is id 0"
     );
 }
 
 #[test]
 fn a_pick_on_the_background_answers_none() {
     // The mesh covers the left half only; the pick is on the right.
-    let rig = Rig::spawn(left_half(), vec![(3, [240.0, 120.0])]);
+    let rig = Rig::spawn(left_half(), vec![[240.0, 120.0]]);
     rig.tick_until(|probe| !probe.results().is_empty(), "the pick answer");
     assert_eq!(rig.probe.results()[0].draw, None);
 }
 
 #[test]
 fn a_pick_outside_the_view_answers_none() {
-    let rig = Rig::spawn(full_view(), vec![(4, [-1.0, 120.0]), (5, [320.0, 120.0])]);
+    let rig = Rig::spawn(full_view(), vec![[-1.0, 120.0], [320.0, 120.0]]);
     rig.tick_until(|probe| probe.results().len() == 2, "both pick answers");
     let results = rig.probe.results();
     assert_eq!(results.len(), 2);
@@ -202,15 +205,15 @@ fn a_pick_outside_the_view_answers_none() {
 
 #[test]
 fn two_picks_in_one_frame_answer_both() {
-    let rig = Rig::spawn(full_view(), vec![(7, [160.0, 120.0]), (8, [16.0, 16.0])]);
+    let rig = Rig::spawn(full_view(), vec![[160.0, 120.0], [16.0, 16.0]]);
     rig.tick_until(|probe| probe.results().len() == 2, "both pick answers");
     let results = rig.probe.results();
     assert_eq!(
         results
             .iter()
-            .map(|result| (result.request_id, result.draw))
+            .map(|result| (result.id, result.draw))
             .collect::<Vec<_>>(),
-        [(7, Some(DrawId(0))), (8, Some(DrawId(0)))]
+        [(PickId(0), Some(DrawId(0))), (PickId(1), Some(DrawId(0)))]
     );
 }
 
@@ -218,12 +221,12 @@ fn two_picks_in_one_frame_answer_both() {
 fn a_scaled_view_converts_logical_points_to_texels() {
     // The view is 320x240 physical at scale 2, so 160x120 logical: the
     // centre is (80, 60), which lands on texel (160, 120).
-    let rig = Rig::spawn(full_view(), vec![(9, [80.0, 60.0])]);
+    let rig = Rig::spawn(full_view(), vec![[80.0, 60.0]]);
     rig.handle.set_scale_factor(2.0);
     rig.tick_until(|probe| !probe.results().is_empty(), "the pick answer");
     assert_eq!(rig.probe.results()[0].draw, Some(DrawId(0)));
 
-    let off = Rig::spawn(full_view(), vec![(10, [180.0, 60.0])]);
+    let off = Rig::spawn(full_view(), vec![[180.0, 60.0]]);
     off.handle.set_scale_factor(2.0);
     off.tick_until(|probe| !probe.results().is_empty(), "the pick answer");
     assert_eq!(
@@ -235,11 +238,11 @@ fn a_scaled_view_converts_logical_points_to_texels() {
 
 #[test]
 fn a_hidden_view_answers_none_instead_of_nothing() {
-    let rig = Rig::spawn(full_view(), vec![(21, [160.0, 120.0])]);
+    let rig = Rig::spawn(full_view(), vec![[160.0, 120.0]]);
     rig.handle.set_visible(false);
     // The scene records the pick in `frame`, which the worker reaches on
     // this update's turn; a hidden view gets no ticks.
-    rig.handle.update(SceneUpdate::Prop {
+    rig.handle.update(RenderUpdate::Prop {
         name: Arc::from("noop"),
         value: None,
     });
@@ -250,21 +253,21 @@ fn a_hidden_view_answers_none_instead_of_nothing() {
     }
     let results = rig.probe.results();
     assert_eq!(results.len(), 1, "the pick is answered once");
-    assert_eq!(results[0].request_id, 21);
+    assert_eq!(results[0].id, PickId(0));
     assert_eq!(results[0].draw, None, "a hidden view cannot draw a frame");
     assert_eq!(rig.probe.frames(), 0, "a hidden view delivers no pixels");
 }
 
 /// A scene counting its frames and the prop names it heard, for the
-/// frame-source seam test.
+/// frame-source interface test.
 struct CountingScene {
     frames: Arc<Mutex<usize>>,
     heard: Arc<Mutex<Vec<String>>>,
 }
 
 impl Scene for CountingScene {
-    fn update(&mut self, update: SceneUpdate) -> Result<(), RenderError> {
-        if let SceneUpdate::Prop { name, .. } = update {
+    fn update(&mut self, update: RenderUpdate) -> Result<(), RenderError> {
+        if let RenderUpdate::Prop { name, .. } = update {
             self.heard
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -280,7 +283,7 @@ impl Scene for CountingScene {
 }
 
 #[test]
-fn a_scene_driven_runtime_crosses_the_frame_source_seam() {
+fn a_scene_driven_runtime_reaches_the_frame_source_interface() {
     let frames = Arc::new(Mutex::new(0));
     let heard = Arc::new(Mutex::new(Vec::new()));
     let source = RuntimeSource::new(
@@ -303,7 +306,7 @@ fn a_scene_driven_runtime_crosses_the_frame_source_seam() {
     assert_eq!(capabilities.preferred, PresentMode::Readback);
 
     // A host attaches a view: frames, the control channel and the scene's
-    // update channel all flow through the seam, never naming the runtime.
+    // update channel all flow through the interface, never naming the runtime.
     let presented = Arc::new(Mutex::new(0));
     let frames_sink: FrameSink = {
         let presented = presented.clone();
@@ -321,7 +324,7 @@ fn a_scene_driven_runtime_crosses_the_frame_source_seam() {
     let updates = attached
         .updates
         .expect("a scene-driven source carries the scene's updates");
-    updates(SceneUpdate::Prop {
+    updates(RenderUpdate::Prop {
         name: Arc::from("theme"),
         value: None,
     });

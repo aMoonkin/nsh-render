@@ -1,6 +1,8 @@
-//! The frame-source seam, proven without a GPU backend: a driven and a
+//! The frame-source interface, proven without a GPU backend: a driven and a
 //! pushing test source, both producing CPU readback frames, are accepted
 //! by the presenter path the platform hosts build ([`gated_frame_sink`]).
+//! A third double writes only the six required methods — the shrunken
+//! seam — and still presents.
 //!
 //! The doubles stand in for a bring-your-own-renderer integration: they
 //! implement [`FrameSource`] directly, never name the scene vocabulary,
@@ -11,7 +13,7 @@
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use nsh_render_component::gated_frame_sink;
@@ -21,15 +23,10 @@ use nsh_render_core::{
     SourceCapabilities, SourceView, TARGET_SLOTS, ViewBinding,
 };
 
-/// A solid-color CPU frame of `size`.
-fn frame(size: PhysicalSize, serial: u64) -> Frame {
+/// A solid-color CPU frame of `size`. The outlet stamps the serial.
+fn frame(size: PhysicalSize) -> Frame {
     let texels = size.width as usize * size.height as usize;
-    Frame::Readback(RenderFrame {
-        pixels: vec![0xAB; texels * 4],
-        size,
-        serial,
-        generation: 1,
-    })
+    Frame::Readback(RenderFrame::new(vec![0xAB; texels * 4], size))
 }
 
 /// The host side both platform hosts build: the liveness gate in front of
@@ -115,7 +112,6 @@ struct DrivenView {
     outlet: FrameOutlet,
     visible: AtomicBool,
     size: Mutex<PhysicalSize>,
-    serial: AtomicU64,
     shutdown: AtomicBool,
 }
 
@@ -138,8 +134,7 @@ impl DrivenView {
         if size.width == 0 || size.height == 0 {
             return;
         }
-        let serial = self.serial.fetch_add(1, Ordering::AcqRel) + 1;
-        self.outlet.present(frame(size, serial));
+        self.outlet.present(frame(size));
     }
 }
 
@@ -157,7 +152,6 @@ impl FrameSource for DrivenSource {
             outlet: view.outlet,
             visible: AtomicBool::new(true),
             size: Mutex::new(view.size),
-            serial: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
         });
         self.views
@@ -212,7 +206,6 @@ struct PushingView {
     outlet: FrameOutlet,
     visible: AtomicBool,
     size: Mutex<PhysicalSize>,
-    serial: AtomicU64,
     /// The pumps that found no credit: backpressure respected.
     starved: AtomicUsize,
     shutdown: AtomicBool,
@@ -257,8 +250,7 @@ impl PushingView {
             self.starved.fetch_add(1, Ordering::AcqRel);
             return;
         };
-        let serial = self.serial.fetch_add(1, Ordering::AcqRel) + 1;
-        self.outlet.deliver(lease, frame(size, serial));
+        self.outlet.deliver(lease, frame(size));
     }
 }
 
@@ -276,7 +268,6 @@ impl FrameSource for PushingSource {
             outlet: view.outlet,
             visible: AtomicBool::new(true),
             size: Mutex::new(view.size),
-            serial: AtomicU64::new(0),
             starved: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
         });
@@ -323,6 +314,42 @@ const SIZE: PhysicalSize = PhysicalSize {
     width: 4,
     height: 2,
 };
+
+/// The shrunken seam: a source that writes only the six required methods —
+/// `capabilities`, `clock` and `attach` on `FrameSource`, and `set_visible`,
+/// `resize` and `shutdown` on `SourceView`. The diagnostics label (`id`)
+/// and the loop refinements (`set_continuous`, `set_frame_rate`,
+/// `set_scale_factor`) stay at the traits' defaults.
+struct SixMethodSource;
+
+struct SixMethodView;
+
+impl FrameSource for SixMethodSource {
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities::default()
+    }
+
+    fn clock(&self) -> FrameClock {
+        FrameClock::Pushing
+    }
+
+    fn attach(&self, binding: ViewBinding) -> AttachedView {
+        // The first frame goes out on attach: the pushing rule — credit
+        // first, then deliver — is the only bookkeeping the source owns.
+        if let Some(lease) = binding.outlet.acquire() {
+            binding.outlet.deliver(lease, frame(binding.size));
+        }
+        AttachedView::new(Arc::new(SixMethodView))
+    }
+}
+
+impl SourceView for SixMethodView {
+    fn set_visible(&self, _visible: bool) {}
+
+    fn resize(&self, _size: PhysicalSize) {}
+
+    fn shutdown(&self) {}
+}
 
 #[test]
 fn a_bare_source_declares_the_portable_capabilities() {
@@ -440,4 +467,14 @@ fn a_shut_down_view_produces_no_more_frames() {
     rig.attached.view.shutdown();
     rig.source.pump();
     assert_eq!(rig.recording.accepted(), [(1, SIZE)]);
+}
+
+#[test]
+fn a_source_with_only_the_six_required_methods_presents() {
+    let rig = attach(SixMethodSource, SIZE);
+    assert_eq!(
+        rig.recording.accepted(),
+        [(1, SIZE)],
+        "the frame passed the gate to the presenter"
+    );
 }

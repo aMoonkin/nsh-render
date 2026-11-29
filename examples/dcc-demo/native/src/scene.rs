@@ -40,7 +40,7 @@ const CUBE_DOCUMENT_ID: u32 = 1;
 
 /// How far a press may move, in logical points, before it becomes an
 /// orbit instead of a click.
-const CLICK_DRAG_THRESHOLD: f32 = 4.0;
+pub(crate) const CLICK_DRAG_THRESHOLD: f32 = 4.0;
 
 const CLEAR_COLOR: [f32; 4] = [0.018, 0.023, 0.035, 1.0];
 const LIGHT_DIRECTION: [f32; 3] = [0.55, 0.85, 0.45];
@@ -387,8 +387,10 @@ impl Scene {
 
     /// Takes the latest click without a ray test. The web host's pointer
     /// protocol carries deltas rather than positions, so it keeps its
-    /// placeholder selection instead of picking through the scene.
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    /// placeholder selection instead of picking through the scene; on web
+    /// the host tracks that press itself, because the scene's updates now
+    /// arrive asynchronously and no click can be read back synchronously.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn take_click(&mut self) -> Option<[f32; 2]> {
         self.click.take()
     }

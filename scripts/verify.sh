@@ -217,12 +217,22 @@ check_dependency_direction() {
         echo "nsh-render-cpu depends on nsh-render-wgpu"
         violations=1
     fi
-    # The web presenter stays coupled to the starter vocabulary; it never
-    # picks up the hosting contract.
-    if printf '%s\n' "$(deps_of nsh-render-web)" | grep -qx nsh-render-runtime; then
-        echo "nsh-render-web depends on nsh-render-runtime"
-        violations=1
-    fi
+    # The web presenter is contract-only: built without its `renderer`
+    # feature, the web crate carries no renderer crate — the web host
+    # compiles without the built-in renderer, the same seam the native
+    # platforms compile through.
+    local web_dep
+    for web_dep in $(cargo tree -p nsh-render-web --no-default-features \
+        --depth 1 --edges normal --prefix none --target wasm32-unknown-unknown 2>/dev/null \
+        | sed '1d' | awk '{print $1}' | sort -u); do
+        case "$web_dep" in
+            nsh-render-core|nsh-core|png|wasm-bindgen|web-sys) ;;
+            *)
+                echo "the web presenter depends on $web_dep"
+                violations=1
+                ;;
+        esac
+    done
     # The neutral renderer is portable and host-free: it depends on the
     # contract and wgpu only, never on the wgpu backend or a platform crate.
     for dep in $(deps_of nsh-render-scene-wgpu); do
@@ -312,6 +322,11 @@ if [ "$QUICK" = 0 ]; then
     step "demo wasm check" \
         env CARGO_TARGET_DIR=target/wasmtgt \
         cargo check -p nsh-dcc-demo-native --target wasm32-unknown-unknown
+    # The web host without its built-in renderer: the presenter alone must
+    # compile for wasm32, the same seam the native platforms compile through.
+    step "web host standalone" \
+        env CARGO_TARGET_DIR=target/wasmtgt \
+        cargo check -p nsh-render-web --no-default-features --target wasm32-unknown-unknown
 fi
 
 step "platform contract only" check_platform_contract_only

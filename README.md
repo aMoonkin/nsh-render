@@ -12,7 +12,8 @@ The crates are 0.1.0 and unpublished; applications depend on this repository
 by path. The Rust API and the component's wire protocol change without notice.
 macOS is where the code is developed and verified; Windows is cross-compiled
 on every full verify run and checked by hand on a second machine; the web
-presenter is an MVP.
+host drives the scene through the same frame-source interface as the native
+platforms, presenting each frame as a PNG.
 
 ## Bring your own renderer
 
@@ -171,8 +172,10 @@ every application. `examples/dcc-demo` uses this mode end to end; the
 - Windows: the wgpu backend renders with D3D12 into shared textures composited
   through a DirectComposition visual; CPU readback is the fallback. A
   paint-gated clock paces the worker.
-- Web: each viewport renders an offscreen WebGPU frame read back as a PNG data
-  URL.
+- Web: the scene vocabulary renders with WebGPU into an offscreen target read
+  back as a PNG data URL. The host is the same frame-source seam the native
+  platforms use — a `RuntimeSource` handed to a presenter written against the
+  core alone, driven by a `requestAnimationFrame` clock.
 - Tests: the `nsh-render-cpu` software rasteriser draws the same scene
   vocabulary.
 
@@ -196,8 +199,10 @@ recovery and PNG capture work on the native platforms.
   Visibility is a domain-wide paint gate, so a covered viewport keeps
   rendering while its domain paints; a composed viewport does not rebuild its
   device after a device loss.
-- The web presenter gives every viewport its own WebGPU device and sends each
-  frame as a PNG.
+- On web every viewport gets its own WebGPU device and each frame is presented
+  as a PNG readback. There is no id pass, so picks are answered empty and the
+  demo selects through its own CPU-side approximation, and a lost device is
+  not yet rebuilt (the "web device-loss recovery" follow-up).
 
 ## Running the demo
 
@@ -322,12 +327,12 @@ home directory.
 | `crates/nsh-render-runtime` | The hosting contract: `Runtime`, `RuntimeSource`, options, readback |
 | `crates/nsh-render-scene` | The starter scene vocabulary: `Scene` and its draw list |
 | `crates/nsh-render-wgpu` | The wgpu backend: device domain, workers, target pools, presenters, picking, recovery |
-| `crates/nsh-render-scene-wgpu` | The scene vocabulary recorded on wgpu, shared by the native worker and the web presenter |
+| `crates/nsh-render-scene-wgpu` | The scene vocabulary recorded on wgpu, shared by the native worker and the web runtime |
 | `crates/nsh-render-cpu` | Software backend and its golden-image test |
 | `crates/nsh-render-component` | Platform-independent host rules: props, capture, event forwarding, pointer adapter |
 | `crates/nsh-render-macos` | macOS component: view, presenter, display-link clock, input |
 | `crates/nsh-render-windows` | Windows component: presenters, DirectComposition, clock thread |
-| `crates/nsh-render-web` | Offscreen WebGPU presenter |
+| `crates/nsh-render-web` | Web presenter: the host side of the frame-source interface, written against the core alone; the `renderer` feature adds the WebGPU scene runtime |
 | `examples/dcc-demo` | The demo: a TSX workspace and the `native/` Rust crate |
 | `examples/minimal-source` | A bridge-only app: one viewport, a pushing CPU source |
 | `ts/render-component.ts` | The viewport protocol every application shares, as one module |

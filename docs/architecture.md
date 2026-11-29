@@ -51,7 +51,9 @@ nsh-render-wgpu  ──> nsh-render-core, nsh-render-runtime,
 nsh-render-cpu   ──> nsh-render-core, nsh-render-runtime, nsh-render-scene
 nsh-render-component / nsh-render-macos / nsh-render-windows
                  ──> nsh-render-core only
-nsh-render-web   ──> nsh-render-core, nsh-render-scene, nsh-render-scene-wgpu
+nsh-render-web   ──> nsh-render-core (the presenter, always);
+                     its renderer feature adds nsh-render-runtime,
+                     nsh-render-scene, nsh-render-scene-wgpu, wgpu
 ```
 
 - **`nsh-render`** is the user-facing facade and the only crate an
@@ -115,7 +117,7 @@ nsh-render-web   ──> nsh-render-core, nsh-render-scene, nsh-render-scene-wgp
   per-draw uniform slot, an on-demand `R32Uint` id target and the
   per-device-generation mesh cache. It takes raw wgpu handles and depends
   only on the contract and wgpu, so it builds on wasm32 and Windows and is
-  shared by the native worker and the web presenter; it never depends on
+  shared by the native worker and the web runtime; it never depends on
   `nsh-render-wgpu` or a platform crate.
 - **`nsh-render-cpu`** is the deterministic software backend. It
   implements the same host interface with one worker thread per view, consumes
@@ -135,10 +137,21 @@ nsh-render-web   ──> nsh-render-core, nsh-render-scene, nsh-render-scene-wgp
   native view/window, the display side of the presenter, the platform clock
   and input mapping. Both are generic over `S: FrameSource` and register
   any frame source; they depend on the contract only, never on a backend.
-- **`nsh-render-web`** is the independent WebGPU offscreen presenter. It
-  renders the neutral `scene::Scene` with the same `SceneRenderer` as the
-  native backend through `WebRenderHost::render_scene`, then reads the
-  offscreen target back as RGBA8 and encodes a PNG data URL.
+- **`nsh-render-web`** is the web host, gated to `target_arch = "wasm32"`.
+  Its presenter is the host side of the frame-source interface written
+  against the contract alone: it attaches one `FrameSource` per view, arms a
+  `requestAnimationFrame` clock only while the view is visible and
+  non-empty, forwards visibility (the page's and the element's), resize,
+  `devicePixelRatio` as the scale factor, the frame-rate cap and shutdown to
+  the `SourceView`, reports statistics and events through the same
+  `EventSink` the native hosts use, and presents each `Frame::Readback` as a
+  PNG data URL. The default `renderer` feature is the built-in renderer on
+  web: a `WebSceneRuntime` (`Runtime`) that renders the neutral
+  `scene::Scene` with the same `SceneRenderer` as the native backend, reads
+  the offscreen target back as RGBA8 and presents through the outlet —
+  attached through `RuntimeSource` exactly as on macOS and Windows. Built
+  with no default features the crate is the presenter alone: the web host
+  compiles with no built-in renderer in the picture.
 
 The dependency direction is checked by `scripts/verify.sh`:
 `nsh-render-core` depends only on `serde_json`; `nsh-render-runtime` and
@@ -147,9 +160,13 @@ other; the backends, component and platform crates depend on
 `nsh-render-core` and never on the facade; `nsh-render-cpu` must not depend
 on `nsh-render-wgpu`; `nsh-render-scene-wgpu` may depend only on
 `nsh-render-core`, `nsh-render-scene` and `wgpu`, never on
-`nsh-render-wgpu` or a platform crate; `nsh-render-web` never depends on
-`nsh-render-runtime`; the component and both platform crates must not
-depend on `nsh-render-runtime`, `nsh-render-scene` or any backend; and
+`nsh-render-wgpu` or a platform crate; `nsh-render-web`'s presenter build
+(`--no-default-features`) may depend only on `nsh-render-core` and its wasm
+support crates (`nsh-core`, `png`, `wasm-bindgen`, `web-sys`), never on a
+renderer crate — the web host compiles without the built-in renderer, the
+same seam the native platforms compile through; the component and both
+platform crates must not depend on `nsh-render-runtime`, `nsh-render-scene`
+or any backend; and
 `nsh-render-component` must not depend on NSH, a platform crate or an
 Objective-C/Win32 binding. A grep over comment-stripped sources proves the
 bridge contract never names the scene vocabulary, and a
@@ -230,8 +247,13 @@ crates/nsh-render-component/src/
 crates/nsh-render-macos/src/    lib.rs, host.rs, view.rs, presenter.rs, capture.rs, input.rs, clock.rs
 crates/nsh-render-windows/src/  lib.rs, host.rs, presenter/{mod,shared,readback}.rs,
                                 composed.rs, clock.rs, capture.rs
-crates/nsh-render-web/src/      lib.rs (WebGPU offscreen presenter: start_frame,
-                                render_scene, readback, png_data_url)
+crates/nsh-render-web/src/      lib.rs (crate documentation, re-exports;
+                                empty off wasm32)
+                                presenter.rs (WebPresenter: attach, rAF
+                                clock, visibility, resize, scale, rate cap,
+                                shutdown, PNG data-URL presentation)
+                                runtime.rs (renderer feature: WebSceneRuntime,
+                                the per-view worker, readback slots, stats)
 ```
 
 ## Frame sources
@@ -441,6 +463,26 @@ display link only for a driven one. The Windows host attaches on the
 first `draw` — the first moment the host adapter's LUID is knowable —
 queues control messages and updates in the bounded pre-attach queue until
 then, and runs its clock thread only for a driven source.
+
+The web host keeps the same shape on one thread. Its presenter arms the
+`requestAnimationFrame` loop only while the page is visible, the element is
+reported intersecting and the physical size is non-empty, and applies the
+frame-rate cap by skipping too-early ticks — a rAF callback cannot be
+re-paced, so there is no rate-listener wiring. Page visibility is observed
+inside the crate (`document.visibilitychange`); the element's intersection
+is reported by the application, because the NSH JS realm has no
+`IntersectionObserver` and the element is not DOM-addressable from wasm —
+the demo polls `ViewRef.measure` against `windowSize` and calls
+`set_intersecting`. The whole crate runs on the browser's main thread, so
+its `Send`/`Sync` impls are unsafe declarations over wgpu's web handles,
+which are `!Send` (the same justification as the macOS main-thread
+presenter). `WebSceneRuntime` serves its views from one device per runtime
+instance — each viewport requests its own, there is no shared device domain —
+stamps the outlet generation per submit, and answers every pick empty:
+there is no id pass on web, so the demo selects through its own CPU-side
+approximation. `device.lost` is not yet handled; the named follow-up "web
+device-loss recovery" rebuilds the device and reports the new generation
+through the same generation stamping the native backends use.
 
 ## Scene vocabulary
 
@@ -684,8 +726,11 @@ NSH_RENDER_FORCE_HIDDEN=180,destroy nsh run -v examples/dcc-demo
 NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo
 ```
 
-The web presenter is verified with `nsh run --target web` (wasm target,
-`llvm-ar`, `wasm-bindgen-cli`; see the README).
+The web host is verified two ways: `scripts/verify.sh` compiles
+`nsh-render-web` with `--no-default-features` on wasm32 — the presenter
+alone, proving the host builds with no built-in renderer — and
+`scripts/smoke-web.sh` drives the demo in headless Chrome over CDP and
+captures the page to `target/verify/smoke-web.png`.
 
 ## Review checklist
 

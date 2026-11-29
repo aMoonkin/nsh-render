@@ -242,10 +242,9 @@ recovery and PNG capture work on the native platforms.
   reported as a downgrade), textures, blending, multiple passes or custom
   shaders. `register_wgpu_scene` with a `WgpuScene` is the escape hatch.
 - No published performance data; `scripts/verify.sh` is the check.
-- Windows is verified by hand and the machine is not always available.
-  Visibility is a domain-wide paint gate, so a covered viewport keeps
-  rendering while its domain paints; a composed viewport does not rebuild its
-  device after a device loss.
+- Windows is verified by hand. Visibility is a domain-wide paint gate, so a
+  covered viewport keeps rendering while its domain paints; a composed
+  viewport does not rebuild its device after a device loss.
 - On web every scene viewport gets its own WebGPU device and every frame is
   presented as a PNG readback. There is no id pass, so picks are answered
   empty and the demo selects through its own CPU-side approximation, and a

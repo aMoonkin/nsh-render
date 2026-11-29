@@ -162,7 +162,7 @@ const Viewport = renderComponent("app.viewport", {
 - renderer 接口的内置实现是 wgpu 后端。`examples/vulkan-source` 用 CPU 回读接入了第三方 Vulkan 设备。零拷贝导出（IOSurface 或共享 D3D12 纹理）还没有示例。
 - 场景词汇很小，没有 MSAA（请求 4x 会被授予 1x，并报告为降级），也没有纹理、混合、多 pass 和自定义着色器。逃生门是 `register_wgpu_scene` 配 `WgpuScene`。
 - 没有公布的性能数据，检查靠 `scripts/verify.sh`。
-- Windows 靠人工验证，机器不总在。可见性是 domain 级的 paint gate，所以被遮挡的视口在 domain 仍在绘制时照样渲染。组合视口在设备丢失后不会重建自己的设备。
+- Windows 靠人工验证。可见性是 domain 级的 paint gate，所以被遮挡的视口在 domain 仍在绘制时照样渲染。组合视口在设备丢失后不会重建自己的设备。
 - Web 上每个场景视口有自己的 WebGPU 设备，每帧以 PNG 回读呈现。没有 id pass，拾取一律返回空，demo 靠自己 CPU 侧的近似做选中。设备丢失后还不会重建设备（后续任务“web device-loss recovery”）。
 
 ## 运行示例

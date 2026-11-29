@@ -242,9 +242,9 @@ recovery and PNG capture work on the native platforms.
   reported as a downgrade), textures, blending, multiple passes or custom
   shaders. `register_wgpu_scene` with a `WgpuScene` is the escape hatch.
 - No published performance data; `scripts/verify.sh` is the check.
-- Windows is verified by hand. Visibility is a domain-wide paint gate, so a
-  covered viewport keeps rendering while its domain paints; a composed
-  viewport does not rebuild its device after a device loss.
+- Visibility is a domain-wide paint gate: a covered viewport keeps
+  rendering while its domain paints. A composed viewport does not rebuild
+  its device after a device loss.
 - On web every scene viewport gets its own WebGPU device and every frame is
   presented as a PNG readback. There is no id pass, so picks are answered
   empty and the demo selects through its own CPU-side approximation, and a
@@ -359,17 +359,12 @@ GitHub Actions runs this matrix on every pull request and every push to
 `main`. The Linux and Windows jobs run `scripts/verify.sh --quick --portable`
 and the native Windows check on hosted runners; the macOS half (the
 workspace tests against a real Metal device, the macOS presenter and the full
-clippy pass) runs on a self-hosted runner on a Mac mini, registered with the
-`nsh-mac` label.
+clippy pass) runs on a self-hosted runner.
 
 That runner only accepts the repository owner's commits
 (`github.actor == github.repository_owner`). A self-hosted runner executes
 whatever code its workflow checks out, so a pull request from a fork stays on
 the hosted runners.
-
-The runner runs as a dedicated standard account, `nshci`. It has no
-administrator rights, cannot log in over SSH, and cannot read the developer's
-home directory.
 
 ## Repository layout
 

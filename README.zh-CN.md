@@ -162,7 +162,7 @@ const Viewport = renderComponent("app.viewport", {
 - renderer 接口的内置实现是 wgpu 后端。`examples/vulkan-source` 用 CPU 回读接入了第三方 Vulkan 设备。零拷贝导出（IOSurface 或共享 D3D12 纹理）还没有示例。
 - 场景词汇很小，没有 MSAA（请求 4x 会被授予 1x，并报告为降级），也没有纹理、混合、多 pass 和自定义着色器。逃生门是 `register_wgpu_scene` 配 `WgpuScene`。
 - 没有公布的性能数据，检查靠 `scripts/verify.sh`。
-- Windows 靠人工验证。可见性是 domain 级的 paint gate，所以被遮挡的视口在 domain 仍在绘制时照样渲染。组合视口在设备丢失后不会重建自己的设备。
+- 可见性是 domain 级的 paint gate：被遮挡的视口在 domain 仍在绘制时照样渲染。组合视口在设备丢失后不会重建自己的设备。
 - Web 上每个场景视口有自己的 WebGPU 设备，每帧以 PNG 回读呈现。没有 id pass，拾取一律返回空，demo 靠自己 CPU 侧的近似做选中。设备丢失后还不会重建设备（后续任务“web device-loss recovery”）。
 
 ## 运行示例
@@ -250,11 +250,9 @@ NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo           # log the sce
 
 ### 持续集成
 
-每个 pull request 和每次推送到 `main`，GitHub Actions 都会跑这套矩阵：Linux 和 Windows 在托管 runner 上跑 `scripts/verify.sh --quick --portable` 和 Windows 的原生编译检查。macOS 那一半（需要真实 Metal 设备的 workspace 测试、macOS presenter 和完整 clippy）跑在 Mac mini 上的 self-hosted runner（标签 `nsh-mac`）。
+每个 pull request 和每次推送到 `main`，GitHub Actions 都会跑这套矩阵：Linux 和 Windows 在托管 runner 上跑 `scripts/verify.sh --quick --portable` 和 Windows 的原生编译检查。macOS 那一半（需要真实 Metal 设备的 workspace 测试、macOS presenter 和完整 clippy）跑在 self-hosted runner 上。
 
 这个 runner 只接受仓库 owner 的提交（`github.actor == github.repository_owner`）。self-hosted runner 会执行它检出的任何代码，所以 fork 的 pull request 只留在托管 runner 上。
-
-runner 本身以专用标准账号 `nshci` 运行：没有管理员权限，不能通过 SSH 登录，也读不到开发者的家目录。
 
 ## 仓库结构
 

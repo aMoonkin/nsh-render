@@ -16,13 +16,6 @@ The first capture is the demo on macOS, where two viewports share one scene
 and present as IOSurfaces; the second is the same scene in the browser,
 presented on a WebGPU canvas.
 
-The crates are 0.1.0 and unpublished; applications depend on this repository
-by path. The Rust API and the component's wire protocol change without notice.
-macOS is where the code is developed and verified; Windows is cross-compiled
-on every full verify run and checked by hand on a second machine; the web
-host drives the scene through the same renderer interface as the native
-platforms, presenting each frame as a PNG; a bare source mounts the same way.
-
 ## Bring your own renderer
 
 A `Renderer` produces `Frame` values for a view: CPU pixels on any

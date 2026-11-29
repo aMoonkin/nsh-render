@@ -10,8 +10,6 @@
 
 两张截图分别是 macOS 上的 demo（两个视口共用一个场景，经 IOSurface 呈现）和浏览器里的同一场景（经 WebGPU 画布呈现）。
 
-这些 crate 是 0.1.0，没有发布，应用按路径依赖本仓库。Rust API 和组件的 wire 协议随时会变。macOS 是开发和验证的平台。Windows 在每次完整 verify 时交叉编译，在另一台机器上人工检查。web 端通过和原生平台相同的 renderer 接口驱动场景，每帧以 PNG 呈现。裸 source 也走同一条路。
-
 ## 自带渲染器
 
 `Renderer` 为视图产出 `Frame`：任何平台都可以交 CPU 像素，Apple 平台交 IOSurface，Windows 交共享的 D3D12 纹理。宿主管视图和 presenter。源管设备、资源和自己的循环，除非它选择被驱动。注册用 `components!` 主体里的 `register_renderer`。

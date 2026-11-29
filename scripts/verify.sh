@@ -283,7 +283,7 @@ step "format" cargo fmt -p nsh-render -p nsh-render-core -p nsh-render-cpu \
     -p nsh-render-runtime -p nsh-render-scene -p nsh-render-scene-wgpu \
     -p nsh-render-wgpu -p nsh-render-component -p nsh-render-macos \
     -p nsh-render-windows -p nsh-render-web -p nsh-dcc-demo-native \
-    -p nsh-minimal-source-native -- --check
+    -p nsh-minimal-source-native -p nsh-vulkan-source-native -- --check
 step "clippy" cargo clippy --workspace --all-targets -- -D warnings
 if [ "$PORTABLE" = 1 ]; then
     # A hosted runner has no Metal or DX12 device, so the crates that
@@ -295,6 +295,24 @@ else
     step "tests" cargo test --workspace
 fi
 step "docs" env "RUSTDOCFLAGS=-D warnings" cargo doc --workspace --no-deps
+# A crate that compiles empty on the hosted runners hides its module docs
+# from the step above: rustdoc still resolves the links in a crate-level
+# `//!` comment, so a link to an item that only exists on macOS breaks the
+# Linux job alone. Building the example crates for a target where they are
+# empty catches that here. CI runners do not install that target, and the
+# Linux job's own doc step is the real check there, so this step skips when
+# the target is missing.
+check_empty_target_docs() {
+    if ! rustup target list --installed 2>/dev/null | grep -qx wasm32-unknown-unknown; then
+        echo "skipped: the wasm32-unknown-unknown target is not installed"
+        return 0
+    fi
+    RUSTDOCFLAGS="-D warnings" cargo doc -p nsh-dcc-demo-native \
+        -p nsh-minimal-source-native -p nsh-vulkan-source-native \
+        --no-deps --target wasm32-unknown-unknown
+}
+
+step "docs (empty targets)" check_empty_target_docs
 step "demo host check" cargo check -p nsh-dcc-demo-native
 step "app check" scripts/check-apps.sh
 step "facade no features" cargo check -p nsh-render --no-default-features

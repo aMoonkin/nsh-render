@@ -1,0 +1,73 @@
+//! The Vulkan source's renderer, headless: one frame through the same code
+//! path the view loop uses, with no window and no presenter.
+//!
+//! The macOS CI runner has no MoltenVK, and a developer may have no loader
+//! installed at all, so a missing loader or device skips the frame test
+//! instead of failing it. The format conversion is pure CPU work and always
+//! runs.
+
+#![cfg(any(target_os = "macos", target_os = "windows"))]
+
+use ash::vk;
+use nsh_render::PhysicalSize;
+use nsh_vulkan_source_native::renderer::{VulkanRenderer, rgba8_from, vulkan_available};
+
+#[test]
+fn one_frame_is_the_triangle_not_the_clear() {
+    if !vulkan_available() {
+        println!("skipped: no Vulkan loader");
+        return;
+    }
+
+    let size = PhysicalSize::new(96, 64);
+    let mut renderer = VulkanRenderer::new(size).expect("a device after vulkan_available");
+    assert_eq!(renderer.size(), size);
+
+    let pixels = renderer
+        .render(std::f32::consts::FRAC_PI_6)
+        .expect("one frame");
+    assert_eq!(pixels.len(), 96 * 64 * 4, "tightly packed RGBA8");
+
+    // The clear colour rules the corners; the triangle covers the centre,
+    // whatever its rotation.
+    let background: [u8; 4] = pixels[..4].try_into().expect("one RGBA pixel");
+    let centre = (32 * 96 + 48) * 4;
+    assert_ne!(
+        pixels[centre..centre + 4],
+        background,
+        "the triangle is drawn over the clear colour"
+    );
+    let painted = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| **pixel != background)
+        .count();
+    assert!(
+        painted > (96 * 64) / 20,
+        "the triangle covers a visible share of the frame ({painted} px)"
+    );
+}
+
+#[test]
+fn bgra_readback_is_reordered_to_rgba() {
+    let mut bgra = [10u8, 20, 30, 255];
+    rgba8_from(vk::Format::B8G8R8A8_UNORM, &mut bgra).expect("BGRA8 converts");
+    assert_eq!(bgra, [30, 20, 10, 255], "red and blue swap");
+
+    let mut rgba = [1u8, 2, 3, 4];
+    rgba8_from(vk::Format::R8G8B8A8_UNORM, &mut rgba).expect("RGBA8 passes through");
+    assert_eq!(rgba, [1, 2, 3, 4]);
+
+    let mut other = [0u8; 4];
+    assert!(
+        rgba8_from(vk::Format::R16G16B16A16_SFLOAT, &mut other).is_err(),
+        "an unknown format is an error, not a silent wrong colour"
+    );
+}
+
+#[test]
+fn a_zero_sized_target_is_rejected() {
+    // No loader needed: the constructor rejects the size first.
+    assert!(VulkanRenderer::new(PhysicalSize::default()).is_err());
+}

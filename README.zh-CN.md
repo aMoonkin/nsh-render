@@ -77,6 +77,11 @@ cfg。`set_visible`、`resize`、`shutdown` 是必需方法，因为它们决定
 `examples/minimal-source` 以一个 CPU 渐变在 macOS、Windows 和 web 上从头到尾跑通
 了这个形态。
 
+有两个示例让接口不再只是测试夹具：`examples/vello-source` 用 `vello_cpu` 在
+CPU 上光栅化矢量场景；`examples/vulkan-source` 带来真实的 Vulkan 设备——自己
+的 instance、管线、离屏图像和回读——由自己的循环交付 `Frame::Readback`。Vulkan
+示例就是 GPU 的形态：设备始终属于应用，跨过桥的只有像素。
+
 `FrameClock::Driven` 表示宿主调用 `tick(now, interval)` 时源才绘制，wgpu 后端
 就是这样。`Pushing` 表示源自己跑循环：产出前先取 lease，帧就绪后 deliver，最多
 领先 presenter 一个池子的槽位。视图隐藏或尺寸为零时收不到工作。
@@ -200,8 +205,9 @@ const Viewport = renderComponent("app.viewport", {
 - 没有 Linux presenter。`FrameKinds::DMA_BUF` 已经声明，但没有 `Frame` 携带
   它，也没有东西呈现它。
 - 没有移动端目标。
-- frame-source 接口只有一个真实实现：wgpu 后端。其余实现都是测试夹具，还没接过
-  Vulkan、Metal 或自研引擎。
+- frame-source 接口的内置实现是 wgpu 后端。`examples/vulkan-source` 用 CPU
+  回读接入了第三方 Vulkan 设备；零拷贝导出（IOSurface 或共享 D3D12 纹理）还
+  没有示例。
 - 场景词汇很小：没有 MSAA（请求 4x 会被授予 1x，并报告为降级）、纹理、混合、多
   pass、自定义着色器。逃生门是 `register_wgpu` 配 `WgpuScene`。
 - 没有 CI，也没有公布的性能数据，检查靠 `scripts/verify.sh`。

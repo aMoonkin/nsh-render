@@ -72,6 +72,7 @@ pub fn stats_json(stats: RenderStats) -> JsonValue {
         PresentMode::SharedTexture => "sharedTexture",
         PresentMode::DmaBuf => "dmaBuf",
         PresentMode::Readback => "readback",
+        PresentMode::Upload => "upload",
         // A mode this build does not know yet: report it as readback
         // rather than as a zero-copy path it may not be. Unreachable only
         // because the defining crate sees every variant of the

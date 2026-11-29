@@ -1,10 +1,11 @@
 //! The frames a platform presenter receives, their delivery channel and the
 //! Windows shared-texture handshake.
 //!
-//! A renderer never hands a platform its GPU objects directly: a frame is
-//! either CPU pixels, an opaque Apple IOSurface valid for the present call,
-//! or a Windows shared D3D12 texture the presenter opens through the pool's
-//! NT handles.
+//! A renderer never hands a platform its GPU objects directly: a frame is an
+//! opaque Apple IOSurface valid for the present call or a Windows shared
+//! D3D12 texture the presenter opens through the pool's NT handles. CPU
+//! pixels are a frame only on the web, which has no zero-copy transport, or
+//! under the test-only `readback-frames` feature.
 //!
 //! A frame never travels alone: the [`FrameOutlet`] a host hands a source
 //! wraps every [`Frame`] in a [`FrameDelivery`] carrying the [`FrameLease`]
@@ -31,7 +32,9 @@ use std::ffi::c_void;
 #[cfg(target_vendor = "apple")]
 use std::ptr::NonNull;
 
-use crate::{PhysicalSize, RenderFrame};
+use crate::PhysicalSize;
+#[cfg(any(target_arch = "wasm32", feature = "readback-frames"))]
+use crate::RenderFrame;
 
 /// The number of target slots in every presenter's pool: enough frames in
 /// flight to cover a display side that holds the last one shown.
@@ -240,9 +243,17 @@ pub struct SharedFrame {
 }
 
 /// One frame handed to a platform presenter.
+///
+/// A native build has exactly one representation per platform: an Apple
+/// surface or a Windows shared texture. CPU pixels (`Frame::Readback`)
+/// exist only on the web, which has no zero-copy transport, or under the
+/// `readback-frames` feature, which is for tests and the software backend —
+/// never for a native application. A GPU source that cannot export reports
+/// an error instead of falling back to a readback.
 #[non_exhaustive]
 pub enum Frame {
     /// Pixels copied out of the GPU.
+    #[cfg(any(target_arch = "wasm32", feature = "readback-frames"))]
     Readback(RenderFrame),
     /// A Metal-rendered surface, valid for the duration of the call.
     #[cfg(target_vendor = "apple")]
@@ -256,6 +267,7 @@ impl Frame {
     /// The frame's physical extent.
     pub fn size(&self) -> PhysicalSize {
         match self {
+            #[cfg(any(target_arch = "wasm32", feature = "readback-frames"))]
             Self::Readback(frame) => frame.size,
             #[cfg(target_vendor = "apple")]
             Self::Surface(surface) => surface.size(),
@@ -453,6 +465,7 @@ mod tests {
     #[cfg(target_vendor = "apple")]
     use std::{ffi::c_void, ptr::NonNull};
 
+    #[cfg(any(target_arch = "wasm32", feature = "readback-frames"))]
     #[test]
     fn a_readback_frame_reports_its_extent() {
         let frame = Frame::Readback(RenderFrame::new(vec![0; 16], PhysicalSize::new(2, 2)));
@@ -469,8 +482,48 @@ mod tests {
         assert_eq!(surface.as_ptr(), ptr);
     }
 
+    /// A one-pixel frame in whatever representation this build has: a
+    /// readback frame where the variant exists, otherwise the platform's
+    /// zero-copy frame. The outlet tests only read its extent.
+    #[cfg(any(target_arch = "wasm32", feature = "readback-frames"))]
     fn frame() -> Frame {
         Frame::Readback(RenderFrame::new(vec![0; 4], PhysicalSize::new(1, 1)))
+    }
+
+    #[cfg(all(
+        target_vendor = "apple",
+        not(any(target_arch = "wasm32", feature = "readback-frames"))
+    ))]
+    fn frame() -> Frame {
+        let ptr = NonNull::new(0x1000 as *mut c_void).unwrap();
+        Frame::Surface(unsafe { SharedSurface::from_raw(ptr, PhysicalSize::new(1, 1)) })
+    }
+
+    #[cfg(all(
+        target_os = "windows",
+        not(any(target_arch = "wasm32", feature = "readback-frames"))
+    ))]
+    fn frame() -> Frame {
+        struct Pool;
+        impl TexturePool for Pool {
+            fn adapter_luid(&self) -> AdapterLuid {
+                AdapterLuid::default()
+            }
+            fn size(&self) -> PhysicalSize {
+                PhysicalSize::new(1, 1)
+            }
+            fn take_handles(&self) -> Option<SharedHandles> {
+                None
+            }
+            fn mark_accepted(&self) {}
+            fn reject(&self, _retry: bool) {}
+        }
+        Frame::Shared(SharedFrame {
+            pool: Arc::new(Pool),
+            slot: 0,
+            value: 0,
+            size: PhysicalSize::new(1, 1),
+        })
     }
 
     fn holding_sink() -> (FrameSink, Arc<std::sync::Mutex<Vec<FrameDelivery>>>) {

@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use nsh_core::prelude::*;
 use nsh_render::{
-    AttachedView, Frame, FrameClock, PhysicalSize, RenderFrame, Renderer, SourceCapabilities,
-    SourceView, ViewBinding,
+    AttachedView, EventSink, Frame, FrameClock, PhysicalSize, RenderEvent, Renderer,
+    SourceCapabilities, SourceView, ViewBinding,
 };
 use vello_cpu::kurbo::{Circle, Rect, Shape};
 use vello_cpu::peniko::color::{AlphaColor, Srgb};
@@ -49,6 +49,7 @@ impl Renderer for Vello {
 
     fn attach(&self, binding: ViewBinding) -> AttachedView {
         let view = Arc::new(VelloView {
+            events: binding.events,
             size: Mutex::new(binding.size),
             scale: Mutex::new(binding.scale),
             visible: AtomicBool::new(true),
@@ -66,9 +67,11 @@ impl Renderer for Vello {
                     let pixels = render(size, scale, start.elapsed().as_secs_f32(), &mut resources);
                     if let Some(lease) = binding.outlet.acquire() {
                         let checksum: u64 = pixels.iter().step_by(997).map(|b| *b as u64).sum();
-                        binding
-                            .outlet
-                            .deliver(lease, Frame::Readback(RenderFrame::new(pixels, size)));
+                        let Some(frame) = upload(&loop_view, size, &pixels) else {
+                            drop(lease);
+                            break;
+                        };
+                        binding.outlet.deliver(lease, frame);
                         delivered += 1;
                         if delivered % 30 == 1
                             && let Some(path) = std::env::var_os("NSH_VELLO_TRACE")
@@ -95,8 +98,36 @@ impl Renderer for Vello {
     }
 }
 
+/// Writes the rasterised pixels into presentation memory through the
+/// framework's one upload: an IOSurface on Apple, a shared texture on
+/// Windows. A failure is reported and stops the loop, never downgraded to a
+/// readback.
+fn upload(view: &VelloView, size: PhysicalSize, pixels: &[u8]) -> Option<Frame> {
+    #[cfg(target_vendor = "apple")]
+    {
+        match nsh_render::cpu::surface(size, pixels) {
+            Ok(surface) => Some(Frame::Surface(surface)),
+            Err(error) => {
+                (view.events)(RenderEvent::Error(error));
+                None
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        match nsh_render::cpu::shared(size, pixels) {
+            Ok(shared) => Some(Frame::Shared(shared)),
+            Err(error) => {
+                (view.events)(RenderEvent::Error(error));
+                None
+            }
+        }
+    }
+}
+
 /// The view's half of the loop: what the host may change while frames run.
 struct VelloView {
+    events: EventSink,
     size: Mutex<PhysicalSize>,
     scale: Mutex<f32>,
     visible: AtomicBool,

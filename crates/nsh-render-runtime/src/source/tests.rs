@@ -151,7 +151,10 @@ fn a_runtime_source_is_a_driven_source_with_the_backends_capabilities() {
     assert_eq!(source.clock(), FrameClock::Driven);
     let capabilities = source.capabilities();
     assert!(capabilities.kinds.contains(FrameKinds::IOSURFACE));
-    assert!(capabilities.kinds.contains(FrameKinds::READBACK));
+    assert!(
+        !capabilities.kinds.contains(FrameKinds::READBACK),
+        "a GPU source declares only what it can deliver"
+    );
     assert_eq!(capabilities.preferred, PresentMode::IoSurface);
     assert_eq!(capabilities.format, FrameFormat::Bgra8);
 }

@@ -1,14 +1,13 @@
 //! Win32/Direct2D native-component registration and the Windows presenter
 //! for nsh-render.
 //!
-//! Frames take one of two paths: a shared D3D12 texture the host's D3D11
-//! device draws directly (no CPU copy), or an asynchronous CPU readback
-//! whose RGBA8 pixels become a cached `ID2D1Bitmap1`. The presenter opens
-//! the shared pool on the first shared frame and falls back to readback if
-//! it cannot; a capture run asks for readback because a shared frame has no
-//! pixels to dump. The viewport itself is a DirectComposition visual with
-//! its own swap chain, so moving, resizing or fading it does not repaint
-//! the window.
+//! Frames reach the screen through a shared D3D12 texture the host's D3D11
+//! device draws directly (no CPU copy); a CPU source's pixels reach the same
+//! texture through `cpu::shared`, the framework's one upload. A shared
+//! texture the host cannot open is an explicit error — a native presenter has
+//! no CPU readback fallback. The viewport itself is a DirectComposition
+//! visual with its own swap chain, so moving, resizing or fading it does not
+//! repaint the window.
 //!
 //! Registration is lazy: the source's view — and with it the device — is
 //! attached by the first `draw`, the first moment the host adapter's LUID
@@ -27,6 +26,7 @@ use nsh_render_core::Renderer;
 mod capture;
 mod clock;
 mod composed;
+pub mod cpu;
 mod host;
 mod presenter;
 

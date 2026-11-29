@@ -20,7 +20,8 @@ fn an_apple_surface_is_not_reused_while_it_is_on_screen_or_in_use() {
         PhysicalSize::new(64, 64),
         &cx.capabilities(),
         false,
-    );
+    )
+    .expect("an IOSurface pool");
     assert_eq!(pool.plan(), PoolPlan::IoSurface);
     let addresses: Vec<*const IOSurfaceRef> = pool
         .slots
@@ -47,12 +48,14 @@ fn an_apple_surface_is_not_reused_while_it_is_on_screen_or_in_use() {
     }
 }
 
+#[cfg(feature = "readback-frames")]
 #[test]
 fn a_readback_slot_is_free_again_as_soon_as_its_frame_was_collected() {
     let cx = test_context();
     let mut capabilities = cx.capabilities();
     capabilities.format = wgpu::TextureFormat::Rgba8Unorm;
-    let pool = TargetPool::build(&cx.device, PhysicalSize::new(64, 64), &capabilities, false);
+    let pool = TargetPool::build(&cx.device, PhysicalSize::new(64, 64), &capabilities, false)
+        .expect("a readback pool");
     assert_eq!(pool.plan(), PoolPlan::Readback);
     for index in 0..pool.slots.len() {
         // The CPU has the frame once the completion was collected, so
@@ -69,7 +72,8 @@ fn the_presenter_falls_back_from_iosurfaces_to_cpu_readback() {
     // The Apple presenter's ladder: an IOSurface first, whether or not a
     // shared texture was ever allowed on this platform.
     for allow_shared in [false, true] {
-        let pool = TargetPool::build(&cx.device, size, &capabilities, allow_shared);
+        let pool = TargetPool::build(&cx.device, size, &capabilities, allow_shared)
+            .expect("an IOSurface pool");
         assert_eq!(pool.plan(), PoolPlan::IoSurface);
         assert!(
             pool.slots
@@ -81,27 +85,41 @@ fn the_presenter_falls_back_from_iosurfaces_to_cpu_readback() {
         assert!(facts.zero_copy);
         assert_eq!(facts.readback_bytes, 0);
     }
-    // A format the IOSurface path cannot present — the RGBA8 one a
-    // non-Apple device grants — settles on the CPU readback pool.
-    let mut readback_capabilities = capabilities;
-    readback_capabilities.format = wgpu::TextureFormat::Rgba8Unorm;
-    let pool = TargetPool::build(&cx.device, size, &readback_capabilities, false);
-    assert_eq!(pool.plan(), PoolPlan::Readback);
-    assert!(
-        pool.slots
-            .iter()
-            .all(|slot| matches!(slot.backing, TargetBacking::Readback { .. }))
-    );
-    let facts = pool.facts();
-    assert_eq!(facts.present_mode, PresentMode::Readback);
-    assert!(!facts.zero_copy);
-    let padded_bytes_per_row =
-        (size.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    assert_eq!(
-        facts.readback_bytes,
-        u64::from(padded_bytes_per_row) * u64::from(size.height)
-    );
-    assert_eq!(facts.target, size);
-    assert_eq!(facts.pool_slots, TARGET_SLOTS as u32);
-    assert_eq!(facts.pool_in_flight, 0);
+    // A format the IOSurface path cannot present is an explicit error: a
+    // production native presenter never reads the frame back.
+    let mut other_capabilities = capabilities;
+    other_capabilities.format = wgpu::TextureFormat::Rgba8Unorm;
+    let result = TargetPool::build(&cx.device, size, &other_capabilities, false);
+    #[cfg(feature = "readback-frames")]
+    {
+        let pool = result.expect("a readback pool");
+        assert_eq!(pool.plan(), PoolPlan::Readback);
+        assert!(
+            pool.slots
+                .iter()
+                .all(|slot| matches!(slot.backing, TargetBacking::Readback { .. }))
+        );
+        let facts = pool.facts();
+        assert_eq!(facts.present_mode, PresentMode::Readback);
+        assert!(!facts.zero_copy);
+        let padded_bytes_per_row =
+            (size.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        assert_eq!(
+            facts.readback_bytes,
+            u64::from(padded_bytes_per_row) * u64::from(size.height)
+        );
+        assert_eq!(facts.target, size);
+        assert_eq!(facts.pool_slots, TARGET_SLOTS as u32);
+        assert_eq!(facts.pool_in_flight, 0);
+    }
+    #[cfg(not(feature = "readback-frames"))]
+    {
+        let Err(error) = result else {
+            panic!("a format the IOSurface path cannot present must be an error");
+        };
+        assert_eq!(
+            error.code,
+            nsh_render_core::protocol::codes::FEATURE_UNAVAILABLE
+        );
+    }
 }

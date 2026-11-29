@@ -2,11 +2,13 @@
 
 use std::time::Instant;
 
+#[cfg(feature = "readback-frames")]
+use nsh_render_core::RenderFrame;
 #[cfg(target_os = "windows")]
 use nsh_render_core::SharedFrame;
 #[cfg(target_vendor = "apple")]
 use nsh_render_core::SharedSurface;
-use nsh_render_core::{Frame, RenderError, RenderFrame, protocol::codes};
+use nsh_render_core::{Frame, RenderError, protocol::codes};
 
 use super::Worker;
 use super::generation::stats_snapshot;
@@ -56,27 +58,43 @@ impl<S: WgpuScene> Worker<S> {
                     // Build this completion's frame from its backing, then
                     // deliver it on the one path all presenters share.
                     let frame = match &slot.backing {
+                        #[allow(unused_variables)] // the arms below are cfg-gated
                         TargetBacking::Readback {
                             buffer,
                             padded_bytes_per_row,
                         } => {
-                            let mapped = buffer.slice(..).get_mapped_range();
-                            let frame_size = slot.size;
-                            let mut pixels =
-                                vec![0_u8; (frame_size.width * frame_size.height * 4) as usize];
-                            let tight = (frame_size.width * 4) as usize;
-                            for (row, target) in pixels.chunks_exact_mut(tight).enumerate() {
-                                let start = row * *padded_bytes_per_row as usize;
-                                target.copy_from_slice(&mapped[start..start + tight]);
+                            #[cfg(not(feature = "readback-frames"))]
+                            {
+                                // No readback pool exists in this build: the
+                                // presenter has no CPU-pixel frame to show,
+                                // and a target that cannot export is an error
+                                // (reported where the pool is built).
+                                unreachable!(
+                                    "a readback target cannot reach the presenter without \
+                                     the readback-frames feature"
+                                )
                             }
-                            drop(mapped);
-                            buffer.unmap();
-                            if generation.cx.target_format() == wgpu::TextureFormat::Bgra8Unorm {
-                                for pixel in pixels.as_chunks_mut::<4>().0 {
-                                    pixel.swap(0, 2);
+                            #[cfg(feature = "readback-frames")]
+                            {
+                                let mapped = buffer.slice(..).get_mapped_range();
+                                let frame_size = slot.size;
+                                let mut pixels =
+                                    vec![0_u8; (frame_size.width * frame_size.height * 4) as usize];
+                                let tight = (frame_size.width * 4) as usize;
+                                for (row, target) in pixels.chunks_exact_mut(tight).enumerate() {
+                                    let start = row * *padded_bytes_per_row as usize;
+                                    target.copy_from_slice(&mapped[start..start + tight]);
                                 }
+                                drop(mapped);
+                                buffer.unmap();
+                                if generation.cx.target_format() == wgpu::TextureFormat::Bgra8Unorm
+                                {
+                                    for pixel in pixels.as_chunks_mut::<4>().0 {
+                                        pixel.swap(0, 2);
+                                    }
+                                }
+                                Frame::Readback(RenderFrame::new(pixels, frame_size))
                             }
-                            Frame::Readback(RenderFrame::new(pixels, frame_size))
                         }
                         #[cfg(target_vendor = "apple")]
                         TargetBacking::IoSurface { surface } => {
@@ -187,12 +205,20 @@ impl<S: WgpuScene> Worker<S> {
             && !generation.pool.any_in_flight()
         {
             let capabilities = generation.cx.capabilities();
-            generation.pool = TargetPool::build(
+            generation.pool = match TargetPool::build(
                 &generation.cx.device,
                 self.control.size(),
                 &capabilities,
                 self.presenter.allow_shared(),
-            );
+            ) {
+                Ok(pool) => pool,
+                Err(error) => {
+                    // A native presenter has no readback fallback: report
+                    // the unavailable zero-copy target and restart.
+                    (self.event_sink)(RenderEvent::Error(error.clone()));
+                    return Some(error);
+                }
+            };
             generation.shown = None;
             self.schedule.dirty = true;
         }

@@ -19,8 +19,10 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(target_arch = "wasm32")]
+use nsh_render::RenderFrame;
 use nsh_render::{
-    AttachedView, Frame, FrameClock, FrameOutlet, PhysicalSize, RenderFrame, Renderer,
+    AttachedView, EventSink, Frame, FrameClock, FrameOutlet, PhysicalSize, RenderEvent, Renderer,
     SourceCapabilities, SourceView, ViewBinding,
 };
 
@@ -47,6 +49,7 @@ impl Renderer for Gradient {
     fn attach(&self, binding: ViewBinding) -> AttachedView {
         let view = Arc::new(GradientView {
             outlet: binding.outlet,
+            events: binding.events,
             size: Mutex::new(binding.size),
             live: AtomicBool::new(true),
         });
@@ -59,11 +62,45 @@ impl Renderer for Gradient {
         views.retain(|view| view.live.load(Ordering::Relaxed));
         for view in views.iter() {
             let size = *view.size.lock().unwrap();
-            if !size.is_empty() {
-                view.outlet
-                    .present(Frame::Readback(RenderFrame::new(gradient(size), size)));
+            if !size.is_empty()
+                && let Some(frame) = frame(view, size)
+            {
+                view.outlet.present(frame);
             }
         }
+    }
+}
+
+/// One frame of the gradient in the platform's presentation form: a
+/// framework upload into an IOSurface or shared texture on the native
+/// platforms, an explicit readback frame on the web. `None` after a failed
+/// upload, which the source reports and skips.
+fn frame(view: &GradientView, size: PhysicalSize) -> Option<Frame> {
+    let pixels = gradient(size);
+    #[cfg(target_vendor = "apple")]
+    {
+        match nsh_render::cpu::surface(size, &pixels) {
+            Ok(surface) => Some(Frame::Surface(surface)),
+            Err(error) => {
+                (view.events)(RenderEvent::Error(error));
+                None
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        match nsh_render::cpu::shared(size, &pixels) {
+            Ok(shared) => Some(Frame::Shared(shared)),
+            Err(error) => {
+                (view.events)(RenderEvent::Error(error));
+                None
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = view;
+        Some(Frame::Readback(RenderFrame::new(pixels, size)))
     }
 }
 
@@ -71,6 +108,7 @@ impl Renderer for Gradient {
 /// it is still alive.
 struct GradientView {
     outlet: FrameOutlet,
+    events: EventSink,
     size: Mutex<PhysicalSize>,
     live: AtomicBool,
 }

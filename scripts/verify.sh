@@ -174,6 +174,21 @@ check_renderer_removable() {
     echo "the no-features facade graph has no renderer crate"
 }
 
+# The zero-copy contract: no application build may carry the test-only
+# `readback-frames` feature, so a native app has no CPU-readback frame to
+# name.
+check_no_readback_frames() {
+    local app
+    for app in nsh-dcc-demo-native nsh-minimal-source-native \
+        nsh-vello-source-native nsh-vulkan-source-native; do
+        if cargo tree -p "$app" -e features 2>/dev/null | grep -q readback-frames; then
+            echo "$app carries the readback-frames feature"
+            return 1
+        fi
+    done
+    echo "no application build carries readback-frames"
+}
+
 check_dependency_direction() {
     local violations=0
     # The contract crate depends only on serde_json.
@@ -353,6 +368,7 @@ step "platform contract only" check_platform_contract_only
 step "dependency direction" check_dependency_direction
 step "bridge vocabulary free" check_bridge_vocabulary_free
 step "renderer removable" check_renderer_removable
+step "no readback frames in apps" check_no_readback_frames
 
 if [ "$LIST_ONLY" = 1 ]; then
     exit 0

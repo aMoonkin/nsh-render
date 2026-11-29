@@ -15,7 +15,8 @@ fn dropping_a_generation_releases_adopted_textures_before_the_device() {
     let cx = domain.acquire(0, events).expect("a D3D12 test device");
     let size = PhysicalSize::new(64, 64);
     let capabilities = cx.capabilities();
-    let pool = TargetPool::build(&cx.device, size, &capabilities, true);
+    let pool =
+        TargetPool::build(&cx.device, size, &capabilities, true).expect("a shared-texture pool");
     assert_eq!(pool.plan(), PoolPlan::SharedTexture);
     let readback = TexelReadbackService::new(cx.device.clone());
     let (completed_tx, completed) = crossbeam_channel::unbounded();

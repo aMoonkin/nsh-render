@@ -12,3 +12,8 @@ license.workspace = true
 log.workspace = true
 nsh-render-core.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+# The renderer-interface test builds CPU frames; the readback variant exists
+# only in test builds.
+nsh-render-core = { workspace = true, features = ["readback-frames"] }

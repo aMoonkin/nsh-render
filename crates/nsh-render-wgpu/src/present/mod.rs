@@ -12,13 +12,14 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use nsh_render_core::{PhysicalSize, PresentMode};
+use nsh_render_core::{PhysicalSize, PresentMode, RenderError, protocol::codes};
 
 use crate::capabilities::TargetCapabilities;
 #[cfg(target_os = "windows")]
 use crate::present::shared_texture::SharedTexturePool;
 
 pub(crate) use shared_texture::Handshake;
+#[cfg_attr(not(feature = "readback-frames"), allow(dead_code))]
 pub(crate) mod readback;
 
 #[cfg(target_vendor = "apple")]
@@ -28,6 +29,10 @@ pub(crate) mod shared_texture;
 /// One target's storage: the GPU texture rendered into, or the adapter
 /// texture it is copied into on presentation.
 pub(crate) enum TargetBacking {
+    /// CPU pixels copied out of a staging buffer. Only a
+    /// `readback-frames` build has this backing; a production native
+    /// presenter shows zero-copy frames only.
+    #[cfg_attr(not(feature = "readback-frames"), allow(dead_code))]
     Readback {
         buffer: wgpu::Buffer,
         padded_bytes_per_row: u32,
@@ -172,21 +177,22 @@ pub(crate) struct TargetPool {
 
 impl TargetPool {
     /// Builds a pool for `size`, preferring `allow_shared` on Windows and
-    /// IOSurfaces on Apple, and falling back to CPU readback whenever the
-    /// preferred path cannot be built.
+    /// IOSurfaces on Apple. A production native build has no fallback: a
+    /// platform that cannot build its zero-copy target is an error, not a
+    /// silent CPU readback.
     pub(crate) fn build(
         device: &wgpu::Device,
         size: PhysicalSize,
         capabilities: &TargetCapabilities,
         allow_shared: bool,
-    ) -> Self {
-        let (slots, plan) = Self::build_slots(device, size, capabilities, allow_shared);
-        Self {
+    ) -> Result<Self, RenderError> {
+        let (slots, plan) = Self::build_slots(device, size, capabilities, allow_shared)?;
+        Ok(Self {
             slots,
             size,
             target_bytes: target_bytes(size, capabilities.format),
             plan,
-        }
+        })
     }
 
     fn build_slots(
@@ -194,14 +200,14 @@ impl TargetPool {
         size: PhysicalSize,
         capabilities: &TargetCapabilities,
         allow_shared: bool,
-    ) -> (Vec<TargetSlot>, PoolPlan) {
+    ) -> Result<(Vec<TargetSlot>, PoolPlan), RenderError> {
         #[cfg(target_os = "windows")]
         if allow_shared && let Some(slots) = shared_texture::slots(device, size, capabilities) {
             log::info!(
                 "render target presentation: shared D3D12 texture ({:?})",
                 capabilities.format
             );
-            return (slots, PoolPlan::SharedTexture);
+            return Ok((slots, PoolPlan::SharedTexture));
         }
         #[cfg(not(target_os = "windows"))]
         let _ = allow_shared;
@@ -210,16 +216,41 @@ impl TargetPool {
             && let Some(slots) = iosurface::slots(device, size, capabilities.sample_count)
         {
             log::info!("render target presentation: IOSurface (BGRA8Unorm)");
-            return (slots, PoolPlan::IoSurface);
+            return Ok((slots, PoolPlan::IoSurface));
         }
-        log::info!(
-            "render target presentation: asynchronous CPU readback ({:?})",
-            capabilities.format
-        );
-        (
-            readback::slots(device, size, capabilities),
-            PoolPlan::Readback,
-        )
+        // Tests and the capture diagnostic opt into the CPU-readback pool;
+        // no application build does.
+        #[cfg(feature = "readback-frames")]
+        {
+            log::info!(
+                "render target presentation: asynchronous CPU readback ({:?})",
+                capabilities.format
+            );
+            return Ok((
+                readback::slots(device, size, capabilities),
+                PoolPlan::Readback,
+            ));
+        }
+        #[cfg(not(feature = "readback-frames"))]
+        {
+            let reason = if capabilities.format != wgpu::TextureFormat::Bgra8Unorm
+                && cfg!(target_vendor = "apple")
+            {
+                "the granted target format is not BGRA8".to_owned()
+            } else {
+                format!(
+                    "the device cannot build a {:?} zero-copy target",
+                    capabilities.format
+                )
+            };
+            Err(RenderError::new(
+                codes::FEATURE_UNAVAILABLE,
+                format!(
+                    "{reason}; this presenter shows zero-copy frames only and does not read \
+                     the frame back"
+                ),
+            ))
+        }
     }
 
     /// The plan this pool was built for.

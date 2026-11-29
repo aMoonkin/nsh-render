@@ -60,8 +60,13 @@ web 上 TSX 通过 `RenderHost` 类和 `<Image>` 挂载注册的 source，每帧
 ```rust
 let Some(lease) = outlet.acquire() else { continue }; // backpressure
 let pixels = engine.render(size);
-outlet.deliver(lease, Frame::Readback(RenderFrame::new(pixels, size)));
+// CPU 引擎用框架的唯一一次上传；GPU 引擎交自己的 Frame::Surface（macOS）
+// 或经自己的 TexturePool 交 Frame::Shared（Windows）。
+let frame = nsh_render::cpu::shared(size, &pixels)?; // macOS 上是 cpu::surface
+outlet.deliver(lease, frame);
 ```
+
+原生构建里每个平台只有一种帧表示。`Frame::Readback` 只存在于 web，或仅供测试的 `readback-frames` feature 下，因此无法导出的 GPU 源会报错，而不是悄悄回读。
 
 两个 trait 共六个方法（`Renderer` 三个、`SourceView` 三个），两个 struct、一次注册。没有 serial，没有 generation，没有 id，没有按平台的 cfg。必需的方法是 `set_visible`、`resize` 和 `shutdown`，它们决定产出与否。`id` 和循环细化（`set_continuous`、`set_frame_rate` 和 `set_scale_factor`）都有默认值，由库来回答更合适。`examples/minimal-source` 以一个 CPU 渐变在 macOS、Windows 和 web 上从头到尾跑通了这个形态。
 
@@ -148,8 +153,8 @@ const Viewport = renderComponent("app.viewport", {
 
 ## 平台
 
-- macOS：wgpu 后端用 Metal 渲染进保留的 IOSurface，作为图层的 contents 显示。CPU 回读兜底。每个视图有自己的 display link，带可见性调度和帧率上限。
-- Windows：wgpu 后端用 D3D12 渲染进共享纹理，经 DirectComposition visual 合成。CPU 回读兜底。worker 由 paint gate 时钟驱动。
+- macOS：wgpu 后端用 Metal 渲染进保留的 IOSurface，作为图层的 contents 显示。每个视图有自己的 display link，带可见性调度和帧率上限。无法成为 IOSurface 的目标会报错；CPU 源的像素由框架上传（`upload`）。
+- Windows：wgpu 后端用 D3D12 渲染进共享纹理，经 DirectComposition visual 合成。worker 由 paint gate 时钟驱动。无法成为共享纹理的目标会报错；CPU 源的像素由框架上传（`upload`）。
 - Web：场景词汇用 WebGPU 渲染到离屏目标，回读成 PNG data URL。宿主走的是和原生平台相同的 renderer 接口——一个交给只依赖 core 的 presenter 的 `RuntimeSource`，由 `requestAnimationFrame` 时钟驱动。裸 `Renderer` 也走同一个 presenter。应用的 `components!` 注册经 crate 的 `#[native_module]` 到达页面，`renderComponent` 通过 `RenderHost` 类和 `<Image>` 挂载每个视图。
 - 测试：`nsh-render-cpu` 软件光栅器绘制同一套场景词汇。
 
@@ -159,7 +164,7 @@ const Viewport = renderComponent("app.viewport", {
 
 - 没有 Linux presenter。`FrameKinds::DMA_BUF` 已经声明，但没有 `Frame` 携带它，也没有东西呈现它。
 - 没有移动端目标。
-- 内置的 wgpu 后端已经零拷贝出帧：Apple 平台交 IOSurface，Windows 交共享 D3D12 纹理，presenter 直接显示。第三方渲染器也能交同样的帧（`Frame::Surface`，Windows 上是 `Frame::Shared` 加自己的 `TexturePool`），`examples/vulkan-source` 演示了 Apple 平台的这条路径。
+- 原生 presenter 只显示零拷贝帧：Apple 平台是 IOSurface，Windows 是共享 D3D12 纹理。GPU 源必须交其中一种（`Frame::Surface`，或 `Frame::Shared` 加自己的 `TexturePool`），`examples/vulkan-source` 两种都演示了。CPU 源用 `nsh_render::cpu::surface` / `cpu::shared`，也就是框架的唯一一次上传，报告为 `upload`。`Frame::Readback` 只存在于 web，或仅供测试的 `readback-frames` feature 下；无法导出的目标会报错，绝不悄悄回读。
 - 场景词汇很小，没有 MSAA（请求 4x 会被授予 1x，并报告为降级），也没有纹理、混合、多 pass 和自定义着色器。逃生门是 `register_wgpu_scene` 配 `WgpuScene`。
 - 没有公布的性能数据，检查靠 `scripts/verify.sh`。
 - 可见性是 domain 级的 paint gate：被遮挡的视口在 domain 仍在绘制时照样渲染。组合视口在设备丢失后不会重建自己的设备。

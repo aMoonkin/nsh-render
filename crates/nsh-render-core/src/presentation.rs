@@ -18,6 +18,10 @@ pub enum PresentMode {
     DmaBuf,
     /// A full-frame copy to the CPU, then a CGImage/bitmap.
     Readback,
+    /// CPU pixels written into presentation memory by the framework — the
+    /// one copy a CPU source pays, not a GPU readback. The framework owns
+    /// the upload; the source only produced pixels.
+    Upload,
 }
 
 /// The texel layout of a frame's presentation representation.

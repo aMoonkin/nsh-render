@@ -234,10 +234,11 @@ recovery and PNG capture work on the native platforms.
 - No Linux presenter. `FrameKinds::DMA_BUF` is declared; no `Frame` carries
   one and nothing presents it.
 - No mobile targets.
-- The renderer interface's built-in implementation is the wgpu backend.
-  `examples/vulkan-source` proves a third-party Vulkan device over CPU
-  readback; zero-copy export (an IOSurface or a shared D3D12 texture) still
-  has no example.
+- The built-in wgpu backend already presents zero-copy: an IOSurface on Apple
+  platforms, a shared D3D12 texture on Windows. A third-party renderer can
+  hand over the same kinds (`Frame::Surface`, or `Frame::Shared` with its own
+  `TexturePool`), but no example does; `examples/vulkan-source` delivers CPU
+  readback.
 - The scene vocabulary is small. No MSAA (a 4x request is granted 1x and
   reported as a downgrade), textures, blending, multiple passes or custom
   shaders. `register_wgpu_scene` with a `WgpuScene` is the escape hatch.

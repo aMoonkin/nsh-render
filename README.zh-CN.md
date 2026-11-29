@@ -159,7 +159,7 @@ const Viewport = renderComponent("app.viewport", {
 
 - 没有 Linux presenter。`FrameKinds::DMA_BUF` 已经声明，但没有 `Frame` 携带它，也没有东西呈现它。
 - 没有移动端目标。
-- renderer 接口的内置实现是 wgpu 后端。`examples/vulkan-source` 用 CPU 回读接入了第三方 Vulkan 设备。零拷贝导出（IOSurface 或共享 D3D12 纹理）还没有示例。
+- 内置的 wgpu 后端已经零拷贝出帧：Apple 平台交 IOSurface，Windows 交共享 D3D12 纹理，presenter 直接显示。第三方渲染器也能交同样的帧（`Frame::Surface`，Windows 上是 `Frame::Shared` 加自己的 `TexturePool`），但目前没有示例这么做，`examples/vulkan-source` 交的是 CPU 回读的像素。
 - 场景词汇很小，没有 MSAA（请求 4x 会被授予 1x，并报告为降级），也没有纹理、混合、多 pass 和自定义着色器。逃生门是 `register_wgpu_scene` 配 `WgpuScene`。
 - 没有公布的性能数据，检查靠 `scripts/verify.sh`。
 - 可见性是 domain 级的 paint gate：被遮挡的视口在 domain 仍在绘制时照样渲染。组合视口在设备丢失后不会重建自己的设备。

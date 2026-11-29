@@ -127,3 +127,30 @@ fn the_source_declares_iosurface_frames() {
     );
     assert_eq!(capabilities.preferred, PresentMode::IoSurface);
 }
+
+/// The Windows zero-copy path: the frame is a shared D3D12 texture the host
+/// opens through the pool's NT handles. Runs on a Windows machine; the
+/// cross-check at least compiles it.
+#[cfg(target_os = "windows")]
+#[test]
+fn a_shared_frame_is_a_d3d12_texture_handle() {
+    if !vulkan_available() {
+        println!("skipped: no Vulkan loader");
+        return;
+    }
+
+    let size = PhysicalSize::new(96, 64);
+    let mut renderer = VulkanRenderer::new_shared(size).expect("a shared-texture device");
+    assert_eq!(renderer.size(), size);
+    let frame = renderer
+        .render_shared(std::f32::consts::FRAC_PI_6)
+        .expect("one shared frame")
+        .expect("a free shared slot");
+    assert_eq!(frame.size, size);
+    assert!(frame.value > 0, "the produced fence carries a value");
+    assert!(frame.slot < nsh_render::TARGET_SLOTS, "a pooled slot");
+    assert!(
+        !renderer.shared_unsupported(),
+        "the host has not refused the pool"
+    );
+}

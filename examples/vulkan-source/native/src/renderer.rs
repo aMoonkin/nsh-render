@@ -4,10 +4,13 @@
 //! This is the renderer an application already owns, reduced to the smallest
 //! thing that still exercises a real device: its own instance and logical
 //! device, its own target, its own command buffer and fence. A target is
-//! either CPU pixels copied out of an offscreen image (the headless path) or
-//! — on Apple — a Metal-backed IOSurface the platform composites directly,
-//! imported with `VK_EXT_metal_objects`. `ash` loads the Vulkan loader at run
-//! time, so the crate links no Vulkan and builds where none is installed.
+//! either CPU pixels copied out of an offscreen image (the headless path), a
+//! Metal-backed IOSurface the platform composites directly on Apple (imported
+//! with `VK_EXT_metal_objects`), or — on Windows — a shared D3D12 resource the
+//! host opens through its NT handle (`VK_KHR_external_memory_win32`), ordered
+//! by exported D3D12 fences (`VK_KHR_external_semaphore_win32`). `ash` loads
+//! the Vulkan loader at run time, so the crate links no Vulkan and builds
+//! where none is installed.
 //!
 //! `VK_KHR_portability_enumeration` and the enumeration flag are both
 //! required on macOS: MoltenVK is a portability implementation, and without
@@ -29,6 +32,16 @@ use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType
 use objc2_io_surface::{
     IOSurfaceLockOptions, IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceBytesPerRow,
     kIOSurfaceColorSpace, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth,
+};
+
+#[cfg(target_os = "windows")]
+use nsh_render::{AdapterLuid, SharedFrame, SharedHandles, TARGET_SLOTS, TexturePool};
+#[cfg(target_os = "windows")]
+use std::ffi::c_void;
+#[cfg(target_os = "windows")]
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
 };
 
 /// SPIR-V for the two stages, compiled from the GLSL beside them
@@ -59,6 +72,9 @@ pub enum Delivery {
     /// A Metal-backed IOSurface the platform composites directly.
     #[cfg(target_vendor = "apple")]
     Surface,
+    /// A shared D3D12 texture the presenter opens through NT handles.
+    #[cfg(target_os = "windows")]
+    Shared,
 }
 
 /// One surface-backed frame ready for the host: the live `IOSurfaceRef` and
@@ -153,8 +169,92 @@ struct SurfaceSlot {
     framebuffer: vk::Framebuffer,
 }
 
-/// One renderer target: an offscreen image read back to the CPU, or a small
-/// ring of IOSurfaces handed to the compositor.
+/// One shared D3D12-texture target slot: the MoltenVK-free Vulkan image the
+/// driver exports as a shared D3D12 resource, its attachments, and the
+/// `produced` fence value its last frame carried.
+#[cfg(target_os = "windows")]
+struct SharedSlot {
+    image: vk::Image,
+    image_memory: vk::DeviceMemory,
+    image_view: vk::ImageView,
+    framebuffer: vk::Framebuffer,
+    /// The frame value the slot's last presentation signalled; 0 before the
+    /// first frame, so the first reuse waits for nothing.
+    last_value: u64,
+}
+
+/// The renderer's side of the shared-texture handshake: the adapter, the
+/// extent and the one-time NT-handle record the host opens.
+///
+/// It is the [`TexturePool`] the contract hands to the presenter, so the
+/// host can open the textures on its own device and report back.
+#[cfg(target_os = "windows")]
+struct SharedPool {
+    adapter_luid: AdapterLuid,
+    size: PhysicalSize,
+    handles: Mutex<Option<SharedHandles>>,
+    /// The host said it can never open this pool (another adapter).
+    rejected: AtomicBool,
+    /// The host opened the pool.
+    accepted: AtomicBool,
+}
+
+#[cfg(target_os = "windows")]
+impl SharedPool {
+    fn new(adapter_luid: AdapterLuid, size: PhysicalSize) -> Self {
+        Self {
+            adapter_luid,
+            size,
+            handles: Mutex::new(None),
+            rejected: AtomicBool::new(false),
+            accepted: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether the host refused the pool for good: the devices cannot meet,
+    /// so the source reports the failure instead of presenting.
+    fn unsupported(&self) -> bool {
+        self.rejected.load(Ordering::Acquire)
+    }
+
+    /// Whether the host opened the pool: frames reach the screen with no CPU
+    /// copy.
+    fn is_accepted(&self) -> bool {
+        self.accepted.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl TexturePool for SharedPool {
+    fn adapter_luid(&self) -> AdapterLuid {
+        self.adapter_luid
+    }
+
+    fn size(&self) -> PhysicalSize {
+        self.size
+    }
+
+    fn take_handles(&self) -> Option<SharedHandles> {
+        self.handles
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
+
+    fn mark_accepted(&self) {
+        self.accepted.store(true, Ordering::Release);
+    }
+
+    fn reject(&self, retry: bool) {
+        // A retry is the host's device in flux; only "never" is final.
+        if !retry {
+            self.rejected.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// One renderer target: an offscreen image read back to the CPU, a ring of
+/// IOSurfaces handed to the compositor, or a ring of shared D3D12 textures.
 struct Target {
     size: PhysicalSize,
     command: vk::CommandBuffer,
@@ -174,13 +274,28 @@ enum TargetKind {
     /// rendered into; the renderer picks one that is free.
     #[cfg(target_vendor = "apple")]
     Surface { slots: Vec<SurfaceSlot> },
+    /// Three shared textures plus the two exported fences ordering them with
+    /// the host's device.
+    #[cfg(target_os = "windows")]
+    Shared {
+        pool: Arc<SharedPool>,
+        slots: Vec<SharedSlot>,
+        /// Signalled once a frame's writes are submitted; the host waits on
+        /// it before drawing the frame.
+        produced: vk::Semaphore,
+        /// Signalled by the host once a frame left the shared texture; the
+        /// renderer waits for it before reusing the slot.
+        consumed: vk::Semaphore,
+        /// The value the next submitted frame signals.
+        next_value: u64,
+    },
 }
 
 impl Target {
     /// The framebuffer a frame records into: the readback image, or the
     /// surface slot named by `surface`.
     fn framebuffer(&self, surface: Option<usize>) -> Result<vk::Framebuffer, RendererError> {
-        #[cfg(not(target_vendor = "apple"))]
+        #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
         let _ = surface;
         match &self.kind {
             TargetKind::Readback { framebuffer, .. } => Ok(*framebuffer),
@@ -189,6 +304,11 @@ impl Target {
                 .and_then(|index| slots.get(index))
                 .map(|slot| slot.framebuffer)
                 .ok_or_else(|| RendererError("no surface slot was selected".to_owned())),
+            #[cfg(target_os = "windows")]
+            TargetKind::Shared { slots, .. } => surface
+                .and_then(|index| slots.get(index))
+                .map(|slot| slot.framebuffer)
+                .ok_or_else(|| RendererError("no shared slot was selected".to_owned())),
         }
     }
 
@@ -201,6 +321,8 @@ impl Target {
             } => Some((*image, *readback)),
             #[cfg(target_vendor = "apple")]
             TargetKind::Surface { .. } => None,
+            #[cfg(target_os = "windows")]
+            TargetKind::Shared { .. } => None,
         }
     }
 }
@@ -245,6 +367,13 @@ impl VulkanRenderer {
     #[cfg(target_vendor = "apple")]
     pub fn new_surface(size: PhysicalSize) -> Result<Self, RendererError> {
         Self::new_with(size, Delivery::Surface)
+    }
+
+    /// Brings up an instance, a device and a shared-D3D12 target of `size`:
+    /// frames are handed to the host as shared textures with no CPU copy.
+    #[cfg(target_os = "windows")]
+    pub fn new_shared(size: PhysicalSize) -> Result<Self, RendererError> {
+        Self::new_with(size, Delivery::Shared)
     }
 
     fn new_with(size: PhysicalSize, delivery: Delivery) -> Result<Self, RendererError> {
@@ -311,6 +440,26 @@ impl VulkanRenderer {
                 ));
             }
             enabled_extensions.push(ash::ext::metal_objects::NAME.as_ptr());
+        }
+        // The shared-texture path exports D3D12 resources and fences; without
+        // both extensions there is no NT handle to hand over, and the source
+        // reports that rather than reading the frame back.
+        #[cfg(target_os = "windows")]
+        if delivery == Delivery::Shared {
+            for name in [
+                ash::khr::external_memory_win32::NAME,
+                ash::khr::external_semaphore_win32::NAME,
+            ] {
+                if !has_extension(name) {
+                    return Err(RendererError(format!(
+                        "the Vulkan device does not support {}: a shared D3D12 frame \
+                         cannot be exported, and this source does not fall back to a CPU \
+                         readback",
+                        name.to_string_lossy()
+                    )));
+                }
+                enabled_extensions.push(name.as_ptr());
+            }
         }
 
         let priorities = [1.0f32];
@@ -516,6 +665,89 @@ impl VulkanRenderer {
         // The IOSurface is BGRA8; the test asserts in RGBA8.
         rgba8_from(vk::Format::B8G8R8A8_UNORM, &mut pixels)?;
         Ok(pixels)
+    }
+
+    /// Draws one triangle at `angle` into a free shared-texture slot and
+    /// returns the frame to present.
+    ///
+    /// A slot the host has not consumed is never rendered into; when every
+    /// slot is busy the frame is refused (`Ok(None)`), so a slow display side
+    /// defers frames instead of tearing one on screen.
+    #[cfg(target_os = "windows")]
+    pub fn render_shared(&mut self, angle: f32) -> Result<Option<SharedFrame>, RendererError> {
+        if self.delivery != Delivery::Shared {
+            return Err(RendererError(
+                "this renderer does not deliver shared textures".to_owned(),
+            ));
+        }
+        let TargetKind::Shared { consumed, .. } = &self.target.kind else {
+            return Err(RendererError(
+                "the target is not a shared target".to_owned(),
+            ));
+        };
+        // SAFETY: a query on a live timeline semaphore.
+        let consumed_value = unsafe { self.device.get_semaphore_counter_value(*consumed) }
+            .map_err(RendererError::from)?;
+        let TargetKind::Shared {
+            pool,
+            slots,
+            produced,
+            next_value,
+            ..
+        } = &mut self.target.kind
+        else {
+            unreachable!("the target kind was just checked");
+        };
+        // A slot is reusable once the host consumed the frame that last
+        // filled it; a slot that never held one is free.
+        let Some(index) = slots
+            .iter()
+            .position(|slot| slot.last_value == 0 || consumed_value >= slot.last_value)
+        else {
+            return Ok(None);
+        };
+        let value = *next_value;
+        *next_value += 1;
+        let pool: Arc<dyn TexturePool> = pool.clone();
+        let produced = *produced;
+
+        self.record(angle, Some(index))?;
+        self.submit()?;
+        // The frame's writes completed with the fence wait above; signalling
+        // the host's fence now is what lets it draw the frame.
+        // SAFETY: a live timeline semaphore this renderer owns.
+        unsafe {
+            self.device
+                .signal_semaphore(
+                    &vk::SemaphoreSignalInfo::default()
+                        .semaphore(produced)
+                        .value(value),
+                )
+                .map_err(RendererError::from)?;
+        }
+        if let TargetKind::Shared { slots, .. } = &mut self.target.kind {
+            slots[index].last_value = value;
+        }
+        Ok(Some(SharedFrame {
+            pool,
+            slot: index,
+            value,
+            size: self.target.size,
+        }))
+    }
+
+    /// Whether the host refused the shared pool for good (another adapter):
+    /// the source reports the failure rather than falling back to readback.
+    #[cfg(target_os = "windows")]
+    pub fn shared_unsupported(&self) -> bool {
+        matches!(&self.target.kind, TargetKind::Shared { pool, .. } if pool.unsupported())
+    }
+
+    /// Whether the host opened the shared pool: frames reach the screen with
+    /// no CPU copy.
+    #[cfg(target_os = "windows")]
+    pub fn shared_accepted(&self) -> bool {
+        matches!(&self.target.kind, TargetKind::Shared { pool, .. } if pool.is_accepted())
     }
 
     /// Submits the recorded command buffer and waits for it.
@@ -822,6 +1054,16 @@ impl Target {
                 }
                 TargetKind::Surface { slots }
             }
+            #[cfg(target_os = "windows")]
+            Delivery::Shared => create_shared_target(
+                instance,
+                physical_device,
+                device,
+                render_pass,
+                extent,
+                format,
+                size,
+            )?,
         };
 
         Ok(Self {
@@ -936,6 +1178,9 @@ fn target_format(
         Delivery::Readback => graphics_format(instance, physical_device),
         #[cfg(target_vendor = "apple")]
         Delivery::Surface => surface_format(instance, physical_device),
+        // A shared D3D12 texture is RGBA8 and D2D reads it directly.
+        #[cfg(target_os = "windows")]
+        Delivery::Shared => graphics_format(instance, physical_device),
     }
 }
 
@@ -1076,6 +1321,362 @@ fn create_surface_image(
         return Err(RendererError::from(error));
     }
     Ok((image, memory))
+}
+
+/// `VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT`: the image memory is
+/// a shareable D3D12 resource the window's D3D11 device opens.
+#[cfg(target_os = "windows")]
+const D3D12_RESOURCE: vk::ExternalMemoryHandleTypeFlags =
+    vk::ExternalMemoryHandleTypeFlags::D3D12_RESOURCE;
+
+/// The adapter's LUID, from the device's `VkPhysicalDeviceIDProperties`:
+/// the identity the window's DXGI adapter reports too.
+#[cfg(target_os = "windows")]
+fn shared_adapter_luid(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+) -> Result<AdapterLuid, RendererError> {
+    let mut identifier = vk::PhysicalDeviceIDProperties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut identifier);
+    // SAFETY: the physical device belongs to the instance and the chain is
+    // fully initialised.
+    unsafe { instance.get_physical_device_properties2(physical_device, &mut properties) };
+    if identifier.device_luid_valid == 0 {
+        return Err(RendererError(
+            "the Vulkan device reports no LUID: a shared texture cannot be matched to the \
+             window's adapter"
+                .to_owned(),
+        ));
+    }
+    let low = u32::from_ne_bytes(
+        identifier.device_luid[0..4]
+            .try_into()
+            .expect("four LUID bytes"),
+    );
+    let high = u32::from_ne_bytes(
+        identifier.device_luid[4..8]
+            .try_into()
+            .expect("four LUID bytes"),
+    );
+    Ok(AdapterLuid::new(high, low))
+}
+
+/// Creates a timeline semaphore, the Vulkan object a D3D12 fence exports
+/// from.
+#[cfg(target_os = "windows")]
+fn create_timeline_semaphore(device: &ash::Device) -> Result<vk::Semaphore, RendererError> {
+    let mut timeline = vk::SemaphoreTypeCreateInfo::default()
+        .semaphore_type(vk::SemaphoreType::TIMELINE)
+        .initial_value(0);
+    let create_info = vk::SemaphoreCreateInfo::default().push_next(&mut timeline);
+    // SAFETY: the create info names a timeline semaphore and is fully
+    // initialised.
+    unsafe { device.create_semaphore(&create_info, None) }.map_err(RendererError::from)
+}
+
+/// Exports a timeline semaphore as a D3D12 fence NT handle.
+#[cfg(target_os = "windows")]
+fn export_semaphore_handle(
+    instance: &ash::Instance,
+    device: &ash::Device,
+    semaphore: vk::Semaphore,
+) -> Result<vk::HANDLE, RendererError> {
+    let win32 = ash::khr::external_semaphore_win32::Device::new(instance, device);
+    let info = vk::SemaphoreGetWin32HandleInfoKHR::default()
+        .semaphore(semaphore)
+        .handle_type(vk::ExternalSemaphoreHandleTypeFlags::D3D12_FENCE);
+    // SAFETY: a live timeline semaphore this renderer owns, exported as a
+    // D3D12 fence, which is what a timeline semaphore's D3D12 handle is.
+    unsafe { win32.get_semaphore_win32_handle(&info) }.map_err(RendererError::from)
+}
+
+/// Creates one RGBA8 image whose memory is a shareable D3D12 resource.
+#[cfg(target_os = "windows")]
+fn create_shared_image(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    extent: vk::Extent3D,
+    format: vk::Format,
+) -> Result<(vk::Image, vk::DeviceMemory), RendererError> {
+    let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(D3D12_RESOURCE);
+    let create_info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(extent)
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .push_next(&mut external);
+    // SAFETY: the create info is fully initialised and names the D3D12
+    // resource handle type.
+    let image = unsafe { device.create_image(&create_info, None) }.map_err(RendererError::from)?;
+    // SAFETY: the image was just created by this device.
+    let requirements = unsafe { device.get_image_memory_requirements(image) };
+    let memory_type = match find_memory_type(
+        instance,
+        physical_device,
+        requirements.memory_type_bits,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    ) {
+        Ok(memory_type) => memory_type,
+        Err(error) => {
+            // SAFETY: the image was created here and owns no memory.
+            unsafe { device.destroy_image(image, None) };
+            return Err(error);
+        }
+    };
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(D3D12_RESOURCE);
+    let allocate_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements.size)
+        .memory_type_index(memory_type)
+        .push_next(&mut dedicated)
+        .push_next(&mut export);
+    // SAFETY: the requirements came from this image, the type from the
+    // device, and the allocation is dedicated and exportable.
+    let memory = match unsafe { device.allocate_memory(&allocate_info, None) } {
+        Ok(memory) => memory,
+        Err(error) => {
+            // SAFETY: the image was created here and owns no memory.
+            unsafe { device.destroy_image(image, None) };
+            return Err(RendererError::from(error));
+        }
+    };
+    // SAFETY: the allocation satisfies the image's requirements.
+    if let Err(error) = unsafe { device.bind_image_memory(image, memory, 0) } {
+        // SAFETY: both objects were created here and are not in use.
+        unsafe {
+            device.free_memory(memory, None);
+            device.destroy_image(image, None);
+        }
+        return Err(RendererError::from(error));
+    }
+    Ok((image, memory))
+}
+
+#[cfg(target_os = "windows")]
+impl SharedSlot {
+    /// Creates one shared image and its framebuffer, returning the NT handle
+    /// of its memory. A failure frees whatever this slot created.
+    fn new(
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        device: &ash::Device,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent3D,
+        format: vk::Format,
+        size: PhysicalSize,
+    ) -> Result<(Self, vk::HANDLE), RendererError> {
+        let (image, image_memory) =
+            create_shared_image(instance, physical_device, device, extent, format)?;
+        let subresource = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .base_mip_level(0)
+            .level_count(1)
+            .base_array_layer(0)
+            .layer_count(1);
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(subresource);
+        // SAFETY: the image is live and was created for this view type.
+        let image_view = match unsafe { device.create_image_view(&view_info, None) } {
+            Ok(view) => view,
+            Err(error) => {
+                // SAFETY: the image and memory were created here, unused.
+                unsafe {
+                    device.destroy_image(image, None);
+                    device.free_memory(image_memory, None);
+                }
+                return Err(RendererError::from(error));
+            }
+        };
+        let attachments = [image_view];
+        let framebuffer_info = vk::FramebufferCreateInfo::default()
+            .render_pass(render_pass)
+            .attachments(&attachments)
+            .width(size.width)
+            .height(size.height)
+            .layers(1);
+        // SAFETY: the attachment matches the render pass's only attachment.
+        let framebuffer = match unsafe { device.create_framebuffer(&framebuffer_info, None) } {
+            Ok(framebuffer) => framebuffer,
+            Err(error) => {
+                // SAFETY: the objects were created here, unused.
+                unsafe {
+                    device.destroy_image_view(image_view, None);
+                    device.destroy_image(image, None);
+                    device.free_memory(image_memory, None);
+                }
+                return Err(RendererError::from(error));
+            }
+        };
+        let win32 = ash::khr::external_memory_win32::Device::new(instance, device);
+        let handle_info = vk::MemoryGetWin32HandleInfoKHR::default()
+            .memory(image_memory)
+            .handle_type(D3D12_RESOURCE);
+        // SAFETY: a live, exportable, dedicated allocation this slot owns.
+        let handle = match unsafe { win32.get_memory_win32_handle(&handle_info) } {
+            Ok(handle) => handle,
+            Err(error) => {
+                // SAFETY: the objects were created here, unused.
+                unsafe {
+                    device.destroy_framebuffer(framebuffer, None);
+                    device.destroy_image_view(image_view, None);
+                    device.destroy_image(image, None);
+                    device.free_memory(image_memory, None);
+                }
+                return Err(RendererError::from(error));
+            }
+        };
+        Ok((
+            Self {
+                image,
+                image_memory,
+                image_view,
+                framebuffer,
+                last_value: 0,
+            },
+            handle,
+        ))
+    }
+}
+
+/// Builds the shared target: the pool, two exported fences and three shared
+/// images. A partial failure destroys everything created so far.
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn create_shared_target(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    render_pass: vk::RenderPass,
+    extent: vk::Extent3D,
+    format: vk::Format,
+    size: PhysicalSize,
+) -> Result<TargetKind, RendererError> {
+    let pool = Arc::new(SharedPool::new(
+        shared_adapter_luid(instance, physical_device)?,
+        size,
+    ));
+    let produced = create_timeline_semaphore(device)?;
+    let consumed = match create_timeline_semaphore(device) {
+        Ok(consumed) => consumed,
+        Err(error) => {
+            // SAFETY: created here and unused.
+            unsafe { device.destroy_semaphore(produced, None) };
+            return Err(error);
+        }
+    };
+    let mut slots = Vec::with_capacity(TARGET_SLOTS);
+    let mut handles = Vec::with_capacity(TARGET_SLOTS);
+    for _ in 0..TARGET_SLOTS {
+        match SharedSlot::new(
+            instance,
+            physical_device,
+            device,
+            render_pass,
+            extent,
+            format,
+            size,
+        ) {
+            Ok((slot, handle)) => {
+                slots.push(slot);
+                handles.push(handle);
+            }
+            Err(error) => {
+                // Close the image handles exported so far by handing them to
+                // a throwaway record, then tear down the GPU objects.
+                close_handles(&handles);
+                destroy_shared_slots(device, &slots);
+                // SAFETY: created here and unused.
+                unsafe {
+                    device.destroy_semaphore(produced, None);
+                    device.destroy_semaphore(consumed, None);
+                }
+                return Err(error);
+            }
+        }
+    }
+    let produced_handle = match export_semaphore_handle(instance, device, produced) {
+        Ok(handle) => handle,
+        Err(error) => {
+            close_handles(&handles);
+            destroy_shared_slots(device, &slots);
+            // SAFETY: created here and unused.
+            unsafe {
+                device.destroy_semaphore(produced, None);
+                device.destroy_semaphore(consumed, None);
+            }
+            return Err(error);
+        }
+    };
+    let consumed_handle = match export_semaphore_handle(instance, device, consumed) {
+        Ok(handle) => handle,
+        Err(error) => {
+            close_handles(&handles);
+            close_handles(&[produced_handle]);
+            destroy_shared_slots(device, &slots);
+            // SAFETY: created here and unused.
+            unsafe {
+                device.destroy_semaphore(produced, None);
+                device.destroy_semaphore(consumed, None);
+            }
+            return Err(error);
+        }
+    };
+    let mut textures = [std::ptr::null_mut(); TARGET_SLOTS];
+    for (index, handle) in handles.iter().enumerate() {
+        textures[index] = *handle as *mut c_void;
+    }
+    *pool.handles.lock().unwrap_or_else(|e| e.into_inner()) = Some(SharedHandles::new(
+        textures,
+        produced_handle as *mut c_void,
+        consumed_handle as *mut c_void,
+    ));
+    Ok(TargetKind::Shared {
+        pool,
+        slots,
+        produced,
+        consumed,
+        next_value: 1,
+    })
+}
+
+/// Closes exported NT handles that no `SharedHandles` record took.
+#[cfg(target_os = "windows")]
+fn close_handles(handles: &[vk::HANDLE]) {
+    let mut textures = [std::ptr::null_mut(); TARGET_SLOTS];
+    for (index, handle) in handles.iter().enumerate().take(TARGET_SLOTS) {
+        textures[index] = *handle as *mut c_void;
+    }
+    // The record closes every non-null handle when it drops.
+    drop(SharedHandles::new(
+        textures,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    ));
+}
+
+/// Destroys shared slots' GPU objects; their NT handles belong to the
+/// `SharedHandles` record.
+#[cfg(target_os = "windows")]
+fn destroy_shared_slots(device: &ash::Device, slots: &[SharedSlot]) {
+    // SAFETY: the caller guarantees no submission references them.
+    unsafe {
+        for slot in slots {
+            device.destroy_framebuffer(slot.framebuffer, None);
+            device.destroy_image_view(slot.image_view, None);
+            device.destroy_image(slot.image, None);
+            device.free_memory(slot.image_memory, None);
+        }
+    }
 }
 
 /// The offscreen format: RGBA8 when it can be a colour attachment and a
@@ -1471,6 +2072,17 @@ unsafe fn destroy_target(device: &ash::Device, command_pool: vk::CommandPool, ta
                     // The IOSurface is released with the `CFRetained` when
                     // the slot drops.
                 }
+            }
+            #[cfg(target_os = "windows")]
+            TargetKind::Shared {
+                slots,
+                produced,
+                consumed,
+                ..
+            } => {
+                destroy_shared_slots(device, slots);
+                device.destroy_semaphore(*produced, None);
+                device.destroy_semaphore(*consumed, None);
             }
         }
         device.free_command_buffers(command_pool, &[target.command]);

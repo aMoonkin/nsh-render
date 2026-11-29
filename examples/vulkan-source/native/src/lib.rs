@@ -3,11 +3,12 @@
 //!
 //! The renderer owns its own loop and its own device: `renderer::VulkanRenderer`
 //! brings up an instance and a logical device and draws into an offscreen
-//! image. On macOS that image is backed by an `IOSurface` imported through
-//! `VK_EXT_metal_objects`, so the source hands the host a Metal-backed
-//! `Frame::Surface` and the pixels never touch the CPU. Windows still copies
-//! the image back and presents `Frame::Readback` until the shared-texture
-//! export lands. Either way the device stays the application's.
+//! image that is presented without a CPU copy. On macOS the image is backed
+//! by an `IOSurface` imported through `VK_EXT_metal_objects`, and the source
+//! hands the host a Metal-backed `Frame::Surface`. On Windows the image's
+//! memory is an exported D3D12 resource (and the fences are exported D3D12
+//! fences), and the source hands the host a `Frame::Shared` over its own
+//! `TexturePool`. Either way the device stays the application's.
 //!
 //! The crate builds against the facade with no default features, so the
 //! graph holds the bridge contract alone; registration is one `components!`
@@ -24,8 +25,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nsh_core::prelude::*;
-#[cfg(target_os = "windows")]
-use nsh_render::RenderFrame;
 #[cfg(target_vendor = "apple")]
 use nsh_render::SharedSurface;
 use nsh_render::{
@@ -41,9 +40,8 @@ use renderer::VulkanRenderer;
 pub struct Vulkan;
 
 impl Renderer for Vulkan {
-    /// Apple hands the compositor an IOSurface; the frame never touches the
-    /// CPU. Windows still copies out of the device until its shared-texture
-    /// export lands.
+    /// Apple hands the compositor an IOSurface; Windows hands it a shared
+    /// D3D12 texture. Neither frame touches the CPU.
     #[cfg(target_vendor = "apple")]
     fn capabilities(&self) -> SourceCapabilities {
         SourceCapabilities::iosurface()
@@ -51,7 +49,7 @@ impl Renderer for Vulkan {
 
     #[cfg(target_os = "windows")]
     fn capabilities(&self) -> SourceCapabilities {
-        SourceCapabilities::readback()
+        SourceCapabilities::shared_texture()
     }
 
     fn clock(&self) -> FrameClock {
@@ -165,12 +163,12 @@ fn new_renderer(size: PhysicalSize) -> Result<VulkanRenderer, renderer::Renderer
 
 #[cfg(target_os = "windows")]
 fn new_renderer(size: PhysicalSize) -> Result<VulkanRenderer, renderer::RendererError> {
-    VulkanRenderer::new(size)
+    VulkanRenderer::new_shared(size)
 }
 
 /// Renders one frame and hands it to the host.
 ///
-/// `Ok(false)` means the frame was refused because no surface was free (the
+/// `Ok(false)` means the frame was refused because no slot was free (the
 /// credit returns when `lease` drops); `Err` is a real presentation failure
 /// the caller reports and stops on.
 #[cfg(target_vendor = "apple")]
@@ -197,13 +195,23 @@ fn deliver(
     binding: &ViewBinding,
     renderer: &mut VulkanRenderer,
     lease: FrameLease,
-    size: PhysicalSize,
+    _size: PhysicalSize,
     angle: f32,
 ) -> Result<bool, renderer::RendererError> {
-    let pixels = renderer.render(angle)?;
-    binding
-        .outlet
-        .deliver(lease, Frame::Readback(RenderFrame::new(pixels, size)));
+    // The host reports a device that can never open the pool (another
+    // adapter) through the pool; that is an explicit failure, not a reason
+    // to start reading frames back.
+    if renderer.shared_unsupported() {
+        return Err(renderer::RendererError(
+            "the host cannot open the shared texture pool: the window's D3D11 device is on \
+             a different adapter, and this source does not fall back to a CPU readback"
+                .to_owned(),
+        ));
+    }
+    let Some(shared) = renderer.render_shared(angle)? else {
+        return Ok(false);
+    };
+    binding.outlet.deliver(lease, Frame::Shared(shared));
     Ok(true)
 }
 

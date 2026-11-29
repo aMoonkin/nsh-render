@@ -1,8 +1,11 @@
 import { mount, Text, View } from "nsh";
+import "minimal-source/native";
 import { renderComponent } from "../../ts/render-component";
 
-/** One viewport; native/src/lib.rs registers a pushing CPU gradient source. */
-const Viewport = renderComponent("app.viewport");
+/** One viewport; native/src/lib.rs registers a driven CPU gradient source. */
+const Viewport = renderComponent("app.viewport", {
+  module: "minimal-source/native",
+});
 
 function App() {
   return (

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Type-check and bundle both example apps with the NSH CLI.
+# Type-check and bundle the example apps with the NSH CLI.
 #
 # The examples are NSH applications, not only Rust crates. `cargo check` sees
 # none of what makes them applications: the `#[native_module]` registration an
@@ -10,9 +10,9 @@
 # The CLI comes from `$NSH`, then `nsh` on `PATH`, then the vendored build at
 # `vendor/nsh/target/debug/nsh`. With none of them the check is skipped: the
 # vendored CLI is a whole Rust build, and this script checks, it does not
-# build. Exit 0 when both apps pass or the CLI is absent, 1 when an app fails.
+# build. Exit 0 when every app passes or the CLI is absent, 1 when an app fails.
 #
-#   scripts/check-apps.sh            # check and bundle both examples
+#   scripts/check-apps.sh            # check and bundle every example
 #   scripts/check-apps.sh --check    # type-check only
 
 set -uo pipefail
@@ -37,7 +37,7 @@ fi
 
 echo "using $nsh"
 status=0
-for app in examples/dcc-demo examples/minimal-source examples/vello-source; do
+for app in examples/dcc-demo examples/minimal-source examples/vello-source examples/vulkan-source; do
     if "$nsh" check "$app"; then
         echo "checked $app"
     else

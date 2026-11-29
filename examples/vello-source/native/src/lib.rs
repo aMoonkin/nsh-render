@@ -183,12 +183,15 @@ fn render(size: PhysicalSize, scale: f32, t: f32, resources: &mut Resources) -> 
 /// The crate's UI set: no native module of its own, only the viewport.
 #[native_module("vello-source/native")]
 fn native(registry: &mut Registry) {
+    // An empty set on the native platforms: the viewport is the native
+    // component registered below. The example is native-only, so the
+    // macro's web entry is never called.
     let _ = registry;
 }
 
 // One registration body for both native platforms.
 nsh_render::components!(
-    fn register(components: &nsh_render::native::Components) {
+    fn register(components: &nsh_render::Components) {
         nsh_render::register_source(components, "vello.viewport", Vello);
     }
 );

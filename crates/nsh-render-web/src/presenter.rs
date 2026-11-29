@@ -19,14 +19,15 @@ use std::{
     cell::RefCell,
     rc::Rc,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
 
+use nsh_render_component::gated_frame_sink;
 use nsh_render_core::{
-    AttachedView, EventSink, Frame, FrameClock, FrameGate, FrameOutlet, FrameSink, PhysicalSize,
-    RenderError, RenderEvent, RenderUpdate, ViewBinding,
+    AttachedView, EventSink, Frame, FrameClock, FrameOutlet, PhysicalSize, RenderError,
+    RenderEvent, RenderUpdate, ViewBinding,
 };
 use wasm_bindgen::{JsCast, closure::Closure};
 
@@ -281,31 +282,23 @@ impl WebPresenter {
     /// when the source is driven. A previously attached source is shut down
     /// first.
     pub fn attach<S: nsh_render_core::FrameSource>(&self, source: S) {
-        let source = Arc::new(source);
+        self.attach_erased(Arc::new(source));
+    }
+
+    /// Attaches a source the host already holds type-erased: one registered
+    /// instance serves every view of its name, as on the native hosts.
+    pub fn attach_erased(&self, source: Arc<dyn nsh_render_core::FrameSource>) {
         let driven = source.clock() == FrameClock::Driven;
         // The sink owns the release ledger's other end: a delivery dropped
         // here is the release a pushing source waits on, and the gate drops
         // a frame from a superseded generation before it can reach the
         // surface.
         let alive = Arc::new(AtomicBool::new(true));
-        let sink: FrameSink = {
-            let alive = Arc::clone(&alive);
-            let gate = Arc::new(Mutex::new(FrameGate::default()));
+        let sink = gated_frame_sink(Arc::clone(&alive), {
             let surface = Arc::clone(&self.surface);
             let events = Arc::clone(&self.events);
-            Arc::new(move |delivery| {
-                if !alive.load(Ordering::Acquire) {
-                    return;
-                }
+            move |delivery| {
                 let serial = delivery.serial();
-                let generation = delivery.generation();
-                let accept = gate
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .accept(serial, generation);
-                if !accept {
-                    return;
-                }
                 #[allow(irrefutable_let_patterns)]
                 if let Frame::Readback(frame) = &delivery.frame {
                     match png_data_url(frame.size.width, frame.size.height, &frame.pixels) {
@@ -317,8 +310,8 @@ impl WebPresenter {
                         Err(error) => events(RenderEvent::Error(error)),
                     }
                 }
-            })
-        };
+            }
+        });
         let mut state = self.state.borrow_mut();
         if let Some(previous) = state.attach.take() {
             previous.alive.store(false, Ordering::Release);

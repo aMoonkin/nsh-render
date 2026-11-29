@@ -12,12 +12,13 @@
 //! scene vocabulary and the raw wgpu re-export. Built with no default
 //! features, the facade is the bridge contract alone: the graph contains
 //! no runtime, scene or backend crate, and `register_source` (where the
-//! platform has a native presenter) is the only registration entry point.
+//! platform has a presenter) is the only registration entry point.
 //!
 //! Registration itself is one [`components!`] invocation at the
-//! application crate's root: it writes both native platforms' entries
-//! from a single body, so the crate keeps no per-platform registration
-//! functions and depends on no `nsh-platform-*` crate.
+//! application crate's root: it writes both native platforms' entries and
+//! the web entry the crate's `#[native_module]` calls from a single body,
+//! so the crate keeps no per-platform registration functions and depends
+//! on no `nsh-platform-*` crate.
 
 pub use nsh_render_core::*;
 
@@ -61,23 +62,44 @@ pub use nsh_render_windows as native;
 #[cfg(target_arch = "wasm32")]
 pub use nsh_render_web as web;
 
-/// Registers the application's render components on both native platforms
-/// with one body.
+/// The platform's component registry: what a [`components!`] body fills.
+///
+/// The macOS and Windows registries come from their platform crates; on the
+/// web it is `nsh_render_web::Components`, the source table behind the
+/// `RenderHost` class the app's `#[native_module]` exports.
+#[cfg(target_os = "macos")]
+pub use nsh_render_macos::Components;
+/// The platform's component registry: what a [`components!`] body fills.
+#[cfg(target_arch = "wasm32")]
+pub use nsh_render_web::Components;
+/// The platform's component registry: what a [`components!`] body fills.
+#[cfg(target_os = "windows")]
+pub use nsh_render_windows::Components;
+
+/// Registers the application's render components with one body on every
+/// platform that has a presenter: macOS, Windows and the web.
 ///
 /// ```rust,ignore
-/// nsh_render::components!(fn register(components: &nsh_render::native::Components) {
+/// nsh_render::components!(fn register(components: &nsh_render::Components) {
 ///     nsh_render::register_source(components, "app.viewport", MyEngine);
 /// });
 /// ```
 ///
-/// The body is the whole registration: the macro stamps the two
-/// per-platform entries NSH's generated hosts call on every view —
+/// The body is the whole registration. The macro stamps the two
+/// per-platform entries NSH's generated native hosts call on every view —
 /// `#[native_components(macos)]` and `#[native_components(windows)]`, one
-/// on `nsh_render::native::Components` each — and nothing on other
-/// targets. Invoke it once, at the crate's root (`lib.rs`), as
-/// `#[native_components]` itself requires: the hosts find the entries
-/// there, and the attribute's own compile check says so when they are
-/// not.
+/// on `nsh_render::native::Components` each — and one
+/// `__nsh_render_components_web` entry the crate's `#[native_module]`
+/// calls with its `Registry`; that entry fills
+/// `nsh_render::web::Components`, installs the host class and publishes
+/// the sources, and does nothing off WebAssembly. Invoke it once, at the
+/// crate's root (`lib.rs`), as `#[native_components]` itself requires:
+/// the hosts find the entries there, and the attribute's own compile
+/// check says so when they are not.
+///
+/// The body compiles on every presenter target, so a native-only
+/// registration entry (`register_scene`, `register_wgpu`) sits under
+/// `#[cfg(not(target_arch = "wasm32"))]`.
 ///
 /// Nothing has to be imported for the macro itself: the entries carry
 /// NSH's attribute by its qualified path (`nsh_core::element`), so an
@@ -90,18 +112,34 @@ pub use nsh_render_web as web;
 /// documentation builds for.
 #[macro_export]
 macro_rules! components {
-    (fn $name:ident($arg:ident : & nsh_render::native::Components) $body:block) => {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        fn $name($arg: &$crate::native::Components) $body
+    (fn $name:ident($arg:ident : & nsh_render::Components) $body:block) => {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_arch = "wasm32"))]
+        fn $name($arg: &$crate::Components) {
+            let _ = $arg;
+            $body
+        }
 
         #[nsh_core::element::native_components(macos)]
-        fn __nsh_render_components_macos(components: &$crate::native::Components) {
-            $name(components)
+        fn __nsh_render_components_macos(c: &$crate::native::Components) {
+            $name(c)
         }
 
         #[nsh_core::element::native_components(windows)]
-        fn __nsh_render_components_windows(components: &$crate::native::Components) {
-            $name(components)
+        fn __nsh_render_components_windows(c: &$crate::native::Components) {
+            $name(c)
+        }
+
+        /// The crate's `#[native_module]` calls this with its `Registry`;
+        /// off WebAssembly it does nothing.
+        #[doc(hidden)]
+        fn __nsh_render_components_web(registry: &mut nsh_core::element::Registry) {
+            let _ = registry;
+            #[cfg(target_arch = "wasm32")]
+            {
+                let components = $crate::web::Components::new();
+                $name(&components);
+                components.finish(registry);
+            }
         }
     };
 }
@@ -186,6 +224,10 @@ pub fn register_wgpu<S, F>(
 /// [`FrameSource`] — it declares its [`SourceCapabilities`] and clock mode,
 /// attaches one view per mount and presents frames through the view's
 /// [`FrameOutlet`]. The scene vocabulary never appears at this interface.
+///
+/// On the native platforms the registration lands in the platform's
+/// component registry; on the web it lands in the UI set's `Components`,
+/// which the `RenderHost` class mounts.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn register_source<S: FrameSource>(
     components: &native::Components,
@@ -193,6 +235,20 @@ pub fn register_source<S: FrameSource>(
     source: S,
 ) {
     native::register(components, name, source);
+}
+
+/// Registers `name` over a bare frame source on the web.
+///
+/// [`register_source`] for the web runtime: the source table the app's
+/// `#[native_module]` publishes to TSX, where `renderComponent` mounts it
+/// through the `RenderHost` class.
+#[cfg(target_arch = "wasm32")]
+pub fn register_source<S: FrameSource>(
+    components: &web::Components,
+    name: &'static str,
+    source: S,
+) {
+    components.register_source(name, source);
 }
 
 /// The contract and the enabled backend's public items, for one glob

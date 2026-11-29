@@ -299,11 +299,20 @@ step "docs" env "RUSTDOCFLAGS=-D warnings" cargo doc --workspace --no-deps
 # from the step above: rustdoc still resolves the links in a crate-level
 # `//!` comment, so a link to an item that only exists on macOS breaks the
 # Linux job alone. Building the example crates for a target where they are
-# empty catches that here. `examples/vulkan-source` gates `ash` by target so
-# it can be documented without a Vulkan toolchain.
-step "docs (empty targets)" env "RUSTDOCFLAGS=-D warnings" \
-    cargo doc -p nsh-dcc-demo-native -p nsh-minimal-source-native \
-    -p nsh-vulkan-source-native --no-deps --target wasm32-unknown-unknown
+# empty catches that here. CI runners do not install that target, and the
+# Linux job's own doc step is the real check there, so this step skips when
+# the target is missing.
+check_empty_target_docs() {
+    if ! rustup target list --installed 2>/dev/null | grep -qx wasm32-unknown-unknown; then
+        echo "skipped: the wasm32-unknown-unknown target is not installed"
+        return 0
+    fi
+    RUSTDOCFLAGS="-D warnings" cargo doc -p nsh-dcc-demo-native \
+        -p nsh-minimal-source-native -p nsh-vulkan-source-native \
+        --no-deps --target wasm32-unknown-unknown
+}
+
+step "docs (empty targets)" check_empty_target_docs
 step "demo host check" cargo check -p nsh-dcc-demo-native
 step "app check" scripts/check-apps.sh
 step "facade no features" cargo check -p nsh-render --no-default-features

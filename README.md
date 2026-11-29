@@ -84,6 +84,13 @@ defaults the library already answers better. `examples/minimal-source`
 runs this shape end to end against a CPU gradient on macOS, Windows and
 the web.
 
+Two examples take the interface past a fixture. `examples/vello-source`
+rasterises a vector scene on the CPU with `vello_cpu`, and
+`examples/vulkan-source` brings a real Vulkan device — its own instance,
+pipeline, offscreen image and readback — and delivers `Frame::Readback`
+frames from its own loop. The Vulkan one is the GPU shape: the device
+stays the application's and only the pixels cross the bridge.
+
 `FrameClock::Driven` means the host calls `tick(now, interval)` and the source
 draws then; the wgpu backend works this way. `Pushing` means the source keeps
 its own loop: it takes a lease before producing a frame and delivers when the
@@ -226,9 +233,10 @@ recovery and PNG capture work on the native platforms.
 - No Linux presenter. `FrameKinds::DMA_BUF` is declared; no `Frame` carries
   one and nothing presents it.
 - No mobile targets.
-- The frame-source interface has one real implementation, the wgpu backend. The
-  others are test fixtures; no Vulkan, Metal or custom engine has been
-  integrated.
+- The frame-source interface's built-in implementation is the wgpu backend.
+  `examples/vulkan-source` proves a third-party Vulkan device over CPU
+  readback; zero-copy export (an IOSurface or a shared D3D12 texture) still
+  has no example.
 - The scene vocabulary is small: no MSAA (a 4x request is granted 1x and
   reported as a downgrade), textures, blending, multiple passes or custom
   shaders. `register_wgpu` with a `WgpuScene` is the escape hatch.

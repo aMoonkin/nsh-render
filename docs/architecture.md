@@ -471,6 +471,12 @@ capabilities, backpressure, release, hidden views, resize and both clock
 modes; a `RuntimeSource`-wrapped `CpuRuntime` reaches the host through the same
 interface in `crates/nsh-render-cpu/src/runtime/tests.rs`.
 
+Two runnable examples implement the interface over renderers they own:
+`examples/vello-source` draws a vector scene with `vello_cpu` on the CPU,
+and `examples/vulkan-source` owns a Vulkan instance and device, renders an
+offscreen image and delivers `Frame::Readback` — the GPU shape, with the
+device outside the bridge.
+
 Deliberately not in version 1: a `Frame` variant for Linux external
 memory (the `DMA_BUF` kind is declared; the variant arrives with the
 Linux presenter), HDR/wide-gamut formats, and per-view capability

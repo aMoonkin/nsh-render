@@ -88,9 +88,12 @@ the web.
 Two examples take the interface past a fixture. `examples/vello-source`
 rasterises a vector scene on the CPU with `vello_cpu`, and
 `examples/vulkan-source` brings a real Vulkan device (its own instance,
-pipeline, offscreen image and readback) and delivers `Frame::Readback`
-frames from its own loop. The Vulkan one is the GPU shape. The device
-stays the application's and only the pixels cross the bridge.
+pipeline and offscreen image) and delivers frames from its own loop. On
+macOS it renders into an `IOSurface` imported through
+`VK_EXT_metal_objects` and hands the host a Metal-backed `Frame::Surface`,
+so the compositor shows the frame with no CPU copy. On Windows the example
+still reads the image back until its shared-texture export lands. The
+device stays the application's.
 
 `FrameClock::Driven` means the host calls `tick(now, interval)` and the source
 draws then; the wgpu backend works this way. `Pushing` means the source keeps
@@ -237,8 +240,7 @@ recovery and PNG capture work on the native platforms.
 - The built-in wgpu backend already presents zero-copy: an IOSurface on Apple
   platforms, a shared D3D12 texture on Windows. A third-party renderer can
   hand over the same kinds (`Frame::Surface`, or `Frame::Shared` with its own
-  `TexturePool`), but no example does; `examples/vulkan-source` delivers CPU
-  readback.
+  `TexturePool`); `examples/vulkan-source` demonstrates the Apple path.
 - The scene vocabulary is small. No MSAA (a 4x request is granted 1x and
   reported as a downgrade), textures, blending, multiple passes or custom
   shaders. `register_wgpu_scene` with a `WgpuScene` is the escape hatch.

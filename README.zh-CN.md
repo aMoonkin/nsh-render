@@ -65,7 +65,7 @@ outlet.deliver(lease, Frame::Readback(RenderFrame::new(pixels, size)));
 
 两个 trait 共六个方法（`Renderer` 三个、`SourceView` 三个），两个 struct、一次注册。没有 serial，没有 generation，没有 id，没有按平台的 cfg。必需的方法是 `set_visible`、`resize` 和 `shutdown`，它们决定产出与否。`id` 和循环细化（`set_continuous`、`set_frame_rate` 和 `set_scale_factor`）都有默认值，由库来回答更合适。`examples/minimal-source` 以一个 CPU 渐变在 macOS、Windows 和 web 上从头到尾跑通了这个形态。
 
-有两个示例让接口不再只是测试夹具。`examples/vello-source` 用 `vello_cpu` 在 CPU 上光栅化矢量场景。`examples/vulkan-source` 带来真实的 Vulkan 设备（自己的 instance、管线、离屏图像和回读），由自己的循环交付 `Frame::Readback`。Vulkan 示例就是 GPU 的形态。设备始终属于应用，跨过桥的只有像素。
+有两个示例让接口不再只是测试夹具。`examples/vello-source` 用 `vello_cpu` 在 CPU 上光栅化矢量场景。`examples/vulkan-source` 带来真实的 Vulkan 设备（自己的 instance、管线和离屏图像），由自己的循环交付帧。macOS 上它渲染进通过 `VK_EXT_metal_objects` 导入的 `IOSurface`，把 Metal 支撑的 `Frame::Surface` 交给宿主，合成器显示时不需要 CPU 拷贝；Windows 上在共享纹理导出落地之前仍然回读。设备始终属于应用。
 
 `FrameClock::Driven` 表示宿主调用 `tick(now, interval)` 时源才绘制，wgpu 后端就是这样。`Pushing` 表示源自己跑循环：产出前先取 lease，帧就绪后 deliver，最多领先 presenter 一个池子的槽位。视图隐藏或尺寸为零时收不到工作。
 
@@ -159,7 +159,7 @@ const Viewport = renderComponent("app.viewport", {
 
 - 没有 Linux presenter。`FrameKinds::DMA_BUF` 已经声明，但没有 `Frame` 携带它，也没有东西呈现它。
 - 没有移动端目标。
-- 内置的 wgpu 后端已经零拷贝出帧：Apple 平台交 IOSurface，Windows 交共享 D3D12 纹理，presenter 直接显示。第三方渲染器也能交同样的帧（`Frame::Surface`，Windows 上是 `Frame::Shared` 加自己的 `TexturePool`），但目前没有示例这么做，`examples/vulkan-source` 交的是 CPU 回读的像素。
+- 内置的 wgpu 后端已经零拷贝出帧：Apple 平台交 IOSurface，Windows 交共享 D3D12 纹理，presenter 直接显示。第三方渲染器也能交同样的帧（`Frame::Surface`，Windows 上是 `Frame::Shared` 加自己的 `TexturePool`），`examples/vulkan-source` 演示了 Apple 平台的这条路径。
 - 场景词汇很小，没有 MSAA（请求 4x 会被授予 1x，并报告为降级），也没有纹理、混合、多 pass 和自定义着色器。逃生门是 `register_wgpu_scene` 配 `WgpuScene`。
 - 没有公布的性能数据，检查靠 `scripts/verify.sh`。
 - 可见性是 domain 级的 paint gate：被遮挡的视口在 domain 仍在绘制时照样渲染。组合视口在设备丢失后不会重建自己的设备。

@@ -1,28 +1,38 @@
-//! The minimal frame source: one viewport, a pushing source and CPU
+//! The minimal frame source: one viewport, a driven source and CPU
 //! gradient frames. The crate builds against the facade with no default
 //! features, so the graph holds the bridge contract alone; registration
 //! is one `components!` body.
 //!
-//! Off the native platforms there is nothing to register, so the crate
-//! compiles empty, like the platform crates.
+//! The same crate compiles for macOS, Windows and the web. On the native
+//! platforms the registration body reaches the platform's component
+//! registry; on the web it fills `nsh_render::Components`, and the crate's
+//! `#[native_module]` exports the host class TSX mounts.
+//!
+//! Every other target has neither a host nor a registry, so the crate
+//! compiles empty there, like the platform crates.
 
-#![cfg(any(target_os = "macos", target_os = "windows"))]
+#![cfg(any(target_os = "macos", target_os = "windows", target_arch = "wasm32"))]
 
 use nsh_core::prelude::*;
 
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
-use std::time::Duration;
 
 use nsh_render::{
-    AttachedView, Frame, FrameClock, FrameSource, PhysicalSize, RenderFrame, SourceCapabilities,
-    SourceView, ViewBinding,
+    AttachedView, Frame, FrameClock, FrameOutlet, FrameSource, PhysicalSize, RenderFrame,
+    SourceCapabilities, SourceView, ViewBinding,
 };
 
-/// The source: a CPU gradient its loop recomputes per frame.
-struct Gradient;
+/// The source: a CPU gradient its views recompute on every tick.
+///
+/// Driven, not pushing: the platform's clock ticks the source, so the
+/// browser never needs a thread (which WebAssembly cannot start) and the
+/// host keeps the pacing on every platform.
+#[derive(Default)]
+struct Gradient {
+    views: Mutex<Vec<Arc<GradientView>>>,
+}
 
 impl FrameSource for Gradient {
     fn capabilities(&self) -> SourceCapabilities {
@@ -31,54 +41,49 @@ impl FrameSource for Gradient {
     }
 
     fn clock(&self) -> FrameClock {
-        FrameClock::Pushing // the loop below pushes when a frame is ready.
+        FrameClock::Driven // the platform ticks; the source renders then.
     }
 
     fn attach(&self, binding: ViewBinding) -> AttachedView {
-        let view = Arc::new(GradientView::default());
-        let loop_view = view.clone();
-        thread::spawn(move || {
-            // The whole loop a pushing source owns: hidden or empty views
-            // and a full pool (`acquire` answers no lease) just wait a tick
-            // rather than produce frames the presenter cannot take.
-            while !loop_view.shutdown.load(Ordering::Relaxed) {
-                let size = *loop_view.size.lock().unwrap();
-                let visible = loop_view.visible.load(Ordering::Relaxed);
-                if visible
-                    && !size.is_empty()
-                    && let Some(lease) = binding.outlet.acquire()
-                {
-                    let pixels = gradient(size);
-                    binding
-                        .outlet
-                        .deliver(lease, Frame::Readback(RenderFrame::new(pixels, size)));
-                }
-                thread::sleep(Duration::from_millis(16));
-            }
+        let view = Arc::new(GradientView {
+            outlet: binding.outlet,
+            size: Mutex::new(binding.size),
+            live: AtomicBool::new(true),
         });
+        self.views.lock().unwrap().push(view.clone());
         AttachedView::new(view)
+    }
+
+    fn tick(&self, _now: f64, _interval: f64) {
+        let mut views = self.views.lock().unwrap();
+        views.retain(|view| view.live.load(Ordering::Relaxed));
+        for view in views.iter() {
+            let size = *view.size.lock().unwrap();
+            if !size.is_empty() {
+                view.outlet
+                    .present(Frame::Readback(RenderFrame::new(gradient(size), size)));
+            }
+        }
     }
 }
 
-/// The view's half of the loop: what the host may change while frames run.
-#[derive(Default)]
+/// The view's half of the source: the size the host reported and whether
+/// it is still alive.
 struct GradientView {
-    visible: AtomicBool,
+    outlet: FrameOutlet,
     size: Mutex<PhysicalSize>,
-    shutdown: AtomicBool,
+    live: AtomicBool,
 }
 
 impl SourceView for GradientView {
-    fn set_visible(&self, visible: bool) {
-        self.visible.store(visible, Ordering::Relaxed);
-    }
+    fn set_visible(&self, _visible: bool) {} // a driven source is ticked only while visible
 
     fn resize(&self, size: PhysicalSize) {
         *self.size.lock().unwrap() = size;
     }
 
     fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::Relaxed);
+        self.live.store(false, Ordering::Relaxed);
     }
 }
 
@@ -97,17 +102,17 @@ fn gradient(size: PhysicalSize) -> Vec<u8> {
     pixels
 }
 
-/// The crate's UI set. This application has no native module of its own:
-/// the viewport is the native component registered below, and `App.tsx`
-/// imports nothing from here.
+/// The crate's UI set. On the native platforms it registers nothing of its
+/// own; on the web the entry installs the host class and publishes the
+/// viewport's source, which `App.tsx` mounts with `renderComponent`.
 #[native_module("minimal-source/native")]
 fn native(registry: &mut Registry) {
-    let _ = registry;
+    __nsh_render_components_web(registry);
 }
 
-// One registration body for both native platforms.
+// One registration body for macOS, Windows and the web.
 nsh_render::components!(
-    fn register(components: &nsh_render::native::Components) {
-        nsh_render::register_source(components, "app.viewport", Gradient);
+    fn register(components: &nsh_render::Components) {
+        nsh_render::register_source(components, "app.viewport", Gradient::default());
     }
 );

@@ -10,7 +10,7 @@
 这些 crate 是 0.1.0，没有发布，应用按路径依赖本仓库。Rust API 和组件的 wire 协
 议随时会变。macOS 是开发和验证的平台；Windows 在每次完整 verify 时交叉编译，在
 另一台机器上人工检查；web 端通过和原生平台相同的 frame-source 接口驱动场景，每帧以
-PNG 呈现。
+PNG 呈现；裸 source 也走同一条路。
 
 ## 自带渲染器
 
@@ -44,10 +44,22 @@ impl SourceView for VulkanView {
     fn shutdown(&self) { /* stop producing for this view */ }
 }
 
-nsh_render::components!(fn register(components: &nsh_render::native::Components) {
+nsh_render::components!(fn register(components: &nsh_render::Components) {
     nsh_render::register_source(components, "app.viewport", Vulkan);
 });
 ```
+
+crate 的那个 `#[native_module]` 还要调用宏生成的 web 入口，让同一份注册到达页面：
+
+```rust
+#[native_module("app/native")]
+fn native(registry: &mut Registry) {
+    __nsh_render_components_web(registry);
+}
+```
+
+web 上 TSX 通过 `RenderHost` 类和 `<Image>` 挂载注册的 source，每帧以 PNG 呈现；
+macOS 和 Windows 上则由生成的宿主把它接到原生视图。
 
 循环在引擎内部：
 
@@ -62,7 +74,8 @@ struct、一次注册：没有 serial，没有 generation，没有 id，没有�
 cfg。`set_visible`、`resize`、`shutdown` 是必需方法，因为它们决定产出
 与否；`id` 和循环细化（`set_continuous`、`set_frame_rate`、
 `set_scale_factor`）都有默认值，由库来回答更合适。
-`examples/minimal-source` 以一个 CPU 渐变从头到尾跑通了这个形态。
+`examples/minimal-source` 以一个 CPU 渐变在 macOS、Windows 和 web 上从头到尾跑通
+了这个形态。
 
 `FrameClock::Driven` 表示宿主调用 `tick(now, interval)` 时源才绘制，wgpu 后端
 就是这样。`Pushing` 表示源自己跑循环：产出前先取 lease，帧就绪后 deliver，最多
@@ -130,23 +143,41 @@ impl Scene for MyScene {
 实现 `Scene`，然后在 crate 根部用一个 `components!` 主体在两个原生平台上注册：
 
 ```rust
-nsh_render::components!(fn register(components: &nsh_render::native::Components) {
-    let mut options = RenderOptions::default();
-    options.sample_count = 4; // a request; the backend may grant less
+nsh_render::components!(fn register(components: &nsh_render::Components) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut options = RenderOptions::default();
+        options.sample_count = 4; // a request; the backend may grant less
 
-    nsh_render::register_scene(components, "app.viewport", options, MyScene::new);
+        nsh_render::register_scene(components, "app.viewport", options, MyScene::new);
+    }
 });
 ```
 
 宏会展开成生成宿主调用的两个按平台划分的 `#[native_components(...)]`
-入口；应用不点名任何 `nsh-platform-*` crate，也无需额外导入——
-`nsh-core` 因 `#[native_module]` 已是它的依赖。
+入口，以及 crate 的 `#[native_module]` 调用的一个 web 入口；应用不点名任何
+`nsh-platform-*` crate，也无需额外导入——`nsh-core` 因 `#[native_module]`
+已是它的依赖。场景注册只有原生版本（`register_scene` 还没有 web 分支），所以放在
+`#[cfg]` 里；demo 的 web 路径用它自己的 `WebHost` 类。
 
 TSX 侧用 `ts/render-component.ts` 里的
 `renderComponent("app.viewport", { props, events })` 声明视口。它把宿主自己的
 props（`paused`、`frameRate`）和事件（`deviceReady`、`deviceRecovered`、
 `overloadRecovered`、`targetChanged`、`frameStats`、`error`）并进声明，共享协议
 只写一次。`examples/dcc-demo` 完整走了这条路。
+
+自带渲染器的视口也能挂到 web 上：传 `module`（应用 set 的 specifier），并把该 set
+按副作用导入一次，打包后的构建才会保留它。web 上 helper 解析 set 的 `RenderHost`
+类，通过 `<Image>` 呈现注册的 source；macOS 和 Windows 上 `module` 和这行导入都是
+空操作。`examples/minimal-source` 是可直接运行的例子：
+
+```tsx
+import "minimal-source/native";
+
+const Viewport = renderComponent("app.viewport", {
+  module: "minimal-source/native",
+});
+```
 
 ## 平台
 
@@ -156,7 +187,9 @@ props（`paused`、`frameRate`）和事件（`deviceReady`、`deviceRecovered`�
   成；CPU 回读兜底。worker 由 paint gate 时钟驱动。
 - Web：场景词汇用 WebGPU 渲染到离屏目标，回读成 PNG data URL。宿主走的是和原生
   平台相同的 frame-source 接缝——一个交给只依赖 core 的 presenter 的
-  `RuntimeSource`，由 `requestAnimationFrame` 时钟驱动。
+  `RuntimeSource`，由 `requestAnimationFrame` 时钟驱动。裸 `FrameSource`
+  也走同一个 presenter：应用的 `components!` 注册经 crate 的 `#[native_module]`
+  到达页面，`renderComponent` 通过 `RenderHost` 类和 `<Image>` 挂载每个视图。
 - 测试：`nsh-render-cpu` 软件光栅器绘制同一套场景词汇。
 
 输入是指针、修饰键和键盘（没有文本输入），macOS 上另有触控板 pinch。运行时拾
@@ -174,7 +207,7 @@ props（`paused`、`frameRate`）和事件（`deviceReady`、`deviceRecovered`�
 - 没有 CI，也没有公布的性能数据，检查靠 `scripts/verify.sh`。
 - Windows 靠人工验证，机器不总在。可见性是 domain 级的 paint gate，所以被遮挡
   的视口在 domain 仍在绘制时照样渲染；组合视口在设备丢失后不会重建自己的设备。
-- Web 上每个视口有自己的 WebGPU 设备，每帧以 PNG 回读呈现。没有 id pass，拾取一律
+- Web 上每个场景视口有自己的 WebGPU 设备，每帧以 PNG 回读呈现。没有 id pass，拾取一律
   返回空，demo 靠自己 CPU 侧的近似做选中；设备丢失后还不会重建设备（后续任务
   “web device-loss recovery”）。
 
@@ -255,6 +288,11 @@ scripts/smoke-web.sh     # headless Chrome over CDP, captured to target/verify/s
 
 锁屏时 `smoke-macos.sh` 以状态码 2 退出。
 
+`smoke-web.sh` 驱动的是 demo。裸 source 这条路径可以单独打包验证：
+`nsh package --target web examples/minimal-source` 会构建应用的 web runtime，打
+包后的页面通过 `<Image>` 呈现 source 的帧。打包构建只保留被静态导入引用的东西，
+所以应用要按副作用导入自己的 UI set。
+
 抓取真实 Metal 管线和 AppKit 合成结果：
 
 ```sh
@@ -298,13 +336,13 @@ runner 本身以专用标准账号 `nshci` 运行：没有管理员权限、不�
 | `crates/nsh-render-wgpu` | wgpu 后端：设备域、worker、目标池、presenter、拾取、恢复 |
 | `crates/nsh-render-scene-wgpu` | 把场景词汇录到 wgpu 上，原生 worker 与 web runtime 共用 |
 | `crates/nsh-render-cpu` | 软件后端及其基准图测试 |
-| `crates/nsh-render-component` | 与平台无关的宿主规则：属性、捕获、事件转发、指针适配 |
+| `crates/nsh-render-component` | 与平台无关的宿主规则：属性、捕获、事件转发、指针适配；原生与 web 共用 |
 | `crates/nsh-render-macos` | macOS 组件：视图、presenter、display link 时钟、输入 |
 | `crates/nsh-render-windows` | Windows 组件：presenter、DirectComposition、时钟线程 |
-| `crates/nsh-render-web` | Web presenter：frame-source 接口的宿主侧，只依赖 core；`renderer` feature 加上 WebGPU 场景 runtime |
+| `crates/nsh-render-web` | Web 宿主：presenter、`Components` source 表、`RenderHost` 类；`renderer` feature 加上 WebGPU 场景 runtime |
 | `examples/dcc-demo` | 示例：一个 TSX 工作区加上 `native/` 里的 Rust crate |
-| `examples/minimal-source` | 只走桥接的应用：一个视口、一个 pushing 的 CPU 源 |
-| `ts/render-component.ts` | 每个应用共用的视口协议，一个模块 |
+| `examples/minimal-source` | 只走桥接的应用：一个视口、一个 driven 的 CPU 源，跑在 macOS、Windows 和 web 上 |
+| `ts/render-component.ts` | 每个应用共用的视口协议，以及 web 挂载 helper，一个模块 |
 
 ## 文档
 

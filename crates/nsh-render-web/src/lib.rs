@@ -21,15 +21,24 @@
 //! own `FrameSource` on web, and deleting the renderer feature leaves a
 //! working host.
 //!
+//! `Components` and `RenderHost` are the registration seam: an
+//! application's one `components!` body fills a `Components` through
+//! `register_source`, `finish` installs the host class in the crate's
+//! `#[native_module]` UI set, and TSX's `renderComponent` mounts one
+//! `RenderHost` per view. Every frame crosses the same `WebPresenter` the
+//! built-in renderer's scene path uses.
+//!
 //! Empty off WebAssembly, like NSH's other platform crates off their
 //! targets.
 
 #![cfg(target_arch = "wasm32")]
 
+mod components;
 mod presenter;
 #[cfg(feature = "renderer")]
 mod runtime;
 
+pub use components::{Components, HostFrame, RenderHost};
 pub use presenter::{PresentedFrame, WebPresenter, WebSurface, png_data_url};
 #[cfg(feature = "renderer")]
 pub use runtime::{TARGET_FORMAT, WebHandle, WebScene, WebSceneRuntime};

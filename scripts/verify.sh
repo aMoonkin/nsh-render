@@ -283,7 +283,8 @@ step "format" cargo fmt -p nsh-render -p nsh-render-core -p nsh-render-cpu \
     -p nsh-render-runtime -p nsh-render-scene -p nsh-render-scene-wgpu \
     -p nsh-render-wgpu -p nsh-render-component -p nsh-render-macos \
     -p nsh-render-windows -p nsh-render-web -p nsh-dcc-demo-native \
-    -p nsh-minimal-source-native -p nsh-vulkan-source-native -- --check
+    -p nsh-minimal-source-native -p nsh-vello-source-native \
+    -p nsh-vulkan-source-native -- --check
 step "clippy" cargo clippy --workspace --all-targets -- -D warnings
 if [ "$PORTABLE" = 1 ]; then
     # A hosted runner has no Metal or DX12 device, so the crates that
@@ -308,8 +309,8 @@ check_empty_target_docs() {
         return 0
     fi
     RUSTDOCFLAGS="-D warnings" cargo doc -p nsh-dcc-demo-native \
-        -p nsh-minimal-source-native -p nsh-vulkan-source-native \
-        --no-deps --target wasm32-unknown-unknown
+        -p nsh-minimal-source-native -p nsh-vello-source-native \
+        -p nsh-vulkan-source-native --no-deps --target wasm32-unknown-unknown
 }
 
 step "docs (empty targets)" check_empty_target_docs

@@ -1,0 +1,22 @@
+[package]
+name = "nsh-vello-source-native"
+description = "The vello demo: a CPU vector renderer in an NSH viewport."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# The facade with no default features: the bridge contract and
+# `register_source`, and no renderer in the graph. `nsh-core` backs the
+# `components!` registration entries; `vello_cpu` is the external renderer
+# this demo brings.
+[dependencies]
+nsh-core.workspace = true
+nsh-render = { path = "../../../crates/nsh-render", default-features = false }
+vello_cpu = { version = "0.4", default-features = false, features = ["std", "u8_pipeline"] }
+
+[dev-dependencies]
+nsh-render-component = { path = "../../../crates/nsh-render-component" }

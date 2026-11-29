@@ -4,7 +4,7 @@
 //! against `nsh-render-core` alone: frames in, screen out. It attaches one
 //! [`Renderer`] per view, owns the driven clock on
 //! `requestAnimationFrame` (armed only while the view is visible and
-//! non-empty), presents [`Frame::Readback`] frames as PNG data URLs on the
+//! non-empty), presents [`Frame::Readback`] frames as PNG bytes on the
 //! component's surface, forwards visibility, size, scale, the frame-rate
 //! cap and shutdown to the source's [`SourceView`], and reports statistics
 //! and events through the same [`EventSink`] the native hosts use.
@@ -33,8 +33,8 @@ use wasm_bindgen::{JsCast, closure::Closure};
 
 /// One frame the presenter encoded for the component's surface.
 pub struct PresentedFrame {
-    /// The frame as a `data:image/png;base64,` URL, ready for `<img>`.
-    pub png: String,
+    /// The frame as PNG bytes, for the component's `Blob` URL.
+    pub png: Vec<u8>,
     /// The frame's physical extent.
     pub size: PhysicalSize,
     /// The delivery serial the view's [`FrameOutlet`] stamped.
@@ -301,7 +301,7 @@ impl WebPresenter {
                 let serial = delivery.serial();
                 #[allow(irrefutable_let_patterns)]
                 if let Frame::Readback(frame) = &delivery.frame {
-                    match png_data_url(frame.size.width, frame.size.height, &frame.pixels) {
+                    match png_bytes(frame.size.width, frame.size.height, &frame.pixels) {
                         Ok(png) => surface(PresentedFrame {
                             png,
                             size: frame.size,
@@ -423,8 +423,11 @@ impl Drop for WebPresenter {
     }
 }
 
-/// Encodes tightly packed RGBA8 pixels as a `data:image/png;base64,` URL.
-pub fn png_data_url(width: u32, height: u32, rgba: &[u8]) -> Result<String, RenderError> {
+/// Encodes tightly packed RGBA8 pixels as PNG bytes.
+///
+/// The component wraps the bytes in a `Blob` and shows it through an object
+/// URL: no base64, and no string copy across the wasm→JS boundary.
+pub fn png_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, RenderError> {
     let expected = (width * height * 4) as usize;
     if rgba.len() != expected {
         return Err(RenderError::invalid(format!(
@@ -445,8 +448,5 @@ pub fn png_data_url(width: u32, height: u32, rgba: &[u8]) -> Result<String, Rend
             .write_image_data(rgba)
             .map_err(|error| RenderError::invalid(format!("cannot encode the frame: {error}")))?;
     }
-    Ok(nsh_core::platform::clipboard::data_uri(
-        "image/png",
-        &encoded,
-    ))
+    Ok(encoded)
 }

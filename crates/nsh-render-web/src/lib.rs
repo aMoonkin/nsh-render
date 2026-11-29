@@ -6,7 +6,7 @@
 //! hosts, written against `nsh-render-core` alone: it attaches one
 //! `Renderer` per view, arms the driven clock on `requestAnimationFrame`
 //! while the view is visible and non-empty, presents `Frame::Readback`
-//! frames as PNG data URLs on the component's surface, forwards visibility,
+//! frames as PNG bytes on the component's surface, forwards visibility,
 //! size, scale, the frame-rate cap and shutdown to the source's
 //! `SourceView`, and reports statistics and events through the same
 //! `EventSink` the native hosts use. It knows no renderer.
@@ -39,6 +39,6 @@ mod presenter;
 mod runtime;
 
 pub use components::{Components, HostFrame, RenderHost};
-pub use presenter::{PresentedFrame, WebPresenter, WebSurface, png_data_url};
+pub use presenter::{PresentedFrame, WebPresenter, WebSurface, png_bytes};
 #[cfg(feature = "renderer")]
 pub use runtime::{TARGET_FORMAT, WebHandle, WebScene, WebSceneRuntime};

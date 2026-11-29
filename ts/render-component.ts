@@ -154,7 +154,7 @@ export function renderComponent<P extends object = {}, E extends object = {}>(
 // --- The web branch ----------------------------------------------------------------------
 
 /** One frame as the Rust `RenderHost` posts it. */
-type WebFrame = { png: string; width: number; height: number; serial: number };
+type WebFrame = { png: Uint8Array; width: number; height: number; serial: number };
 
 /** The modifiers a pointer command carries. */
 type WebPointerModifiers = {
@@ -227,6 +227,7 @@ function webComponent<P extends object, E extends object>(
     const measured = signal({ width: 0, height: 0 });
     let imageRef: ViewRef | undefined;
     let origin = { x: 0, y: 0 };
+    let frameUrl: string | undefined;
     let disposed = false;
 
     /** The app's own handler for `name`, when it passed one. */
@@ -356,9 +357,16 @@ function webComponent<P extends object, E extends object>(
     };
 
     // The presenter pushes frames; register the callbacks, then start the
-    // source. Frames and events arrive until the view is disposed.
+    // source. Frames and events arrive until the view is disposed. A frame
+    // is PNG bytes, shown through a Blob URL: no base64 and no string copy
+    // across the wasm boundary, and the previous URL is revoked as it is
+    // replaced.
     host.onFrame((rendered) => {
-      if (!disposed) frame.set(rendered.png);
+      if (disposed) return;
+      const url = URL.createObjectURL(new Blob([rendered.png], { type: "image/png" }));
+      frame.set(url);
+      if (frameUrl) URL.revokeObjectURL(frameUrl);
+      frameUrl = url;
     });
     host.onEvent((eventName, data) => {
       if (!disposed) appHandler(handlerName(eventName), data);
@@ -366,6 +374,7 @@ function webComponent<P extends object, E extends object>(
     host.start();
     cleanup(() => {
       disposed = true;
+      if (frameUrl) URL.revokeObjectURL(frameUrl);
       host.dispose();
     });
 

@@ -216,7 +216,7 @@ const Viewport = renderComponent("app.viewport", {
   through a DirectComposition visual; CPU readback is the fallback. A
   paint-gated clock paces the worker.
 - Web: the scene vocabulary renders with WebGPU into an offscreen target read
-  back as a PNG data URL. The host is the same renderer interface the native
+  back as PNG bytes shown through a Blob URL. The host is the same renderer interface the native
   platforms use — a `RuntimeSource` handed to a presenter written against the
   core alone, driven by a `requestAnimationFrame` clock. A bare `Renderer`
   crosses the same presenter. The app's `components!` registration reaches

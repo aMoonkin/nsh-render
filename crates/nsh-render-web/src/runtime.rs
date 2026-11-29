@@ -685,7 +685,7 @@ impl<S: WebScene> WorkerState<S> {
         }
         buffer.unmap();
         // The present runs synchronously here: the presenter's sink encodes
-        // the PNG and hands the data URL to the surface, so `present_ms`
+        // the PNG and posts its bytes to the surface, so `present_ms`
         // includes that encode, as the statistics' documentation says.
         let present_start = now_ms();
         self.outlet

@@ -114,8 +114,8 @@ impl Components {
 /// One frame as the component's `<Image>` takes it.
 #[derive(JsObject)]
 pub struct HostFrame {
-    /// The frame as a `data:image/png;base64,` URL.
-    pub png: String,
+    /// The frame as PNG bytes; the component makes a `Blob` URL from them.
+    pub png: Vec<u8>,
     /// The frame's pixel width.
     pub width: u32,
     /// The frame's pixel height.
@@ -190,7 +190,7 @@ impl RenderHost {
     }
 
     /// Registers the frame callback: every presented frame arrives as one
-    /// [`HostFrame`], the PNG data URL for the component's `<Image>`.
+    /// [`HostFrame`], the PNG bytes for the component's `<Image>`.
     pub fn on_frame(&mut self, #[args(frame)] callback: Callback<HostFrame>) {
         self.on_frame = Some(callback);
     }

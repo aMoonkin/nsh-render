@@ -150,7 +150,7 @@ const Viewport = renderComponent("app.viewport", {
 
 - macOS：wgpu 后端用 Metal 渲染进保留的 IOSurface，作为图层的 contents 显示。CPU 回读兜底。每个视图有自己的 display link，带可见性调度和帧率上限。
 - Windows：wgpu 后端用 D3D12 渲染进共享纹理，经 DirectComposition visual 合成。CPU 回读兜底。worker 由 paint gate 时钟驱动。
-- Web：场景词汇用 WebGPU 渲染到离屏目标，回读成 PNG data URL。宿主走的是和原生平台相同的 renderer 接口——一个交给只依赖 core 的 presenter 的 `RuntimeSource`，由 `requestAnimationFrame` 时钟驱动。裸 `Renderer` 也走同一个 presenter。应用的 `components!` 注册经 crate 的 `#[native_module]` 到达页面，`renderComponent` 通过 `RenderHost` 类和 `<Image>` 挂载每个视图。
+- Web：场景词汇用 WebGPU 渲染到离屏目标，回读成 PNG 字节并通过 Blob URL 显示。宿主走的是和原生平台相同的 renderer 接口——一个交给只依赖 core 的 presenter 的 `RuntimeSource`，由 `requestAnimationFrame` 时钟驱动。裸 `Renderer` 也走同一个 presenter。应用的 `components!` 注册经 crate 的 `#[native_module]` 到达页面，`renderComponent` 通过 `RenderHost` 类和 `<Image>` 挂载每个视图。
 - 测试：`nsh-render-cpu` 软件光栅器绘制同一套场景词汇。
 
 输入是指针、修饰键和键盘（没有文本输入），macOS 上另有触控板 pinch。运行时拾取、`frameStats` 统计、设备丢失恢复和 PNG 捕获在原生平台上可用。

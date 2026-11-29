@@ -1,12 +1,12 @@
-//! The adapter from the hosting contract to the frame-source interface: a
+//! The adapter from the hosting contract to the renderer interface: a
 //! [`Runtime`] and its content factory, presented as a
-//! [`FrameSource`](nsh_render_core::FrameSource).
+//! [`Renderer`](nsh_render_core::Renderer).
 
 use std::sync::Arc;
 
 use nsh_render_core::{
-    AttachedView, FrameClock, FrameSource, PhysicalSize, RenderUpdate, SourceCapabilities,
-    SourceView, UpdateSink, ViewBinding,
+    AttachedView, FrameClock, PhysicalSize, RenderUpdate, Renderer, SourceCapabilities, SourceView,
+    UpdateSink, ViewBinding,
 };
 
 #[cfg(target_os = "windows")]
@@ -15,12 +15,12 @@ use nsh_render_core::AdapterLuid;
 use crate::{Runtime, ViewHandle};
 
 /// A content-driven [`Runtime`] paired with its content factory, expressed
-/// as a [`FrameSource`].
+/// as a [`Renderer`].
 ///
 /// This is the bridge every content-driven backend crosses, so the platform
 /// hosts see exactly one interface: `attach` spawns the runtime's worker for the
 /// view, the worker presents through the binding's outlet, and the
-/// runtime's clock, caps and diagnostics answer the `FrameSource` queries.
+/// runtime's clock, caps and diagnostics answer the `Renderer` queries.
 /// A content-driven runtime is always [`FrameClock::Driven`].
 pub struct RuntimeSource<R: Runtime, F> {
     runtime: R,
@@ -45,7 +45,7 @@ impl<R: Runtime, F> RuntimeSource<R, F> {
     }
 }
 
-impl<R, F> FrameSource for RuntimeSource<R, F>
+impl<R, F> Renderer for RuntimeSource<R, F>
 where
     R: Runtime,
     F: Fn() -> R::Content + Send + Sync + 'static,

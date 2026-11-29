@@ -4,7 +4,7 @@
 //! The renderer owns its own loop and its own pixels: `vello_cpu` rasterises
 //! a `RenderContext` into a `Pixmap`, the source reads those pixels back and
 //! hands them to NSH as a CPU frame. Nothing here touches a GPU, which is
-//! exactly what the frame-source interface promises: a source may produce
+//! exactly what the renderer interface promises: a source may produce
 //! pixels however it likes.
 //!
 //! Set `NSH_VELLO_TRACE` to a file path to append a line every thirtieth
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use nsh_core::prelude::*;
 use nsh_render::{
-    AttachedView, Frame, FrameClock, FrameSource, PhysicalSize, RenderFrame, SourceCapabilities,
+    AttachedView, Frame, FrameClock, PhysicalSize, RenderFrame, Renderer, SourceCapabilities,
     SourceView, ViewBinding,
 };
 use vello_cpu::kurbo::{Circle, Rect, Shape};
@@ -36,7 +36,7 @@ fn color(r: f32, g: f32, b: f32, a: f32) -> AlphaColor<Srgb> {
 /// The source: one vector scene, recomputed per frame.
 pub struct Vello;
 
-impl FrameSource for Vello {
+impl Renderer for Vello {
     fn capabilities(&self) -> SourceCapabilities {
         // CPU pixels: the portable declaration, and the whole story here.
         SourceCapabilities::readback()
@@ -192,7 +192,7 @@ fn native(registry: &mut Registry) {
 // One registration body for both native platforms.
 nsh_render::components!(
     fn register(components: &nsh_render::Components) {
-        nsh_render::register_source(components, "vello.viewport", Vello);
+        nsh_render::register_renderer(components, "vello.viewport", Vello);
     }
 );
 

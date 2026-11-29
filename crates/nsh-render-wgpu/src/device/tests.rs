@@ -71,7 +71,7 @@ fn capabilities_track_the_domain_options() {
     assert!(domain.target_downgrades().is_empty());
 }
 
-/// The domain's frame-source declaration is the platform's standard
+/// The domain's renderer declaration is the platform's standard
 /// capability constructor, on every platform: default options grant the
 /// standard format and color space, so no `with_*` deviation applies.
 #[test]

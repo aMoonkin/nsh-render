@@ -15,10 +15,10 @@ use crate::input::{PointerPhase, RenderInput};
 /// `None`.
 pub type UpdateSink = Arc<dyn Fn(RenderUpdate) + Send + Sync + 'static>;
 
-/// The bound a bare frame source reports for [`FrameSource::update_capacity`]
+/// The bound a bare renderer reports for [`Renderer::update_capacity`]
 /// — the same default the backends' workers use.
 ///
-/// [`FrameSource::update_capacity`]: crate::FrameSource::update_capacity
+/// [`Renderer::update_capacity`]: crate::Renderer::update_capacity
 pub const DEFAULT_UPDATE_CAPACITY: usize = 4096;
 
 /// An ordered update delivered to a view's update channel.

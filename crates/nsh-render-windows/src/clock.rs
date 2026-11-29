@@ -1,4 +1,4 @@
-//! One clock thread per driven frame source, paced on the compositor.
+//! One clock thread per driven renderer, paced on the compositor.
 
 use std::{
     collections::HashMap,
@@ -11,7 +11,7 @@ use std::{
 };
 
 use nsh_platform_windows::windows::Win32::Graphics::Dwm::DwmFlush;
-use nsh_render_core::FrameSource;
+use nsh_render_core::Renderer;
 
 /// How long after the last `draw` the clock keeps ticking.
 const IDLE: Duration = Duration::from_millis(500);
@@ -33,7 +33,7 @@ pub(crate) struct DomainClockDriver {
 static CLOCKS: OnceLock<Mutex<HashMap<u64, Arc<DomainClockDriver>>>> = OnceLock::new();
 
 /// The clock of `source`, started on the first viewport that asks.
-pub(crate) fn clock_for<S: FrameSource>(source: &Arc<S>) -> Arc<DomainClockDriver> {
+pub(crate) fn clock_for<S: Renderer>(source: &Arc<S>) -> Arc<DomainClockDriver> {
     let clocks = CLOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut clocks = clocks.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(shared) = clocks.get(&source.id()) {
@@ -75,7 +75,7 @@ pub(crate) fn release_clock(source_id: u64, shared: &Arc<DomainClockDriver>) {
 
 /// Drives the source's clock: paces on the compositor and ticks the source
 /// while a viewport of it paints.
-fn clock_loop<S: FrameSource>(source: Arc<S>, shared: Arc<DomainClockDriver>) {
+fn clock_loop<S: Renderer>(source: Arc<S>, shared: Arc<DomainClockDriver>) {
     let start = Instant::now();
     let mut previous = 0.0_f64;
     while shared.alive.load(Ordering::Acquire) {

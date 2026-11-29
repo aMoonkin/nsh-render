@@ -1,11 +1,11 @@
-//! The content-driven runtime above the frame-source interface.
+//! The content-driven runtime above the renderer interface.
 //!
-//! `nsh-render-core`'s [`FrameSource`](nsh_render_core::FrameSource) is the
+//! `nsh-render-core`'s [`Renderer`](nsh_render_core::Renderer) is the
 //! display half of the contract: anything that can produce frames for a
 //! view. This module is the layer above it — a [`Runtime`] is a renderer of
 //! its own: it owns a device domain, spawns one worker per view and
-//! consumes the ordered updates and input a bare frame source never sees. A
-//! platform host drives a `FrameSource`, never a `Runtime` directly;
+//! consumes the ordered updates and input a bare renderer never sees. A
+//! platform host drives a `Renderer`, never a `Runtime` directly;
 //! [`crate::RuntimeSource`] adapts any `Runtime` and its content factory
 //! into one.
 //!
@@ -31,7 +31,7 @@ pub trait Runtime: Clone + Send + Sync + 'static {
     type Handle: ViewHandle;
 
     /// Starts a content instance that shares this runtime's domain. The
-    /// outlet is the view's end of the frame-source interface: the worker
+    /// outlet is the view's end of the renderer interface: the worker
     /// presents through it.
     fn spawn(&self, content: Self::Content, outlet: FrameOutlet, events: EventSink)
     -> Self::Handle;

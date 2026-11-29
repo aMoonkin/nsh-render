@@ -10,7 +10,7 @@ license.workspace = true
 path = "src/lib.rs"
 
 # The facade with no default features: the bridge contract, the
-# `components!` macro and `register_source`, and no renderer in the graph
+# `components!` macro and `register_renderer`, and no renderer in the graph
 # (a path dependency: `default-features` cannot override a workspace one).
 # `nsh-core` backs the `components!` registration entries.
 [dependencies]

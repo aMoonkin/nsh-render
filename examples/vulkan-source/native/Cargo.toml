@@ -10,7 +10,7 @@ license.workspace = true
 path = "src/lib.rs"
 
 # The facade with no default features: the bridge contract and
-# `register_source`, and no renderer in the graph. `nsh-core` backs the
+# `register_renderer`, and no renderer in the graph. `nsh-core` backs the
 # `components!` registration entries; `ash` is the external renderer this
 # demo brings, loaded at run time so nothing links against Vulkan.
 [dependencies]

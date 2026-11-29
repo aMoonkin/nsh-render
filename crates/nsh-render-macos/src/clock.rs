@@ -2,8 +2,8 @@
 //! frame clock.
 //!
 //! While its view shows, the link fires on every vsync of the view's
-//! screen and drives a driven frame source's shared logical clock
-//! ([`FrameSource::tick`]), which de-duplicates the callbacks of one
+//! screen and drives a driven renderer's shared logical clock
+//! ([`Renderer::tick`]), which de-duplicates the callbacks of one
 //! vsync (every view on a display fires) and fans a single tick out to
 //! its visible workers. A pushing source owns its loop instead: no link
 //! is armed for it and it is never ticked. AppKit fires a view's link
@@ -51,14 +51,14 @@ use nsh_platform_macos::{
         NSNotification, NSNotificationCenter, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes,
     },
 };
-use nsh_render_core::{FrameClock, FrameSource, SourceView};
+use nsh_render_core::{FrameClock, Renderer, SourceView};
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 
 use crate::view::NativeRenderView;
 
 /// The type-erased clock operations a view's input and lifecycle callbacks
 /// need. The view is one Objective-C class, so it cannot be generic over the
-/// frame source; the clock itself is.
+/// renderer; the clock itself is.
 pub(crate) trait ClockControl {
     /// The view's window or superview changed.
     fn retarget(&self);
@@ -76,7 +76,7 @@ trait ClockWake {
     fn apply_rate(&self);
 }
 
-impl<S: FrameSource> ClockWake for RefCell<ClockState<S>> {
+impl<S: Renderer> ClockWake for RefCell<ClockState<S>> {
     fn ticked(&self, link: &CADisplayLink) {
         self.borrow_mut().ticked(link);
     }
@@ -141,7 +141,7 @@ struct ForceHidden {
 
 /// What a view's clock keeps: the link armed on it, the observation of its
 /// window, and the visibility last reported to the source.
-struct ClockState<S: FrameSource> {
+struct ClockState<S: Renderer> {
     id: u64,
     source: Arc<S>,
     /// The source's control channel for this view.
@@ -173,9 +173,9 @@ struct ClockState<S: FrameSource> {
 
 /// A view's frame clock. Lives on the main thread, in the view's ivars;
 /// the component drops it before the source's view is shut down.
-pub(crate) struct Clock<S: FrameSource>(Rc<RefCell<ClockState<S>>>);
+pub(crate) struct Clock<S: Renderer>(Rc<RefCell<ClockState<S>>>);
 
-impl<S: FrameSource> Clock<S> {
+impl<S: Renderer> Clock<S> {
     /// Arms the frame clock of `view`'s source: observes the view's window
     /// and, for a driven source, runs the view's display link while the
     /// viewport shows.
@@ -255,7 +255,7 @@ impl<S: FrameSource> Clock<S> {
     }
 }
 
-impl<S: FrameSource> ClockControl for Clock<S> {
+impl<S: Renderer> ClockControl for Clock<S> {
     fn retarget(&self) {
         self.0.borrow_mut().retarget();
     }
@@ -265,7 +265,7 @@ impl<S: FrameSource> ClockControl for Clock<S> {
     }
 }
 
-impl<S: FrameSource> Drop for Clock<S> {
+impl<S: Renderer> Drop for Clock<S> {
     fn drop(&mut self) {
         let mut state = self.0.borrow_mut();
         state.invalidate_link();
@@ -277,7 +277,7 @@ impl<S: FrameSource> Drop for Clock<S> {
     }
 }
 
-impl<S: FrameSource> ClockState<S> {
+impl<S: Renderer> ClockState<S> {
     /// The display link fired: drive the source's logical clock with the
     /// vsync's timestamp and period, and run the diagnostic's schedule.
     fn ticked(&mut self, link: &CADisplayLink) {

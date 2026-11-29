@@ -3,32 +3,32 @@
 # nsh-render
 
 给 [Native Shell](vendor/nsh) 应用用的渲染视口。用法有两种：把已有的渲染器注
-册成 `FrameSource`，把它的帧交给 NSH；或者用内置的 `Scene` 词汇描述一帧，由框
+册成 `Renderer`，把它的帧交给 NSH；或者用内置的 `Scene` 词汇描述一帧，由框
 架绘制。两种用法共用同一个宿主：原生视图、渲染 worker、帧目标、输入和呈现都
 由 NSH 负责。
 
 这些 crate 是 0.1.0，没有发布，应用按路径依赖本仓库。Rust API 和组件的 wire 协
 议随时会变。macOS 是开发和验证的平台；Windows 在每次完整 verify 时交叉编译，在
-另一台机器上人工检查；web 端通过和原生平台相同的 frame-source 接口驱动场景，每帧以
+另一台机器上人工检查；web 端通过和原生平台相同的 renderer 接口驱动场景，每帧以
 PNG 呈现；裸 source 也走同一条路。
 
 ## 自带渲染器
 
-`FrameSource` 为视图产出 `Frame`：任何平台都可以交 CPU 像素，Apple 平台交
+`Renderer` 为视图产出 `Frame`：任何平台都可以交 CPU 像素，Apple 平台交
 IOSurface，Windows 交共享的 D3D12 纹理。宿主管视图和 presenter；源管设备、资源
 和自己的循环，除非它选择被驱动。注册用 `components!` 主体里的
-`register_source`。
+`register_renderer`。
 
 ```rust
 use std::sync::Arc;
 use nsh_render::{
-    AttachedView, Frame, FrameClock, FrameSource, PhysicalSize, RenderFrame,
+    AttachedView, Frame, FrameClock, Renderer, PhysicalSize, RenderFrame,
     SourceCapabilities, SourceView, ViewBinding,
 };
 
 struct Vulkan; // the engine the application already owns
 
-impl FrameSource for Vulkan {
+impl Renderer for Vulkan {
     fn capabilities(&self) -> SourceCapabilities { SourceCapabilities::default() }
     fn clock(&self) -> FrameClock { FrameClock::Pushing }
     fn attach(&self, binding: ViewBinding) -> AttachedView {
@@ -45,7 +45,7 @@ impl SourceView for VulkanView {
 }
 
 nsh_render::components!(fn register(components: &nsh_render::Components) {
-    nsh_render::register_source(components, "app.viewport", Vulkan);
+    nsh_render::register_renderer(components, "app.viewport", Vulkan);
 });
 ```
 
@@ -69,7 +69,7 @@ let pixels = engine.render(size);
 outlet.deliver(lease, Frame::Readback(RenderFrame::new(pixels, size)));
 ```
 
-两个 trait 共六个方法——`FrameSource` 三个、`SourceView` 三个——两个
+两个 trait 共六个方法——`Renderer` 三个、`SourceView` 三个——两个
 struct、一次注册：没有 serial，没有 generation，没有 id，没有按平台的
 cfg。`set_visible`、`resize`、`shutdown` 是必需方法，因为它们决定产出
 与否；`id` 和循环细化（`set_continuous`、`set_frame_rate`、
@@ -94,7 +94,7 @@ presenter。
 更新通道对任何 source 开放：`AttachedView::new(view).with_updates(sink)` 会
 收到该视图的 props、命令和输入——场景词汇的 scene 收到的也是这条流；
 只用 `new(view)` 则宿主丢弃它们。拾取归 source 自己：契约里的 `Pick` 和
-`DrawId` 属于场景词汇。两个契约互不相交：`FrameSource` 看不到场景、draw id
+`DrawId` 属于场景词汇。两个契约互不相交：`Renderer` 看不到场景、draw id
 和后端类型，场景词汇也不提设备和平台。
 
 ## 描述场景
@@ -191,8 +191,8 @@ const Viewport = renderComponent("app.viewport", {
 - Windows：wgpu 后端用 D3D12 渲染进共享纹理，经 DirectComposition visual 合
   成；CPU 回读兜底。worker 由 paint gate 时钟驱动。
 - Web：场景词汇用 WebGPU 渲染到离屏目标，回读成 PNG data URL。宿主走的是和原生
-  平台相同的 frame-source 接缝——一个交给只依赖 core 的 presenter 的
-  `RuntimeSource`，由 `requestAnimationFrame` 时钟驱动。裸 `FrameSource`
+  平台相同的 renderer 接口——一个交给只依赖 core 的 presenter 的
+  `RuntimeSource`，由 `requestAnimationFrame` 时钟驱动。裸 `Renderer`
   也走同一个 presenter：应用的 `components!` 注册经 crate 的 `#[native_module]`
   到达页面，`renderComponent` 通过 `RenderHost` 类和 `<Image>` 挂载每个视图。
 - 测试：`nsh-render-cpu` 软件光栅器绘制同一套场景词汇。
@@ -205,11 +205,11 @@ const Viewport = renderComponent("app.viewport", {
 - 没有 Linux presenter。`FrameKinds::DMA_BUF` 已经声明，但没有 `Frame` 携带
   它，也没有东西呈现它。
 - 没有移动端目标。
-- frame-source 接口的内置实现是 wgpu 后端。`examples/vulkan-source` 用 CPU
+- renderer 接口的内置实现是 wgpu 后端。`examples/vulkan-source` 用 CPU
   回读接入了第三方 Vulkan 设备；零拷贝导出（IOSurface 或共享 D3D12 纹理）还
   没有示例。
 - 场景词汇很小：没有 MSAA（请求 4x 会被授予 1x，并报告为降级）、纹理、混合、多
-  pass、自定义着色器。逃生门是 `register_wgpu` 配 `WgpuScene`。
+  pass、自定义着色器。逃生门是 `register_wgpu_scene` 配 `WgpuScene`。
 - 没有 CI，也没有公布的性能数据，检查靠 `scripts/verify.sh`。
 - Windows 靠人工验证，机器不总在。可见性是 domain 级的 paint gate，所以被遮挡
   的视口在 domain 仍在绘制时照样渲染；组合视口在设备丢失后不会重建自己的设备。
@@ -335,8 +335,8 @@ runner 本身以专用标准账号 `nshci` 运行：没有管理员权限、不�
 
 | Crate | 职责 |
 | --- | --- |
-| `crates/nsh-render` | Facade：重导出契约，把后端和平台配对（`components!`、`register_scene`、`register_wgpu`、`register_source`） |
-| `crates/nsh-render-core` | 桥接契约：frame-source 与 presenter 接口、更新、输入、统计、wire 协议 |
+| `crates/nsh-render` | Facade：重导出契约，把后端和平台配对（`components!`、`register_scene`、`register_wgpu_scene`、`register_renderer`） |
+| `crates/nsh-render-core` | 桥接契约：renderer 与 presenter 接口、更新、输入、统计、wire 协议 |
 | `crates/nsh-render-runtime` | 托管契约：`Runtime`、`RuntimeSource`、选项、回读 |
 | `crates/nsh-render-scene` | 起步场景词汇：`Scene` 及其绘制清单 |
 | `crates/nsh-render-wgpu` | wgpu 后端：设备域、worker、目标池、presenter、拾取、恢复 |
@@ -352,6 +352,6 @@ runner 本身以专用标准账号 `nshci` 运行：没有管理员权限、不�
 
 ## 文档
 
-[docs/architecture.md](docs/architecture.md) 讲 crate 边界、frame-source 契
+[docs/architecture.md](docs/architecture.md) 讲 crate 边界、renderer 契
 约、场景词汇、GPU 生命周期和 wire 协议；[docs/roadmap.md](docs/roadmap.md) 记
 录每一块的状态。示例在 [examples/dcc-demo](examples/dcc-demo)。

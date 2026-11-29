@@ -1,8 +1,8 @@
-//! The web presenter: the host side of the frame-source interface.
+//! The web presenter: the host side of the renderer interface.
 //!
 //! This is the web's counterpart of the macOS and Windows hosts, written
 //! against `nsh-render-core` alone: frames in, screen out. It attaches one
-//! [`FrameSource`] per view, owns the driven clock on
+//! [`Renderer`] per view, owns the driven clock on
 //! `requestAnimationFrame` (armed only while the view is visible and
 //! non-empty), presents [`Frame::Readback`] frames as PNG data URLs on the
 //! component's surface, forwards visibility, size, scale, the frame-rate
@@ -59,7 +59,7 @@ fn document() -> web_sys::Document {
 /// One attached view: its source, its control channel and the liveness flag
 /// the frame sink checks before touching the surface.
 struct Attach {
-    source: Arc<dyn nsh_render_core::FrameSource>,
+    source: Arc<dyn nsh_render_core::Renderer>,
     attached: AttachedView,
     /// The flag the sink drops deliveries on after shutdown.
     alive: Arc<AtomicBool>,
@@ -205,7 +205,7 @@ impl PresenterState {
     }
 }
 
-/// The web presenter: one view's host-side end of the frame-source
+/// The web presenter: one view's host-side end of the renderer
 /// interface.
 ///
 /// The presenter is not generic: it stores the source type-erased, as the
@@ -277,17 +277,17 @@ impl WebPresenter {
         }
     }
 
-    /// Attaches the view's frame source: builds its [`FrameOutlet`], hands
+    /// Attaches the view's renderer: builds its [`FrameOutlet`], hands
     /// it the binding with the present size and scale, and arms the clock
     /// when the source is driven. A previously attached source is shut down
     /// first.
-    pub fn attach<S: nsh_render_core::FrameSource>(&self, source: S) {
+    pub fn attach<S: nsh_render_core::Renderer>(&self, source: S) {
         self.attach_erased(Arc::new(source));
     }
 
     /// Attaches a source the host already holds type-erased: one registered
     /// instance serves every view of its name, as on the native hosts.
-    pub fn attach_erased(&self, source: Arc<dyn nsh_render_core::FrameSource>) {
+    pub fn attach_erased(&self, source: Arc<dyn nsh_render_core::Renderer>) {
         let driven = source.clock() == FrameClock::Driven;
         // The sink owns the release ledger's other end: a delivery dropped
         // here is the release a pushing source waits on, and the gate drops

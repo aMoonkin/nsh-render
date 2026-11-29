@@ -91,7 +91,7 @@ fn the_with_modifiers_carry_deviations_from_a_standard() {
 #[test]
 fn a_bare_source_gets_the_contracts_defaults() {
     struct Bare;
-    impl FrameSource for Bare {
+    impl Renderer for Bare {
         fn capabilities(&self) -> SourceCapabilities {
             SourceCapabilities::default()
         }

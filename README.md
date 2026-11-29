@@ -3,7 +3,7 @@
 # nsh-render
 
 A render viewport for [Native Shell](vendor/nsh) applications. Register a
-renderer you already own as a `FrameSource` and hand NSH its frames, or
+renderer you already own as a `Renderer` and hand NSH its frames, or
 describe a frame with the built-in `Scene` vocabulary and the framework
 draws it. Both run on the same host: NSH owns the native view, the render
 worker, the frame targets, input and presentation.
@@ -12,27 +12,27 @@ The crates are 0.1.0 and unpublished; applications depend on this repository
 by path. The Rust API and the component's wire protocol change without notice.
 macOS is where the code is developed and verified; Windows is cross-compiled
 on every full verify run and checked by hand on a second machine; the web
-host drives the scene through the same frame-source interface as the native
+host drives the scene through the same renderer interface as the native
 platforms, presenting each frame as a PNG; a bare source mounts the same way.
 
 ## Bring your own renderer
 
-A `FrameSource` produces `Frame` values for a view: CPU pixels on any
+A `Renderer` produces `Frame` values for a view: CPU pixels on any
 platform, an IOSurface on Apple platforms, a shared D3D12 texture on Windows.
 The host owns the view and the presenter; the source owns the device, its
 resources and, unless it asks to be driven, its loop. Registration is
-`register_source` inside one `components!` body.
+`register_renderer` inside one `components!` body.
 
 ```rust
 use std::sync::Arc;
 use nsh_render::{
-    AttachedView, Frame, FrameClock, FrameSource, PhysicalSize, RenderFrame,
+    AttachedView, Frame, FrameClock, Renderer, PhysicalSize, RenderFrame,
     SourceCapabilities, SourceView, ViewBinding,
 };
 
 struct Vulkan; // the engine the application already owns
 
-impl FrameSource for Vulkan {
+impl Renderer for Vulkan {
     fn capabilities(&self) -> SourceCapabilities { SourceCapabilities::default() }
     fn clock(&self) -> FrameClock { FrameClock::Pushing }
     fn attach(&self, binding: ViewBinding) -> AttachedView {
@@ -49,7 +49,7 @@ impl SourceView for VulkanView {
 }
 
 nsh_render::components!(fn register(components: &nsh_render::Components) {
-    nsh_render::register_source(components, "app.viewport", Vulkan);
+    nsh_render::register_renderer(components, "app.viewport", Vulkan);
 });
 ```
 
@@ -75,7 +75,7 @@ let pixels = engine.render(size);
 outlet.deliver(lease, Frame::Readback(RenderFrame::new(pixels, size)));
 ```
 
-Six methods across two traits — three on `FrameSource`, three on
+Six methods across two traits — three on `Renderer`, three on
 `SourceView` — two structs and one registration: no serial, no
 generation, no id, no platform cfg. `set_visible`, `resize` and
 `shutdown` are required because they gate production; `id` and the loop
@@ -108,7 +108,7 @@ The update channel is open to any source: `AttachedView::new(view)
 order — the same stream the scene vocabulary's scenes receive; `new(view)`
 alone has the host drop them. Picking is the source's own: the contract's
 `Pick` and `DrawId` belong to the scene vocabulary. The two contracts never
-meet: a `FrameSource` sees no scene, draw id or backend type, and the scene
+meet: a `Renderer` sees no scene, draw id or backend type, and the scene
 vocabulary names no device or platform.
 
 ## Describe a scene
@@ -215,9 +215,9 @@ const Viewport = renderComponent("app.viewport", {
   through a DirectComposition visual; CPU readback is the fallback. A
   paint-gated clock paces the worker.
 - Web: the scene vocabulary renders with WebGPU into an offscreen target read
-  back as a PNG data URL. The host is the same frame-source seam the native
+  back as a PNG data URL. The host is the same renderer interface the native
   platforms use — a `RuntimeSource` handed to a presenter written against the
-  core alone, driven by a `requestAnimationFrame` clock. A bare `FrameSource`
+  core alone, driven by a `requestAnimationFrame` clock. A bare `Renderer`
   crosses the same presenter: the app's `components!` registration reaches
   the crate's `#[native_module]`, and `renderComponent` mounts each view
   through the `RenderHost` class and an `<Image>`.
@@ -233,13 +233,13 @@ recovery and PNG capture work on the native platforms.
 - No Linux presenter. `FrameKinds::DMA_BUF` is declared; no `Frame` carries
   one and nothing presents it.
 - No mobile targets.
-- The frame-source interface's built-in implementation is the wgpu backend.
+- The renderer interface's built-in implementation is the wgpu backend.
   `examples/vulkan-source` proves a third-party Vulkan device over CPU
   readback; zero-copy export (an IOSurface or a shared D3D12 texture) still
   has no example.
 - The scene vocabulary is small: no MSAA (a 4x request is granted 1x and
   reported as a downgrade), textures, blending, multiple passes or custom
-  shaders. `register_wgpu` with a `WgpuScene` is the escape hatch.
+  shaders. `register_wgpu_scene` with a `WgpuScene` is the escape hatch.
 - No CI and no published performance data; `scripts/verify.sh` is the check.
 - Windows is verified by hand and the machine is not always available.
   Visibility is a domain-wide paint gate, so a covered viewport keeps
@@ -375,8 +375,8 @@ home directory.
 
 | Crate | Role |
 | --- | --- |
-| `crates/nsh-render` | Facade: re-exports the contract and pairs a backend with a platform (`components!`, `register_scene`, `register_wgpu`, `register_source`) |
-| `crates/nsh-render-core` | The bridge contract: the frame-source and presenter interfaces, updates, input, statistics, wire protocol |
+| `crates/nsh-render` | Facade: re-exports the contract and pairs a backend with a platform (`components!`, `register_scene`, `register_wgpu_scene`, `register_renderer`) |
+| `crates/nsh-render-core` | The bridge contract: the renderer and presenter interfaces, updates, input, statistics, wire protocol |
 | `crates/nsh-render-runtime` | The hosting contract: `Runtime`, `RuntimeSource`, options, readback |
 | `crates/nsh-render-scene` | The starter scene vocabulary: `Scene` and its draw list |
 | `crates/nsh-render-wgpu` | The wgpu backend: device domain, workers, target pools, presenters, picking, recovery |
@@ -393,6 +393,6 @@ home directory.
 ## Documentation
 
 [docs/architecture.md](docs/architecture.md) covers the crate boundaries, the
-frame-source contract, the scene vocabulary, GPU lifetime and the wire
+renderer contract, the scene vocabulary, GPU lifetime and the wire
 protocol; [docs/roadmap.md](docs/roadmap.md) tracks each planned piece.
 [examples/dcc-demo](examples/dcc-demo) is the demo.

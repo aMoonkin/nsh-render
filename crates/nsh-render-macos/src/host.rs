@@ -13,7 +13,7 @@ use nsh_platform_macos::{
 };
 use nsh_render_component::{CaptureRequest, HostProp, forward_event, gated_frame_sink};
 use nsh_render_core::{
-    AttachedView, FrameDelivery, FrameOutlet, FrameSource, RenderUpdate, ViewBinding,
+    AttachedView, FrameDelivery, FrameOutlet, RenderUpdate, Renderer, ViewBinding,
 };
 use objc2_core_foundation::CGRect;
 use objc2_quartz_core::kCAGravityResize;
@@ -30,7 +30,7 @@ pub(crate) struct MacHost {
 }
 
 impl MacHost {
-    pub(crate) fn new<S: FrameSource>(context: ComponentContext, source: Arc<S>) -> Self {
+    pub(crate) fn new<S: Renderer>(context: ComponentContext, source: Arc<S>) -> Self {
         let mtm = MainThreadMarker::new().expect("native components mount on the main thread");
         // SAFETY: NSView's designated initializer.
         let view: Retained<NativeRenderView> = unsafe {

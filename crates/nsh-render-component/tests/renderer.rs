@@ -1,11 +1,11 @@
-//! The frame-source interface, proven without a GPU backend: a driven and a
+//! The renderer interface, proven without a GPU backend: a driven and a
 //! pushing test source, both producing CPU readback frames, are accepted
 //! by the presenter path the platform hosts build ([`gated_frame_sink`]).
 //! A third double writes only the six required methods — the shrunken
 //! seam — and still presents.
 //!
 //! The doubles stand in for a bring-your-own-renderer integration: they
-//! implement [`FrameSource`] directly, never name the scene vocabulary,
+//! implement [`Renderer`] directly, never name the scene vocabulary,
 //! and the tests exercise capabilities, both clock modes, backpressure,
 //! release, hidden views and resize through the public contract alone.
 
@@ -19,8 +19,8 @@ use std::sync::{
 use nsh_render_component::gated_frame_sink;
 use nsh_render_core::{
     AttachedView, ColorSpace, EventSink, Frame, FrameClock, FrameDelivery, FrameFormat, FrameKinds,
-    FrameOutlet, FrameSink, FrameSource, PhysicalSize, PresentMode, RenderFrame,
-    SourceCapabilities, SourceView, TARGET_SLOTS, ViewBinding,
+    FrameOutlet, FrameSink, PhysicalSize, PresentMode, RenderFrame, Renderer, SourceCapabilities,
+    SourceView, TARGET_SLOTS, ViewBinding,
 };
 
 /// A solid-color CPU frame of `size`. The outlet stamps the serial.
@@ -80,13 +80,13 @@ impl Recording {
 
 /// One test rig: the recording presenter, the outlet handed to the source
 /// and the view the source attached.
-struct Rig<S: FrameSource> {
+struct Rig<S: Renderer> {
     source: S,
     recording: Arc<Recording>,
     attached: AttachedView,
 }
 
-fn attach<S: FrameSource>(source: S, size: PhysicalSize) -> Rig<S> {
+fn attach<S: Renderer>(source: S, size: PhysicalSize) -> Rig<S> {
     let recording = Arc::new(Recording::default());
     let events: EventSink = Arc::new(|_| {});
     let attached = source.attach(ViewBinding {
@@ -138,7 +138,7 @@ impl DrivenView {
     }
 }
 
-impl FrameSource for DrivenSource {
+impl Renderer for DrivenSource {
     fn capabilities(&self) -> SourceCapabilities {
         SourceCapabilities::default()
     }
@@ -254,7 +254,7 @@ impl PushingView {
     }
 }
 
-impl FrameSource for PushingSource {
+impl Renderer for PushingSource {
     fn capabilities(&self) -> SourceCapabilities {
         SourceCapabilities::default()
     }
@@ -316,7 +316,7 @@ const SIZE: PhysicalSize = PhysicalSize {
 };
 
 /// The shrunken seam: a source that writes only the six required methods —
-/// `capabilities`, `clock` and `attach` on `FrameSource`, and `set_visible`,
+/// `capabilities`, `clock` and `attach` on `Renderer`, and `set_visible`,
 /// `resize` and `shutdown` on `SourceView`. The diagnostics label (`id`)
 /// and the loop refinements (`set_continuous`, `set_frame_rate`,
 /// `set_scale_factor`) stay at the traits' defaults.
@@ -324,7 +324,7 @@ struct SixMethodSource;
 
 struct SixMethodView;
 
-impl FrameSource for SixMethodSource {
+impl Renderer for SixMethodSource {
     fn capabilities(&self) -> SourceCapabilities {
         SourceCapabilities::default()
     }

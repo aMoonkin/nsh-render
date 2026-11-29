@@ -134,7 +134,7 @@ impl WgpuDeviceDomain {
     }
 
     /// What this domain's workers can deliver for a view on this platform,
-    /// as the frame-source interface declares it: the platform's standard
+    /// as the renderer interface declares it: the platform's standard
     /// declaration (its zero-copy path preferred, CPU readback always
     /// available), adjusted to the granted target format and color space.
     /// The representation a frame actually took stays

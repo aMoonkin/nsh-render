@@ -10,7 +10,7 @@ use crate::{RenderError, RenderStats};
 /// A thread-safe destination for render events.
 pub type EventSink = Arc<dyn Fn(RenderEvent) + Send + Sync + 'static>;
 
-/// A message emitted by a frame source or the render host.
+/// A message emitted by a renderer or the render host.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum RenderEvent {

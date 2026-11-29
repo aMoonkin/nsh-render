@@ -9,7 +9,8 @@
 
 这些 crate 是 0.1.0，没有发布，应用按路径依赖本仓库。Rust API 和组件的 wire 协
 议随时会变。macOS 是开发和验证的平台；Windows 在每次完整 verify 时交叉编译，在
-另一台机器上人工检查；web presenter 还是 MVP。
+另一台机器上人工检查；web 端通过和原生平台相同的 frame-source 接口驱动场景，每帧以
+PNG 呈现。
 
 ## 自带渲染器
 
@@ -153,7 +154,9 @@ props（`paused`、`frameRate`）和事件（`deviceReady`、`deviceRecovered`�
   CPU 回读兜底。每个视图有自己的 display link，带可见性调度和帧率上限。
 - Windows：wgpu 后端用 D3D12 渲染进共享纹理，经 DirectComposition visual 合
   成；CPU 回读兜底。worker 由 paint gate 时钟驱动。
-- Web：每个视图渲染到离屏 WebGPU 目标，回读成 PNG data URL。
+- Web：场景词汇用 WebGPU 渲染到离屏目标，回读成 PNG data URL。宿主走的是和原生
+  平台相同的 frame-source 接缝——一个交给只依赖 core 的 presenter 的
+  `RuntimeSource`，由 `requestAnimationFrame` 时钟驱动。
 - 测试：`nsh-render-cpu` 软件光栅器绘制同一套场景词汇。
 
 输入是指针、修饰键和键盘（没有文本输入），macOS 上另有触控板 pinch。运行时拾
@@ -171,7 +174,9 @@ props（`paused`、`frameRate`）和事件（`deviceReady`、`deviceRecovered`�
 - 没有 CI，也没有公布的性能数据，检查靠 `scripts/verify.sh`。
 - Windows 靠人工验证，机器不总在。可见性是 domain 级的 paint gate，所以被遮挡
   的视口在 domain 仍在绘制时照样渲染；组合视口在设备丢失后不会重建自己的设备。
-- Web presenter 给每个视口单独的 WebGPU 设备，每帧发一张 PNG。
+- Web 上每个视口有自己的 WebGPU 设备，每帧以 PNG 回读呈现。没有 id pass，拾取一律
+  返回空，demo 靠自己 CPU 侧的近似做选中；设备丢失后还不会重建设备（后续任务
+  “web device-loss recovery”）。
 
 ## 运行示例
 
@@ -291,12 +296,12 @@ runner 本身以专用标准账号 `nshci` 运行：没有管理员权限、不�
 | `crates/nsh-render-runtime` | 托管契约：`Runtime`、`RuntimeSource`、选项、回读 |
 | `crates/nsh-render-scene` | 起步场景词汇：`Scene` 及其绘制清单 |
 | `crates/nsh-render-wgpu` | wgpu 后端：设备域、worker、目标池、presenter、拾取、恢复 |
-| `crates/nsh-render-scene-wgpu` | 把场景词汇录到 wgpu 上，原生 worker 与 web presenter 共用 |
+| `crates/nsh-render-scene-wgpu` | 把场景词汇录到 wgpu 上，原生 worker 与 web runtime 共用 |
 | `crates/nsh-render-cpu` | 软件后端及其基准图测试 |
 | `crates/nsh-render-component` | 与平台无关的宿主规则：属性、捕获、事件转发、指针适配 |
 | `crates/nsh-render-macos` | macOS 组件：视图、presenter、display link 时钟、输入 |
 | `crates/nsh-render-windows` | Windows 组件：presenter、DirectComposition、时钟线程 |
-| `crates/nsh-render-web` | 离屏 WebGPU presenter |
+| `crates/nsh-render-web` | Web presenter：frame-source 接口的宿主侧，只依赖 core；`renderer` feature 加上 WebGPU 场景 runtime |
 | `examples/dcc-demo` | 示例：一个 TSX 工作区加上 `native/` 里的 Rust crate |
 | `examples/minimal-source` | 只走桥接的应用：一个视口、一个 pushing 的 CPU 源 |
 | `ts/render-component.ts` | 每个应用共用的视口协议，一个模块 |

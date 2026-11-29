@@ -21,7 +21,7 @@ wgpu = { workspace = true, optional = true }
 # dependencies here and platforms need no features.
 nsh-render-macos = { path = "../nsh-render-macos" }
 nsh-render-windows = { path = "../nsh-render-windows" }
-nsh-render-web = { path = "../nsh-render-web" }
+nsh-render-web = { path = "../nsh-render-web", default-features = false }
 
 [features]
 default = ["renderer", "component"]
@@ -29,11 +29,14 @@ default = ["renderer", "component"]
 # joins this list.
 renderer = ["wgpu"]
 # The wgpu backend: the hosting contract, the starter scene vocabulary, the
-# scene worker and the raw wgpu re-export it is built against.
+# scene worker and the raw wgpu re-export it is built against. The web
+# host's own renderer rides along: the facade's no-features build still
+# carries no renderer crate, on wasm too.
 wgpu = [
     "dep:nsh-render-runtime",
     "dep:nsh-render-scene",
     "dep:nsh-render-wgpu",
     "dep:wgpu",
+    "nsh-render-web/renderer",
 ]
 component = ["dep:nsh-render-component"]

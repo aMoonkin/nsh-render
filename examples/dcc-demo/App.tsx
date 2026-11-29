@@ -12,6 +12,8 @@ import {
   signal,
   Text,
   View,
+  type ViewRef,
+  windowSize,
 } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { renderComponent } from "../../ts/render-component";
@@ -64,35 +66,71 @@ type WebViewportViewProps = {
   onError?: (message: string) => void;
 };
 
-/** A viewport presented through `<Image>`: the Rust `WebHost` class
- * renders one offscreen WebGPU frame per animation frame and answers it as
- * a PNG the image view shows. The view's `<img>` keeps displaying the last
- * decoded frame until the next one has decoded, so presentation never
- * blanks between frames. Frames render on demand: every animation frame
- * while the turntable runs, else when input, layout or prop changes make
- * the scene dirty. */
+/** A viewport presented through `<Image>`: the Rust `WebHost` class wraps
+ * the scene in a render runtime and hands it to `nsh-render-web`'s
+ * presenter, which drives its clock on `requestAnimationFrame` and pushes
+ * each frame here as a PNG data URL — the host side of the frame-source
+ * interface, exactly as the native hosts drive their viewports. The
+ * view's `<img>` keeps displaying the last decoded frame until the next
+ * one has decoded, so presentation never blanks between frames. Frames
+ * render on demand: every animation frame while the turntable runs, else
+ * when input, layout or prop changes make the scene dirty. */
 function WebViewportView(props: WebViewportViewProps) {
   const viewport = new WebHost();
   const frame = signal("");
   const size = signal({ width: 0, height: 0 });
-  let dirty = true;
+  let imageRef: ViewRef | undefined;
   let drag: [number, number] | undefined;
   let pinch = 0;
 
   props.api?.({
-    resetCamera: () => {
-      viewport.resetCamera();
-      dirty = true;
-    },
+    resetCamera: () => viewport.resetCamera(),
   });
 
   effect(() => {
     viewport.setTurntable(props.turntable());
-    dirty = true;
   });
   effect(() => {
     viewport.setShading(props.shading());
-    dirty = true;
+  });
+  effect(() => {
+    const { width, height } = size();
+    const scale = Math.min(pixelRatio(), 1.5, 1280 / Math.max(width, height));
+    viewport.resize(width, height, scale);
+  });
+
+  // The element's intersection with the page: `measure` gives the view's
+  // rect in the root view, `windowSize` the page it is clipped by. The
+  // realm has no IntersectionObserver, so visibility is polled here and on
+  // window resizes.
+  const reportIntersection = () => {
+    const ref = imageRef;
+    if (!ref) {
+      viewport.setIntersecting(false);
+      return;
+    }
+    const win = windowSize();
+    ref
+      .measure()
+      .then((m) => {
+        if (!m) {
+          viewport.setIntersecting(false);
+          return;
+        }
+        const x = m.pagePosition.x;
+        const y = m.pagePosition.y;
+        const { width, height } = m.bounds.size;
+        viewport.setIntersecting(
+          width > 0 && height > 0 && x < win.width && y < win.height &&
+            x + width > 0 && y + height > 0,
+        );
+      })
+      .catch(() => viewport.setIntersecting(false));
+  };
+  effect(() => {
+    // Subscribing to `windowSize` re-reports the intersection on resizes.
+    windowSize();
+    reportIntersection();
   });
 
   const pan = PanResponder.create({
@@ -101,7 +139,6 @@ function WebViewportView(props: WebViewportViewProps) {
       drag = undefined;
       pinch = 0;
       viewport.pointer("down", 0, 0, "left");
-      dirty = true;
     },
     onPanResponderMove: (e, g) => {
       if (e.touches.length >= 2) {
@@ -110,7 +147,6 @@ function WebViewportView(props: WebViewportViewProps) {
         const d = Math.hypot(a.pageX - b.pageX, a.pageY - b.pageY);
         if (pinch > 0 && d > 0) {
           viewport.scroll(Math.log(d / pinch) / 0.012);
-          dirty = true;
         }
         pinch = d;
         drag = undefined;
@@ -120,7 +156,6 @@ function WebViewportView(props: WebViewportViewProps) {
       const move: [number, number] = [g.dx, g.dy];
       if (drag) {
         viewport.pointer("move", move[0] - drag[0], move[1] - drag[1], "left");
-        dirty = true;
       }
       drag = move;
     },
@@ -144,7 +179,6 @@ function WebViewportView(props: WebViewportViewProps) {
       if (held) {
         viewport.pointer("up", 0, 0, held);
         held = undefined;
-        dirty = true;
       }
       heldAt = undefined;
       return;
@@ -153,40 +187,30 @@ function WebViewportView(props: WebViewportViewProps) {
       held = pressed;
       heldAt = position;
       viewport.pointer("down", 0, 0, pressed);
-      dirty = true;
       return;
     }
     const dx = position.x - (heldAt?.x ?? position.x);
     const dy = position.y - (heldAt?.y ?? position.y);
     heldAt = position;
     viewport.pointer("move", dx, dy, pressed);
-    dirty = true;
   };
 
+  // The presenter pushes frames; register the callbacks, then start the
+  // device. Frames and errors arrive until the view is disposed.
   let alive = true;
-  let busy = false;
-  const tick = (time: number) => {
+  viewport.onFrame((rendered) => {
     if (!alive) return;
-    requestAnimationFrame(tick);
-    const { width, height } = size();
-    if (busy || width < 2 || height < 2 || (!dirty && !props.turntable())) return;
-    dirty = false;
-    busy = true;
-    const scale = Math.min(pixelRatio(), 1.5, 1280 / Math.max(width, height));
-    viewport
-      .render(Math.round(width * scale), Math.round(height * scale), time)
-      .then((rendered) => {
-        busy = false;
-        if (!alive) return;
-        frame.set(rendered.png);
-        props.onFrame?.(rendered);
-      })
-      .catch((error: unknown) => {
-        busy = false;
-        if (alive) props.onError?.(error instanceof Error ? error.message : String(error));
-      });
-  };
-  requestAnimationFrame(tick);
+    frame.set(rendered.png);
+    props.onFrame?.(rendered);
+  });
+  viewport.onError((message) => {
+    if (alive) props.onError?.(message);
+  });
+  viewport
+    .start()
+    .catch((error: unknown) => {
+      if (alive) props.onError?.(error instanceof Error ? error.message : String(error));
+    });
   cleanup(() => {
     alive = false;
     viewport.dispose();
@@ -194,6 +218,10 @@ function WebViewportView(props: WebViewportViewProps) {
 
   return (
     <Image
+      ref={(node) => {
+        imageRef = node;
+        reportIntersection();
+      }}
       {...pan.panHandlers}
       onMouseMove={(e) => dragButton(e.pressedButton, e.position)}
       onMouseUp={(e) => {
@@ -201,18 +229,16 @@ function WebViewportView(props: WebViewportViewProps) {
         viewport.pointer("up", 0, 0, e.button);
         held = undefined;
         heldAt = undefined;
-        dirty = true;
       }}
       onWheel={(e) => {
         if (props.interactive !== true) return;
         // As the platform's own wheel zoom scales deltas: a line is about
         // 33 points, precise deltas are points already.
         viewport.scroll(e.delta.y * (e.deltaMode === "lines" ? 33 : 1));
-        dirty = true;
       }}
       onLayout={(e) => {
         size.set(e.bounds.size);
-        dirty = true;
+        reportIntersection();
       }}
       src={frame()}
       style={{

@@ -295,6 +295,15 @@ else
     step "tests" cargo test --workspace
 fi
 step "docs" env "RUSTDOCFLAGS=-D warnings" cargo doc --workspace --no-deps
+# A crate that compiles empty on the hosted runners hides its module docs
+# from the step above: rustdoc still resolves the links in a crate-level
+# `//!` comment, so a link to an item that only exists on macOS breaks the
+# Linux job alone. Building the example crates for a target where they are
+# empty catches that here. `examples/vulkan-source` gates `ash` by target so
+# it can be documented without a Vulkan toolchain.
+step "docs (empty targets)" env "RUSTDOCFLAGS=-D warnings" \
+    cargo doc -p nsh-dcc-demo-native -p nsh-minimal-source-native \
+    -p nsh-vulkan-source-native --no-deps --target wasm32-unknown-unknown
 step "demo host check" cargo check -p nsh-dcc-demo-native
 step "app check" scripts/check-apps.sh
 step "facade no features" cargo check -p nsh-render --no-default-features

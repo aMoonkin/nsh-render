@@ -1,0 +1,19 @@
+[package]
+name = "nsh-vulkan-source-native"
+description = "The Vulkan demo: a GPU renderer's frames in an NSH viewport."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# The facade with no default features: the bridge contract and
+# `register_source`, and no renderer in the graph. `nsh-core` backs the
+# `components!` registration entries; `ash` is the external renderer this
+# demo brings, loaded at run time so nothing links against Vulkan.
+[dependencies]
+nsh-core.workspace = true
+nsh-render = { path = "../../../crates/nsh-render", default-features = false }
+ash.workspace = true

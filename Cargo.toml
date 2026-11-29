@@ -13,6 +13,7 @@ members = [
     "crates/nsh-render-windows",
     "examples/dcc-demo/native",
     "examples/minimal-source/native",
+    "examples/vulkan-source/native",
 ]
 resolver = "2"
 exclude = ["vendor/nsh"]
@@ -24,6 +25,9 @@ rust-version = "1.98"
 license = "MIT"
 
 [workspace.dependencies]
+# A run-time Vulkan loader: the example links no Vulkan and builds where
+# none is installed.
+ash = { version = "0.38", default-features = false, features = ["loaded"] }
 bytemuck = { version = "1.24", features = ["derive"] }
 crossbeam-channel = "0.5"
 env_logger = "0.11"

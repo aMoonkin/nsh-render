@@ -1,0 +1,5 @@
+{
+  "name": "NSH Render Vulkan Demo",
+  "id": "dev.nsh.render.vulkandemo",
+  "rust": "native"
+}

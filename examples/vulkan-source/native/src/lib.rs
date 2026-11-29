@@ -1,7 +1,7 @@
 //! The Vulkan demo: a GPU renderer drawing an animated triangle into an NSH
 //! viewport.
 //!
-//! The renderer owns its own loop and its own device: [`renderer::VulkanRenderer`]
+//! The renderer owns its own loop and its own device: `renderer::VulkanRenderer`
 //! brings up an instance and a logical device, draws into an offscreen
 //! `VK_FORMAT_R8G8B8A8_UNORM` image and copies it back to CPU memory. The
 //! source hands those pixels to NSH as `Frame::Readback`, which is the whole

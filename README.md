@@ -12,7 +12,8 @@ The crates are 0.1.0 and unpublished; applications depend on this repository
 by path. The Rust API and the component's wire protocol change without notice.
 macOS is where the code is developed and verified; Windows is cross-compiled
 on every full verify run and checked by hand on a second machine; the web
-presenter is an MVP.
+host drives the scene through the same frame-source interface as the native
+platforms, presenting each frame as a PNG; a bare source mounts the same way.
 
 ## Bring your own renderer
 
@@ -47,10 +48,24 @@ impl SourceView for VulkanView {
     fn shutdown(&self) { /* stop producing for this view */ }
 }
 
-nsh_render::components!(fn register(components: &nsh_render::native::Components) {
+nsh_render::components!(fn register(components: &nsh_render::Components) {
     nsh_render::register_source(components, "app.viewport", Vulkan);
 });
 ```
+
+The crate's one `#[native_module]` also calls the web entry the macro
+stamps, so the same registration reaches the page:
+
+```rust
+#[native_module("app/native")]
+fn native(registry: &mut Registry) {
+    __nsh_render_components_web(registry);
+}
+```
+
+On the web, TSX mounts the registered source through the `RenderHost`
+class and an `<Image>` presenting each frame as a PNG; on macOS and Windows
+the generated hosts attach it to the native view.
 
 And the loop, inside the engine:
 
@@ -66,7 +81,8 @@ generation, no id, no platform cfg. `set_visible`, `resize` and
 `shutdown` are required because they gate production; `id` and the loop
 refinements (`set_continuous`, `set_frame_rate`, `set_scale_factor`) are
 defaults the library already answers better. `examples/minimal-source`
-runs this shape end to end against a CPU gradient.
+runs this shape end to end against a CPU gradient on macOS, Windows and
+the web.
 
 `FrameClock::Driven` means the host calls `tick(now, interval)` and the source
 draws then; the wgpu backend works this way. `Pushing` means the source keeps
@@ -142,18 +158,23 @@ Implement `Scene`, then register it on both native platforms with one
 `components!` body at the crate's root:
 
 ```rust
-nsh_render::components!(fn register(components: &nsh_render::native::Components) {
-    let mut options = RenderOptions::default();
-    options.sample_count = 4; // a request; the backend may grant less
+nsh_render::components!(fn register(components: &nsh_render::Components) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut options = RenderOptions::default();
+        options.sample_count = 4; // a request; the backend may grant less
 
-    nsh_render::register_scene(components, "app.viewport", options, MyScene::new);
+        nsh_render::register_scene(components, "app.viewport", options, MyScene::new);
+    }
 });
 ```
 
 The macro stamps the two per-platform `#[native_components(...)]` entries
-the generated hosts call; the application names no `nsh-platform-*` crate
-and imports nothing extra — `nsh-core` is already its dependency for
-`#[native_module]`.
+the generated hosts call and a web entry the crate's `#[native_module]`
+calls; the application names no `nsh-platform-*` crate and imports nothing
+extra — `nsh-core` is already its dependency for `#[native_module]`. The
+scene registration is native-only (`register_scene` has no web arm yet), so
+it sits under the `#[cfg]`; the demo's web path is its own `WebHost` class.
 
 The TSX side declares the viewport with `renderComponent("app.viewport", {
 props, events })` from `ts/render-component.ts`. That helper adds the host's
@@ -163,6 +184,21 @@ own props (`paused`, `frameRate`) and events (`deviceReady`,
 every application. `examples/dcc-demo` uses this mode end to end; the
 `nsh check` and `nsh build` commands type-check and bundle it.
 
+A bring-your-own-renderer viewport mounts on the web too: pass `module`, the
+app set's specifier, and import that set once for its side effect, so a
+packaged build keeps it. On the web the helper resolves the set's
+`RenderHost` class and presents the registered source through an `<Image>`;
+on macOS and Windows the `module` and the import are inert. `examples/
+minimal-source` is the runnable form:
+
+```tsx
+import "minimal-source/native";
+
+const Viewport = renderComponent("app.viewport", {
+  module: "minimal-source/native",
+});
+```
+
 ## Platforms
 
 - macOS: the wgpu backend renders with Metal into retained IOSurfaces shown as
@@ -171,8 +207,13 @@ every application. `examples/dcc-demo` uses this mode end to end; the
 - Windows: the wgpu backend renders with D3D12 into shared textures composited
   through a DirectComposition visual; CPU readback is the fallback. A
   paint-gated clock paces the worker.
-- Web: each viewport renders an offscreen WebGPU frame read back as a PNG data
-  URL.
+- Web: the scene vocabulary renders with WebGPU into an offscreen target read
+  back as a PNG data URL. The host is the same frame-source seam the native
+  platforms use — a `RuntimeSource` handed to a presenter written against the
+  core alone, driven by a `requestAnimationFrame` clock. A bare `FrameSource`
+  crosses the same presenter: the app's `components!` registration reaches
+  the crate's `#[native_module]`, and `renderComponent` mounts each view
+  through the `RenderHost` class and an `<Image>`.
 - Tests: the `nsh-render-cpu` software rasteriser draws the same scene
   vocabulary.
 
@@ -196,8 +237,11 @@ recovery and PNG capture work on the native platforms.
   Visibility is a domain-wide paint gate, so a covered viewport keeps
   rendering while its domain paints; a composed viewport does not rebuild its
   device after a device loss.
-- The web presenter gives every viewport its own WebGPU device and sends each
-  frame as a PNG.
+- On web every scene viewport gets its own WebGPU device and every frame is
+  presented
+  as a PNG readback. There is no id pass, so picks are answered empty and the
+  demo selects through its own CPU-side approximation, and a lost device is
+  not yet rebuilt (the "web device-loss recovery" follow-up).
 
 ## Running the demo
 
@@ -277,6 +321,12 @@ scripts/smoke-web.sh     # headless Chrome over CDP, captured to target/verify/s
 
 `smoke-macos.sh` exits with status 2 when the screen is locked.
 
+`smoke-web.sh` drives the demo. The bare-source path packages on its own:
+`nsh package --target web examples/minimal-source` builds the app's web
+runtime, and the packaged page presents the source's frames through an
+`<Image>`. A packaged build keeps only what a static import referenced, which
+is why the app imports its UI set for its side effect.
+
 To capture the real Metal pipeline and AppKit composition:
 
 ```sh
@@ -322,15 +372,15 @@ home directory.
 | `crates/nsh-render-runtime` | The hosting contract: `Runtime`, `RuntimeSource`, options, readback |
 | `crates/nsh-render-scene` | The starter scene vocabulary: `Scene` and its draw list |
 | `crates/nsh-render-wgpu` | The wgpu backend: device domain, workers, target pools, presenters, picking, recovery |
-| `crates/nsh-render-scene-wgpu` | The scene vocabulary recorded on wgpu, shared by the native worker and the web presenter |
+| `crates/nsh-render-scene-wgpu` | The scene vocabulary recorded on wgpu, shared by the native worker and the web runtime |
 | `crates/nsh-render-cpu` | Software backend and its golden-image test |
-| `crates/nsh-render-component` | Platform-independent host rules: props, capture, event forwarding, pointer adapter |
+| `crates/nsh-render-component` | Platform-independent host rules: props, capture, event forwarding, pointer adapter; native and web |
 | `crates/nsh-render-macos` | macOS component: view, presenter, display-link clock, input |
 | `crates/nsh-render-windows` | Windows component: presenters, DirectComposition, clock thread |
-| `crates/nsh-render-web` | Offscreen WebGPU presenter |
+| `crates/nsh-render-web` | Web host: the presenter, the `Components` source table, the `RenderHost` class; the `renderer` feature adds the WebGPU scene runtime |
 | `examples/dcc-demo` | The demo: a TSX workspace and the `native/` Rust crate |
-| `examples/minimal-source` | A bridge-only app: one viewport, a pushing CPU source |
-| `ts/render-component.ts` | The viewport protocol every application shares, as one module |
+| `examples/minimal-source` | A bridge-only app: one viewport, a driven CPU source on macOS, Windows and the web |
+| `ts/render-component.ts` | The viewport protocol every application shares, and the web mount helper, as one module |
 
 ## Documentation
 

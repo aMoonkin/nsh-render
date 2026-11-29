@@ -1653,10 +1653,14 @@ name = "nsh-render-web"
 version = "0.1.0"
 dependencies = [
  "nsh-core",
+ "nsh-render-component",
  "nsh-render-core",
+ "nsh-render-runtime",
  "nsh-render-scene",
  "nsh-render-scene-wgpu",
  "png",
+ "wasm-bindgen",
+ "web-sys",
  "wgpu",
 ]
 

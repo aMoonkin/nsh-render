@@ -19,7 +19,7 @@ reference consumer of the bridge contract. It reaches the hosts through
 `RuntimeSource` like any other source, and nothing it can do is closed to an
 external engine.
 
-Two consumers, one contract. The platform presenters on macOS and Windows
+Two consumers, one contract. The presenters on macOS, Windows and the web
 are written against the bridge contract alone and do not know the scene
 vocabulary exists; replacing or removing the built-in renderer does not
 touch them. A renderer with its own loop presents through the outlet's
@@ -51,7 +51,10 @@ nsh-render-wgpu  ──> nsh-render-core, nsh-render-runtime,
 nsh-render-cpu   ──> nsh-render-core, nsh-render-runtime, nsh-render-scene
 nsh-render-component / nsh-render-macos / nsh-render-windows
                  ──> nsh-render-core only
-nsh-render-web   ──> nsh-render-core, nsh-render-scene, nsh-render-scene-wgpu
+nsh-render-web   ──> nsh-render-core and nsh-render-component (the
+                     presenter and the component registry, always);
+                     its renderer feature adds nsh-render-runtime,
+                     nsh-render-scene, nsh-render-scene-wgpu, wgpu
 ```
 
 - **`nsh-render`** is the user-facing facade and the only crate an
@@ -69,11 +72,17 @@ nsh-render-web   ──> nsh-render-core, nsh-render-scene, nsh-render-scene-wgp
   platform's `register` a `RuntimeSource` over
   `WgpuRuntime<NeutralScene<S>>`; `register_wgpu` is the backend-typed
   escape hatch for a custom `WgpuScene`; `register_source` registers a
-  bring-your-own-renderer `FrameSource` below the scene layer.
-  `components!` is the registration macro: one body at the application
-  crate's root, expanded into the two per-platform `#[native_components]`
-  entries the generated hosts call, so the crate names no `nsh-platform-*`
-  crate.
+  bring-your-own-renderer `FrameSource` below the scene layer, in the
+  platform's `Components` on macOS and Windows and in the web table on
+  wasm. `components!` is the registration macro: one body at the
+  application crate's root, taking `&nsh_render::Components` (the
+  platform's registry), expanded into the two per-platform
+  `#[native_components]` entries the generated native hosts call and one
+  `__nsh_render_components_web` entry the crate's `#[native_module]`
+  calls with its `Registry`, so the crate names no `nsh-platform-*`
+  crate. A native-only entry point (`register_scene`, `register_wgpu`)
+  sits under `#[cfg(not(target_arch = "wasm32"))]` in a body that now
+  compiles on every presenter target.
 - **`nsh-render-core`** is the bridge contract and the wire vocabulary. It
   depends only on `serde_json`; it does not depend on wgpu, NSH or a
   platform. It owns the frame-source interface (`FrameSource`, `FrameClock`,
@@ -115,7 +124,7 @@ nsh-render-web   ──> nsh-render-core, nsh-render-scene, nsh-render-scene-wgp
   per-draw uniform slot, an on-demand `R32Uint` id target and the
   per-device-generation mesh cache. It takes raw wgpu handles and depends
   only on the contract and wgpu, so it builds on wasm32 and Windows and is
-  shared by the native worker and the web presenter; it never depends on
+  shared by the native worker and the web runtime; it never depends on
   `nsh-render-wgpu` or a platform crate.
 - **`nsh-render-cpu`** is the deterministic software backend. It
   implements the same host interface with one worker thread per view, consumes
@@ -126,19 +135,37 @@ nsh-render-web   ──> nsh-render-core, nsh-render-scene, nsh-render-scene-wgp
   never on `nsh-render-wgpu`; it grants a sample count of 1 only and
   documents that there is no neutral capability negotiation yet.
 - **`nsh-render-component`** owns the native-component host rules shared by
-  the platform presenters: host props, capture environment variables,
-  event forwarding, the frame gate, the JS pointer state machine and the
-  pre-spawn queue. It takes `Frame` and `EventSink` from the contract,
-  has no vendor, backend or platform dependency, so its logic is testable
-  on any machine.
+  the platform presenters and the web host: host props, capture environment
+  variables, event forwarding, the frame gate, the JS pointer state machine
+  and the pre-spawn queue. It takes `Frame` and `EventSink` from the
+  contract, has no vendor, backend or platform dependency, so its logic is
+  testable on any machine, and it compiles on WebAssembly — only the
+  capture environment variables are native-only.
 - **`nsh-render-macos` / `nsh-render-windows`** own the NSH component, the
   native view/window, the display side of the presenter, the platform clock
   and input mapping. Both are generic over `S: FrameSource` and register
   any frame source; they depend on the contract only, never on a backend.
-- **`nsh-render-web`** is the independent WebGPU offscreen presenter. It
-  renders the neutral `scene::Scene` with the same `SceneRenderer` as the
-  native backend through `WebRenderHost::render_scene`, then reads the
-  offscreen target back as RGBA8 and encodes a PNG data URL.
+- **`nsh-render-web`** is the web host, gated to `target_arch = "wasm32"`.
+  Its presenter is the host side of the frame-source interface written
+  against the contract alone: it attaches one `FrameSource` per view, arms a
+  `requestAnimationFrame` clock only while the view is visible and
+  non-empty, forwards visibility (the page's and the element's), resize,
+  `devicePixelRatio` as the scale factor, the frame-rate cap and shutdown to
+  the `SourceView`, reports statistics and events through the same
+  `EventSink` the native hosts use, and presents each `Frame::Readback` as a
+  PNG data URL. `Components` is the web counterpart of the native platform
+  registries: the app's `components!` body fills it, `finish` installs the
+  `RenderHost` class in the crate's `#[native_module]` UI set and publishes
+  the sources to it, and TSX's `renderComponent` mounts one `RenderHost`
+  per view. The class reuses `nsh-render-component`'s `HostProp`,
+  `PointerAdapter`, `PreSpawnQueue` and `forward_event`, so the host rules
+  keep one owner. The default `renderer` feature is the built-in renderer on
+  web: a `WebSceneRuntime` (`Runtime`) that renders the neutral
+  `scene::Scene` with the same `SceneRenderer` as the native backend, reads
+  the offscreen target back as RGBA8 and presents through the outlet —
+  attached through `RuntimeSource` exactly as on macOS and Windows. Built
+  with no default features the crate is the presenter alone: the web host
+  compiles with no built-in renderer in the picture.
 
 The dependency direction is checked by `scripts/verify.sh`:
 `nsh-render-core` depends only on `serde_json`; `nsh-render-runtime` and
@@ -147,9 +174,13 @@ other; the backends, component and platform crates depend on
 `nsh-render-core` and never on the facade; `nsh-render-cpu` must not depend
 on `nsh-render-wgpu`; `nsh-render-scene-wgpu` may depend only on
 `nsh-render-core`, `nsh-render-scene` and `wgpu`, never on
-`nsh-render-wgpu` or a platform crate; `nsh-render-web` never depends on
-`nsh-render-runtime`; the component and both platform crates must not
-depend on `nsh-render-runtime`, `nsh-render-scene` or any backend; and
+`nsh-render-wgpu` or a platform crate; `nsh-render-web`'s presenter build
+(`--no-default-features`) may depend only on `nsh-render-core`, `nsh-render-component` and its wasm support crates
+(`nsh-core`, `png`, `wasm-bindgen`, `web-sys`), never on a renderer crate —
+the web host compiles without the built-in renderer, the same seam the
+native platforms compile through; the component and both
+platform crates must not depend on `nsh-render-runtime`, `nsh-render-scene`
+or any backend; and
 `nsh-render-component` must not depend on NSH, a platform crate or an
 Objective-C/Win32 binding. A grep over comment-stripped sources proves the
 bridge contract never names the scene vocabulary, and a
@@ -230,8 +261,18 @@ crates/nsh-render-component/src/
 crates/nsh-render-macos/src/    lib.rs, host.rs, view.rs, presenter.rs, capture.rs, input.rs, clock.rs
 crates/nsh-render-windows/src/  lib.rs, host.rs, presenter/{mod,shared,readback}.rs,
                                 composed.rs, clock.rs, capture.rs
-crates/nsh-render-web/src/      lib.rs (WebGPU offscreen presenter: start_frame,
-                                render_scene, readback, png_data_url)
+crates/nsh-render-web/src/      lib.rs (crate documentation, re-exports;
+                                empty off wasm32)
+                                presenter.rs (WebPresenter: attach and
+                                attach_erased, rAF clock, visibility, resize,
+                                scale, rate cap, shutdown, PNG data-URL
+                                presentation)
+                                components.rs (Components: the source table
+                                and finish; RenderHost: the TSX-mounted
+                                class, props, pointer input, pre-start
+                                replay, events)
+                                runtime.rs (renderer feature: WebSceneRuntime,
+                                the per-view worker, readback slots, stats)
 ```
 
 ## Frame sources
@@ -371,7 +412,11 @@ A Vulkan, Metal or custom-engine user, step by step:
    `None`), render, and hand both to `outlet.deliver`. A driven source
    renders on `tick` instead and presents with `outlet.present`.
 4. Register it in the crate's one `components!` body:
-   `nsh_render::register_source(components, name, source)`.
+   `nsh_render::register_source(components, name, source)`, with the body
+   taking `&nsh_render::Components`. On the web the crate's
+   `#[native_module]` calls `__nsh_render_components_web(registry)`, the
+   entry the macro stamps, so the same registration reaches the
+   `RenderHost` class.
 
 In one screen, the complete minimum a Vulkan application writes
 (`examples/minimal-source` is the runnable form, trading the Vulkan
@@ -402,7 +447,7 @@ impl SourceView for VulkanView {
     fn shutdown(&self) { /* stop producing for this view */ }
 }
 
-nsh_render::components!(fn register(components: &nsh_render::native::Components) {
+nsh_render::components!(fn register(components: &nsh_render::Components) {
     nsh_render::register_source(components, "app.viewport", Vulkan);
 });
 ```
@@ -441,6 +486,39 @@ display link only for a driven one. The Windows host attaches on the
 first `draw` — the first moment the host adapter's LUID is knowable —
 queues control messages and updates in the bounded pre-attach queue until
 then, and runs its clock thread only for a driven source.
+
+The web host keeps the same shape on one thread. Its presenter arms the
+`requestAnimationFrame` loop only while the page is visible, the element is
+reported intersecting and the physical size is non-empty, and applies the
+frame-rate cap by skipping too-early ticks — a rAF callback cannot be
+re-paced, so there is no rate-listener wiring. Page visibility is observed
+inside the crate (`document.visibilitychange`); the element's intersection
+is reported by the application, because the NSH JS realm has no
+`IntersectionObserver` and the element is not DOM-addressable from wasm —
+the demo polls `ViewRef.measure` against `windowSize` and calls
+`set_intersecting`. The whole crate runs on the browser's main thread, so
+its `Send`/`Sync` impls are unsafe declarations over wgpu's web handles,
+which are `!Send` (the same justification as the macOS main-thread
+presenter). `WebSceneRuntime` serves its views from one device per runtime
+instance — each viewport requests its own, there is no shared device domain —
+stamps the outlet generation per submit, and answers every pick empty:
+there is no id pass on web, so the demo selects through its own CPU-side
+approximation. `device.lost` is not yet handled; the named follow-up "web
+device-loss recovery" rebuilds the device and reports the new generation
+through the same generation stamping the native backends use.
+
+Registration on the web follows the same seam. The app's `components!` body
+fills `nsh_render_web::Components`, the crate's `#[native_module]` calls the
+macro's web entry (which installs `RenderHost` in the UI set and publishes
+the sources), and `ts/render-component.ts` constructs one class per mounted
+view. The helper spreads the view props onto an `<Image>`, pushes the
+declared props through `setProp` (the class interprets `paused` and
+`frameRate` and forwards the rest), reports CSS size and reactive
+`pixelRatio()` through `resize`, polls intersection with `measure` against
+`windowSize`, and forwards the gesture layer as the same `pointer` command
+the Windows host takes. A source that returned no update channel has the
+input dropped, as on the native hosts; the class replays its bounded
+pre-start queue once `start` attaches the source.
 
 ## Scene vocabulary
 
@@ -487,7 +565,7 @@ impl Scene for Viewport {
     }
 }
 
-nsh_render::components!(fn register(components: &nsh_render::native::Components) {
+nsh_render::components!(fn register(components: &nsh_render::Components) {
     nsh_render::register_scene(components, "app.viewport",
         RenderOptions::default(), Viewport::new);
 });
@@ -684,8 +762,32 @@ NSH_RENDER_FORCE_HIDDEN=180,destroy nsh run -v examples/dcc-demo
 NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo
 ```
 
-The web presenter is verified with `nsh run --target web` (wasm target,
-`llvm-ar`, `wasm-bindgen-cli`; see the README).
+The web host is verified two ways: `scripts/verify.sh` compiles
+`nsh-render-web` with `--no-default-features` on wasm32 — the presenter
+and the component registry alone, proving the host builds with no built-in
+renderer — and `scripts/smoke-web.sh` drives the demo in headless Chrome
+over CDP and captures the page to `target/verify/smoke-web.png`. The
+bare-source path packages with `nsh package --target web
+examples/minimal-source`; the packaged page's `<Image>` presents the
+source's PNG frames.
+
+## Example crates
+
+An example under `examples/` is an NSH application and a Rust crate at once.
+`cargo check` sees only the crate: it does not know that the crate needs a
+`#[native_module]` (the app contract), nor that the TSX has to import and
+bundle. `scripts/check-apps.sh` runs `nsh check` and `nsh build` on both
+examples, and `scripts/verify.sh` calls it, so an app that would not start
+fails before a push rather than at run time.
+
+`components!` emits its registration entries for macOS, Windows and the web.
+On any other target nothing uses the application's own items, and `clippy -D
+warnings` reports them as dead code. An example whose contents are only
+reachable through those entries gates the whole crate,
+`#![cfg(any(target_os = "macos", target_os = "windows", target_arch =
+"wasm32"))]`, the way the platform crates do. The hosted Linux runner is
+what enforces this: no such toolchain is installed on the development Mac, so
+this class of break reaches CI and not the local run.
 
 ## Review checklist
 

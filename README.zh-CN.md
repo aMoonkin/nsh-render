@@ -2,29 +2,19 @@
 
 # nsh-render
 
-给 [Native Shell](vendor/nsh) 应用用的渲染视口。用法有两种：把已有的渲染器注
-册成 `Renderer`，把它的帧交给 NSH，或者用内置的 `Scene` 词汇描述一帧，由框
-架绘制。两种用法共用同一个宿主。视图、渲染 worker、帧目标、输入和呈现都由 NSH
-负责。
+给 [Native Shell](vendor/nsh) 应用用的渲染视口。用法有两种：把已有的渲染器注册成 `Renderer`，把它的帧交给 NSH，或者用内置的 `Scene` 词汇描述一帧，由框架绘制。两种用法共用同一个宿主。视图、渲染 worker、帧目标、输入和呈现都由 NSH 负责。
 
 ![macOS 上的 dcc-demo：上下两个视口显示同一个场景，橙色立方体放在网格上，右侧面板可以重置相机、暂停转台和切换着色，下面还有实时的呈现统计。](docs/images/macos.png)
 
 ![同一个 demo 在浏览器里：同样的两个视口和面板，经 WebGPU 画布呈现，状态面板显示 60 fps。](docs/images/web.png)
 
-两张截图分别是 macOS 上的 demo（两个视口共用一个场景，经 IOSurface
-呈现）和浏览器里的同一场景（经 WebGPU 画布呈现）。
+两张截图分别是 macOS 上的 demo（两个视口共用一个场景，经 IOSurface 呈现）和浏览器里的同一场景（经 WebGPU 画布呈现）。
 
-这些 crate 是 0.1.0，没有发布，应用按路径依赖本仓库。Rust API 和组件的 wire 协
-议随时会变。macOS 是开发和验证的平台。Windows 在每次完整 verify 时交叉编译，在
-另一台机器上人工检查。web 端通过和原生平台相同的 renderer 接口驱动场景，每帧以
-PNG 呈现。裸 source 也走同一条路。
+这些 crate 是 0.1.0，没有发布，应用按路径依赖本仓库。Rust API 和组件的 wire 协议随时会变。macOS 是开发和验证的平台。Windows 在每次完整 verify 时交叉编译，在另一台机器上人工检查。web 端通过和原生平台相同的 renderer 接口驱动场景，每帧以 PNG 呈现。裸 source 也走同一条路。
 
 ## 自带渲染器
 
-`Renderer` 为视图产出 `Frame`：任何平台都可以交 CPU 像素，Apple 平台交
-IOSurface，Windows 交共享的 D3D12 纹理。宿主管视图和 presenter。源管设备、资源
-和自己的循环，除非它选择被驱动。注册用 `components!` 主体里的
-`register_renderer`。
+`Renderer` 为视图产出 `Frame`：任何平台都可以交 CPU 像素，Apple 平台交 IOSurface，Windows 交共享的 D3D12 纹理。宿主管视图和 presenter。源管设备、资源和自己的循环，除非它选择被驱动。注册用 `components!` 主体里的 `register_renderer`。
 
 ```rust
 use std::sync::Arc;
@@ -65,8 +55,7 @@ fn native(registry: &mut Registry) {
 }
 ```
 
-web 上 TSX 通过 `RenderHost` 类和 `<Image>` 挂载注册的 source，每帧以 PNG 呈现。
-macOS 和 Windows 上则由生成的宿主把它接到原生视图。
+web 上 TSX 通过 `RenderHost` 类和 `<Image>` 挂载注册的 source，每帧以 PNG 呈现。macOS 和 Windows 上则由生成的宿主把它接到原生视图。
 
 循环在引擎内部：
 
@@ -76,40 +65,19 @@ let pixels = engine.render(size);
 outlet.deliver(lease, Frame::Readback(RenderFrame::new(pixels, size)));
 ```
 
-两个 trait 共六个方法（`Renderer` 三个、`SourceView` 三个），两个
-struct、一次注册。没有 serial，没有 generation，没有 id，没有按平台的
-cfg。必需的方法是 `set_visible`、`resize` 和 `shutdown`，它们决定产出
-与否。`id` 和循环细化（`set_continuous`、`set_frame_rate` 和
-`set_scale_factor`）都有默认值，由库来回答更合适。
-`examples/minimal-source` 以一个 CPU 渐变在 macOS、Windows 和 web 上从头到尾跑通
-了这个形态。
+两个 trait 共六个方法（`Renderer` 三个、`SourceView` 三个），两个 struct、一次注册。没有 serial，没有 generation，没有 id，没有按平台的 cfg。必需的方法是 `set_visible`、`resize` 和 `shutdown`，它们决定产出与否。`id` 和循环细化（`set_continuous`、`set_frame_rate` 和 `set_scale_factor`）都有默认值，由库来回答更合适。`examples/minimal-source` 以一个 CPU 渐变在 macOS、Windows 和 web 上从头到尾跑通了这个形态。
 
-有两个示例让接口不再只是测试夹具。`examples/vello-source` 用 `vello_cpu` 在
-CPU 上光栅化矢量场景。`examples/vulkan-source` 带来真实的 Vulkan 设备（自己
-的 instance、管线、离屏图像和回读），由自己的循环交付 `Frame::Readback`。Vulkan
-示例就是 GPU 的形态。设备始终属于应用，跨过桥的只有像素。
+有两个示例让接口不再只是测试夹具。`examples/vello-source` 用 `vello_cpu` 在 CPU 上光栅化矢量场景。`examples/vulkan-source` 带来真实的 Vulkan 设备（自己的 instance、管线、离屏图像和回读），由自己的循环交付 `Frame::Readback`。Vulkan 示例就是 GPU 的形态。设备始终属于应用，跨过桥的只有像素。
 
-`FrameClock::Driven` 表示宿主调用 `tick(now, interval)` 时源才绘制，wgpu 后端
-就是这样。`Pushing` 表示源自己跑循环：产出前先取 lease，帧就绪后 deliver，最多
-领先 presenter 一个池子的槽位。视图隐藏或尺寸为零时收不到工作。
+`FrameClock::Driven` 表示宿主调用 `tick(now, interval)` 时源才绘制，wgpu 后端就是这样。`Pushing` 表示源自己跑循环：产出前先取 lease，帧就绪后 deliver，最多领先 presenter 一个池子的槽位。视图隐藏或尺寸为零时收不到工作。
 
-帧自身不带身份。每个 delivery 的身份由 outlet 盖上——视图的 serial，以及最近
-一次通过 `FrameOutlet::set_generation` 上报的 generation（只有会重建设备的渲染
-器才上报，在重建时）。源从不自己编号帧。属于已废弃设备代的帧永远到不了
-presenter。
+帧自身不带身份。每个 delivery 的身份由 outlet 盖上——视图的 serial，以及最近一次通过 `FrameOutlet::set_generation` 上报的 generation（只有会重建设备的渲染器才上报，在重建时）。源从不自己编号帧。属于已废弃设备代的帧永远到不了 presenter。
 
-更新通道对任何 source 开放。`AttachedView::new(view).with_updates(sink)` 会
-收到该视图的 props、命令和输入，场景词汇的 scene 收到的也是这条流。
-只用 `new(view)` 则宿主丢弃它们。拾取归 source 自己。契约里的 `Pick` 和
-`DrawId` 属于场景词汇。两个契约互不相交。`Renderer` 看不到场景、draw id
-和后端类型，场景词汇也不提设备和平台。
+更新通道对任何 source 开放。`AttachedView::new(view).with_updates(sink)` 会收到该视图的 props、命令和输入，场景词汇的 scene 收到的也是这条流。只用 `new(view)` 则宿主丢弃它们。拾取归 source 自己。契约里的 `Pick` 和 `DrawId` 属于场景词汇。两个契约互不相交。`Renderer` 看不到场景、draw id 和后端类型，场景词汇也不提设备和平台。
 
 ## 描述场景
 
-场景收到按序到达的更新（属性、命令、动画和输入），每帧被问一次画什么：清屏色、
-一个相机和一盏方向光，三角网格（flat 或 lambert 材质），还有线段。`Frame::draw` 返
-回 `DrawId`，`Frame::pick(position)` 记录一次拾取并返回 frame 分配的 id，结果从
-`Scene::picked` 回来。
+场景收到按序到达的更新（属性、命令、动画和输入），每帧被问一次画什么：清屏色、一个相机和一盏方向光，三角网格（flat 或 lambert 材质），还有线段。`Frame::draw` 返回 `DrawId`，`Frame::pick(position)` 记录一次拾取并返回 frame 分配的 id，结果从 `Scene::picked` 回来。
 
 ```rust
 use nsh_render::prelude::*;
@@ -166,22 +134,11 @@ nsh_render::components!(fn register(components: &nsh_render::Components) {
 });
 ```
 
-宏会展开成生成宿主调用的两个按平台划分的 `#[native_components(...)]`
-入口，以及 crate 的 `#[native_module]` 调用的一个 web 入口。应用不点名任何
-`nsh-platform-*` crate，也无需额外导入，`nsh-core` 因 `#[native_module]`
-已是它的依赖。场景注册只有原生版本（`register_scene` 还没有 web 分支），所以放在
-`#[cfg]` 里。demo 的 web 路径用它自己的 `WebHost` 类。
+宏会展开成生成宿主调用的两个按平台划分的 `#[native_components(...)]` 入口，以及 crate 的 `#[native_module]` 调用的一个 web 入口。应用不点名任何 `nsh-platform-*` crate，也无需额外导入，`nsh-core` 因 `#[native_module]` 已是它的依赖。场景注册只有原生版本（`register_scene` 还没有 web 分支），所以放在 `#[cfg]` 里。demo 的 web 路径用它自己的 `WebHost` 类。
 
-TSX 侧用 `ts/render-component.ts` 里的
-`renderComponent("app.viewport", { props, events })` 声明视口。它把宿主自己的
-props（`paused`、`frameRate`）和事件（`deviceReady`、`deviceRecovered`、
-`overloadRecovered`、`targetChanged`、`frameStats`、`error`）并进声明，共享协议
-只写一次。`examples/dcc-demo` 完整走了这条路。
+TSX 侧用 `ts/render-component.ts` 里的 `renderComponent("app.viewport", { props, events })` 声明视口。它把宿主自己的 props（`paused`、`frameRate`）和事件（`deviceReady`、`deviceRecovered`、`overloadRecovered`、`targetChanged`、`frameStats`、`error`）并进声明，共享协议只写一次。`examples/dcc-demo` 完整走了这条路。
 
-自带渲染器的视口也能挂到 web 上。传 `module`（应用 set 的 specifier），并把该 set
-按副作用导入一次，打包后的构建才会保留它。web 上 helper 解析 set 的 `RenderHost`
-类，通过 `<Image>` 呈现注册的 source。macOS 和 Windows 上 `module` 和这行导入都是
-空操作。`examples/minimal-source` 是可直接运行的例子：
+自带渲染器的视口也能挂到 web 上。传 `module`（应用 set 的 specifier），并把该 set 按副作用导入一次，打包后的构建才会保留它。web 上 helper 解析 set 的 `RenderHost` 类，通过 `<Image>` 呈现注册的 source。macOS 和 Windows 上 `module` 和这行导入都是空操作。`examples/minimal-source` 是可直接运行的例子：
 
 ```tsx
 import "minimal-source/native";
@@ -193,42 +150,26 @@ const Viewport = renderComponent("app.viewport", {
 
 ## 平台
 
-- macOS：wgpu 后端用 Metal 渲染进保留的 IOSurface，作为图层的 contents 显示。
-  CPU 回读兜底。每个视图有自己的 display link，带可见性调度和帧率上限。
-- Windows：wgpu 后端用 D3D12 渲染进共享纹理，经 DirectComposition visual 合
-  成。CPU 回读兜底。worker 由 paint gate 时钟驱动。
-- Web：场景词汇用 WebGPU 渲染到离屏目标，回读成 PNG data URL。宿主走的是和原生
-  平台相同的 renderer 接口——一个交给只依赖 core 的 presenter 的
-  `RuntimeSource`，由 `requestAnimationFrame` 时钟驱动。裸 `Renderer`
-  也走同一个 presenter。应用的 `components!` 注册经 crate 的 `#[native_module]`
-  到达页面，`renderComponent` 通过 `RenderHost` 类和 `<Image>` 挂载每个视图。
+- macOS：wgpu 后端用 Metal 渲染进保留的 IOSurface，作为图层的 contents 显示。CPU 回读兜底。每个视图有自己的 display link，带可见性调度和帧率上限。
+- Windows：wgpu 后端用 D3D12 渲染进共享纹理，经 DirectComposition visual 合成。CPU 回读兜底。worker 由 paint gate 时钟驱动。
+- Web：场景词汇用 WebGPU 渲染到离屏目标，回读成 PNG data URL。宿主走的是和原生平台相同的 renderer 接口——一个交给只依赖 core 的 presenter 的 `RuntimeSource`，由 `requestAnimationFrame` 时钟驱动。裸 `Renderer` 也走同一个 presenter。应用的 `components!` 注册经 crate 的 `#[native_module]` 到达页面，`renderComponent` 通过 `RenderHost` 类和 `<Image>` 挂载每个视图。
 - 测试：`nsh-render-cpu` 软件光栅器绘制同一套场景词汇。
 
-输入是指针、修饰键和键盘（没有文本输入），macOS 上另有触控板 pinch。运行时拾
-取、`frameStats` 统计、设备丢失恢复和 PNG 捕获在原生平台上可用。
+输入是指针、修饰键和键盘（没有文本输入），macOS 上另有触控板 pinch。运行时拾取、`frameStats` 统计、设备丢失恢复和 PNG 捕获在原生平台上可用。
 
 ## 限制
 
-- 没有 Linux presenter。`FrameKinds::DMA_BUF` 已经声明，但没有 `Frame` 携带
-  它，也没有东西呈现它。
+- 没有 Linux presenter。`FrameKinds::DMA_BUF` 已经声明，但没有 `Frame` 携带它，也没有东西呈现它。
 - 没有移动端目标。
-- renderer 接口的内置实现是 wgpu 后端。`examples/vulkan-source` 用 CPU
-  回读接入了第三方 Vulkan 设备。零拷贝导出（IOSurface 或共享 D3D12 纹理）还
-  没有示例。
-- 场景词汇很小，没有 MSAA（请求 4x 会被授予 1x，并报告为降级），也没有纹理、
-  混合、多 pass 和自定义着色器。逃生门是 `register_wgpu_scene` 配
-  `WgpuScene`。
+- renderer 接口的内置实现是 wgpu 后端。`examples/vulkan-source` 用 CPU 回读接入了第三方 Vulkan 设备。零拷贝导出（IOSurface 或共享 D3D12 纹理）还没有示例。
+- 场景词汇很小，没有 MSAA（请求 4x 会被授予 1x，并报告为降级），也没有纹理、混合、多 pass 和自定义着色器。逃生门是 `register_wgpu_scene` 配 `WgpuScene`。
 - 没有公布的性能数据，检查靠 `scripts/verify.sh`。
-- Windows 靠人工验证，机器不总在。可见性是 domain 级的 paint gate，所以被遮挡
-  的视口在 domain 仍在绘制时照样渲染。组合视口在设备丢失后不会重建自己的设备。
-- Web 上每个场景视口有自己的 WebGPU 设备，每帧以 PNG 回读呈现。没有 id pass，拾取一律
-  返回空，demo 靠自己 CPU 侧的近似做选中。设备丢失后还不会重建设备（后续任务
-  “web device-loss recovery”）。
+- Windows 靠人工验证，机器不总在。可见性是 domain 级的 paint gate，所以被遮挡的视口在 domain 仍在绘制时照样渲染。组合视口在设备丢失后不会重建自己的设备。
+- Web 上每个场景视口有自己的 WebGPU 设备，每帧以 PNG 回读呈现。没有 id pass，拾取一律返回空，demo 靠自己 CPU 侧的近似做选中。设备丢失后还不会重建设备（后续任务“web device-loss recovery”）。
 
 ## 运行示例
 
-工作区用 `vendor/nsh` 子模块和它固定的 Rust 1.98.1 工具链。`nsh` 在 `PATH` 
-上：
+工作区用 `vendor/nsh` 子模块和它固定的 Rust 1.98.1 工具链。`nsh` 在 `PATH` 上：
 
 ```sh
 nsh run examples/dcc-demo
@@ -240,9 +181,7 @@ nsh run examples/dcc-demo
 cargo run --manifest-path vendor/nsh/Cargo.toml -p nsh-cli -- run "$PWD/examples/dcc-demo"
 ```
 
-Windows 上是同一条命令。拖拽或 Alt+ 拖拽旋转，中键拖拽平移，滚轮或触控板 pinch
-缩放，点击立方体选中它。面板可以重置相机、暂停转台，并在 Lambert 和 flat 着色之
-间切换。
+Windows 上是同一条命令。拖拽或 Alt+ 拖拽旋转，中键拖拽平移，滚轮或触控板 pinch 缩放，点击立方体选中它。面板可以重置相机、暂停转台，并在 Lambert 和 flat 着色之间切换。
 
 ### Web
 
@@ -252,12 +191,9 @@ CC_wasm32_unknown_unknown=clang \
   nsh run --target web examples/dcc-demo
 ```
 
-需要 `wasm32-unknown-unknown` 目标、`llvm-tools` rustup 组件（上面的 `llvm-ar`
-来自它），还要和 vendored CLI 版本一致的 `wasm-bindgen-cli`（目前是 `0.2.129
-`）。
+需要 `wasm32-unknown-unknown` 目标、`llvm-tools` rustup 组件（上面的 `llvm-ar` 来自它），还要和 vendored CLI 版本一致的 `wasm-bindgen-cli`（目前是 `0.2.129 `）。
 
-WebGPU 要求安全上下文。回环地址算，局域网地址不算。从另一台机器访问时，先隧道
-到服务器的回环端口：
+WebGPU 要求安全上下文。回环地址算，局域网地址不算。从另一台机器访问时，先隧道到服务器的回环端口：
 
 ```sh
 ssh -N -L 18791:127.0.0.1:8791 user@host
@@ -273,14 +209,9 @@ scripts/verify.sh --quick  # fmt, clippy, tests and docs only
 scripts/check-apps.sh      # 用 nsh 检查并打包两个示例
 ```
 
-`verify.sh` 完整跑一遍是 21 步：格式化和 clippy（`-D warnings`），workspace 测
-试和文档构建，demo host 检查，facade 的 feature 矩阵，Windows 和 wasm 交叉检查，
-依赖方向检查，以及应用检查。`cargo test --workspace` 报告 184 个测试。每步的日志
-在 `target/verify/` 下。
+`verify.sh` 完整跑一遍是 21 步：格式化和 clippy（`-D warnings`），workspace 测试和文档构建，demo host 检查，facade 的 feature 矩阵，Windows 和 wasm 交叉检查，依赖方向检查，以及应用检查。`cargo test --workspace` 报告 184 个测试。每步的日志在 `target/verify/` 下。
 
-应用检查用 NSH CLI 对两个示例做类型检查和打包。CLI 依次从 `$NSH`、`PATH`、
-`vendor/nsh/target/debug/` 找。都没有就跳过，因为构建 vendored CLI 本身是一次
-完整的 Rust 构建。
+应用检查用 NSH CLI 对两个示例做类型检查和打包。CLI 依次从 `$NSH`、`PATH`、`vendor/nsh/target/debug/` 找。都没有就跳过，因为构建 vendored CLI 本身是一次完整的 Rust 构建。
 
 渲染测试不需要窗口：
 
@@ -290,9 +221,7 @@ cargo test -p nsh-render-wgpu --test neutral_parity  # wgpu and the software bac
 cargo test -p nsh-render-wgpu --test pick_parity     # both backends pick the same draw
 ```
 
-有意改动渲染结果后，用
-`NSH_RENDER_CPU_UPDATE_GOLDEN=1 cargo test -p nsh-render-cpu --test golden` 重
-新生成基准图。
+有意改动渲染结果后，用 `NSH_RENDER_CPU_UPDATE_GOLDEN=1 cargo test -p nsh-render-cpu --test golden` 重新生成基准图。
 
 两个脚本跑真实路径，都需要解锁的 GUI 会话：
 
@@ -303,10 +232,7 @@ scripts/smoke-web.sh     # headless Chrome over CDP, captured to target/verify/s
 
 锁屏时 `smoke-macos.sh` 以状态码 2 退出。
 
-`smoke-web.sh` 驱动的是 demo。裸 source 这条路径可以单独打包验证。
-`nsh package --target web examples/minimal-source` 会构建应用的 web runtime，打
-包后的页面通过 `<Image>` 呈现 source 的帧。打包构建只保留被静态导入引用的东西，
-所以应用要按副作用导入自己的 UI set。
+`smoke-web.sh` 驱动的是 demo。裸 source 这条路径可以单独打包验证。`nsh package --target web examples/minimal-source` 会构建应用的 web runtime，打包后的页面通过 `<Image>` 呈现 source 的帧。打包构建只保留被静态导入引用的东西，所以应用要按副作用导入自己的 UI set。
 
 抓取真实 Metal 管线和 AppKit 合成结果：
 
@@ -315,8 +241,7 @@ NSH_RENDER_CAPTURE="$PWD/target/dcc-demo.png" \
   cargo run --manifest-path vendor/nsh/Cargo.toml -p nsh-cli -- run "$PWD/examples/dcc-demo"
 ```
 
-捕获在第 8 个提交的帧之后写出，`NSH_RENDER_CAPTURE_AFTER=<serial>` 可以推迟。
-四个诊断开关分别演练恢复、可见性和拾取：
+捕获在第 8 个提交的帧之后写出，`NSH_RENDER_CAPTURE_AFTER=<serial>` 可以推迟。四个诊断开关分别演练恢复、可见性和拾取：
 
 ```sh
 NSH_RENDER_FORCE_DEVICE_LOST=30 nsh run -v examples/dcc-demo       # destroy the device after frame 30
@@ -327,18 +252,11 @@ NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo           # log the sce
 
 ### 持续集成
 
-每个 pull request 和每次推送到 `main`，GitHub Actions 都会跑这套矩阵：Linux 和
-Windows 在托管 runner 上跑 `scripts/verify.sh --quick --portable` 和 Windows 的
-原生编译检查。macOS 那一半（需要真实 Metal 设备的 workspace 测试、macOS
-presenter 和完整 clippy）跑在 Mac mini 上的 self-hosted runner（标签
-`nsh-mac`）。
+每个 pull request 和每次推送到 `main`，GitHub Actions 都会跑这套矩阵：Linux 和 Windows 在托管 runner 上跑 `scripts/verify.sh --quick --portable` 和 Windows 的原生编译检查。macOS 那一半（需要真实 Metal 设备的 workspace 测试、macOS presenter 和完整 clippy）跑在 Mac mini 上的 self-hosted runner（标签 `nsh-mac`）。
 
-这个 runner 只接受仓库 owner 的提交（`github.actor == github.repository_owner`）。
-self-hosted runner 会执行它检出的任何代码，所以 fork 的 pull request 只留在托管
-runner 上。
+这个 runner 只接受仓库 owner 的提交（`github.actor == github.repository_owner`）。self-hosted runner 会执行它检出的任何代码，所以 fork 的 pull request 只留在托管 runner 上。
 
-runner 本身以专用标准账号 `nshci` 运行：没有管理员权限，不能通过 SSH 登录，
-也读不到开发者的家目录。
+runner 本身以专用标准账号 `nshci` 运行：没有管理员权限，不能通过 SSH 登录，也读不到开发者的家目录。
 
 ## 仓库结构
 
@@ -361,6 +279,4 @@ runner 本身以专用标准账号 `nshci` 运行：没有管理员权限，不�
 
 ## 文档
 
-[docs/architecture.md](docs/architecture.md) 讲 crate 边界、renderer 契约、
-场景词汇、GPU 生命周期和 wire 协议。[docs/roadmap.md](docs/roadmap.md)
-记录每一块的状态。示例在 [examples/dcc-demo](examples/dcc-demo)。
+[docs/architecture.md](docs/architecture.md) 讲 crate 边界、renderer 契约、场景词汇、GPU 生命周期和 wire 协议。[docs/roadmap.md](docs/roadmap.md) 记录每一块的状态。示例在 [examples/dcc-demo](examples/dcc-demo)。

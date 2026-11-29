@@ -53,7 +53,7 @@ unsafe impl Sync for MainThreadPresenter {}
 fn present(view: &NativeRenderView, delivery: FrameDelivery) {
     let serial = delivery.serial();
     // The delivery is borrowed here and dropped at the end of the call:
-    // that drop is the release a frame source's backpressure waits on,
+    // that drop is the release a renderer's backpressure waits on,
     // after the layer took the frame's contents.
     match &delivery.frame {
         Frame::Readback(frame) => present_readback(view, frame),

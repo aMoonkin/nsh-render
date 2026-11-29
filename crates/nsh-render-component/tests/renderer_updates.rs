@@ -1,11 +1,11 @@
-//! The update channel at the frame-source interface, proven without a scene: a
+//! The update channel at the renderer interface, proven without a scene: a
 //! bare source attaches with `updates: Some`, and the host rules both
 //! platform hosts share — prop interpretation, the forwarding rule and the
 //! JS `pointer` command — deliver a prop, a command and pointer input to
 //! the sink the attach returned, in order.
 //!
 //! The doubles stand in for a bring-your-own-renderer integration: the
-//! source implements [`FrameSource`] directly and never names the scene
+//! source implements [`Renderer`] directly and never names the scene
 //! vocabulary, and the host double is built from the same component rules
 //! the macOS and Windows hosts call.
 
@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 
 use nsh_render_component::{HostProp, PointerAdapter};
 use nsh_render_core::{
-    AttachedView, EventSink, FrameClock, FrameOutlet, FrameSink, FrameSource, PhysicalSize,
-    PointerPhase, RenderInput, RenderUpdate, SourceCapabilities, SourceView, ViewBinding,
+    AttachedView, EventSink, FrameClock, FrameOutlet, FrameSink, PhysicalSize, PointerPhase,
+    RenderInput, RenderUpdate, Renderer, SourceCapabilities, SourceView, ViewBinding,
 };
 use serde_json::{Value as JsonValue, json};
 
@@ -43,7 +43,7 @@ struct ListeningView {
     continuous: Arc<Mutex<Vec<bool>>>,
 }
 
-impl FrameSource for ListeningSource {
+impl Renderer for ListeningSource {
     fn capabilities(&self) -> SourceCapabilities {
         SourceCapabilities::default()
     }
@@ -120,7 +120,7 @@ struct Host {
 }
 
 impl Host {
-    fn attach<S: FrameSource>(source: &S) -> Self {
+    fn attach<S: Renderer>(source: &S) -> Self {
         let events: EventSink = Arc::new(|_| {});
         let frames: FrameSink = Arc::new(|_| {});
         let attached = source.attach(ViewBinding {
@@ -224,7 +224,7 @@ fn a_bare_source_that_takes_the_channel_receives_props_a_command_and_input() {
 #[test]
 fn a_source_without_the_channel_has_the_updates_dropped() {
     struct Silent;
-    impl FrameSource for Silent {
+    impl Renderer for Silent {
         fn capabilities(&self) -> SourceCapabilities {
             SourceCapabilities::default()
         }

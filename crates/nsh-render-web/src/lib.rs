@@ -1,10 +1,10 @@
 //! The web host for NSH's WebAssembly runtime: the host side of the
-//! frame-source interface, and the built-in renderer behind the hosting
+//! renderer interface, and the built-in renderer behind the hosting
 //! contract.
 //!
 //! `WebPresenter` is the web's counterpart of the macOS and Windows
 //! hosts, written against `nsh-render-core` alone: it attaches one
-//! `FrameSource` per view, arms the driven clock on `requestAnimationFrame`
+//! `Renderer` per view, arms the driven clock on `requestAnimationFrame`
 //! while the view is visible and non-empty, presents `Frame::Readback`
 //! frames as PNG data URLs on the component's surface, forwards visibility,
 //! size, scale, the frame-rate cap and shutdown to the source's
@@ -18,12 +18,12 @@
 //! each frame back offscreen. It satisfies the hosting contract like
 //! macOS's and Windows' wgpu runtimes and reaches the presenter through
 //! `RuntimeSource`, exactly as they do — so an application can bring its
-//! own `FrameSource` on web, and deleting the renderer feature leaves a
+//! own `Renderer` on web, and deleting the renderer feature leaves a
 //! working host.
 //!
 //! `Components` and `RenderHost` are the registration seam: an
 //! application's one `components!` body fills a `Components` through
-//! `register_source`, `finish` installs the host class in the crate's
+//! `register_renderer`, `finish` installs the host class in the crate's
 //! `#[native_module]` UI set, and TSX's `renderComponent` mounts one
 //! `RenderHost` per view. Every frame crosses the same `WebPresenter` the
 //! built-in renderer's scene path uses.

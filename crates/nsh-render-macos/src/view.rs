@@ -441,7 +441,7 @@ impl NativeRenderView {
     }
 }
 
-/// The view's physical extent and scale, as the frame source hears them.
+/// The view's physical extent and scale, as the renderer hears them.
 pub(crate) fn extent(view: &NativeRenderView) -> (PhysicalSize, f32) {
     let scale = view
         .window()

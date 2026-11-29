@@ -11,7 +11,7 @@
 //! backend, today `wgpu`, which pulls in the hosting contract, the starter
 //! scene vocabulary and the raw wgpu re-export. Built with no default
 //! features, the facade is the bridge contract alone: the graph contains
-//! no runtime, scene or backend crate, and `register_source` (where the
+//! no runtime, scene or backend crate, and `register_renderer` (where the
 //! platform has a presenter) is the only registration entry point.
 //!
 //! Registration itself is one [`components!`] invocation at the
@@ -81,7 +81,7 @@ pub use nsh_render_windows::Components;
 ///
 /// ```rust,ignore
 /// nsh_render::components!(fn register(components: &nsh_render::Components) {
-///     nsh_render::register_source(components, "app.viewport", MyEngine);
+///     nsh_render::register_renderer(components, "app.viewport", MyEngine);
 /// });
 /// ```
 ///
@@ -98,7 +98,7 @@ pub use nsh_render_windows::Components;
 /// check says so when they are not.
 ///
 /// The body compiles on every presenter target, so a native-only
-/// registration entry (`register_scene`, `register_wgpu`) sits under
+/// registration entry (`register_scene`, `register_wgpu_scene`) sits under
 /// `#[cfg(not(target_arch = "wasm32"))]`.
 ///
 /// Nothing has to be imported for the macro itself: the entries carry
@@ -106,8 +106,8 @@ pub use nsh_render_windows::Components;
 /// application that does not import NSH's prelude still compiles. The
 /// crate needs its `nsh-core` dependency regardless (for
 /// `#[native_module]`), and the body calls whichever registration entry
-/// point it needs — `register_source`, `register_scene` or
-/// `register_wgpu` — through `nsh_render`. They are code spans rather
+/// point it needs — `register_renderer`, `register_scene` or
+/// `register_wgpu_scene` — through `nsh_render`. They are code spans rather
 /// than links because the entries do not exist on every target the
 /// documentation builds for.
 #[macro_export]
@@ -158,9 +158,9 @@ macro_rules! components {
 /// changes this function rather than the call sites. The application states
 /// what it wants from the device as backend-neutral [`RenderOptions`]; the
 /// facade builds the backend's device domain from them, so no application
-/// code names one. [`register_wgpu`] stays the backend-specific escape hatch
+/// code names one. [`register_wgpu_scene`] stays the backend-specific escape hatch
 /// for a custom `WgpuScene` or options `RenderOptions` cannot express, and
-/// [`register_source`] is the bring-your-own-renderer entry point below the
+/// [`register_renderer`] is the bring-your-own-renderer entry point below the
 /// scene layer.
 ///
 /// On a target without a native presenter (WebAssembly) this entry point
@@ -197,7 +197,7 @@ pub fn register_scene<S, F>(
 /// frame-rate fallback); [`register_scene`] is the application-facing
 /// name and builds the domain from backend-neutral options.
 #[cfg(all(feature = "wgpu", any(target_os = "macos", target_os = "windows")))]
-pub fn register_wgpu<S, F>(
+pub fn register_wgpu_scene<S, F>(
     components: &native::Components,
     name: &'static str,
     domain: nsh_render_wgpu::WgpuDeviceDomain,
@@ -218,10 +218,10 @@ pub fn register_wgpu<S, F>(
     );
 }
 
-/// Registers `name` as an NSH native component over a bare frame source.
+/// Registers `name` as an NSH native component over a bare renderer.
 ///
 /// The bring-your-own-renderer entry point: `source` implements
-/// [`FrameSource`] — it declares its [`SourceCapabilities`] and clock mode,
+/// [`Renderer`] — it declares its [`SourceCapabilities`] and clock mode,
 /// attaches one view per mount and presents frames through the view's
 /// [`FrameOutlet`]. The scene vocabulary never appears at this interface.
 ///
@@ -229,7 +229,7 @@ pub fn register_wgpu<S, F>(
 /// component registry; on the web it lands in the UI set's `Components`,
 /// which the `RenderHost` class mounts.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-pub fn register_source<S: FrameSource>(
+pub fn register_renderer<S: Renderer>(
     components: &native::Components,
     name: &'static str,
     source: S,
@@ -237,18 +237,14 @@ pub fn register_source<S: FrameSource>(
     native::register(components, name, source);
 }
 
-/// Registers `name` over a bare frame source on the web.
+/// Registers `name` over a bare renderer on the web.
 ///
-/// [`register_source`] for the web runtime: the source table the app's
+/// [`register_renderer`] for the web runtime: the source table the app's
 /// `#[native_module]` publishes to TSX, where `renderComponent` mounts it
 /// through the `RenderHost` class.
 #[cfg(target_arch = "wasm32")]
-pub fn register_source<S: FrameSource>(
-    components: &web::Components,
-    name: &'static str,
-    source: S,
-) {
-    components.register_source(name, source);
+pub fn register_renderer<S: Renderer>(components: &web::Components, name: &'static str, source: S) {
+    components.register_renderer(name, source);
 }
 
 /// The contract and the enabled backend's public items, for one glob

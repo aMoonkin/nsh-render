@@ -6,7 +6,7 @@
 //! meet at. The native view, composition, the zero-copy transport and its
 //! fence, DPI, visibility, back pressure, input, statistics and lifecycle
 //! are the library's side of it; the renderer's side is one trait,
-//! [`FrameSource`]. The crate deliberately depends on `serde_json` alone:
+//! [`Renderer`]. The crate deliberately depends on `serde_json` alone:
 //! no rendering API, no window system, no NSH engine.
 //!
 //! The library also ships a renderer of its own — the starter scene
@@ -20,7 +20,7 @@
 //! queue), `input` (native input), `frame` (CPU frames and the presenter
 //! gate), `presenter` (the frames a platform presenter receives, their
 //! delivery channel and the Windows shared-texture handshake), `source`
-//! (the frame-source interface the platform hosts are written against), `event`
+//! (the renderer interface the platform hosts are written against), `event`
 //! (the channel every attached view reports through), `presentation` (how
 //! frames reach the screen and what their texels mean), `stats` (what a
 //! worker reports), `error` (the error type) and [`protocol`] (the wire
@@ -59,7 +59,7 @@ pub use presenter::{
 #[cfg(target_os = "windows")]
 pub use presenter::{SharedFrame, SharedHandles, TexturePool};
 pub use source::{
-    AttachedView, FrameClock, FrameKinds, FrameSource, SourceCapabilities, SourceView, ViewBinding,
+    AttachedView, FrameClock, FrameKinds, Renderer, SourceCapabilities, SourceView, ViewBinding,
 };
 pub use stats::RenderStats;
 pub use update::{DEFAULT_UPDATE_CAPACITY, RenderUpdate, UpdateQueue, UpdateSink};

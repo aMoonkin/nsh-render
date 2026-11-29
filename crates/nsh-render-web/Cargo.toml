@@ -1,6 +1,6 @@
 [package]
 name = "nsh-render-web"
-description = "The web (WebAssembly) host of the frame-source interface, plus the built-in renderer on WebGPU."
+description = "The web (WebAssembly) host of the renderer interface, plus the built-in renderer on WebGPU."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

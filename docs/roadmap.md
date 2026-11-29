@@ -336,7 +336,7 @@ detection. GTK and wgpu may not share a device or even a graphics API, so
 the readback path stays.
 
 **Today.** No Linux presenter crate exists, but the contract it will
-consume does: the frame-source interface (`FrameSource`, `SourceCapabilities`,
+consume does: the renderer interface (`Renderer`, `SourceCapabilities`,
 `FrameKinds` in `nsh-render-core/src/source.rs`; see *Frame sources* in
 `docs/architecture.md`) is what a Linux host crate registers against,
 `FrameKinds::DMA_BUF` is already declared, and `nsh-render-wgpu` attaches
@@ -371,7 +371,7 @@ the `TargetCapabilities` it actually grants — queryable as
 `WgpuDeviceDomain::capabilities` and `WgpuContext::capabilities`, with
 `target_format()` reading the granted format as the single source of
 truth. The display half of the negotiation has its own declaration now:
-a frame source states `SourceCapabilities` — the frame kinds it can
+a renderer states `SourceCapabilities` — the frame kinds it can
 produce on this platform (`FrameKinds`), its preferred `PresentMode`,
 the preferred representation's `FrameFormat` and the frames' `ColorSpace`
 — the host asks before paying for a handoff, and CPU readback is always

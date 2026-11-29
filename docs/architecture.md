@@ -9,7 +9,7 @@ application that already owns a renderer (Vulkan, Metal, a custom engine)
 hands the library frames, and the library puts them on screen. The native
 view, composition, the zero-copy transport and its fence, DPI, visibility,
 back pressure, input, statistics and lifecycle are the library's side of
-the contract. The renderer's side is one trait, `FrameSource`.
+the contract. The renderer's side is one trait, `Renderer`.
 
 The library also ships a renderer of its own. An application with no renderer
 implements `Scene`, a small draw vocabulary (procedural meshes, line segments,
@@ -64,15 +64,15 @@ nsh-render-web   ──> nsh-render-core and nsh-render-component (the
   `renderer` (on by default) enables the backend, today `wgpu`, which pulls
   in `nsh-render-runtime`, `nsh-render-scene`, `nsh-render-wgpu` and the
   raw `wgpu` re-export; built with no default features the facade is the
-  bridge contract alone, with `register_source` as the only registration
+  bridge contract alone, with `register_renderer` as the only registration
   entry point. It is the only crate that pairs a backend with a platform:
   `register_scene` is the application-facing entry, takes
   backend-neutral `RenderOptions` and a neutral `scene::Scene`, builds the
   backend's device domain, wraps the scene in `NeutralScene` and hands the
   platform's `register` a `RuntimeSource` over
-  `WgpuRuntime<NeutralScene<S>>`; `register_wgpu` is the backend-typed
-  escape hatch for a custom `WgpuScene`; `register_source` registers a
-  bring-your-own-renderer `FrameSource` below the scene layer, in the
+  `WgpuRuntime<NeutralScene<S>>`; `register_wgpu_scene` is the backend-typed
+  escape hatch for a custom `WgpuScene`; `register_renderer` registers a
+  bring-your-own-renderer `Renderer` below the scene layer, in the
   platform's `Components` on macOS and Windows and in the web table on
   wasm. `components!` is the registration macro: one body at the
   application crate's root, taking `&nsh_render::Components` (the
@@ -80,12 +80,12 @@ nsh-render-web   ──> nsh-render-core and nsh-render-component (the
   `#[native_components]` entries the generated native hosts call and one
   `__nsh_render_components_web` entry the crate's `#[native_module]`
   calls with its `Registry`, so the crate names no `nsh-platform-*`
-  crate. A native-only entry point (`register_scene`, `register_wgpu`)
+  crate. A native-only entry point (`register_scene`, `register_wgpu_scene`)
   sits under `#[cfg(not(target_arch = "wasm32"))]` in a body that now
   compiles on every presenter target.
 - **`nsh-render-core`** is the bridge contract and the wire vocabulary. It
   depends only on `serde_json`; it does not depend on wgpu, NSH or a
-  platform. It owns the frame-source interface (`FrameSource`, `FrameClock`,
+  platform. It owns the renderer interface (`Renderer`, `FrameClock`,
   `SourceCapabilities`, `FrameKinds`, `SourceView`, `ViewBinding`,
   `AttachedView`), the presenter interface (`Frame`, `FrameDelivery`,
   `FrameOutlet`, `FrameSink`, `SharedSurface`, `SharedFrame`, `TexturePool`,
@@ -96,7 +96,7 @@ nsh-render-web   ──> nsh-render-core and nsh-render-component (the
   sources never name the scene vocabulary (enforced, I6).
 - **`nsh-render-runtime`** is the hosting contract between the facade and
   a clock-driven, worker-per-view backend: `Runtime`, `ViewHandle`,
-  `RuntimeSource` (the adapter from a `Runtime` to a `FrameSource`), the
+  `RuntimeSource` (the adapter from a `Runtime` to a `Renderer`), the
   hosted-renderer family's options (`RenderOptions`, `AdapterPreference`)
   and the texel-readback service (`ReadbackRequest`, `ReadbackResult`).
   `Runtime::Content` is content-agnostic. It depends on the bridge
@@ -143,11 +143,11 @@ nsh-render-web   ──> nsh-render-core and nsh-render-component (the
   capture environment variables are native-only.
 - **`nsh-render-macos` / `nsh-render-windows`** own the NSH component, the
   native view/window, the display side of the presenter, the platform clock
-  and input mapping. Both are generic over `S: FrameSource` and register
-  any frame source; they depend on the contract only, never on a backend.
+  and input mapping. Both are generic over `S: Renderer` and register
+  any renderer; they depend on the contract only, never on a backend.
 - **`nsh-render-web`** is the web host, gated to `target_arch = "wasm32"`.
-  Its presenter is the host side of the frame-source interface written
-  against the contract alone: it attaches one `FrameSource` per view, arms a
+  Its presenter is the host side of the renderer interface written
+  against the contract alone: it attaches one `Renderer` per view, arms a
   `requestAnimationFrame` clock only while the view is visible and
   non-empty, forwards visibility (the page's and the element's), resize,
   `devicePixelRatio` as the scale factor, the frame-rate cap and shutdown to
@@ -203,7 +203,7 @@ crates/nsh-render-core/src/
                       FrameSink, SharedSurface, SharedFrame, TexturePool,
                       AdapterLuid, SharedHandles, TARGET_SLOTS
   event.rs            EventSink, RenderEvent
-  source.rs           FrameSource, FrameClock, SourceCapabilities,
+  source.rs           Renderer, FrameClock, SourceCapabilities,
                       FrameKinds, SourceView, ViewBinding, AttachedView
   presentation.rs     PresentMode, ColorSpace, AlphaMode, FrameFormat
                       (wire values unchanged)
@@ -281,20 +281,20 @@ crates/nsh-render-web/src/      lib.rs (crate documentation, re-exports;
 neutral scene vocabulary, picking, and the backends that rasterise it
 (`nsh-render-scene-wgpu`, `nsh-render-cpu`), driven by `nsh-render-wgpu`'s
 device domain and workers. The second is a way to display frames, and the
-frame-source interface (`nsh-render-core/src/source.rs`) is its public
-contract: a `FrameSource` produces `nsh_render_core::Frame` values for a
+renderer interface (`nsh-render-core/src/source.rs`) is its public
+contract: a `Renderer` produces `nsh_render_core::Frame` values for a
 view, and a platform host shows them. The scene vocabulary sits above the
 interface and never leaks into it: a user who brings their own renderer
 (Vulkan, Metal, a custom engine) implements the contract and never meets
 a `Scene`, a `DrawId` or a `WgpuScene`. A platform crate
-never names a backend type, so `register<S: FrameSource>` and the host
+never names a backend type, so `register<S: Renderer>` and the host
 structs are generic over the source alone.
 
 ### The two roles
 
-- **The source** implements `FrameSource`. It declares what it can deliver
+- **The source** implements `Renderer`. It declares what it can deliver
   (`SourceCapabilities`) and who owns its clock (`FrameClock`), and it
-  attaches one `SourceView` per view through `FrameSource::attach`, which
+  attaches one `SourceView` per view through `Renderer::attach`, which
   hands it a `ViewBinding`: the view's `FrameOutlet`, its event sink, and
   its size and scale at attach.
 - **The host** owns the view, the presenter and — for a driven source —
@@ -306,12 +306,12 @@ structs are generic over the source alone.
 
 ### The two clock owners
 
-A source is either *driven* or *pushing*, declared by `FrameSource::clock`:
+A source is either *driven* or *pushing*, declared by `Renderer::clock`:
 
 - **Driven** — the platform ticks it. The wgpu backend is this: the macOS
   host arms one display link per visible view, the Windows host runs one
   clock thread per source paced on the compositor, and both call
-  `FrameSource::tick`; the source renders then. A driven source's own
+  `Renderer::tick`; the source renders then. A driven source's own
   target pool is the production brake the backpressure rule below names,
   so it hands frames to `FrameOutlet::present`.
 - **Pushing** — the renderer owns its loop. The host never ticks it: it is
@@ -374,8 +374,8 @@ shared clock and `update` carries the view's ordered updates.
 wraps a `Runtime` and a content factory, reports `FrameClock::Driven`, and
 its `attach` spawns the worker, applies the binding's size and scale, and
 returns the control channel plus the view's update sink. The facade's
-`register_scene` and `register_wgpu` build that bridge;
-`register_source` takes a bare `FrameSource` directly.
+`register_scene` and `register_wgpu_scene` build that bridge;
+`register_renderer` takes a bare `Renderer` directly.
 
 `AttachedView.updates` is the bridge's update channel, open to every
 source: a source that returns a sink (`AttachedView::new(view)
@@ -392,7 +392,7 @@ an opaque Apple `SharedSurface` valid for the present call, or a Windows
 
 A Vulkan, Metal or custom-engine user, step by step:
 
-1. Implement `FrameSource` for the engine: `capabilities` (start with
+1. Implement `Renderer` for the engine: `capabilities` (start with
    `SourceCapabilities::default()` — CPU readback, RGBA8, sRGB — and add
    a zero-copy kind when a platform presenter for it exists), `clock`
    (`Pushing` for an engine with its own loop, `Driven` to be ticked) and
@@ -412,7 +412,7 @@ A Vulkan, Metal or custom-engine user, step by step:
    `None`), render, and hand both to `outlet.deliver`. A driven source
    renders on `tick` instead and presents with `outlet.present`.
 4. Register it in the crate's one `components!` body:
-   `nsh_render::register_source(components, name, source)`, with the body
+   `nsh_render::register_renderer(components, name, source)`, with the body
    taking `&nsh_render::Components`. On the web the crate's
    `#[native_module]` calls `__nsh_render_components_web(registry)`, the
    entry the macro stamps, so the same registration reaches the
@@ -425,13 +425,13 @@ engine for a CPU gradient loop):
 ```rust
 use std::sync::Arc;
 use nsh_render::{
-    AttachedView, Frame, FrameClock, FrameSource, PhysicalSize, RenderFrame,
+    AttachedView, Frame, FrameClock, Renderer, PhysicalSize, RenderFrame,
     SourceCapabilities, SourceView, ViewBinding,
 };
 
 struct Vulkan; // the engine the application already owns
 
-impl FrameSource for Vulkan {
+impl Renderer for Vulkan {
     fn capabilities(&self) -> SourceCapabilities { SourceCapabilities::default() }
     fn clock(&self) -> FrameClock { FrameClock::Pushing }
     fn attach(&self, binding: ViewBinding) -> AttachedView {
@@ -448,7 +448,7 @@ impl SourceView for VulkanView {
 }
 
 nsh_render::components!(fn register(components: &nsh_render::Components) {
-    nsh_render::register_source(components, "app.viewport", Vulkan);
+    nsh_render::register_renderer(components, "app.viewport", Vulkan);
 });
 ```
 
@@ -464,7 +464,7 @@ Six methods, two structs, one registration. No serial, no generation, no
 id, no platform cfg.
 
 The interface is proven without a GPU backend
-(`crates/nsh-render-component/tests/frame_source.rs`): a driven and a
+(`crates/nsh-render-component/tests/renderer.rs`): a driven and a
 pushing source depending on nothing but the contract produce CPU frames
 through the same gated sink the platform hosts build, exercising
 capabilities, backpressure, release, hidden views, resize and both clock
@@ -625,7 +625,7 @@ passes per frame. These are rendering features, not part of this interface: road
 items 8-10 own the ones already planned (capability negotiation, hover
 pick/box select and the input model), and custom shaders stay the escape
 hatch's job. An application that needs them today writes a `WgpuScene` and
-registers it with `register_wgpu`.
+registers it with `register_wgpu_scene`.
 
 ## GPU lifetime and ownership
 
@@ -805,7 +805,7 @@ this class of break reaches CI and not the local run.
 - Platform and component crates speak the contract only: a backend type
   (`WgpuDeviceDomain`, `WgpuHandle`, `SharedTexturePool`) must not appear
   there. The facade is the one place that pairs them.
-- Platform hosts consume `FrameSource` and nothing above it: the scene
+- Platform hosts consume `Renderer` and nothing above it: the scene
   vocabulary (`Scene`, `DrawId`, `WgpuScene`) must not appear below the
   interface, and a bare source's host drops the business updates it has no
   update sink for.

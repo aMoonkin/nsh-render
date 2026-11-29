@@ -3,7 +3,7 @@
 //! The web runtime has no `#[native_components]` entries: it serves each
 //! application crate's one `#[native_module]` UI set, classes included, and
 //! TSX reaches it by specifier. This module hangs the source registry on
-//! that seam: [`Components`] collects `name -> FrameSource` the way the
+//! that seam: [`Components`] collects `name -> Renderer` the way the
 //! native registries do, `finish` puts the [`RenderHost`] class into the UI
 //! set's [`Registry`] and the sources into one module-wide table, and the
 //! class builds a [`WebPresenter`] per mounted view from the shared source.
@@ -25,15 +25,15 @@ use nsh_render_component::{
     HostProp, PointerAdapter, PreSpawnMessage, PreSpawnQueue, forward_event,
 };
 use nsh_render_core::{
-    EventSink, FrameSource, JsonValue, Modifiers, RenderError, RenderEvent, RenderInput,
-    RenderUpdate, protocol::codes,
+    EventSink, JsonValue, Modifiers, RenderError, RenderEvent, RenderInput, RenderUpdate, Renderer,
+    protocol::codes,
 };
 
 use crate::presenter::{PresentedFrame, WebPresenter, WebSurface};
 
 /// A source the table holds type-erased: one registered instance serves
 /// every view of its name, as on the native hosts.
-type RegisteredSource = Arc<dyn FrameSource>;
+type RegisteredSource = Arc<dyn Renderer>;
 
 /// The app's registered sources, read by [`RenderHost::new`]. The browser
 /// runs one thread, but the source is `Send + Sync` by contract, so a plain
@@ -72,17 +72,17 @@ impl Components {
     ///
     /// When the registry holds `name` already.
     #[track_caller]
-    pub fn register_source<S: FrameSource>(&self, name: &'static str, source: S) {
+    pub fn register_renderer<S: Renderer>(&self, name: &'static str, source: S) {
         self.register_erased(name, Arc::new(source));
     }
 
-    /// [`Self::register_source`] for a source the caller already holds
+    /// [`Self::register_renderer`] for a source the caller already holds
     /// erased.
     #[track_caller]
     pub fn register_erased(&self, name: &'static str, source: RegisteredSource) {
         let mut sources = self.sources.borrow_mut();
         if sources.iter().any(|(registered, _)| &**registered == name) {
-            panic!("a frame source is registered as `{name}` already: component names are unique");
+            panic!("a renderer is registered as `{name}` already: component names are unique");
         }
         sources.push((Arc::from(name), source));
     }
@@ -102,7 +102,7 @@ impl Components {
         for (name, source) in sources {
             if global.iter().any(|(registered, _)| *registered == name) {
                 panic!(
-                    "a frame source is registered as `{name}` already: component names are \
+                    "a renderer is registered as `{name}` already: component names are \
                      unique across the app's UI sets"
                 );
             }

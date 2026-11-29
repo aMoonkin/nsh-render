@@ -1,4 +1,4 @@
-//! The minimal frame source: one viewport, a driven source and CPU
+//! The minimal renderer: one viewport, a driven source and CPU
 //! gradient frames. The crate builds against the facade with no default
 //! features, so the graph holds the bridge contract alone; registration
 //! is one `components!` body.
@@ -20,7 +20,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use nsh_render::{
-    AttachedView, Frame, FrameClock, FrameOutlet, FrameSource, PhysicalSize, RenderFrame,
+    AttachedView, Frame, FrameClock, FrameOutlet, PhysicalSize, RenderFrame, Renderer,
     SourceCapabilities, SourceView, ViewBinding,
 };
 
@@ -34,7 +34,7 @@ struct Gradient {
     views: Mutex<Vec<Arc<GradientView>>>,
 }
 
-impl FrameSource for Gradient {
+impl Renderer for Gradient {
     fn capabilities(&self) -> SourceCapabilities {
         // CPU frames everywhere: the default is the whole capability set.
         SourceCapabilities::default()
@@ -113,6 +113,6 @@ fn native(registry: &mut Registry) {
 // One registration body for macOS, Windows and the web.
 nsh_render::components!(
     fn register(components: &nsh_render::Components) {
-        nsh_render::register_source(components, "app.viewport", Gradient::default());
+        nsh_render::register_renderer(components, "app.viewport", Gradient::default());
     }
 );

@@ -7,8 +7,8 @@ use std::{
 };
 
 use nsh_render_core::{
-    EventSink, FrameClock, FrameKinds, FrameOutlet, FrameSink, FrameSource as _, PhysicalSize,
-    PresentMode, RenderError, RenderUpdate, SourceCapabilities, ViewBinding,
+    EventSink, FrameClock, FrameKinds, FrameOutlet, FrameSink, PhysicalSize, PresentMode,
+    RenderError, RenderUpdate, Renderer as _, SourceCapabilities, ViewBinding,
 };
 use nsh_render_runtime::{RenderOptions, Runtime as _, RuntimeSource, ViewHandle};
 use nsh_render_scene::{
@@ -259,7 +259,7 @@ fn a_hidden_view_answers_none_instead_of_nothing() {
 }
 
 /// A scene counting its frames and the prop names it heard, for the
-/// frame-source interface test.
+/// renderer interface test.
 struct CountingScene {
     frames: Arc<Mutex<usize>>,
     heard: Arc<Mutex<Vec<String>>>,

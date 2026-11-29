@@ -19,9 +19,9 @@ use nsh_render_component::{
     gated_frame_sink,
 };
 use nsh_render_core::{
-    AdapterLuid, AttachedView, EventSink, Frame, FrameClock, FrameDelivery, FrameOutlet,
-    FrameSource, Modifiers, PhysicalSize, RenderError, RenderEvent, RenderInput, RenderUpdate,
-    TexturePool, ViewBinding,
+    AdapterLuid, AttachedView, EventSink, Frame, FrameClock, FrameDelivery, FrameOutlet, Modifiers,
+    PhysicalSize, RenderError, RenderEvent, RenderInput, RenderUpdate, Renderer, TexturePool,
+    ViewBinding,
     protocol::{codes, events},
 };
 use serde_json::{Value as JsonValue, json};
@@ -37,7 +37,7 @@ use nsh_platform_windows::windows::Win32::Graphics::DirectComposition::{
     IDCompositionDesktopDevice, IDCompositionVisual2,
 };
 
-pub(crate) struct WindowsHost<S: FrameSource> {
+pub(crate) struct WindowsHost<S: Renderer> {
     /// Set false before the source's view shuts down: no frame callback may
     /// invalidate the window after that.
     alive: Arc<AtomicBool>,
@@ -62,7 +62,7 @@ pub(crate) struct WindowsHost<S: FrameSource> {
     /// The viewport's content when it is composed, made by the first
     /// placement: the visuals the window stacks and the surface they show.
     composed: RefCell<Option<ComposedPresenter>>,
-    /// The frame source this viewport belongs to, kept so the first
+    /// The renderer this viewport belongs to, kept so the first
     /// `draw` can pin it to the host's adapter before any device exists.
     source: Arc<S>,
     /// Everything needed to attach the source's view, taken by the first
@@ -82,7 +82,7 @@ pub(crate) struct WindowsHost<S: FrameSource> {
     events: EventSink,
 }
 
-impl<S: FrameSource> WindowsHost<S> {
+impl<S: Renderer> WindowsHost<S> {
     pub(crate) fn new(context: ComponentContext, source: Arc<S>) -> Self {
         let alive = Arc::new(AtomicBool::new(true));
         let latest: Arc<Mutex<Option<FrameDelivery>>> = Arc::new(Mutex::new(None));
@@ -361,7 +361,7 @@ impl<S: FrameSource> WindowsHost<S> {
         // device restart changes the generation: the old generation's content
         // is dropped first, so a failed hand-over never shows it. The
         // delivery is dropped at the end of this call: that drop is the
-        // release a frame source's backpressure waits on.
+        // release a renderer's backpressure waits on.
         let delivery = self.latest.lock().unwrap_or_else(|e| e.into_inner()).take();
         let Some(delivery) = delivery else {
             return;
@@ -466,7 +466,7 @@ fn deliver_message(attached: &AttachedView, message: PreSpawnMessage) {
     }
 }
 
-impl<S: FrameSource> Drop for WindowsHost<S> {
+impl<S: Renderer> Drop for WindowsHost<S> {
     fn drop(&mut self) {
         // No frame callback may invalidate the window after this.
         self.alive.store(false, Ordering::Release);
@@ -481,7 +481,7 @@ impl<S: FrameSource> Drop for WindowsHost<S> {
     }
 }
 
-impl<S: FrameSource> NativeComponent for WindowsHost<S> {
+impl<S: Renderer> NativeComponent for WindowsHost<S> {
     fn composed(&self) -> bool {
         self.compose
     }

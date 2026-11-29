@@ -1,12 +1,12 @@
 //! The hosting contract between the `nsh-render` facade and a clock-driven,
 //! worker-per-view backend.
 //!
-//! `nsh-render-core`'s frame-source interface is the display half of the
+//! `nsh-render-core`'s renderer interface is the display half of the
 //! contract: anything that can produce frames for a view. This crate is the
 //! layer above it — a [`Runtime`] is a renderer of its own: it owns a
 //! device domain, spawns one worker per view and consumes the ordered
-//! updates and input a bare frame source never sees. A platform host drives
-//! a `FrameSource`, never a `Runtime` directly; [`RuntimeSource`] adapts
+//! updates and input a bare renderer never sees. A platform host drives
+//! a `Renderer`, never a `Runtime` directly; [`RuntimeSource`] adapts
 //! any `Runtime` and its content factory into one.
 //!
 //! A runtime spawns one [`ViewHandle`] per view, ticks the runtime's shared

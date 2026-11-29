@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use nsh_core::prelude::*;
 use nsh_render::{
-    AttachedView, Frame, FrameClock, FrameSource, PhysicalSize, RenderError, RenderEvent,
-    RenderFrame, SourceCapabilities, SourceView, ViewBinding,
+    AttachedView, Frame, FrameClock, PhysicalSize, RenderError, RenderEvent, RenderFrame, Renderer,
+    SourceCapabilities, SourceView, ViewBinding,
 };
 
 pub mod renderer;
@@ -35,7 +35,7 @@ use renderer::VulkanRenderer;
 /// The source: one Vulkan renderer per attached view.
 pub struct Vulkan;
 
-impl FrameSource for Vulkan {
+impl Renderer for Vulkan {
     fn capabilities(&self) -> SourceCapabilities {
         // The frames are copied out of the device: CPU readback, RGBA8, sRGB.
         SourceCapabilities::readback()
@@ -162,6 +162,6 @@ fn native(registry: &mut Registry) {
 // One registration body for both native platforms.
 nsh_render::components!(
     fn register(components: &nsh_render::Components) {
-        nsh_render::register_source(components, "vulkan.viewport", Vulkan);
+        nsh_render::register_renderer(components, "vulkan.viewport", Vulkan);
     }
 );

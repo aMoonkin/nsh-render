@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nsh_render::{
-    EventSink, Frame, FrameDelivery, FrameOutlet, FrameSink, FrameSource, PhysicalSize, ViewBinding,
+    EventSink, Frame, FrameDelivery, FrameOutlet, FrameSink, PhysicalSize, Renderer, ViewBinding,
 };
 use nsh_render_component::gated_frame_sink;
 use nsh_vello_source_native::Vello;

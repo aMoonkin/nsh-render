@@ -343,7 +343,7 @@ impl FrameDelivery {
     }
 }
 
-/// Where a frame source hands its frames to a host.
+/// Where a renderer hands its frames to a host.
 ///
 /// The outlet wraps the presenter's [`FrameSink`] with the ledger that
 /// counts the deliveries the host still holds. Two delivery styles share

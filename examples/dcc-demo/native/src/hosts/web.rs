@@ -2,7 +2,7 @@
 //! per `<Image>` and registers the frame and error callbacks on. The class
 //! is wiring only: it builds the scene, hands it to `nsh-render-web`'s
 //! runtime through `RuntimeSource` and attaches the source to the
-//! presenter — the host side of the frame-source interface, exactly as the
+//! presenter — the host side of the renderer interface, exactly as the
 //! macOS and Windows hosts drive theirs. The presenter owns the driven
 //! clock and the PNG presentation; the class only reports the view's size,
 //! intersection and continuous mode and forwards the ordered updates. Off

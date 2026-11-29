@@ -1,7 +1,7 @@
-//! The frame-source interface: anything that can produce frames for a view.
+//! The renderer interface: anything that can produce frames for a view.
 //!
 //! `nsh-render` has two halves. The first is a way to display frames, and
-//! this module is its public contract: a [`FrameSource`] produces
+//! this module is its public contract: a [`Renderer`] produces
 //! [`crate::Frame`] values for a view, and a platform host shows them. The
 //! second is a renderer of its own — the neutral scene vocabulary, picking,
 //! and the backends that rasterise it. The scene vocabulary sits above the
@@ -11,11 +11,11 @@
 //!
 //! # The two roles
 //!
-//! - **The source** implements [`FrameSource`]. It declares what it can
+//! - **The source** implements [`Renderer`]. It declares what it can
 //!   deliver ([`SourceCapabilities`]) and who owns its clock
 //!   ([`FrameClock`]), and it attaches one [`SourceView`] per view through
-//!   [`FrameSource::attach`]. Those three are the required methods;
-//!   everything else on the trait is a default — even [`FrameSource::id`],
+//!   [`Renderer::attach`]. Those three are the required methods;
+//!   everything else on the trait is a default — even [`Renderer::id`],
 //!   the diagnostics label, which a bare source never writes by hand.
 //! - **The host** owns the view, the presenter and — for a driven source —
 //!   the clock. It asks for the capabilities before paying for a handoff,
@@ -29,7 +29,7 @@
 //! A source is either *driven* or *pushing*:
 //!
 //! - **Driven** — the platform ticks it. The wgpu backend is this: the
-//!   host arms a display link, calls [`FrameSource::tick`], and the source
+//!   host arms a display link, calls [`Renderer::tick`], and the source
 //!   renders then. Its own target pool is the production brake the
 //!   contract names, so it hands frames to [`FrameOutlet::present`].
 //! - **Pushing** — the renderer owns its loop. The host tells it
@@ -56,7 +56,7 @@
 //!
 //! # A minimal pushing source
 //!
-//! Six methods across two traits — three on [`FrameSource`], three on
+//! Six methods across two traits — three on [`Renderer`], three on
 //! [`SourceView`] — and one registration: the loop refinements and the
 //! diagnostics label are the traits' defaults.
 //!
@@ -64,14 +64,14 @@
 //! use std::sync::Arc;
 //!
 //! use nsh_render_core::{
-//!     AttachedView, Frame, FrameClock, FrameSource, PhysicalSize, RenderFrame,
+//!     AttachedView, Frame, FrameClock, Renderer, PhysicalSize, RenderFrame,
 //!     SourceCapabilities, SourceView, ViewBinding,
 //! };
 //!
 //! /// A renderer the application already owns (a Vulkan engine, say).
 //! struct Engine;
 //!
-//! impl FrameSource for Engine {
+//! impl Renderer for Engine {
 //!     fn capabilities(&self) -> SourceCapabilities {
 //!         // CPU frames on every platform, the portable declaration.
 //!         SourceCapabilities::default()
@@ -126,7 +126,7 @@ use crate::AdapterLuid;
 #[non_exhaustive]
 pub enum FrameClock {
     /// The platform ticks the source: the host arms its display clock and
-    /// the source renders when [`FrameSource::tick`] fires.
+    /// the source renders when [`Renderer::tick`] fires.
     #[default]
     Driven,
     /// The renderer owns its loop: the host reports visibility, size and
@@ -289,7 +289,7 @@ impl Default for SourceCapabilities {
     }
 }
 
-/// One view's end of a frame source: the control channel the host drives.
+/// One view's end of a renderer: the control channel the host drives.
 ///
 /// The methods are state, not messages — a host writes them and the source
 /// reads the same values, so no control change can be lost to a full
@@ -388,7 +388,7 @@ impl AttachedView {
 /// source by this contract and never by its renderer. A content-driven
 /// backend crosses it through `nsh-render-runtime`'s `RuntimeSource`; a
 /// renderer of its own implements it directly.
-pub trait FrameSource: Send + Sync + 'static {
+pub trait Renderer: Send + Sync + 'static {
     /// What this source can deliver for a view on this platform.
     fn capabilities(&self) -> SourceCapabilities;
 

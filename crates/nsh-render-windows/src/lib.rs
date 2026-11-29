@@ -22,7 +22,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub use nsh_platform_windows::Components;
-use nsh_render_core::FrameSource;
+use nsh_render_core::Renderer;
 
 mod capture;
 mod clock;
@@ -30,10 +30,10 @@ mod composed;
 mod host;
 mod presenter;
 
-/// Registers a frame source as an NSH native component: every mounted view
-/// attaches to the source through the [`FrameSource`] contract and shows
+/// Registers a renderer as an NSH native component: every mounted view
+/// attaches to the source through the [`Renderer`] contract and shows
 /// the frames it produces.
-pub fn register<S: FrameSource>(components: &Components, name: &'static str, source: S) {
+pub fn register<S: Renderer>(components: &Components, name: &'static str, source: S) {
     let source = Arc::new(source);
     components.register(
         name,

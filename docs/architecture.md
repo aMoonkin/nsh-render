@@ -155,7 +155,7 @@ nsh-render-web   ──> nsh-render-core and nsh-render-component (the
   `devicePixelRatio` as the scale factor, the frame-rate cap and shutdown to
   the `SourceView`, reports statistics and events through the same
   `EventSink` the native hosts use, and presents each `Frame::Readback` as a
-  PNG data URL. `Components` is the web counterpart of the native platform
+  PNG bytes shown through a Blob URL. `Components` is the web counterpart of the native platform
   registries: the app's `components!` body fills it, `finish` installs the
   `RenderHost` class in the crate's `#[native_module]` UI set and publishes
   the sources to it, and TSX's `renderComponent` mounts one `RenderHost`
@@ -267,7 +267,7 @@ crates/nsh-render-web/src/      lib.rs (crate documentation, re-exports;
                                 empty off wasm32)
                                 presenter.rs (WebPresenter: attach and
                                 attach_erased, rAF clock, visibility, resize,
-                                scale, rate cap, shutdown, PNG data-URL
+                                scale, rate cap, shutdown, PNG-bytes
                                 presentation)
                                 components.rs (Components: the source table
                                 and finish; RenderHost: the TSX-mounted

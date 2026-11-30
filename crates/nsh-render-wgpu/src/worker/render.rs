@@ -2,13 +2,19 @@
 
 use std::time::Instant;
 
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "windows",
+    feature = "readback-frames"
+))]
+use nsh_render_core::Frame;
 #[cfg(feature = "readback-frames")]
 use nsh_render_core::RenderFrame;
 #[cfg(target_os = "windows")]
 use nsh_render_core::SharedFrame;
 #[cfg(target_vendor = "apple")]
 use nsh_render_core::SharedSurface;
-use nsh_render_core::{Frame, RenderError, protocol::codes};
+use nsh_render_core::{RenderError, protocol::codes};
 
 use super::Worker;
 use super::generation::stats_snapshot;
@@ -31,6 +37,19 @@ impl<S: WgpuScene> Worker<S> {
 
     /// Delivers completed frames of the current generation and returns the
     /// restart cause when a frame completion failed.
+    ///
+    /// A target with no frame representation (Linux, until its presenter
+    /// lands) builds no pool — `build_slots` fails there — so the delivery
+    /// below never runs; the `allow` covers the code that exists only to
+    /// keep this function total on such a build.
+    #[cfg_attr(
+        not(any(
+            target_vendor = "apple",
+            target_os = "windows",
+            feature = "readback-frames"
+        )),
+        allow(unreachable_code, unused_variables)
+    )]
     pub(crate) fn collect_completed(&mut self) -> Option<RenderError> {
         let generation = self.generation.as_mut()?;
         let mut cause = None;

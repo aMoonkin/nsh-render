@@ -195,6 +195,10 @@ impl TargetPool {
         })
     }
 
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "windows")),
+        allow(unused_variables) // no zero-copy slot exists on this target
+    )]
     fn build_slots(
         device: &wgpu::Device,
         size: PhysicalSize,

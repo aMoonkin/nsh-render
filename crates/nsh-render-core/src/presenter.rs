@@ -33,7 +33,11 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 
 use crate::PhysicalSize;
-#[cfg(any(target_arch = "wasm32", feature = "readback-frames"))]
+#[cfg(any(
+    target_os = "linux",
+    target_arch = "wasm32",
+    feature = "readback-frames"
+))]
 use crate::RenderFrame;
 
 /// The number of target slots in every presenter's pool: enough frames in
@@ -253,7 +257,17 @@ pub struct SharedFrame {
 #[non_exhaustive]
 pub enum Frame {
     /// Pixels copied out of the GPU.
-    #[cfg(any(target_arch = "wasm32", feature = "readback-frames"))]
+    ///
+    /// Present on the web, where the browser is the only thing that can take
+    /// pixels, and on Linux, which has no zero-copy presenter yet — so CPU
+    /// frames are the only kind a Linux source can hand over. Native Apple
+    /// and Windows builds drop it unless `readback-frames` is enabled for
+    /// tests.
+    #[cfg(any(
+        target_os = "linux",
+        target_arch = "wasm32",
+        feature = "readback-frames"
+    ))]
     Readback(RenderFrame),
     /// A Metal-rendered surface, valid for the duration of the call.
     #[cfg(target_vendor = "apple")]
@@ -267,7 +281,11 @@ impl Frame {
     /// The frame's physical extent.
     pub fn size(&self) -> PhysicalSize {
         match self {
-            #[cfg(any(target_arch = "wasm32", feature = "readback-frames"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_arch = "wasm32",
+                feature = "readback-frames"
+            ))]
             Self::Readback(frame) => frame.size,
             #[cfg(target_vendor = "apple")]
             Self::Surface(surface) => surface.size(),

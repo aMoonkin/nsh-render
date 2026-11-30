@@ -30,7 +30,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_MEMORY_POOL_UNKNOWN, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER,
     D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
     D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
     D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ,
     D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -382,6 +383,11 @@ fn create_slot(
         )
     }
     .map_err(|error| windows_error("cannot create an upload list", error))?;
+    // The list comes back recording: close it, or the allocator cannot be
+    // reset before the first upload (E_FAIL on `Reset`).
+    // SAFETY: closing a list that has recorded nothing.
+    unsafe { list.Close() }
+        .map_err(|error| windows_error("cannot close the upload list", error))?;
     let _ = row_size;
     Ok(Slot {
         texture,
@@ -428,7 +434,13 @@ fn texture_desc(size: PhysicalSize) -> D3D12_RESOURCE_DESC {
             Quality: 0,
         },
         Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-        Flags: D3D12_RESOURCE_FLAG_NONE,
+        // The same flags the wgpu backend's shared pool uses: a D3D11 device
+        // opens a D3D12 texture only when it allows simultaneous access, and
+        // the render-target flag keeps the resource in the shareable shape
+        // the interop path expects (`OpenSharedResource1` answers
+        // `E_INVALIDARG` otherwise).
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
+            | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
         ..Default::default()
     }
 }

@@ -38,6 +38,7 @@ function App() {
       </View>
       <Viewport
         style={{ flex: 1 }}
+        onError={({ message }: { message: string }) => line.set(`error · ${message}`)}
         onFrameStats={({ presentMode, effectiveRate, readbackBytes }: FrameStats) =>
           line.set(
             `${presentMode} · ${effectiveRate.toFixed(0)} fps · ${(

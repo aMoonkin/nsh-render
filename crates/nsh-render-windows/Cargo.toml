@@ -13,3 +13,16 @@ nsh-render-core.workspace = true
 nsh-render-component.workspace = true
 png.workspace = true
 serde_json.workspace = true
+# The CPU-frame uploader: a D3D12 device, shared textures and shared fences.
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+] }
+
+[features]
+# Test-only: the presenter can report a CPU-readback frame's statistics.
+readback-frames = ["nsh-render-core/readback-frames"]

@@ -8,3 +8,10 @@ license.workspace = true
 
 [dependencies]
 serde_json.workspace = true
+
+[features]
+# The CPU-readback frame variant exists only where the browser presents it
+# (wasm) or where a test needs to construct one. A native production build
+# has no way to name a readback frame, so a GPU source cannot quietly hand
+# the presenter CPU pixels.
+readback-frames = []

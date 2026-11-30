@@ -73,8 +73,16 @@ And the loop, inside the engine:
 ```rust
 let Some(lease) = outlet.acquire() else { continue }; // backpressure
 let pixels = engine.render(size);
-outlet.deliver(lease, Frame::Readback(RenderFrame::new(pixels, size)));
+// A CPU engine uses the framework's one upload; a GPU engine hands over its
+// own Frame::Surface (macOS) or Frame::Shared over its TexturePool (Windows).
+let frame = nsh_render::cpu::shared(size, &pixels)?; // macOS: cpu::surface
+outlet.deliver(lease, frame);
 ```
+
+A native build has one frame representation per platform. `Frame::Readback`
+exists only on the web or under the test-only `readback-frames` feature, so a
+GPU source that cannot export reports an error instead of quietly reading the
+frame back.
 
 Six methods across two traits (three on `Renderer`, three on
 `SourceView`), two structs and one registration. No serial, no
@@ -88,9 +96,12 @@ the web.
 Two examples take the interface past a fixture. `examples/vello-source`
 rasterises a vector scene on the CPU with `vello_cpu`, and
 `examples/vulkan-source` brings a real Vulkan device (its own instance,
-pipeline, offscreen image and readback) and delivers `Frame::Readback`
-frames from its own loop. The Vulkan one is the GPU shape. The device
-stays the application's and only the pixels cross the bridge.
+pipeline and offscreen image) and delivers frames from its own loop. On
+macOS it renders into an `IOSurface` imported through
+`VK_EXT_metal_objects` and hands the host a Metal-backed `Frame::Surface`;
+on Windows it exports its image as a shared D3D12 resource and delivers
+`Frame::Shared` with its own `TexturePool`. Either way the compositor shows
+the frame with no CPU copy. The device stays the application's.
 
 `FrameClock::Driven` means the host calls `tick(now, interval)` and the source
 draws then; the wgpu backend works this way. `Pushing` means the source keeps
@@ -210,11 +221,13 @@ const Viewport = renderComponent("app.viewport", {
 ## Platforms
 
 - macOS: the wgpu backend renders with Metal into retained IOSurfaces shown as
-  the layer's contents; CPU readback is the fallback. Each view has its own
-  display link with visibility scheduling and frame-rate caps.
+  the layer's contents. Each view has its own display link with visibility
+  scheduling and frame-rate caps. A target that cannot be an IOSurface is an
+  error; a CPU source's pixels are uploaded by the framework (`upload`).
 - Windows: the wgpu backend renders with D3D12 into shared textures composited
-  through a DirectComposition visual; CPU readback is the fallback. A
-  paint-gated clock paces the worker.
+  through a DirectComposition visual. A paint-gated clock paces the worker. A
+  target that cannot be a shared texture is an error; a CPU source's pixels
+  are uploaded by the framework (`upload`).
 - Web: the scene vocabulary renders with WebGPU into an offscreen target read
   back as PNG bytes shown through a Blob URL. The host is the same renderer interface the native
   platforms use — a `RuntimeSource` handed to a presenter written against the
@@ -234,11 +247,14 @@ recovery and PNG capture work on the native platforms.
 - No Linux presenter. `FrameKinds::DMA_BUF` is declared; no `Frame` carries
   one and nothing presents it.
 - No mobile targets.
-- The built-in wgpu backend already presents zero-copy: an IOSurface on Apple
-  platforms, a shared D3D12 texture on Windows. A third-party renderer can
-  hand over the same kinds (`Frame::Surface`, or `Frame::Shared` with its own
-  `TexturePool`), but no example does; `examples/vulkan-source` delivers CPU
-  readback.
+- Native presenters show zero-copy frames only: an IOSurface on Apple
+  platforms, a shared D3D12 texture on Windows. A GPU source must hand over
+  one of those (`Frame::Surface`, or `Frame::Shared` with its own
+  `TexturePool`); `examples/vulkan-source` demonstrates both. A CPU source
+  uses `nsh_render::cpu::surface` / `cpu::shared`, the framework's one upload,
+  reported as `upload`. `Frame::Readback` exists only on the web or under the
+  test-only `readback-frames` feature, and a target that cannot export is an
+  error, never a silent readback.
 - The scene vocabulary is small. No MSAA (a 4x request is granted 1x and
   reported as a downgrade), textures, blending, multiple passes or custom
   shaders. `register_wgpu_scene` with a `WgpuScene` is the escape hatch.

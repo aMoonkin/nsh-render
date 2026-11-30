@@ -1,7 +1,9 @@
 //! The NSH_RENDER_CAPTURE frame dump.
 
+#[cfg(feature = "readback-frames")]
 use nsh_render_core::RenderFrame;
 
+#[cfg(feature = "readback-frames")]
 pub(crate) fn capture_frame(path: &std::path::Path, frame: &RenderFrame) {
     let width = frame.size.width as usize;
     let height = frame.size.height as usize;

@@ -131,9 +131,11 @@ nsh-render-web   ──> nsh-render-core and nsh-render-component (the
   the backend-neutral `scene::Frame` draw list, rasterises it into
   premultiplied RGBA8 with a depth buffer, answers picks from a second
   rasterisation into a `u32` id buffer, and delivers
-  `nsh_render_core::Frame::Readback`. It depends only on the contract and
-  never on `nsh-render-wgpu`; it grants a sample count of 1 only and
-  documents that there is no neutral capability negotiation yet.
+  `nsh_render_core::Frame::Readback` (the contract's test/benchmark
+  representation, enabled by this crate's `readback-frames` feature). It
+  depends only on the contract and never on `nsh-render-wgpu`; it grants a
+  sample count of 1 only and documents that there is no neutral capability
+  negotiation yet.
 - **`nsh-render-component`** owns the native-component host rules shared by
   the platform presenters and the web host: host props, capture environment
   variables, event forwarding, the frame gate, the JS pointer state machine
@@ -333,12 +335,14 @@ view — `FrameKinds::READBACK`, `IOSURFACE`, `SHARED_TEXTURE` and
 `DMA_BUF` (declared for the contract's users; no `Frame` variant carries
 one until the Linux presenter lands) — plus its preferred `PresentMode`,
 the preferred representation's `FrameFormat` and the frames' `ColorSpace`.
-`SourceCapabilities::new` unions `READBACK` in unconditionally: the CPU
-fallback is never optional. The host asks before paying for a handoff; the
-ground truth of what a frame actually took stays in
-`RenderStats.present_mode` and `readback_bytes`, so a fallback is never
-mistaken for the zero-copy path. The wgpu backend derives its declaration
-from the granted target capabilities (`WgpuDeviceDomain::frame_capabilities`).
+`SourceCapabilities::new` stores the set as given: a native GPU source
+declares its platform's zero-copy kind, a CPU source declares `READBACK`,
+and the declaration never lists a kind the source cannot produce. The host
+asks before paying for a handoff; the ground truth of what a frame actually
+took stays in `RenderStats.present_mode` and `readback_bytes`, so a source
+is never mistaken for a path it did not take. The wgpu backend derives its
+declaration from the granted target capabilities
+(`WgpuDeviceDomain::frame_capabilities`).
 
 ### Backpressure and release
 
@@ -384,20 +388,33 @@ order — the same stream the built-in renderer's scenes receive — and a
 source that returns none (`AttachedView::new(view)`) has the host drop
 them.
 
-`Frame` has one variant per presentation path: CPU pixels (`Readback`),
-an opaque Apple `SharedSurface` valid for the present call, or a Windows
-`SharedFrame` carrying the pool, slot and produced-fence value.
+`Frame` has exactly one variant on a native platform: an opaque Apple
+`SharedSurface` valid for the present call, or a Windows `SharedFrame`
+carrying the pool, slot and produced-fence value. The CPU-pixel variant
+(`Readback`) exists only on the web and under the `readback-frames`
+feature (tests and the software backend), so a native presenter can never
+receive a frame it would have to copy. A GPU source that cannot export
+reports `FEATURE_UNAVAILABLE` instead of falling back.
+
+A CPU source does not construct a platform frame itself: it calls the
+framework's helper — `nsh_render::cpu::surface` on Apple,
+`nsh_render::cpu::shared` on Windows — which writes the pixels into
+presentation memory once and returns the zero-copy frame. The presenter
+reports that copy as `PresentMode::Upload` with `readbackBytes` set to the
+frame's bytes; a GPU source's frame reports `iosurface`/`sharedTexture`
+with `readbackBytes` 0.
 
 ### Bringing your own renderer
 
 A Vulkan, Metal or custom-engine user, step by step:
 
-1. Implement `Renderer` for the engine: `capabilities` (start with
-   `SourceCapabilities::default()` — CPU readback, RGBA8, sRGB — and add
-   a zero-copy kind when a platform presenter for it exists), `clock`
-   (`Pushing` for an engine with its own loop, `Driven` to be ticked) and
-   `attach` — the three required methods. `id` stays at its default, a
-   process-wide counter, because the label is diagnostics only.
+1. Implement `Renderer` for the engine: `capabilities` — a GPU engine
+   declares its platform's zero-copy kind (`SourceCapabilities::iosurface()`
+   or `shared_texture()`); a CPU engine declares
+   `SourceCapabilities::readback()` and uses the framework's upload helper —
+   plus `clock` (`Pushing` for an engine with its own loop, `Driven` to be
+   ticked) and `attach` — the three required methods. `id` stays at its
+   default, a process-wide counter, because the label is diagnostics only.
 2. In `attach`, retarget the engine at the view: keep the binding's
    `outlet`, `size` and `scale`, and return
    `AttachedView::new(view).with_updates(sink)` to receive the view's
@@ -457,7 +474,10 @@ And the loop, inside the engine:
 ```rust
 let Some(lease) = outlet.acquire() else { continue }; // backpressure
 let pixels = engine.render(size);
-outlet.deliver(lease, Frame::Readback(RenderFrame::new(pixels, size)));
+// A CPU engine uses the framework's one upload; a GPU engine hands over its
+// own Frame::Surface (macOS) or Frame::Shared over its TexturePool (Windows).
+let frame = nsh_render::cpu::shared(size, &pixels)?; // macOS: cpu::surface
+outlet.deliver(lease, frame);
 ```
 
 Six methods, two structs, one registration. No serial, no generation, no
@@ -473,9 +493,12 @@ interface in `crates/nsh-render-cpu/src/runtime/tests.rs`.
 
 Two runnable examples implement the interface over renderers they own:
 `examples/vello-source` draws a vector scene with `vello_cpu` on the CPU,
-and `examples/vulkan-source` owns a Vulkan instance and device, renders an
-offscreen image and delivers `Frame::Readback` — the GPU shape, with the
-device outside the bridge.
+and `examples/vulkan-source` owns a Vulkan instance and device and draws an
+offscreen image. On macOS it renders into an `IOSurface` imported through
+`VK_EXT_metal_objects` and delivers `Frame::Surface`; on Windows it exports
+the image as a shared D3D12 resource and delivers `Frame::Shared` over its
+own `TexturePool`, with exported D3D12 fences ordering the two devices. Both
+are the GPU shape with no CPU copy.
 
 Deliberately not in version 1: a `Frame` variant for Linux external
 memory (the `DMA_BUF` kind is declared; the variant arrives with the
@@ -689,8 +712,8 @@ Error codes: `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`,
 `generation`, `targetWidth`, `targetHeight`, `targetBytes`, `poolSlots`,
 `poolInFlight`, `readbackBytes`, `updateMs`, `updateMsMax`, `encodeMs`,
 `encodeMsMax`, `presentMs`, `presentMsMax`, `slotCycleMs`,
-`slotCycleMsMax`. `presentMode` is `iosurface`, `sharedTexture`, `dmaBuf`
-or `readback`.
+`slotCycleMsMax`. `presentMode` is `iosurface`, `sharedTexture`, `dmaBuf`,
+`upload` or `readback`.
 
 ## Statistics semantics
 
@@ -727,9 +750,10 @@ or `readback`.
   applications that never name `WgpuOptions` get the policy through
   `register_scene` and `RenderOptions`.
 - Windows frames reach the screen through a shared D3D12 texture copied into
-  a window-owned snapshot, or through CPU readback when the shared path is
-  unavailable; a capture run selects readback because a shared frame has no
-  pixels to dump.
+  a window-owned snapshot. A device that cannot share a texture, or a host on
+  another adapter, is an explicit error: a native presenter has no CPU
+  readback fallback. A capture run cannot dump a shared frame (it has no
+  pixels) unless the build enables the test-only `readback-frames` feature.
 
 ## Verification matrix
 

@@ -1711,6 +1711,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation",
+ "objc2-io-surface",
  "objc2-quartz-core",
  "serde_json",
 ]
@@ -1786,6 +1787,7 @@ dependencies = [
  "nsh-render-core",
  "png",
  "serde_json",
+ "windows",
 ]
 
 [[package]]
@@ -1811,6 +1813,7 @@ dependencies = [
  "nsh-core",
  "nsh-render",
  "nsh-render-component",
+ "objc2-io-surface",
  "vello_cpu",
 ]
 
@@ -1821,6 +1824,8 @@ dependencies = [
  "ash",
  "nsh-core",
  "nsh-render",
+ "objc2-core-foundation",
+ "objc2-io-surface",
 ]
 
 [[package]]

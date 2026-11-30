@@ -8,6 +8,7 @@ use nsh_render_core::PhysicalSize;
 
 pub(crate) use shared::{HostDevices, HostPool};
 
+#[cfg_attr(not(feature = "readback-frames"), allow(dead_code))]
 pub(crate) mod readback;
 pub(crate) mod shared;
 
@@ -33,6 +34,7 @@ pub(crate) struct PresenterState {
 pub(crate) struct CachedBitmap {
     pub(crate) bitmap: ID2D1Bitmap1,
     /// The device generation that produced the frame the bitmap holds.
+    #[cfg_attr(not(feature = "readback-frames"), allow(dead_code))]
     pub(crate) generation: u64,
 }
 

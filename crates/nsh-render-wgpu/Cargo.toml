@@ -28,8 +28,10 @@ wgpu-hal = "29.0.4"
 
 [dev-dependencies]
 # The parity proof renders the same neutral scene on the software backend
-# and compares the pixels; test-only, never a normal dependency.
+# and compares the pixels; test-only, never a normal dependency. The
+# readback-frame variant exists only in a test build.
 nsh-render-cpu.workspace = true
+nsh-render-core = { workspace = true, features = ["readback-frames"] }
 
 [target.'cfg(target_vendor = "apple")'.dev-dependencies]
 # Reading the pixels back out of an IOSurface frame in the parity test.
@@ -42,3 +44,11 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Security",
 ] }
+
+[features]
+default = []
+# Builds the CPU-readback target pool. Off in every production build: a
+# native presenter only shows zero-copy frames, and a target that cannot
+# export is an error, not a silent readback. Tests and a capture diagnostic
+# may turn it on.
+readback-frames = ["nsh-render-core/readback-frames"]

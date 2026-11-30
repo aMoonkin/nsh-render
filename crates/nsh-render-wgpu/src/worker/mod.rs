@@ -97,6 +97,10 @@ pub(crate) struct Worker<S> {
     /// second, never a partially accumulated one.
     pub(crate) timings: Timings,
     pub(crate) running: bool,
+    /// The presenter refused a zero-copy target and this build has no
+    /// readback fallback: the error was reported and no new pool is built.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) presenter_failed: bool,
 }
 
 /// Why the worker wakes without a message: to collect a frame completion
@@ -168,6 +172,7 @@ impl<S: WgpuScene> Worker<S> {
             pacing: PacingWindow::default(),
             timings: Timings::default(),
             running: true,
+            presenter_failed: false,
         }
     }
 
@@ -221,12 +226,13 @@ impl<S: WgpuScene> Worker<S> {
         // A fresh device generation gets fresh hands: the host may
         // consume shared textures now even if it could not before.
         self.presenter.reset();
+        self.presenter_failed = false;
         let pool = TargetPool::build(
             &cx.device,
             pool_size,
             &capabilities,
             self.presenter.allow_shared(),
-        );
+        )?;
         let zero_copy = pool.facts().zero_copy;
         if first_generation {
             // The worker's first device: reports which backend and adapter
@@ -289,6 +295,9 @@ impl<S: WgpuScene> Worker<S> {
     fn maintain_shared_pool(&mut self) {
         #[cfg(target_os = "windows")]
         {
+            if self.presenter_failed {
+                return;
+            }
             let Some((plan, handshake, in_flight, size, capabilities)) = (|| {
                 let generation = self.generation.as_ref()?;
                 let plan = generation.pool.plan();
@@ -316,19 +325,28 @@ impl<S: WgpuScene> Worker<S> {
                     true
                 }
                 PoolDecision::Fallback(_) => {
-                    log::warn!(
-                        "render worker of domain {}: the host cannot consume shared textures; \
-                         presenting through CPU readback",
-                        self.domain.id()
-                    );
-                    false
+                    // A native presenter has no CPU-readback fallback: report
+                    // the unavailable zero-copy path once and stop rebuilding.
+                    (self.event_sink)(RenderEvent::Error(RenderError::new(
+                        codes::FEATURE_UNAVAILABLE,
+                        "the host cannot consume shared textures, and this presenter does \
+                         not fall back to a CPU readback",
+                    )));
+                    self.presenter_failed = true;
+                    return;
                 }
             };
             let Some(generation) = self.generation.as_mut() else {
                 return;
             };
-            generation.pool =
-                TargetPool::build(&generation.cx.device, size, &capabilities, rebuild_shared);
+            match TargetPool::build(&generation.cx.device, size, &capabilities, rebuild_shared) {
+                Ok(pool) => generation.pool = pool,
+                Err(error) => {
+                    (self.event_sink)(RenderEvent::Error(error));
+                    self.presenter_failed = true;
+                    return;
+                }
+            }
             self.schedule.dirty = true;
         }
     }

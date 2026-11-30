@@ -59,6 +59,23 @@ pub use nsh_render_macos as native;
 #[cfg(target_os = "windows")]
 pub use nsh_render_windows as native;
 
+/// The framework's one copy for a CPU source.
+///
+/// A source that renders on the CPU hands tightly packed RGBA8 pixels to
+/// `cpu::surface` (macOS) or `cpu::shared` (Windows) and presents the
+/// returned zero-copy frame. The framework writes the pixels into
+/// presentation memory once; [`nsh_render_core::PresentMode::Upload`] and
+/// `readbackBytes` report that copy.
+#[cfg(target_vendor = "apple")]
+pub mod cpu {
+    pub use nsh_render_macos::cpu::*;
+}
+/// The framework's one copy for a CPU source; see the Apple `cpu` module.
+#[cfg(target_os = "windows")]
+pub mod cpu {
+    pub use nsh_render_windows::cpu::*;
+}
+
 #[cfg(target_arch = "wasm32")]
 pub use nsh_render_web as web;
 

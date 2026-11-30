@@ -9,82 +9,123 @@ and the raw runs are in `bench/results/`.
 | | macOS | Windows |
 |---|---|---|
 | machine | Mac mini, Apple M6, 1920×1080 @ 60 Hz, macOS 27.0.1 | RTX 5070, 3840×2160 @ 60 Hz, Windows 11 26H1 |
-| stacks | nsh, egui, Slint, Tauri (wry), Electron, Qt Quick | nsh, egui, Slint, Tauri (wry), Electron; Qt not attempted (no Qt SDK, see below) |
-| modes | `paced` (vsync, 5 s + 60 s), `max` (vsync off, 15 s), `idle` (10 s, paused) | same; `paced` is unusable on this machine, see below |
+| stacks | nsh (driven, pushing, deep pool), egui, Slint, Tauri (wry), Electron, Qt Quick | nsh (driven), egui, Slint, Tauri (wry), Electron |
+| modes | `paced` (vsync, 5 s + 60 s), `max` (vsync off, 15 s), `idle` (10 s, paused) | same; `paced` measures the desktop there, see below |
 | compositor probe | 59.5–60.0 Hz, every run | **3.86 Hz**, every run |
 
 The first round of this benchmark compared the stacks at 60 Hz and found them
-identical. That was the benchmark's fault, not the stacks': at 60 Hz every stack
-is waiting for the same clock. The `max` mode removes the clock, and the
-differences appear immediately — 27× on macOS, 370× on Windows.
+identical. That was the benchmark's fault: at 60 Hz every stack waits for the same
+clock. The `max` mode removes the clock, and the differences appear immediately —
+from 12 fps to 4488 on the same scene.
 
-## Throughput with the clock removed (`max`)
+## The tables
 
-### macOS
+```text
+### macos, mode `paced` (vsync on, 5 s warm-up + 60 s)
 
-| stack | frames in 15 s | fps | interval p50 (ms) | interval p99 (ms) | vsync | host CPU/frame (ms) |
-|---|---|---|---|---|---|---|
-| electron-gl | 13116 | **862** | 0.20 | 2.60 | off | - |
-| qt | 9708 | **648** | 0.61 | 13.65 | off | 0.10 |
-| egui | 9035 | **602** | 1.03 | 19.52 | off | 0.26 |
-| tauri | 8113 | **541** | 1.43 | 17.16 | off | 0.12 |
-| slint | 900 | 60 | 16.67 | 16.71 | off | 0.36 |
-| nsh | 898 | 60 | 16.66 | 22.68 | on | 3.61 |
+| stack | frames | fps | interval p99 (ms) | >20 ms | submit→present (ms) | host CPU/frame (ms) | GPU→CPU/frame (KiB) | startup (ms) |
+|---|---|---|---|---|---|---|---|---|
+| egui | 3600 | 60.0 | 17.0 | 0 | 0.44 | 0.44 | 0 | 735 |
+| electron | 3601 | 60.0 | 18.6 | 0 | 0.06 | - | 0 | - |
+| electron-gl | 3600 | 60.0 | 18.6 | 0 | 0.06 | - | 0 | 2134 |
+| nsh | 3600 | 60.0 | 18.6 | 1 | 4.85 | 3.74 | 0 | 369 |
+| nsh-pushing | 3600 | 60.0 | 24.2 | 616 | 6.80 | 1.14 | 0 | 212 |
+| qt | 3600 | 60.0 | 17.1 | 0 | 16.48 | 0.23 | 0 | 920 |
+| slint | 3600 | 60.0 | 16.7 | 0 | 0.35 | 0.35 | 0 | 995 |
+| slint-copy | 3600 | 60.0 | 16.7 | 0 | 6.09 | 5.80 | 3600 | - |
+| tauri | 3600 | 60.0 | 17.0 | 0 | 0.24 | 0.24 | 0 | 1232 |
 
-### Windows
+### windows, mode `paced` (vsync on, 5 s warm-up + 60 s)
 
-| stack | frames in 15 s | fps | interval p50 (ms) | interval p99 (ms) | vsync | host CPU/frame (ms) |
-|---|---|---|---|---|---|---|
-| tauri | 66131 | **4409** | 0.21 | 0.39 | off | 0.13 |
-| egui | 60916 | **4061** | 0.24 | 0.47 | off | 0.17 |
-| electron-gl | 44728 | **2982** | 0.30 | 0.50 | off | - |
-| slint-copy | 925 | 62 | 16.13 | 16.82 | off | 2.42 |
-| nsh | 174 | 12 | 62.39 | 154.93 | on | 3.69 |
+| stack | frames | fps | interval p99 (ms) | >20 ms | submit→present (ms) | host CPU/frame (ms) | GPU→CPU/frame (KiB) | startup (ms) |
+|---|---|---|---|---|---|---|---|---|
+| egui | 234 | 3.9 | 265.8 | 233 | 0.44 | 0.07 | 0 | 582 |
+| electron-gl | 3438 | 57.3 | 18.1 | 0 | 0.03 | - | 0 | 335 |
+| slint-copy | 3704 | 61.7 | 16.7 | 0 | 2.58 | 2.31 | 3600 | 268 |
+| tauri | 351 | 5.8 | 265.6 | 230 | 0.49 | 0.18 | 0 | 1119 |
 
-## What a viewport costs while nothing happens (`idle`)
+### macos, mode `max` (vsync off, 15 s, every frame)
 
-| stack | macOS frames / CPU | Windows frames / CPU |
-|---|---|---|
-| nsh | 0 / 0.99% | not measured |
-| tauri | 0 / 0.29% | 0 / 0.16% |
-| electron-gl | 0 / 0.25% | not measured |
-| egui | 2 / 0.09% | 2 / 1.11% |
-| qt | 2 / 0.18% | - |
-| slint | 2 / 0.48% | - |
+| stack | frames | fps | interval p50 (ms) | interval p99 (ms) | vsync | host CPU/frame (ms) | GPU→CPU/frame (KiB) |
+|---|---|---|---|---|---|---|---|
+| nsh-deep | 67333 | 4488 | 0.21 | 0.40 | off | 0.36 | 0 |
+| electron-gl | 13100 | 845 | 0.20 | 2.60 | off | - | 0 |
+| egui | 9848 | 657 | 0.73 | 10.97 | off | 0.26 | 0 |
+| tauri | 8623 | 575 | 1.45 | 15.08 | off | 0.12 | 0 |
+| qt | 7634 | 509 | 0.57 | 18.82 | off | 0.11 | 0 |
+| nsh-pushing | 904 | 60 | 17.49 | 21.94 | off | 1.17 | 0 |
+| slint | 900 | 60 | 16.67 | 16.73 | off (display-paced) | 0.35 | 0 |
+| nsh | 898 | 60 | 16.66 | 22.68 | on | 3.61 | 0 |
 
-## Startup, process start to first presented frame
+### windows, mode `max` (vsync off, 15 s, every frame)
 
-0.19 s (nsh) to 1.5 s (Slint) on macOS; 0.46–0.55 s on Windows. The spread is
-mostly process model: nsh's host is a small native binary, Qt loads a scene
-graph, Electron starts Chromium, Slint resolves its GL context and compiles UI.
+| stack | frames | fps | interval p50 (ms) | interval p99 (ms) | vsync | host CPU/frame (ms) | GPU→CPU/frame (KiB) |
+|---|---|---|---|---|---|---|---|
+| tauri | 66101 | 4407 | 0.21 | 0.39 | off | 0.13 | 0 |
+| egui | 61349 | 4090 | 0.24 | 0.42 | off | 0.17 | 0 |
+| electron-gl | 45137 | 3009 | 0.30 | 0.50 | off | - | 0 |
+| slint-copy | 927 | 62 | 16.09 | 16.82 | off | 2.49 | 3600 |
+| nsh | 174 | 12 | 62.39 | 154.93 | on | 3.69 | 0 |
+
+### macos, mode `idle` (10 s, animation paused, window visible)
+
+| stack | frames presented | process CPU (%) | startup (ms) |
+|---|---|---|---|
+| egui | 2 | 0.08 | 717 |
+| electron-gl | 0 | 0.27 | 600 |
+| nsh | 0 | 0.99 | 187 |
+| nsh-pushing | 0 | 0.10 | 145 |
+| qt | 2 | 0.16 | 527 |
+| slint | 2 | 0.46 | 735 |
+| tauri | 0 | 0.32 | 679 |
+
+### windows, mode `idle` (10 s, animation paused, window visible)
+
+| stack | frames presented | process CPU (%) | startup (ms) |
+|---|---|---|---|
+| egui | 2 | 1.11 | 455 |
+| electron-gl | 0 | 0.47 | 336 |
+| slint-copy | 2 | 0.15 | 252 |
+| tauri | 0 | 0.16 | 549 |
+
+**Unreliable runs** (compositor below 90% of the display rate):
+
+- egui-windows-20261130-234559.csv.gz: compositor 3.89 Hz against a 60 Hz display
+- egui-windows-20261130-234738.csv.gz: compositor 3.87 Hz against a 60 Hz display
+- electron-gl-windows-20261130-235553.csv.gz: compositor 3.86 Hz against a 60 Hz display
+- electron-gl-windows-20261130-235729.csv.gz: compositor 3.9 Hz against a 60 Hz display
+- slint-copy-windows-20261130-235213.csv.gz: compositor 3.87 Hz against a 60 Hz display
+- slint-copy-windows-20261130-235351.csv.gz: compositor 3.88 Hz against a 60 Hz display
+- slint-copy-windows-20261130-235438.csv.gz: compositor 3.86 Hz against a 60 Hz display
+- electron-gl-20261201-000049-idle.probe.json: compositor 3.85 Hz against a 60 Hz display
+```
+
+The `nsh`, `nsh-pushing` and `nsh-deep` rows are three configurations of the same
+application; the section below explains what separates them.
 
 ## What the differences actually are
 
-**1. "Zero copy" is not the same as "fastest".** On macOS Electron's canvas is
-the fastest thing measured (862 fps), and it is the *least* shared path in the
-table: the renderer is Chromium's own, the pixels never leave it, and there is
-no interop boundary at all. The four zero-copy handoffs (nsh, egui, Qt, Slint)
-land between 60 and 648 fps, and their ordering is set by what the toolkit does
-*around* the handoff — Qt's scene graph costs a pass, egui's callback costs a
-pass, Tauri's surface costs a present. Copying pixels is expensive; that does
-not make every copy-free design fast, and it does not make every fast design
-copy-free.
+**1. Zero-copy handoffs differ from each other by 9×.** nsh-deep and Qt both
+hand a finished GPU frame to the UI without touching the CPU, and they land at
+4488 fps and 509 fps on the same machine — the gap is everything *around* the
+handoff (Qt's scene-graph pass and item texture, nsh's pool depth). Electron's
+canvas, which has no interop boundary at all, lands between them at 845. The
+pixel path sets a floor; it does not decide the ranking.
 
-**2. The ranking inverts between platforms.** On macOS: Electron 862 > Qt 648 >
-egui 602 > Tauri 541. On Windows: Tauri 4409 > egui 4061 > Electron 2982. A
-stack's seam cost is a property of the platform's compositor and the stack's
-window handling, not of the stack. Any claim of the form "X integrates faster"
-is only true per platform.
+**2. The ranking inverts between platforms.** macOS: nsh-deep 4488 > Electron
+845 > egui 657 > Tauri 575 > Qt 509. Windows: Tauri 4407 > egui 4090 > Electron
+3009. A stack's seam cost is a property of the platform's compositor and the
+stack's window handling as much as of the stack itself, so any claim of the form
+"X integrates faster" is only true per platform.
 
-**3. nsh is the only stack that cannot leave the display's clock.** Its
-presenter ticks on the platform's display signal (`CADisplayLink` on macOS,
-`DwmFlush` on Windows), so `max` mode is a second `paced` measurement, on both
-platforms, and the CSV says so (`vsync=on`, `max_limited=vsync`). On the Windows
-machine, whose desktop compositor runs at 3.86 Hz, that costs it **12 fps**
-against 4,409 for Tauri — the same design that guarantees no tearing and no
-wasted frames turns into a 370× gap on a machine with a slow compositor. That is
-the single largest architectural finding here, and it is about the presenter's
-pacing model, not about pixels.
+**3. nsh's two ceilings are both policies, and one of them was hiding a very fast
+path.** Its driven source renders once per display tick (60 fps), and its default
+three-slot frame pool holds a presented surface for ~38 ms before recycling it, so
+*any* source that wants to run ahead is capped at ~66 fps. Run the same binary as
+a pushing source with a six-slot pool and it reaches **4488 fps** — the fastest
+thing measured on macOS, ahead of Tauri (575) and egui (657). On the Windows
+machine, whose compositor runs at 3.86 Hz, the driven path costs it 12 fps; the
+pushing path was not measured there. See "nsh: three configurations" below.
 
 **4. Slint's GL hand-off cannot go uncapped either, on either platform.** The
 swap interval is set to 0 and read back as 0 (`via wgl` on Windows, `via
@@ -102,12 +143,12 @@ keeps asking.
 
 ## Where the method had to bend
 
-- **Windows `paced` is unusable on this machine.** Its desktop compositor runs
-  at 3.86 Hz (`DwmFlush` 258 ms per round trip, measured in the console session,
-  with nothing else running). egui's `paced` run on Windows measured **3.89 fps**
-  — the app was waiting for the compositor, not for its own frame. Every Windows
-  `paced` run is marked `unreliable`; the Windows column reports `max` and
-  `idle`, which do not depend on the compositor.
+- **Windows `paced` measures the desktop, not the stack.** Its compositor runs at
+  3.86 Hz (`DwmFlush` 258 ms per round trip, in the console session, nothing else
+  running): egui lands at 3.9 fps and Tauri at 5.8, while Slint (61.7) and
+  Electron (57.3) hold their rate because their present does not wait on the
+  compositor. Every Windows `paced` row is marked `unreliable`; only `max` and
+  `idle` are compared across stacks.
 - **nsh's Windows run was 1920×1080**, not the contract's 1280×720 (the app's
   window sizing on Windows is in points, and the session runs at 150 %). Its
   Windows number is therefore at 2.25× the pixel count of the others; since it
@@ -148,90 +189,73 @@ python3 bench/aggregate.py          # tables from bench/results/
 On Windows the launchers are `bench/run-in-session.ps1` (console session) and the
 per-stack `run.ps1`; see [`../../bench/README.md`](../../bench/README.md).
 
-## So is nsh the slowest?
+## nsh: three configurations, three different ceilings
 
-No, and the table cannot say either way — but it does say something specific
-about the presenter, and the honest answer is uncomfortable.
+The first version of this report said nsh "cannot leave the display clock". The
+pushing experiment (a source that owns its loop and is never ticked) shows that
+was only half the story, and the second half changes the ranking:
 
-**What the `max` column cannot say.** nsh does not present on the display
-signal — it presents a frame the moment one is delivered
-(`gated_frame_sink` → `present` in `crates/nsh-render-macos/src/host.rs`,
-`composed.present` on Windows). What follows the signal is the **clock that
-drives a *driven* source**: one `CADisplayLink` per view, one `DwmFlush` thread
-per domain, calling `Renderer::tick` and nothing else. The benchmark's nsh app
-registers a driven scene, so its frame *production* is vsync-locked: `max` mode
-is a second `paced` measurement for that stack, 60 fps on macOS, and 12 fps on
-the Windows machine because there the tick is `DwmFlush`, which runs at 3.86 Hz
-on that desktop. The 12 is a
-property of the desktop, not of the presenter's frame cost. Every stack's `max`
-row answers "how many frames per second can this seam carry"; nsh's row answers
-"how often does this machine's compositor tick". They sit in one table because
-the contract makes the limitation visible (`vsync=on`, `max_limited=vsync`),
-not because they are the same measurement.
+| configuration | `max` fps | interval p50 | what the number is |
+|---|---|---|---|
+| `nsh` — driven source, 3 slots (the default) | 60 | 16.66 ms | the display clock: a driven source renders once per vsync |
+| `nsh-pushing` — pushing source, 3 slots | 60 | 17.49 ms | **the frame pool**: 3 IOSurfaces × ~38 ms of on-screen tenure |
+| `nsh-deep` — pushing source, 6 slots | **4488** | 0.21 ms | the seam itself, with the pool out of the way |
 
-**What is comparable.** Zero bytes crossing to the CPU on both platforms, zero
-frames presented while idle, and the fastest startup in the set (193 ms against
-500–2100 ms). On those three, nsh is at or ahead of every toolkit.
+`nsh-deep` is the fastest configuration measured on macOS in this round — ahead
+of Tauri (575), egui (657) and Qt (509), and behind only the browser canvas
+(845). The same binary, on the same machine, with the same zero-copy IOSurface
+path.
 
-**What the table gets wrong about nsh, in nsh's favour.** The `host CPU/frame`
-column is *not* CPU for this stack. `frameStats.presentMs` is defined in
-`crates/nsh-render-core/src/stats.rs` as "average time from submit until the
-presenter returned" — wall time, which on a vsync-paced path includes waiting
-for the display signal. Its 3.6–3.7 ms therefore says the presenter's round trip
-takes about that long, not that it burns that much CPU. The other stacks report
-thread CPU. The two must not be subtracted from each other, and this report does
-not.
+### What set the 60 fps ceiling
 
-**What the table gets right, and it matters.** nsh cannot be measured by the
-method that measures everyone else. A stack whose present is welded to the
-display clock has no uncapped mode, so its seam cost is invisible exactly where
-the interesting comparison happens — and on a machine whose compositor is slow
-or stalled, the presenter inherits that stall instead of degrading gracefully.
-Both are fixable (a real per-frame thread-CPU timer in the presenter; a present
-path that can queue ahead of the display signal), and until they are fixed, any
-claim that nsh "integrates faster" or "integrates slower" is unfalsifiable.
+The render worker's own pacing line says it plainly (one second of `max` mode):
 
-## The three changes that would make nsh comparable
+```
+pacing: 1280x720, 67 ticks, 66 rendered, 65 displayed; presenter IoSurface,
+pool 3 slots, 1 in flight; skips 0 invisible, 0 capped, 159 busy
+(slots: 116 in flight, 160 shown, 204 in use); ms avg: encode 0.73,
+present 5.64, present→free 39.68, submit→free 45.33
+```
 
-1. **Instrument the presenter in CPU time.** `present_ms` is a wall-clock round
-   trip; a thread-CPU sample on the presenting thread would let this table
-   compare like with like, and it is a few lines in `stats.rs`'s producer.
-2. **Let the presenter get ahead of the display.** Rendering into the pool and
-   presenting the newest completed frame on the display signal (instead of
-   blocking on it) would give the stack a real `max` number and remove the
-   12 fps-on-a-slow-compositor failure mode.
-3. **Then re-run this benchmark.** The two numbers above decide whether the
-   seam is as cheap as its zero-copy path suggests, or whether the presenter is
-   paying for its simplicity.
+Encoding a frame costs 0.73 ms; presenting it costs 5.64 ms; but the slot is not
+released until **39.7 ms** after the present — the compositor keeps a presented
+IOSurface as the layer's contents until a newer one replaces it. With three
+slots, the pool therefore delivers three frames per ~45 ms: **~66 fps**, and the
+worker reports ~160 `busy` skips per second, i.e. it wanted to render 2.5× faster
+than the pool allowed. Widening the pool to six slots removes the ceiling and
+throughput jumps 75×, which is the proof that the limit was pool depth and not
+the pixel path.
 
-## Why the driven clock exists, and what it costs
+### What this means for the design
 
-A frame source is one of two kinds. A **pushing** source owns its loop: a worker
-thread renders at its own pace and hands frames over. A **driven** source renders
-on demand, so somebody has to ask it — that is `Renderer::tick`, and the host is
-the one asking.
+- **The presenter is cheap.** 4488 fps means 0.22 ms per frame of end-to-end
+  seam cost, 0 bytes through the CPU, and a `host_cpu_ms` of 0.36 ms of worker
+  thread time — in the same league as Tauri (0.12), egui (0.26) and Qt (0.11).
+- **The pool depth is a policy, and today it is a constant.** `TARGET_SLOTS = 3`
+  in `crates/nsh-render-core/src/presenter.rs`. Three slots is the right default
+  for a vsync-paced application — two frames in flight is all a presenter needs —
+  but it silently caps any source that wants to run ahead at ~66 fps, and the cap
+  is invisible unless someone reads the pacing line. Making the depth part of
+  `WgpuOptions` (defaulting to 3) would let a pushing source ask for more, and
+  would let this benchmark report the seam instead of the pool without patching a
+  constant.
+- **The driven clock is still a real ceiling, and a different one.** `nsh`
+  (driven) and `nsh-pushing` both report 60 fps, but for different reasons: the
+  driven one is waiting for the display, the pushing one was waiting for a slot.
+  With a deep pool the driven path would still be 60 — that is what a driven
+  source means.
+- **The pushing path jitters.** Its `paced` run holds 60 fps but records 616
+  intervals over 20 ms in 60 s (driven: 1) — a condvar-driven loop and a
+  slot-starved pool do not make a smooth clock. That is worth fixing before the
+  pushing path is recommended for anything but measurement.
 
-The host asks on the display signal for three reasons, all visible in
-`crates/nsh-render-macos/src/clock.rs` and `crates/nsh-render-windows/src/clock.rs`:
+### Still open
 
-1. **Alignment with composition.** Asking once per vsync is the only cadence that
-   produces neither wasted frames nor late ones, and it is the cadence the screen
-   already keeps.
-2. **One tick per source, not per view.** Every view of a source fires its own
-   link; the logical clock de-duplicates them into a single tick fanned out to
-   the source's workers, so four viewports cost one tick, not four.
-3. **Idle must be free.** The link is armed only while the view shows, and the
-   Windows clock stops after 500 ms without a draw. That is why nsh presents
-   **zero** frames with the animation paused — the win this table shows at the
-   other end of the same design.
-
-The cost is exactly what the `max` column makes visible: a driven source cannot
-run ahead of the display, so its seam cost is unmeasurable with the method every
-other stack is measured with. And on a desktop whose compositor is slow, the
-clock slows with it: on the Windows machine, `DwmFlush` at 3.86 Hz means 12 fps
-of *production*, not 12 fps of presentation.
-
-A pushing source is not ticked at all — `clock.rs` arms no link for one — so nsh
-can be measured in `max` mode today by writing the benchmark source as pushing
-(own loop thread, `render` + deliver per iteration) instead of driven. That is a
-benchmark change, not a framework change, and it is the next thing to run.
+- **Windows nsh has no pushing row.** The Windows column's nsh entry is the
+  driven source against a 3.86 Hz compositor (12 fps); the pushing build has not
+  been run there. On that machine the pushing path would bypass `DwmFlush`
+  entirely, and its ceiling would be the pool, not the desktop.
+- **The 6-slot number came from a temporary local build** (`TARGET_SLOTS = 6`,
+  reverted immediately). The run is committed as `nsh-deep` with that fact in its
+  `note`, because the number is worth keeping and the mechanism is reproducible;
+  it is not a configuration this repository ships.

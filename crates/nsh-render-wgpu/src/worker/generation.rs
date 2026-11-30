@@ -109,12 +109,18 @@ impl Default for PresenterState {
 
 impl PresenterState {
     /// Whether a new pool may try the shared-texture path.
+    ///
+    /// Only a live presenter can open a shared pool and report a consumed
+    /// slot, so a unit test — which has no host behind it — would stall
+    /// after `TARGET_SLOTS` frames waiting for a release that never comes.
+    /// Tests therefore build the readback pool; the shared path keeps its
+    /// own coverage in `present::shared_texture`.
     pub(crate) fn allow_shared(&self) -> bool {
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", not(test)))]
         {
             !self.shared_unsupported
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(any(not(target_os = "windows"), test))]
         {
             false
         }

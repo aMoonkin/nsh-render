@@ -98,7 +98,7 @@ pub fn surface(size: PhysicalSize, rgba: &[u8]) -> Result<SharedSurface, RenderE
     });
     // SAFETY: the surface lives in the ring above, and the presenter's
     // present call is synchronous.
-    Ok(unsafe { SharedSurface::from_raw(ptr, size) })
+    Ok(unsafe { SharedSurface::uploaded(ptr, size) })
 }
 
 /// Creates a BGRA8, sRGB-tagged surface with IOSurface's required row

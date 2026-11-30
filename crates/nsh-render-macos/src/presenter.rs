@@ -27,18 +27,14 @@ pub(crate) struct MainThreadPresenter {
     pub(crate) alive: Arc<AtomicBool>,
     /// Where the per-frame statistics go.
     events: EventSink,
-    /// The source declared CPU readback: a presented surface is the
-    /// framework's upload, not a GPU zero-copy surface.
-    cpu_source: bool,
 }
 
 impl MainThreadPresenter {
-    pub(crate) fn new(view: &NativeRenderView, events: EventSink, cpu_source: bool) -> Self {
+    pub(crate) fn new(view: &NativeRenderView, events: EventSink) -> Self {
         Self {
             address: view as *const NativeRenderView as usize,
             alive: Arc::new(AtomicBool::new(true)),
             events,
-            cpu_source,
         }
     }
 
@@ -52,7 +48,7 @@ impl MainThreadPresenter {
         // the view until its Drop sets `alive` false on that same thread, so a
         // queued presentation can never dereference the view after teardown.
         let view = unsafe { &*(self.address as *const NativeRenderView) };
-        present(view, self.cpu_source, delivery, &self.events);
+        present(view, delivery, &self.events);
     }
 }
 
@@ -62,7 +58,7 @@ unsafe impl Send for MainThreadPresenter {}
 // SAFETY: the same main-queue-only dereference rule permits sharing the value.
 unsafe impl Sync for MainThreadPresenter {}
 
-fn present(view: &NativeRenderView, cpu_source: bool, delivery: FrameDelivery, events: &EventSink) {
+fn present(view: &NativeRenderView, delivery: FrameDelivery, events: &EventSink) {
     let serial = delivery.serial();
     // The delivery is borrowed here and dropped at the end of the call:
     // that drop is the release a renderer's backpressure waits on,
@@ -74,7 +70,7 @@ fn present(view: &NativeRenderView, cpu_source: bool, delivery: FrameDelivery, e
         Frame::Surface(surface) => present_surface(view, surface),
         _ => {}
     }
-    emit_stats(events, &delivery, cpu_source, serial, size);
+    emit_stats(events, &delivery, serial, size);
     let capture = view
         .ivars()
         .capture
@@ -91,24 +87,16 @@ fn present(view: &NativeRenderView, cpu_source: bool, delivery: FrameDelivery, e
 fn emit_stats(
     events: &EventSink,
     delivery: &FrameDelivery,
-    cpu_source: bool,
     serial: u64,
     size: nsh_render_core::PhysicalSize,
 ) {
-    let stats = frame_stats(
-        cpu_source,
-        &delivery.frame,
-        serial,
-        delivery.generation(),
-        size,
-    );
+    let stats = frame_stats(&delivery.frame, serial, delivery.generation(), size);
     (events)(RenderEvent::Stats(stats));
 }
 
 /// The statistics one presented frame reports: the ground truth of the
 /// presentation path, which a capability cannot express.
 pub(crate) fn frame_stats(
-    cpu_source: bool,
     frame: &Frame,
     serial: u64,
     generation: u64,
@@ -122,8 +110,8 @@ pub(crate) fn frame_stats(
         ..RenderStats::default()
     };
     match frame {
-        Frame::Surface(_) => {
-            if cpu_source {
+        Frame::Surface(surface) => {
+            if surface.is_uploaded() {
                 stats.present_mode = PresentMode::Upload;
                 stats.readback_bytes = stats.target_bytes;
             } else {
@@ -218,10 +206,16 @@ mod tests {
         Frame::Surface(unsafe { SharedSurface::from_raw(ptr, size) })
     }
 
+    fn uploaded_surface_frame(size: PhysicalSize) -> Frame {
+        let ptr = NonNull::new(0x1000 as *mut std::ffi::c_void).unwrap();
+        // SAFETY: as above; the marker is what this frame is about.
+        Frame::Surface(unsafe { SharedSurface::uploaded(ptr, size) })
+    }
+
     #[test]
     fn a_gpu_surface_reports_iosurface_and_no_readback() {
         let size = PhysicalSize::new(4, 2);
-        let stats = frame_stats(false, &surface_frame(size), 9, 3, size);
+        let stats = frame_stats(&surface_frame(size), 9, 3, size);
         assert_eq!(stats.present_mode, PresentMode::IoSurface);
         assert_eq!(stats.readback_bytes, 0);
         assert_eq!(stats.displayed, 9);
@@ -233,7 +227,7 @@ mod tests {
     #[test]
     fn a_cpu_source_surface_reports_the_frameworks_upload() {
         let size = PhysicalSize::new(4, 2);
-        let stats = frame_stats(true, &surface_frame(size), 1, 0, size);
+        let stats = frame_stats(&uploaded_surface_frame(size), 1, 0, size);
         assert_eq!(stats.present_mode, PresentMode::Upload);
         assert_eq!(stats.readback_bytes, 4 * 2 * 4);
     }

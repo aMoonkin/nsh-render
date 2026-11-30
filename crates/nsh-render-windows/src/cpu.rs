@@ -109,6 +109,7 @@ pub fn shared(size: PhysicalSize, rgba: &[u8]) -> Result<SharedFrame, RenderErro
     let (slot, value) = pool.upload(rgba, size)?;
     Ok(SharedFrame {
         pool,
+        uploaded: true,
         slot,
         value,
         size,

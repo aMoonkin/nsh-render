@@ -46,11 +46,7 @@ impl MacHost {
             let context = context.clone();
             move |name, data| context.emit(name, data)
         });
-        // A source that declares CPU readback produces pixels the framework
-        // uploads; its presented surface is the `Upload` path, not a GPU
-        // zero-copy surface. The presenter reports that distinction.
-        let cpu_source = source.capabilities().preferred == nsh_render_core::PresentMode::Readback;
-        let presenter = MainThreadPresenter::new(&view, event_sink.clone(), cpu_source);
+        let presenter = MainThreadPresenter::new(&view, event_sink.clone());
         let frame_sink = gated_frame_sink(presenter.alive.clone(), {
             let presenter = presenter.clone();
             move |delivery: FrameDelivery| {

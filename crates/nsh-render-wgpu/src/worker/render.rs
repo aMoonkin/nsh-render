@@ -131,6 +131,7 @@ impl<S: WgpuScene> Worker<S> {
                             pool, slot: shared, ..
                         } => Frame::Shared(SharedFrame {
                             pool: pool.clone(),
+                            uploaded: false,
                             slot: *shared,
                             value: pool.slot_value(*shared),
                             size: slot.size,

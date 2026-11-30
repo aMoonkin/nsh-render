@@ -83,9 +83,6 @@ pub(crate) struct WindowsHost<S: Renderer> {
     /// The host's event sink, used to report a pre-attach overflow with the
     /// same protocol events as the source.
     events: EventSink,
-    /// The source declared CPU readback: a presented shared frame is the
-    /// framework's upload, not a GPU zero-copy texture.
-    cpu_source: bool,
 }
 
 impl<S: Renderer> WindowsHost<S> {
@@ -136,7 +133,6 @@ impl<S: Renderer> WindowsHost<S> {
         // first frames (default 8), so a run can capture a settled or a
         // recovered viewport instead of the startup one.
         let capture = CaptureRequest::from_env();
-        let cpu_source = source.capabilities().preferred == nsh_render_core::PresentMode::Readback;
         let pending_capacity = source.update_capacity();
         Self {
             alive,
@@ -156,7 +152,6 @@ impl<S: Renderer> WindowsHost<S> {
             pending: RefCell::new(PreSpawnQueue::new(pending_capacity)),
             pending_overflow_warned: false,
             events,
-            cpu_source,
         }
     }
 
@@ -438,7 +433,6 @@ impl<S: Renderer> WindowsHost<S> {
         // GPU source's is the shared texture, and a readback build's is the
         // CPU copy.
         (self.events)(RenderEvent::Stats(frame_stats(
-            self.cpu_source,
             &delivery.frame,
             delivery.serial(),
             delivery.generation(),
@@ -624,7 +618,6 @@ impl<S: Renderer> NativeComponent for WindowsHost<S> {
 /// The statistics one presented frame reports: the ground truth of the
 /// presentation path, which a capability cannot express.
 pub(crate) fn frame_stats(
-    cpu_source: bool,
     frame: &Frame,
     serial: u64,
     generation: u64,
@@ -638,8 +631,8 @@ pub(crate) fn frame_stats(
         ..RenderStats::default()
     };
     match frame {
-        Frame::Shared(_) => {
-            if cpu_source {
+        Frame::Shared(frame) => {
+            if frame.uploaded {
                 stats.present_mode = PresentMode::Upload;
                 stats.readback_bytes = stats.target_bytes;
             } else {
@@ -677,9 +670,10 @@ mod tests {
         fn reject(&self, _retry: bool) {}
     }
 
-    fn shared_frame(size: PhysicalSize) -> Frame {
+    fn shared_frame(size: PhysicalSize, uploaded: bool) -> Frame {
         Frame::Shared(nsh_render_core::SharedFrame {
             pool: Arc::new(Pool),
+            uploaded,
             slot: 0,
             value: 1,
             size,
@@ -689,7 +683,7 @@ mod tests {
     #[test]
     fn a_gpu_shared_frame_reports_shared_texture_and_no_readback() {
         let size = PhysicalSize::new(4, 2);
-        let stats = frame_stats(false, &shared_frame(size), 5, 2, size);
+        let stats = frame_stats(&shared_frame(size, false), 5, 2, size);
         assert_eq!(stats.present_mode, PresentMode::SharedTexture);
         assert_eq!(stats.readback_bytes, 0);
         assert_eq!(stats.target_bytes, 4 * 2 * 4);
@@ -698,7 +692,7 @@ mod tests {
     #[test]
     fn a_cpu_source_shared_frame_reports_the_frameworks_upload() {
         let size = PhysicalSize::new(4, 2);
-        let stats = frame_stats(true, &shared_frame(size), 1, 0, size);
+        let stats = frame_stats(&shared_frame(size, true), 1, 0, size);
         assert_eq!(stats.present_mode, PresentMode::Upload);
         assert_eq!(stats.readback_bytes, 4 * 2 * 4);
     }

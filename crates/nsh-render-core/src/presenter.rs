@@ -194,6 +194,7 @@ pub trait TexturePool: Send + Sync + 'static {
 pub struct SharedSurface {
     ptr: NonNull<c_void>,
     size: PhysicalSize,
+    uploaded: bool,
 }
 
 #[cfg(target_vendor = "apple")]
@@ -205,7 +206,34 @@ impl SharedSurface {
     /// `ptr` is a live IOSurface for the duration of the present call; the
     /// surface is not retained here.
     pub unsafe fn from_raw(ptr: NonNull<c_void>, size: PhysicalSize) -> Self {
-        Self { ptr, size }
+        Self {
+            ptr,
+            size,
+            uploaded: false,
+        }
+    }
+
+    /// Wraps a surface the framework's CPU helper filled.
+    ///
+    /// The presenter reports such a frame as [`PresentMode::Upload`]
+    /// instead of as a renderer's zero-copy handoff, so a source that
+    /// declares a zero-copy path cannot make an upload look like one.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` is a live IOSurface holding `size`'s pixels for the duration of
+    /// the present call; the surface is not retained here.
+    pub unsafe fn uploaded(ptr: NonNull<c_void>, size: PhysicalSize) -> Self {
+        Self {
+            ptr,
+            size,
+            uploaded: true,
+        }
+    }
+
+    /// Whether the pixels were written on the CPU by the framework.
+    pub fn is_uploaded(&self) -> bool {
+        self.uploaded
     }
 
     /// The raw `IOSurfaceRef` pointer.
@@ -238,6 +266,12 @@ pub struct SharedFrame {
     /// The pool the texture belongs to: the presenter opens it once and
     /// reports back through its handshake.
     pub pool: Arc<dyn TexturePool>,
+    /// Whether the framework's CPU helper filled this texture.
+    ///
+    /// A presenter reports such a frame as [`PresentMode::Upload`] instead
+    /// of as a renderer's zero-copy handoff, so an upload cannot be
+    /// mistaken for one.
+    pub uploaded: bool,
     /// Which of the pool's textures holds this frame.
     pub slot: usize,
     /// The `produced` fence value a presenter waits on before drawing it.
@@ -538,6 +572,7 @@ mod tests {
         }
         Frame::Shared(SharedFrame {
             pool: Arc::new(Pool),
+            uploaded: false,
             slot: 0,
             value: 0,
             size: PhysicalSize::new(1, 1),

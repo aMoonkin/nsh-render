@@ -5,10 +5,11 @@ use std::time::Instant;
 #[cfg(any(
     target_vendor = "apple",
     target_os = "windows",
-    feature = "readback-frames"
+    feature = "readback-frames",
+    test
 ))]
 use nsh_render_core::Frame;
-#[cfg(feature = "readback-frames")]
+#[cfg(any(feature = "readback-frames", test))]
 use nsh_render_core::RenderFrame;
 #[cfg(target_os = "windows")]
 use nsh_render_core::SharedFrame;
@@ -46,7 +47,8 @@ impl<S: WgpuScene> Worker<S> {
         not(any(
             target_vendor = "apple",
             target_os = "windows",
-            feature = "readback-frames"
+            feature = "readback-frames",
+            test
         )),
         allow(unreachable_code, unused_variables)
     )]
@@ -82,7 +84,7 @@ impl<S: WgpuScene> Worker<S> {
                             buffer,
                             padded_bytes_per_row,
                         } => {
-                            #[cfg(not(feature = "readback-frames"))]
+                            #[cfg(not(any(feature = "readback-frames", test)))]
                             {
                                 // No readback pool exists in this build: the
                                 // presenter has no CPU-pixel frame to show,
@@ -93,7 +95,7 @@ impl<S: WgpuScene> Worker<S> {
                                      the readback-frames feature"
                                 )
                             }
-                            #[cfg(feature = "readback-frames")]
+                            #[cfg(any(feature = "readback-frames", test))]
                             {
                                 let mapped = buffer.slice(..).get_mapped_range();
                                 let frame_size = slot.size;

@@ -12,14 +12,16 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use nsh_render_core::{PhysicalSize, PresentMode, RenderError, protocol::codes};
+#[cfg(not(any(feature = "readback-frames", test)))]
+use nsh_render_core::protocol::codes;
+use nsh_render_core::{PhysicalSize, PresentMode, RenderError};
 
 use crate::capabilities::TargetCapabilities;
 #[cfg(target_os = "windows")]
 use crate::present::shared_texture::SharedTexturePool;
 
 pub(crate) use shared_texture::Handshake;
-#[cfg_attr(not(feature = "readback-frames"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "readback-frames", test)), allow(dead_code))]
 pub(crate) mod readback;
 
 #[cfg(target_vendor = "apple")]
@@ -32,7 +34,7 @@ pub(crate) enum TargetBacking {
     /// CPU pixels copied out of a staging buffer. Only a
     /// `readback-frames` build has this backing; a production native
     /// presenter shows zero-copy frames only.
-    #[cfg_attr(not(feature = "readback-frames"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "readback-frames", test)), allow(dead_code))]
     Readback {
         buffer: wgpu::Buffer,
         padded_bytes_per_row: u32,
@@ -224,18 +226,18 @@ impl TargetPool {
         }
         // Tests and the capture diagnostic opt into the CPU-readback pool;
         // no application build does.
-        #[cfg(feature = "readback-frames")]
+        #[cfg(any(feature = "readback-frames", test))]
         {
             log::info!(
                 "render target presentation: asynchronous CPU readback ({:?})",
                 capabilities.format
             );
-            return Ok((
+            Ok((
                 readback::slots(device, size, capabilities),
                 PoolPlan::Readback,
-            ));
+            ))
         }
-        #[cfg(not(feature = "readback-frames"))]
+        #[cfg(not(any(feature = "readback-frames", test)))]
         {
             let reason = if capabilities.format != wgpu::TextureFormat::Bgra8Unorm
                 && cfg!(target_vendor = "apple")

@@ -60,7 +60,7 @@ fn present_mode_maps_both_backings() {
     assert!(facts.zero_copy);
 }
 
-#[cfg(feature = "readback-frames")]
+#[cfg(any(feature = "readback-frames", test))]
 #[test]
 fn readback_facts_report_the_copied_bytes() {
     // The readback presenter cannot be forced on the test device (its

@@ -48,7 +48,7 @@ fn an_apple_surface_is_not_reused_while_it_is_on_screen_or_in_use() {
     }
 }
 
-#[cfg(feature = "readback-frames")]
+#[cfg(any(feature = "readback-frames", test))]
 #[test]
 fn a_readback_slot_is_free_again_as_soon_as_its_frame_was_collected() {
     let cx = test_context();
@@ -90,7 +90,7 @@ fn the_presenter_falls_back_from_iosurfaces_to_cpu_readback() {
     let mut other_capabilities = capabilities;
     other_capabilities.format = wgpu::TextureFormat::Rgba8Unorm;
     let result = TargetPool::build(&cx.device, size, &other_capabilities, false);
-    #[cfg(feature = "readback-frames")]
+    #[cfg(any(feature = "readback-frames", test))]
     {
         let pool = result.expect("a readback pool");
         assert_eq!(pool.plan(), PoolPlan::Readback);
@@ -112,7 +112,7 @@ fn the_presenter_falls_back_from_iosurfaces_to_cpu_readback() {
         assert_eq!(facts.pool_slots, TARGET_SLOTS as u32);
         assert_eq!(facts.pool_in_flight, 0);
     }
-    #[cfg(not(feature = "readback-frames"))]
+    #[cfg(not(any(feature = "readback-frames", test)))]
     {
         let Err(error) = result else {
             panic!("a format the IOSurface path cannot present must be an error");

@@ -95,20 +95,20 @@ One scene, one size, one duration, one CSV schema.
   same orbit, so the GPU work is comparable.
 - **Size and rate**: 1280×720 physical, 60 Hz, 60 s per run, after a 5 s warm-up.
 - **CSV**: `run,stack,platform,frame,submit_ms,present_ms,host_cpu_ms,bytes_readback,note`.
-- **Runner**: `scripts/bench-render.sh` (ours) writes the CSV from
-  `frameStats` and process counters; each competitor app writes the same
-  columns through a small shared header. The runner also records the machine's
-  compositor probe (`CVDisplayLink` rate on macOS, `DwmFlush` timing on
-  Windows) into the same directory.
-- **Reporting**: `docs/dev/render-integration-benchmark.md` with one table per
-  metric, the machine's facts beside each table, and the raw CSVs committed
-  under `bench/results/<date>-<machine>/`.
+- **Runner**: `bench/run-all.sh` runs the six applications one at a time and
+  refuses to start while another one is running; each application writes the
+  CSV itself, from its own frame loop, and `bench/aggregate.py` turns the
+  files into tables. The machine's compositor probe (`CVDisplayLink` rate on
+  macOS, `DwmFlush` timing on Windows) is recorded beside each run.
+- **Reporting**: [`render-integration-benchmark-results.md`](render-integration-benchmark-results.md)
+  with one table per platform, the machine's facts beside each table, and the
+  raw runs committed under `bench/results/` (gzipped CSV plus its probe JSON).
 
 ## 4. Phases
 
 | Phase | Work | Needs | Estimate |
 |---|---|---|---|
-| P0 | Scene spec, CSV schema, `scripts/bench-render.sh` for NSH on macOS and Windows, compositor probe | nothing new | 1 day |
+| P0 | Scene spec, CSV schema, `bench/run-all.sh`, the compositor probes, the Aqua runner | nothing new | 1 day |
 | P1 | egui and Slint apps (both are Rust crates, no extra toolchain) | cargo only | 2 days |
 | P2 | Electron (shared-texture OSR and the canvas fallback) and Tauri (native wgpu under a transparent webview) | Node.js + npm | 2 days |
 | P3 | Qt Quick app (`QQuickRhiItem`, with the underlay variant for comparison) | Qt 6.7+ | 2 days |
@@ -131,3 +131,27 @@ toolchain is added to the picture.
 - **Toolkit work in the same frame**: all apps do the same UI work — a fixed
   header with the frame counter — so the comparison does not depend on how rich
   each toolkit's widget tree is.
+
+## 6. Outcome (November 2026)
+
+The benchmark was built and run: six applications under `bench/`, one scene,
+one CSV, one machine, plus Slint's readback variant for the CPU floor. Numbers,
+methodology corrections and threats to validity are in
+[`render-integration-benchmark-results.md`](render-integration-benchmark-results.md).
+
+Three claims in the plan did not survive contact with the runs:
+
+- **`scripts/bench-render.sh` became `bench/run-all.sh`**: the harness has to
+  drive six applications, not one, and has to keep them apart in time.
+- **submit→present is not a fair cross-stack metric.** §5 assumed the app's own
+  present signal is comparable. It is not: Qt's `afterRendering` fires a vsync
+  late, ours fires after the presenter, and egui, Slint, Tauri and Electron
+  timestamp an enqueue. The results report the column as a per-stack signal and
+  ranks stacks only by structural cost (bytes, readback) and within-stack
+  variants.
+- **Frame latency to the photon is out of reach of this method.** It needs a
+  photodiode or a high-speed camera; the plan implied in-app timestamps would
+  cover it.
+
+The 32 px header also cannot sit above a 720-px viewport in a 720-px window; every
+app measured a 1280×720 viewport in a 1280×752 window.

@@ -153,10 +153,16 @@ per-stack `run.ps1`; see [`../../bench/README.md`](../../bench/README.md).
 No, and the table cannot say either way — but it does say something specific
 about the presenter, and the honest answer is uncomfortable.
 
-**What the `max` column cannot say.** nsh's presenter is driven by the platform's
-display signal (`CADisplayLink` on macOS, `DwmFlush` on Windows), so `max` mode is
-a second `paced` measurement for that stack: 60 fps on macOS, and 12 fps on the
-Windows machine because that machine's compositor runs at 3.86 Hz. The 12 is a
+**What the `max` column cannot say.** nsh does not present on the display
+signal — it presents a frame the moment one is delivered
+(`gated_frame_sink` → `present` in `crates/nsh-render-macos/src/host.rs`,
+`composed.present` on Windows). What follows the signal is the **clock that
+drives a *driven* source**: one `CADisplayLink` per view, one `DwmFlush` thread
+per domain, calling `Renderer::tick` and nothing else. The benchmark's nsh app
+registers a driven scene, so its frame *production* is vsync-locked: `max` mode
+is a second `paced` measurement for that stack, 60 fps on macOS, and 12 fps on
+the Windows machine because there the tick is `DwmFlush`, which runs at 3.86 Hz
+on that desktop. The 12 is a
 property of the desktop, not of the presenter's frame cost. Every stack's `max`
 row answers "how many frames per second can this seam carry"; nsh's row answers
 "how often does this machine's compositor tick". They sit in one table because
@@ -197,3 +203,35 @@ claim that nsh "integrates faster" or "integrates slower" is unfalsifiable.
 3. **Then re-run this benchmark.** The two numbers above decide whether the
    seam is as cheap as its zero-copy path suggests, or whether the presenter is
    paying for its simplicity.
+
+## Why the driven clock exists, and what it costs
+
+A frame source is one of two kinds. A **pushing** source owns its loop: a worker
+thread renders at its own pace and hands frames over. A **driven** source renders
+on demand, so somebody has to ask it — that is `Renderer::tick`, and the host is
+the one asking.
+
+The host asks on the display signal for three reasons, all visible in
+`crates/nsh-render-macos/src/clock.rs` and `crates/nsh-render-windows/src/clock.rs`:
+
+1. **Alignment with composition.** Asking once per vsync is the only cadence that
+   produces neither wasted frames nor late ones, and it is the cadence the screen
+   already keeps.
+2. **One tick per source, not per view.** Every view of a source fires its own
+   link; the logical clock de-duplicates them into a single tick fanned out to
+   the source's workers, so four viewports cost one tick, not four.
+3. **Idle must be free.** The link is armed only while the view shows, and the
+   Windows clock stops after 500 ms without a draw. That is why nsh presents
+   **zero** frames with the animation paused — the win this table shows at the
+   other end of the same design.
+
+The cost is exactly what the `max` column makes visible: a driven source cannot
+run ahead of the display, so its seam cost is unmeasurable with the method every
+other stack is measured with. And on a desktop whose compositor is slow, the
+clock slows with it: on the Windows machine, `DwmFlush` at 3.86 Hz means 12 fps
+of *production*, not 12 fps of presentation.
+
+A pushing source is not ticked at all — `clock.rs` arms no link for one — so nsh
+can be measured in `max` mode today by writing the benchmark source as pushing
+(own loop thread, `render` + deliver per iteration) instead of driven. That is a
+benchmark change, not a framework change, and it is the next thing to run.

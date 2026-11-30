@@ -69,8 +69,9 @@ type WebViewportViewProps = {
 /** A viewport presented through `<Image>`: the Rust `WebHost` class wraps
  * the scene in a render runtime and hands it to `nsh-render-web`'s
  * presenter, which drives its clock on `requestAnimationFrame` and pushes
- * each frame here as a PNG data URL — the host side of the frame-source
- * interface, exactly as the native hosts drive their viewports. The
+ * each frame here as a `Blob` URL over its PNG bytes — the host side of the
+ * frame-source interface, exactly as the native hosts drive their viewports.
+ * The
  * view's `<img>` keeps displaying the last decoded frame until the next
  * one has decoded, so presentation never blanks between frames. Frames
  * render on demand: every animation frame while the turntable runs, else
@@ -78,6 +79,7 @@ type WebViewportViewProps = {
 function WebViewportView(props: WebViewportViewProps) {
   const viewport = new WebHost();
   const frame = signal("");
+  let frameUrl: string | undefined;
   const size = signal({ width: 0, height: 0 });
   let imageRef: ViewRef | undefined;
   let drag: [number, number] | undefined;
@@ -200,7 +202,12 @@ function WebViewportView(props: WebViewportViewProps) {
   let alive = true;
   viewport.onFrame((rendered) => {
     if (!alive) return;
-    frame.set(rendered.png);
+    const url = URL.createObjectURL(
+      new Blob([new Uint8Array(rendered.png)], { type: "image/png" }),
+    );
+    if (frameUrl) URL.revokeObjectURL(frameUrl);
+    frameUrl = url;
+    frame.set(url);
     props.onFrame?.(rendered);
   });
   viewport.onError((message) => {
@@ -214,6 +221,8 @@ function WebViewportView(props: WebViewportViewProps) {
   cleanup(() => {
     alive = false;
     viewport.dispose();
+    if (frameUrl) URL.revokeObjectURL(frameUrl);
+    frameUrl = undefined;
   });
 
   return (

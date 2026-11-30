@@ -24,6 +24,9 @@ use crate::view::NativeRenderView;
 #[derive(Clone)]
 pub(crate) struct MainThreadPresenter {
     address: usize,
+    /// The thread the view was built on: the presenter may run a frame here
+    /// directly, and only has to hop to the main queue from another one.
+    main_thread: std::thread::ThreadId,
     pub(crate) alive: Arc<AtomicBool>,
     /// Where the per-frame statistics go.
     events: EventSink,
@@ -33,9 +36,15 @@ impl MainThreadPresenter {
     pub(crate) fn new(view: &NativeRenderView, events: EventSink) -> Self {
         Self {
             address: view as *const NativeRenderView as usize,
+            main_thread: std::thread::current().id(),
             alive: Arc::new(AtomicBool::new(true)),
             events,
         }
+    }
+
+    /// Whether the calling thread is the one the view was built on.
+    pub(crate) fn on_main_thread(&self) -> bool {
+        std::thread::current().id() == self.main_thread
     }
 
     pub(crate) fn present(self, delivery: FrameDelivery) {

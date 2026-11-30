@@ -50,6 +50,14 @@ impl MacHost {
         let frame_sink = gated_frame_sink(presenter.alive.clone(), {
             let presenter = presenter.clone();
             move |delivery: FrameDelivery| {
+                // A driven source renders inside the display link's tick, on
+                // the main thread already: hopping through the main queue
+                // from there aborts the process (`dispatch_sync` onto a
+                // queue the caller owns). Present in place instead.
+                if presenter.on_main_thread() {
+                    presenter.clone().present(delivery);
+                    return;
+                }
                 let presenter = presenter.clone();
                 DispatchQueue::main().exec_sync(move || presenter.present(delivery));
             }

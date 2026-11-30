@@ -83,6 +83,9 @@ pub(crate) struct WindowsHost<S: Renderer> {
     /// The host's event sink, used to report a pre-attach overflow with the
     /// same protocol events as the source.
     events: EventSink,
+    /// The window this viewport belongs to: a driven source's clock ticks
+    /// on paints, so the composed path keeps one in flight while it shows.
+    context: ComponentContext,
 }
 
 impl<S: Renderer> WindowsHost<S> {
@@ -152,6 +155,7 @@ impl<S: Renderer> WindowsHost<S> {
             pending: RefCell::new(PreSpawnQueue::new(pending_capacity)),
             pending_overflow_warned: false,
             events,
+            context,
         }
     }
 
@@ -522,6 +526,15 @@ impl<S: Renderer> NativeComponent for WindowsHost<S> {
         match at {
             Some(at) => composed.present(self, &at),
             None => composed.hide(),
+        }
+        // A composed viewport is consumed by its placements, and the window
+        // only places it when it paints. A driven source ticked on paints
+        // would starve the moment the application stops animating — a still
+        // viewport would show one frame and then freeze. Keep one paint in
+        // flight while the viewport is on screen, the way the display link
+        // does on macOS.
+        if at.is_some() && self.clock.is_some() {
+            self.context.redraw();
         }
     }
 

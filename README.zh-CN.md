@@ -65,7 +65,7 @@ outlet.deliver(lease, Frame::Readback(RenderFrame::new(pixels, size)));
 
 两个 trait 共六个方法（`Renderer` 三个、`SourceView` 三个），两个 struct、一次注册。没有 serial，没有 generation，没有 id，没有按平台的 cfg。必需的方法是 `set_visible`、`resize` 和 `shutdown`，它们决定产出与否。`id` 和循环细化（`set_continuous`、`set_frame_rate` 和 `set_scale_factor`）都有默认值，由库来回答更合适。`examples/minimal-source` 以一个 CPU 渐变在 macOS、Windows 和 web 上从头到尾跑通了这个形态。
 
-有两个示例让接口不再只是测试夹具。`examples/vello-source` 用 `vello_cpu` 在 CPU 上光栅化矢量场景。`examples/vulkan-source` 带来真实的 Vulkan 设备（自己的 instance、管线和离屏图像），由自己的循环交付帧。macOS 上它渲染进通过 `VK_EXT_metal_objects` 导入的 `IOSurface`，把 Metal 支撑的 `Frame::Surface` 交给宿主，合成器显示时不需要 CPU 拷贝；Windows 上在共享纹理导出落地之前仍然回读。设备始终属于应用。
+有两个示例让接口不再只是测试夹具。`examples/vello-source` 用 `vello_cpu` 在 CPU 上光栅化矢量场景。`examples/vulkan-source` 带来真实的 Vulkan 设备（自己的 instance、管线和离屏图像），由自己的循环交付帧。macOS 上它渲染进通过 `VK_EXT_metal_objects` 导入的 `IOSurface`，把 Metal 支撑的 `Frame::Surface` 交给宿主；Windows 上它把图像导出为共享 D3D12 资源，用自己的 `TexturePool` 交付 `Frame::Shared`。两种情况下合成器显示时都不需要 CPU 拷贝，设备始终属于应用。
 
 `FrameClock::Driven` 表示宿主调用 `tick(now, interval)` 时源才绘制，wgpu 后端就是这样。`Pushing` 表示源自己跑循环：产出前先取 lease，帧就绪后 deliver，最多领先 presenter 一个池子的槽位。视图隐藏或尺寸为零时收不到工作。
 

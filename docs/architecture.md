@@ -474,10 +474,11 @@ interface in `crates/nsh-render-cpu/src/runtime/tests.rs`.
 Two runnable examples implement the interface over renderers they own:
 `examples/vello-source` draws a vector scene with `vello_cpu` on the CPU,
 and `examples/vulkan-source` owns a Vulkan instance and device and draws an
-offscreen image. On macOS the Vulkan example renders into an `IOSurface`
-imported through `VK_EXT_metal_objects` and delivers `Frame::Surface`, the
-GPU shape with no CPU copy; on Windows it still reads the image back until
-the shared-texture export lands.
+offscreen image. On macOS it renders into an `IOSurface` imported through
+`VK_EXT_metal_objects` and delivers `Frame::Surface`; on Windows it exports
+the image as a shared D3D12 resource and delivers `Frame::Shared` over its
+own `TexturePool`, with exported D3D12 fences ordering the two devices. Both
+are the GPU shape with no CPU copy.
 
 Deliberately not in version 1: a `Frame` variant for Linux external
 memory (the `DMA_BUF` kind is declared; the variant arrives with the

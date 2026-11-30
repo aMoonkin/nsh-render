@@ -90,10 +90,10 @@ rasterises a vector scene on the CPU with `vello_cpu`, and
 `examples/vulkan-source` brings a real Vulkan device (its own instance,
 pipeline and offscreen image) and delivers frames from its own loop. On
 macOS it renders into an `IOSurface` imported through
-`VK_EXT_metal_objects` and hands the host a Metal-backed `Frame::Surface`,
-so the compositor shows the frame with no CPU copy. On Windows the example
-still reads the image back until its shared-texture export lands. The
-device stays the application's.
+`VK_EXT_metal_objects` and hands the host a Metal-backed `Frame::Surface`;
+on Windows it exports its image as a shared D3D12 resource and delivers
+`Frame::Shared` with its own `TexturePool`. Either way the compositor shows
+the frame with no CPU copy. The device stays the application's.
 
 `FrameClock::Driven` means the host calls `tick(now, interval)` and the source
 draws then; the wgpu backend works this way. `Pushing` means the source keeps

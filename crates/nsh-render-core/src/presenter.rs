@@ -215,7 +215,7 @@ impl SharedSurface {
 
     /// Wraps a surface the framework's CPU helper filled.
     ///
-    /// The presenter reports such a frame as [`PresentMode::Upload`]
+    /// The presenter reports such a frame as [`crate::PresentMode::Upload`]
     /// instead of as a renderer's zero-copy handoff, so a source that
     /// declares a zero-copy path cannot make an upload look like one.
     ///
@@ -268,7 +268,7 @@ pub struct SharedFrame {
     pub pool: Arc<dyn TexturePool>,
     /// Whether the framework's CPU helper filled this texture.
     ///
-    /// A presenter reports such a frame as [`PresentMode::Upload`] instead
+    /// A presenter reports such a frame as [`crate::PresentMode::Upload`] instead
     /// of as a renderer's zero-copy handoff, so an upload cannot be
     /// mistaken for one.
     pub uploaded: bool,

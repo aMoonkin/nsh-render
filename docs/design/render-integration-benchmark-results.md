@@ -147,3 +147,53 @@ python3 bench/aggregate.py          # tables from bench/results/
 
 On Windows the launchers are `bench/run-in-session.ps1` (console session) and the
 per-stack `run.ps1`; see [`../../bench/README.md`](../../bench/README.md).
+
+## So is nsh the slowest?
+
+No, and the table cannot say either way — but it does say something specific
+about the presenter, and the honest answer is uncomfortable.
+
+**What the `max` column cannot say.** nsh's presenter is driven by the platform's
+display signal (`CADisplayLink` on macOS, `DwmFlush` on Windows), so `max` mode is
+a second `paced` measurement for that stack: 60 fps on macOS, and 12 fps on the
+Windows machine because that machine's compositor runs at 3.86 Hz. The 12 is a
+property of the desktop, not of the presenter's frame cost. Every stack's `max`
+row answers "how many frames per second can this seam carry"; nsh's row answers
+"how often does this machine's compositor tick". They sit in one table because
+the contract makes the limitation visible (`vsync=on`, `max_limited=vsync`),
+not because they are the same measurement.
+
+**What is comparable.** Zero bytes crossing to the CPU on both platforms, zero
+frames presented while idle, and the fastest startup in the set (193 ms against
+500–2100 ms). On those three, nsh is at or ahead of every toolkit.
+
+**What the table gets wrong about nsh, in nsh's favour.** The `host CPU/frame`
+column is *not* CPU for this stack. `frameStats.presentMs` is defined in
+`crates/nsh-render-core/src/stats.rs` as "average time from submit until the
+presenter returned" — wall time, which on a vsync-paced path includes waiting
+for the display signal. Its 3.6–3.7 ms therefore says the presenter's round trip
+takes about that long, not that it burns that much CPU. The other stacks report
+thread CPU. The two must not be subtracted from each other, and this report does
+not.
+
+**What the table gets right, and it matters.** nsh cannot be measured by the
+method that measures everyone else. A stack whose present is welded to the
+display clock has no uncapped mode, so its seam cost is invisible exactly where
+the interesting comparison happens — and on a machine whose compositor is slow
+or stalled, the presenter inherits that stall instead of degrading gracefully.
+Both are fixable (a real per-frame thread-CPU timer in the presenter; a present
+path that can queue ahead of the display signal), and until they are fixed, any
+claim that nsh "integrates faster" or "integrates slower" is unfalsifiable.
+
+## The three changes that would make nsh comparable
+
+1. **Instrument the presenter in CPU time.** `present_ms` is a wall-clock round
+   trip; a thread-CPU sample on the presenting thread would let this table
+   compare like with like, and it is a few lines in `stats.rs`'s producer.
+2. **Let the presenter get ahead of the display.** Rendering into the pool and
+   presenting the newest completed frame on the display signal (instead of
+   blocking on it) would give the stack a real `max` number and remove the
+   12 fps-on-a-slow-compositor failure mode.
+3. **Then re-run this benchmark.** The two numbers above decide whether the
+   seam is as cheap as its zero-copy path suggests, or whether the presenter is
+   paying for its simplicity.

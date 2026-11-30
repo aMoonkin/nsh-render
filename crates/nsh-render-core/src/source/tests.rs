@@ -34,14 +34,15 @@ fn the_preferred_kind_is_zero_copy_when_one_is_offered() {
 }
 
 #[test]
-fn capabilities_always_include_the_cpu_readback_fallback() {
+fn capabilities_declare_exactly_what_the_source_produces() {
     let capabilities = SourceCapabilities::new(
         FrameKinds::SHARED_TEXTURE,
         PresentMode::SharedTexture,
         FrameFormat::Rgba8,
         ColorSpace::Srgb,
     );
-    assert!(capabilities.kinds.contains(FrameKinds::READBACK));
+    assert_eq!(capabilities.kinds, FrameKinds::SHARED_TEXTURE);
+    assert!(!capabilities.kinds.contains(FrameKinds::READBACK));
     let portable = SourceCapabilities::default();
     assert_eq!(portable.kinds, FrameKinds::READBACK);
     assert_eq!(portable.preferred, PresentMode::Readback);
@@ -56,19 +57,13 @@ fn the_standard_platforms_have_capability_constructors() {
     assert_eq!(readback.kinds, FrameKinds::READBACK);
 
     let iosurface = SourceCapabilities::iosurface();
-    assert_eq!(
-        iosurface.kinds,
-        FrameKinds::IOSURFACE.union(FrameKinds::READBACK)
-    );
+    assert_eq!(iosurface.kinds, FrameKinds::IOSURFACE);
     assert_eq!(iosurface.preferred, PresentMode::IoSurface);
     assert_eq!(iosurface.format, FrameFormat::Bgra8);
     assert_eq!(iosurface.color_space, ColorSpace::Srgb);
 
     let shared_texture = SourceCapabilities::shared_texture();
-    assert_eq!(
-        shared_texture.kinds,
-        FrameKinds::SHARED_TEXTURE.union(FrameKinds::READBACK)
-    );
+    assert_eq!(shared_texture.kinds, FrameKinds::SHARED_TEXTURE);
     assert_eq!(shared_texture.preferred, PresentMode::SharedTexture);
     assert_eq!(shared_texture.format, FrameFormat::Rgba8);
     assert_eq!(shared_texture.color_space, ColorSpace::Srgb);

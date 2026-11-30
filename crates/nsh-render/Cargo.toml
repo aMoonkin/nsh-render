@@ -40,3 +40,11 @@ wgpu = [
     "nsh-render-web/renderer",
 ]
 component = ["dep:nsh-render-component"]
+# Test-only: expose the CPU-readback frame variant and the backend's
+# readback target pool. No application build enables it.
+readback-frames = [
+    "nsh-render-core/readback-frames",
+    "nsh-render-wgpu?/readback-frames",
+    "nsh-render-macos/readback-frames",
+    "nsh-render-windows/readback-frames",
+]

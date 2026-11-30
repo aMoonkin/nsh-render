@@ -327,6 +327,31 @@ drawn path recovers through the window's device generation, while the
 composed path would stay blank until its window is recreated. Text and IME
 input wait for the input model.
 
+### 6b. A zero-copy frame contract — done
+
+**Goal.** A native build has no way to name a CPU-readback frame, so a GPU
+source cannot quietly hand the presenter pixels; a CPU source pays exactly
+one framework-owned upload.
+
+**What exists.** `Frame::Readback` is compiled only on the web or under the
+test-only `readback-frames` feature; a native build has one platform variant
+(`Frame::Surface` or `Frame::Shared`). `nsh_render::cpu::surface` /
+`cpu::shared` write a CPU source's pixels into presentation memory once and
+return the zero-copy frame; `PresentMode::Upload` and `readbackBytes` report
+that copy, while a GPU source reports `iosurface`/`sharedTexture` with zero
+bytes. The macOS and Windows presenters now write `presentMode`,
+`readbackBytes`, the target extent and the generation from the frame they
+actually received. The wgpu backend no longer falls back to a readback pool:
+a target it cannot export is `FEATURE_UNAVAILABLE`. `SourceCapabilities::new`
+keeps the caller's kinds instead of unioning `READBACK`, so a declaration
+names only what the source produces. `examples/vulkan-source` demonstrates
+both GPU paths, and `examples/minimal-source` / `examples/vello-source` use
+the CPU helper.
+
+**What remains.** The web has no zero-copy transport (item 14's PNG path is
+still a readback); a target handed to the presenter by the host (stage 2)
+would remove the CPU helper's upload as well.
+
 ### 7. Linux presenter and capability negotiation — not started
 
 **Goal.** Start with the portable readback path (RGBA frame →

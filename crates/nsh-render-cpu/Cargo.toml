@@ -7,7 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-nsh-render-core.workspace = true
+# The software backend is the test/benchmark backend: its frames are the
+# contract's test-only readback representation. Enabling the feature here
+# never reaches a real application, which does not depend on this crate.
+nsh-render-core = { workspace = true, features = ["readback-frames"] }
 nsh-render-runtime.workspace = true
 nsh-render-scene.workspace = true
 

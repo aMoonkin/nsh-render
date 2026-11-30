@@ -54,7 +54,7 @@ export type FrameStats = {
   tickTimestamp: number;
   tickInterval: number;
   effectiveRate: number;
-  presentMode: "iosurface" | "sharedTexture" | "dmaBuf" | "readback";
+  presentMode: "iosurface" | "sharedTexture" | "dmaBuf" | "readback" | "upload";
   generation: number;
   targetWidth: number;
   targetHeight: number;

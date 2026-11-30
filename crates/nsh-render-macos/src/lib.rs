@@ -3,8 +3,10 @@
 //!
 //! A Metal device renders into retained, sRGB-tagged IOSurfaces that the
 //! layer shows as its contents: that path copies no pixels through the CPU.
-//! A surface that cannot be allocated falls back to the portable RGBA
-//! readback path, which makes one `sRGB` `CGImage` per frame.
+//! A CPU source's pixels reach the same surface through
+//! `cpu::surface`, the framework's one upload. An IOSurface that cannot be
+//! allocated is an explicit error; a native presenter has no CPU readback
+//! fallback.
 
 #![cfg(target_os = "macos")]
 
@@ -16,6 +18,7 @@ use nsh_render_core::Renderer;
 
 mod capture;
 mod clock;
+pub mod cpu;
 mod host;
 mod input;
 mod presenter;

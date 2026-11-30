@@ -729,6 +729,7 @@ impl VulkanRenderer {
             slots[index].last_value = value;
         }
         Ok(Some(SharedFrame {
+            uploaded: false,
             pool,
             slot: index,
             value,

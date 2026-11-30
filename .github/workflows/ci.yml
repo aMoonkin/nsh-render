@@ -76,10 +76,20 @@ jobs:
         with:
           cache-on-failure: true
 
-      - name: Test the portable crates
+      # Everything that runs on Windows runs its tests here: the cross
+      # check below only compiles, and the macOS runner never exercises the
+      # Windows-only branches (shared-texture pools, the D3D12 uploader), so
+      # a Windows-only regression would otherwise reach a real machine.
+      - name: Test the crates that run on Windows
         run: >-
           cargo test -p nsh-render-core -p nsh-render-runtime -p nsh-render-scene
-          -p nsh-render-cpu -p nsh-render-component
+          -p nsh-render-cpu -p nsh-render-component -p nsh-render-windows
+
+      # The worker tests assert on the pixels a frame carries, and a shared
+      # texture has none: the feature asks for the CPU-readback pool, the
+      # same build the parity test needs.
+      - name: Test the wgpu worker against a readback pool
+        run: cargo test -p nsh-render-wgpu --features readback-frames
 
       - name: Check every target of the Windows-facing crates
         run: >-

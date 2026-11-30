@@ -109,12 +109,20 @@ impl Default for PresenterState {
 
 impl PresenterState {
     /// Whether a new pool may try the shared-texture path.
+    ///
+    /// Only a live presenter can open a shared pool and report a consumed
+    /// slot. A test build has no host behind it: a shared pool would stall
+    /// after `TARGET_SLOTS` frames waiting for a release that never comes,
+    /// and its frames carry no pixels for a test to read. A build that asks
+    /// for `readback-frames` wants the pixels, so both cases take the
+    /// readback pool; the shared path keeps its own coverage in
+    /// `present::shared_texture`.
     pub(crate) fn allow_shared(&self) -> bool {
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", not(any(test, feature = "readback-frames"))))]
         {
             !self.shared_unsupported
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(any(not(target_os = "windows"), test, feature = "readback-frames"))]
         {
             false
         }

@@ -20,16 +20,19 @@ use nsh_render_component::{
 };
 use nsh_render_core::{
     AdapterLuid, AttachedView, EventSink, Frame, FrameClock, FrameDelivery, FrameOutlet, Modifiers,
-    PhysicalSize, RenderError, RenderEvent, RenderInput, RenderUpdate, Renderer, TexturePool,
-    ViewBinding,
+    PhysicalSize, PresentMode, RenderError, RenderEvent, RenderInput, RenderStats, RenderUpdate,
+    Renderer, TexturePool, ViewBinding,
     protocol::{codes, events},
 };
 use serde_json::{Value as JsonValue, json};
 
+#[cfg(feature = "readback-frames")]
 use crate::capture::capture_frame;
 use crate::clock::{DomainClockDriver, clock_for, release_clock};
 use crate::composed::ComposedPresenter;
+#[cfg(feature = "readback-frames")]
 use crate::presenter::CachedBitmap;
+#[cfg(feature = "readback-frames")]
 use crate::presenter::readback::frame_bitmap;
 use crate::presenter::shared::{host_devices, make_snapshot, open_shared_pool};
 use crate::presenter::{PresenterState, draw_bitmap};
@@ -80,6 +83,9 @@ pub(crate) struct WindowsHost<S: Renderer> {
     /// The host's event sink, used to report a pre-attach overflow with the
     /// same protocol events as the source.
     events: EventSink,
+    /// The window this viewport belongs to: a driven source's clock ticks
+    /// on paints, so the composed path keeps one in flight while it shows.
+    context: ComponentContext,
 }
 
 impl<S: Renderer> WindowsHost<S> {
@@ -149,6 +155,7 @@ impl<S: Renderer> WindowsHost<S> {
             pending: RefCell::new(PreSpawnQueue::new(pending_capacity)),
             pending_overflow_warned: false,
             events,
+            context,
         }
     }
 
@@ -367,6 +374,7 @@ impl<S: Renderer> WindowsHost<S> {
             return;
         };
         match &delivery.frame {
+            #[cfg(feature = "readback-frames")]
             Frame::Readback(frame) => {
                 if state
                     .bitmap
@@ -393,17 +401,19 @@ impl<S: Renderer> WindowsHost<S> {
                 }
             }
             Frame::Shared(shared) => {
-                // A capture needs pixels and a shared frame has none: a capture
-                // run presents through readback instead, so the frame can be
-                // dumped. One pool rebuild, once.
+                // A capture needs pixels and a shared frame has none. A
+                // `readback-frames` build asks the worker for a readback pool;
+                // a production build has no such pool, so a capture run cannot
+                // dump this viewport.
                 if state.capture.is_some() {
                     if !state.capture_shared_warned {
                         state.capture_shared_warned = true;
                         log::warn!(
-                            "nsh-render-windows: a capture needs pixels, so this viewport \
-                             presents through CPU readback"
+                            "nsh-render-windows: a capture needs pixels, but a shared frame \
+                             has none; this build presents zero-copy only"
                         );
                     }
+                    #[cfg(feature = "readback-frames")]
                     shared.pool.reject(false);
                 } else {
                     // The previous generation's readback bitmap is stale once a
@@ -422,6 +432,16 @@ impl<S: Renderer> WindowsHost<S> {
             }
             _ => {}
         }
+        // The presenter is the ground truth of how this frame reached the
+        // screen: a CPU source's shared frame is the framework's upload, a
+        // GPU source's is the shared texture, and a readback build's is the
+        // CPU copy.
+        (self.events)(RenderEvent::Stats(frame_stats(
+            &delivery.frame,
+            delivery.serial(),
+            delivery.generation(),
+            delivery.frame.size(),
+        )));
     }
 
     /// Draws the content `state` holds across `size` points: the readback
@@ -506,6 +526,15 @@ impl<S: Renderer> NativeComponent for WindowsHost<S> {
         match at {
             Some(at) => composed.present(self, &at),
             None => composed.hide(),
+        }
+        // A composed viewport is consumed by its placements, and the window
+        // only places it when it paints. A driven source ticked on paints
+        // would starve the moment the application stops animating — a still
+        // viewport would show one frame and then freeze. Keep one paint in
+        // flight while the viewport is on screen, the way the display link
+        // does on macOS.
+        if at.is_some() && self.clock.is_some() {
+            self.context.redraw();
         }
     }
 
@@ -596,5 +625,88 @@ impl<S: Renderer> NativeComponent for WindowsHost<S> {
             },
         )));
         true
+    }
+}
+
+/// The statistics one presented frame reports: the ground truth of the
+/// presentation path, which a capability cannot express.
+pub(crate) fn frame_stats(
+    frame: &Frame,
+    serial: u64,
+    generation: u64,
+    size: PhysicalSize,
+) -> RenderStats {
+    let mut stats = RenderStats {
+        displayed: serial,
+        generation,
+        target: size,
+        target_bytes: u64::from(size.width) * u64::from(size.height) * 4,
+        ..RenderStats::default()
+    };
+    match frame {
+        Frame::Shared(frame) => {
+            if frame.uploaded {
+                stats.present_mode = PresentMode::Upload;
+                stats.readback_bytes = stats.target_bytes;
+            } else {
+                stats.present_mode = PresentMode::SharedTexture;
+                stats.readback_bytes = 0;
+            }
+        }
+        #[cfg(feature = "readback-frames")]
+        Frame::Readback(frame) => {
+            stats.present_mode = PresentMode::Readback;
+            stats.readback_bytes = frame.pixels.len() as u64;
+        }
+        _ => {}
+    }
+    stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Pool;
+
+    impl TexturePool for Pool {
+        fn adapter_luid(&self) -> AdapterLuid {
+            AdapterLuid::default()
+        }
+        fn size(&self) -> PhysicalSize {
+            PhysicalSize::new(4, 2)
+        }
+        fn take_handles(&self) -> Option<nsh_render_core::SharedHandles> {
+            None
+        }
+        fn mark_accepted(&self) {}
+        fn reject(&self, _retry: bool) {}
+    }
+
+    fn shared_frame(size: PhysicalSize, uploaded: bool) -> Frame {
+        Frame::Shared(nsh_render_core::SharedFrame {
+            pool: Arc::new(Pool),
+            uploaded,
+            slot: 0,
+            value: 1,
+            size,
+        })
+    }
+
+    #[test]
+    fn a_gpu_shared_frame_reports_shared_texture_and_no_readback() {
+        let size = PhysicalSize::new(4, 2);
+        let stats = frame_stats(&shared_frame(size, false), 5, 2, size);
+        assert_eq!(stats.present_mode, PresentMode::SharedTexture);
+        assert_eq!(stats.readback_bytes, 0);
+        assert_eq!(stats.target_bytes, 4 * 2 * 4);
+    }
+
+    #[test]
+    fn a_cpu_source_shared_frame_reports_the_frameworks_upload() {
+        let size = PhysicalSize::new(4, 2);
+        let stats = frame_stats(&shared_frame(size, true), 1, 0, size);
+        assert_eq!(stats.present_mode, PresentMode::Upload);
+        assert_eq!(stats.readback_bytes, 4 * 2 * 4);
     }
 }

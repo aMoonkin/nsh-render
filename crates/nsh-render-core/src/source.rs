@@ -137,9 +137,10 @@ pub enum FrameClock {
 
 /// The frame representations a source can produce, as a bit set.
 ///
-/// Every set includes [`FrameKinds::READBACK`] — the CPU fallback is never
-/// optional, and it stays visible in `RenderStats` (`presentMode`,
-/// `readbackBytes`) when it is the path in use.
+/// A native GPU source declares its platform's zero-copy kind; a CPU source
+/// declares [`FrameKinds::READBACK`], which is also what the web host takes.
+/// A declaration is truthful: it never lists a kind the source cannot
+/// produce.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FrameKinds(u32);
 
@@ -192,9 +193,9 @@ impl FrameKinds {
 /// The frames a source can deliver for a view on this platform.
 ///
 /// The host asks before paying for a handoff; the ground truth of what a
-/// frame actually took stays in `RenderStats.present_mode` and, on Windows,
-/// in the pool handshake — a capability is a promise of possibility, not a
-/// claim about one delivered frame.
+/// frame actually took stays in `RenderStats.present_mode` and
+/// `RenderStats.readback_bytes`, so the declaration is a statement of
+/// possibility, not a claim about one delivered frame.
 ///
 /// The standard platforms have constructors — [`Self::readback`],
 /// [`Self::iosurface`] and [`Self::shared_texture`] — and [`Self::with_format`]
@@ -205,9 +206,9 @@ impl FrameKinds {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct SourceCapabilities {
-    /// Every representation the source may deliver. Always includes
-    /// [`FrameKinds::READBACK`]: [`SourceCapabilities::new`] adds it when a
-    /// caller forgot, because the CPU fallback is never optional.
+    /// Every representation the source may deliver. [`Self::new`] keeps the
+    /// caller's set as given; `source::SourceCapabilities::default()` and
+    /// [`Self::readback`] are the CPU-readback declaration.
     pub kinds: FrameKinds,
     /// The representation the source prefers: the zero-copy one when the
     /// platform offers it.
@@ -220,8 +221,12 @@ pub struct SourceCapabilities {
 }
 
 impl SourceCapabilities {
-    /// Declares what a source can deliver; the CPU-readback kind is added
-    /// to `kinds` unconditionally.
+    /// Declares what a source can deliver, exactly as given.
+    ///
+    /// A CPU source passes [`FrameKinds::READBACK`]; a native GPU source
+    /// passes its platform's zero-copy kind. The native presenters accept
+    /// only the platform's zero-copy frame, so a readback declaration on a
+    /// native build describes no frame that build can carry.
     pub fn new(
         kinds: FrameKinds,
         preferred: PresentMode,
@@ -229,7 +234,7 @@ impl SourceCapabilities {
         color_space: ColorSpace,
     ) -> Self {
         Self {
-            kinds: kinds.union(FrameKinds::READBACK),
+            kinds,
             preferred,
             format,
             color_space,
@@ -242,8 +247,9 @@ impl SourceCapabilities {
         Self::default()
     }
 
-    /// The macOS standard: an IOSurface preferred, BGRA8, sRGB (CPU
-    /// readback is always included).
+    /// The macOS standard: an IOSurface preferred, BGRA8, sRGB. A source
+    /// that delivers CPU pixels on macOS declares [`Self::readback`]
+    /// instead (the framework uploads them).
     pub fn iosurface() -> Self {
         Self::new(
             FrameKinds::IOSURFACE,
@@ -253,8 +259,9 @@ impl SourceCapabilities {
         )
     }
 
-    /// The Windows standard: a shared texture preferred, RGBA8, sRGB (CPU
-    /// readback is always included).
+    /// The Windows standard: a shared texture preferred, RGBA8, sRGB. A
+    /// source that delivers CPU pixels on Windows declares
+    /// [`Self::readback`] instead (the framework uploads them).
     pub fn shared_texture() -> Self {
         Self::new(
             FrameKinds::SHARED_TEXTURE,

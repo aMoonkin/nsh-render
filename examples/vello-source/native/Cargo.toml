@@ -20,3 +20,7 @@ vello_cpu = { version = "0.4", default-features = false, features = ["std", "u8_
 
 [dev-dependencies]
 nsh-render-component = { path = "../../../crates/nsh-render-component" }
+
+# The seam test reads the presented IOSurface back as its own probe.
+[target.'cfg(target_vendor = "apple")'.dev-dependencies]
+objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-core-foundation", "IOSurfaceRef", "IOSurfaceTypes", "libc"] }

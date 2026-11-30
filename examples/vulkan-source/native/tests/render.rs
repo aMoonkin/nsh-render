@@ -71,3 +71,59 @@ fn a_zero_sized_target_is_rejected() {
     // No loader needed: the constructor rejects the size first.
     assert!(VulkanRenderer::new(PhysicalSize::default()).is_err());
 }
+
+/// The zero-copy path: the frame is rendered into an IOSurface-backed
+/// MoltenVK image and read back here only as the test's own probe.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_surface_frame_is_metal_backed_and_holds_the_triangle() {
+    if !vulkan_available() {
+        println!("skipped: no Vulkan loader");
+        return;
+    }
+
+    let size = PhysicalSize::new(96, 64);
+    let mut renderer = VulkanRenderer::new_surface(size).expect("an IOSurface-backed device");
+    assert_eq!(renderer.size(), size);
+    let frame = renderer
+        .render_surface(std::f32::consts::FRAC_PI_6)
+        .expect("one surface frame")
+        .expect("a free IOSurface slot");
+    assert_eq!(frame.size, size);
+
+    let pixels = renderer.surface_pixels().expect("the surface pixels");
+    assert_eq!(pixels.len(), 96 * 64 * 4, "tightly packed RGBA8");
+    let background: [u8; 4] = pixels[..4].try_into().expect("one RGBA pixel");
+    let centre = (32 * 96 + 48) * 4;
+    assert_ne!(
+        pixels[centre..centre + 4],
+        background,
+        "the triangle is drawn over the clear colour"
+    );
+    let painted = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| **pixel != background)
+        .count();
+    assert!(
+        painted > (96 * 64) / 20,
+        "the triangle covers a visible share of the frame ({painted} px)"
+    );
+}
+
+/// The source promises the host a Metal surface on Apple, not a readback:
+/// the host reads this declaration before paying for a handoff.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_source_declares_iosurface_frames() {
+    use nsh_render::{FrameKinds, PresentMode, Renderer};
+
+    let capabilities = nsh_vulkan_source_native::Vulkan.capabilities();
+    assert!(
+        capabilities.kinds.contains(FrameKinds::IOSURFACE),
+        "the source offers IOSurface frames: {:?}",
+        capabilities.kinds
+    );
+    assert_eq!(capabilities.preferred, PresentMode::IoSurface);
+}

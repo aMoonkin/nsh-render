@@ -1,11 +1,13 @@
-//! The Vulkan renderer the demo brings: one rotating triangle drawn into an
-//! offscreen image and copied back to CPU memory.
+//! The Vulkan renderer the demo brings: one rotating triangle drawn into a
+//! target the host presents.
 //!
 //! This is the renderer an application already owns, reduced to the smallest
 //! thing that still exercises a real device: its own instance and logical
-//! device, its own target, its own command buffer and fence, and a readback
-//! at the end. `ash` loads the Vulkan loader at run time, so the crate links
-//! no Vulkan and builds where none is installed.
+//! device, its own target, its own command buffer and fence. A target is
+//! either CPU pixels copied out of an offscreen image (the headless path) or
+//! — on Apple — a Metal-backed IOSurface the platform composites directly,
+//! imported with `VK_EXT_metal_objects`. `ash` loads the Vulkan loader at run
+//! time, so the crate links no Vulkan and builds where none is installed.
 //!
 //! `VK_KHR_portability_enumeration` and the enumeration flag are both
 //! required on macOS: MoltenVK is a portability implementation, and without
@@ -16,6 +18,19 @@ use std::fmt;
 use ash::vk;
 use nsh_render::PhysicalSize;
 
+#[cfg(target_vendor = "apple")]
+use std::ffi::c_void;
+#[cfg(target_vendor = "apple")]
+use std::ptr::NonNull;
+
+#[cfg(target_vendor = "apple")]
+use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType};
+#[cfg(target_vendor = "apple")]
+use objc2_io_surface::{
+    IOSurfaceLockOptions, IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceBytesPerRow,
+    kIOSurfaceColorSpace, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth,
+};
+
 /// SPIR-V for the two stages, compiled from the GLSL beside them
 /// (`--target-env vulkan1.2`). Committed so the crate needs no shader
 /// compiler to build.
@@ -24,6 +39,39 @@ const FRAGMENT_SPIRV: &[u8] = include_bytes!("../shaders/triangle.frag.spv");
 
 /// The clear colour the test uses to tell the triangle from the background.
 const CLEAR_COLOR: [f32; 4] = [0.04, 0.05, 0.09, 1.0];
+
+/// The `BGRA` IOSurface pixel format, memory order B, G, R, A.
+#[cfg(target_vendor = "apple")]
+const IOSURFACE_BGRA: i32 = 0x4247_5241;
+
+/// `VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT`: the handle type that
+/// tells MoltenVK an image is backed by Metal memory rather than a heap it
+/// allocates. ash 0.38 does not generate the Metal members of the flag set,
+/// so the bit is spelled out.
+#[cfg(target_vendor = "apple")]
+const MTLHEAP_HANDLE_TYPE: u32 = 0x0004_0000;
+
+/// How a renderer hands its frames to the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// CPU pixels copied out of the offscreen image.
+    Readback,
+    /// A Metal-backed IOSurface the platform composites directly.
+    #[cfg(target_vendor = "apple")]
+    Surface,
+}
+
+/// One surface-backed frame ready for the host: the live `IOSurfaceRef` and
+/// its extent. The renderer keeps the surface alive until the presenter's
+/// synchronous present call returns.
+#[cfg(target_vendor = "apple")]
+#[derive(Debug, Clone, Copy)]
+pub struct SurfaceFrame {
+    /// The live `IOSurfaceRef`, valid until the presenter returns.
+    pub ptr: NonNull<c_void>,
+    /// The frame's physical extent.
+    pub size: PhysicalSize,
+}
 
 /// One vertex: the pipeline reads a position and a colour.
 #[repr(C)]
@@ -94,17 +142,67 @@ pub fn vulkan_available() -> bool {
     available
 }
 
-/// One offscreen colour image with its framebuffer, readback buffer and
-/// command buffer: the per-size half of the renderer.
-struct Target {
-    size: PhysicalSize,
+/// One IOSurface-backed target slot: the surface, the MoltenVK image that
+/// aliases it, and the attachments the render pass needs.
+#[cfg(target_vendor = "apple")]
+struct SurfaceSlot {
+    surface: CFRetained<IOSurfaceRef>,
     image: vk::Image,
     image_memory: vk::DeviceMemory,
     image_view: vk::ImageView,
     framebuffer: vk::Framebuffer,
-    readback: vk::Buffer,
-    readback_memory: vk::DeviceMemory,
+}
+
+/// One renderer target: an offscreen image read back to the CPU, or a small
+/// ring of IOSurfaces handed to the compositor.
+struct Target {
+    size: PhysicalSize,
     command: vk::CommandBuffer,
+    kind: TargetKind,
+}
+
+enum TargetKind {
+    Readback {
+        image: vk::Image,
+        image_memory: vk::DeviceMemory,
+        image_view: vk::ImageView,
+        framebuffer: vk::Framebuffer,
+        readback: vk::Buffer,
+        readback_memory: vk::DeviceMemory,
+    },
+    /// Three surfaces, so a surface the compositor still shows is never
+    /// rendered into; the renderer picks one that is free.
+    #[cfg(target_vendor = "apple")]
+    Surface { slots: Vec<SurfaceSlot> },
+}
+
+impl Target {
+    /// The framebuffer a frame records into: the readback image, or the
+    /// surface slot named by `surface`.
+    fn framebuffer(&self, surface: Option<usize>) -> Result<vk::Framebuffer, RendererError> {
+        #[cfg(not(target_vendor = "apple"))]
+        let _ = surface;
+        match &self.kind {
+            TargetKind::Readback { framebuffer, .. } => Ok(*framebuffer),
+            #[cfg(target_vendor = "apple")]
+            TargetKind::Surface { slots } => surface
+                .and_then(|index| slots.get(index))
+                .map(|slot| slot.framebuffer)
+                .ok_or_else(|| RendererError("no surface slot was selected".to_owned())),
+        }
+    }
+
+    /// The image a frame is recorded into, for the copy-out of a readback
+    /// target.
+    fn readback_image(&self) -> Option<(vk::Image, vk::Buffer)> {
+        match &self.kind {
+            TargetKind::Readback {
+                image, readback, ..
+            } => Some((*image, *readback)),
+            #[cfg(target_vendor = "apple")]
+            TargetKind::Surface { .. } => None,
+        }
+    }
 }
 
 /// The renderer: the device, the fixed pipeline and the current target.
@@ -124,15 +222,32 @@ pub struct VulkanRenderer {
     vertex_memory: vk::DeviceMemory,
     fence: vk::Fence,
     format: vk::Format,
+    delivery: Delivery,
     target: Target,
+    /// The surface slot the last `render_surface` filled, so a test can read
+    /// exactly that frame back.
+    #[cfg(target_vendor = "apple")]
+    last_surface: Option<usize>,
 }
 
 impl VulkanRenderer {
-    /// Brings up an instance, a device and a target of `size`.
+    /// Brings up an instance, a device and a CPU-readback target of `size`.
     ///
     /// A zero-sized target has no image; the caller creates the renderer
     /// when the view first reports a non-empty size.
     pub fn new(size: PhysicalSize) -> Result<Self, RendererError> {
+        Self::new_with(size, Delivery::Readback)
+    }
+
+    /// Brings up an instance, a device and an IOSurface-backed target of
+    /// `size`: frames are handed to the host as Metal-backed surfaces with
+    /// no CPU copy.
+    #[cfg(target_vendor = "apple")]
+    pub fn new_surface(size: PhysicalSize) -> Result<Self, RendererError> {
+        Self::new_with(size, Delivery::Surface)
+    }
+
+    fn new_with(size: PhysicalSize, delivery: Delivery) -> Result<Self, RendererError> {
         if size.is_empty() {
             return Err(RendererError("a zero-sized target has no image".to_owned()));
         }
@@ -147,11 +262,13 @@ impl VulkanRenderer {
         let physical_device = unsafe { instance.enumerate_physical_devices() }
             .map_err(RendererError::from)?
             .into_iter()
-            .find(|device| graphics_format(&instance, *device).is_some())
+            .find(|device| target_format(&instance, *device, delivery).is_some())
             .ok_or_else(|| {
-                RendererError("no Vulkan device with a colour-attachment target".to_owned())
+                RendererError(format!(
+                    "no Vulkan device with a {delivery:?} colour-attachment target"
+                ))
             })?;
-        let format = graphics_format(&instance, physical_device)
+        let format = target_format(&instance, physical_device, delivery)
             .ok_or_else(|| RendererError("the device lost its target format".to_owned()))?;
 
         // SAFETY: the physical device was enumerated from this instance.
@@ -169,13 +286,31 @@ impl VulkanRenderer {
                 .map_err(RendererError::from)?;
         // MoltenVK advertises `VK_KHR_portability_subset`; the spec requires
         // enabling it when it is advertised, or device creation is invalid.
+        let has_extension = |name: &std::ffi::CStr| {
+            device_extensions.iter().any(|extension| {
+                extension
+                    .extension_name_as_c_str()
+                    .is_ok_and(|advertised| advertised == name)
+            })
+        };
         let mut enabled_extensions: Vec<*const std::ffi::c_char> = Vec::new();
-        if device_extensions.iter().any(|extension| {
-            extension
-                .extension_name_as_c_str()
-                .is_ok_and(|name| name == ash::khr::portability_subset::NAME)
-        }) {
+        if has_extension(ash::khr::portability_subset::NAME) {
             enabled_extensions.push(ash::khr::portability_subset::NAME.as_ptr());
+        }
+        // The IOSurface path is Metal-object import: without the device
+        // extension there is no way to hand a Metal-backed image over, and
+        // the source reports that rather than reading the frame back.
+        #[cfg(target_vendor = "apple")]
+        if delivery == Delivery::Surface {
+            if !has_extension(ash::ext::metal_objects::NAME) {
+                return Err(RendererError(
+                    "the Vulkan device does not support VK_EXT_metal_objects: an \
+                     IOSurface frame cannot be imported, and this source does not fall \
+                     back to a CPU readback"
+                        .to_owned(),
+                ));
+            }
+            enabled_extensions.push(ash::ext::metal_objects::NAME.as_ptr());
         }
 
         let priorities = [1.0f32];
@@ -217,6 +352,7 @@ impl VulkanRenderer {
             render_pass,
             format,
             size,
+            delivery,
         )?;
 
         Ok(Self {
@@ -233,7 +369,10 @@ impl VulkanRenderer {
             vertex_memory,
             fence,
             format,
+            delivery,
             target,
+            #[cfg(target_vendor = "apple")]
+            last_surface: None,
         })
     }
 
@@ -257,6 +396,7 @@ impl VulkanRenderer {
             self.render_pass,
             self.format,
             size,
+            self.delivery,
         )?;
         // SAFETY: every submit for the old target was waited on, so no
         // command buffer or image is in use.
@@ -265,13 +405,121 @@ impl VulkanRenderer {
             destroy_target(&self.device, self.command_pool, &self.target);
         }
         self.target = target;
+        #[cfg(target_vendor = "apple")]
+        {
+            self.last_surface = None;
+        }
         Ok(())
     }
 
     /// Draws one triangle at `angle` and returns tightly packed RGBA8.
+    ///
+    /// Only a readback renderer has pixels to return; a surface renderer
+    /// hands its frame to the compositor instead.
     pub fn render(&mut self, angle: f32) -> Result<Vec<u8>, RendererError> {
-        self.record(angle)?;
+        if self.delivery != Delivery::Readback {
+            return Err(RendererError(
+                "this renderer delivers surfaces, not CPU pixels".to_owned(),
+            ));
+        }
+        self.record(angle, None)?;
+        self.submit()?;
+        self.read_pixels()
+    }
 
+    /// Draws one triangle at `angle` into a free IOSurface slot and returns
+    /// the surface to present.
+    ///
+    /// A slot the compositor still reads is never rendered into; when every
+    /// slot is busy the frame is refused (`Ok(None)`), and the caller skips
+    /// this tick rather than tearing a frame that is on screen.
+    #[cfg(target_vendor = "apple")]
+    pub fn render_surface(&mut self, angle: f32) -> Result<Option<SurfaceFrame>, RendererError> {
+        if self.delivery != Delivery::Surface {
+            return Err(RendererError(
+                "this renderer copies frames to the CPU, not to an IOSurface".to_owned(),
+            ));
+        }
+        let Some(slot) = self.free_surface_slot() else {
+            return Ok(None);
+        };
+        self.record(angle, Some(slot))?;
+        self.submit()?;
+        self.last_surface = Some(slot);
+        let TargetKind::Surface { slots } = &self.target.kind else {
+            return Err(RendererError(
+                "the target is not a surface target".to_owned(),
+            ));
+        };
+        let surface = &slots[slot].surface;
+        let ptr = NonNull::new(surface.as_ref() as *const IOSurfaceRef as *mut c_void)
+            .ok_or_else(|| RendererError("the IOSurface pointer is null".to_owned()))?;
+        Ok(Some(SurfaceFrame {
+            ptr,
+            size: self.target.size,
+        }))
+    }
+
+    /// The first surface slot the compositor is not reading, if any.
+    #[cfg(target_vendor = "apple")]
+    fn free_surface_slot(&self) -> Option<usize> {
+        let TargetKind::Surface { slots } = &self.target.kind else {
+            return None;
+        };
+        slots.iter().position(|slot| !slot.surface.is_in_use())
+    }
+
+    /// Reads the last presented surface back as tightly packed RGBA8.
+    ///
+    /// A diagnostic for the headless test: the presentation path itself
+    /// never reads the surface back.
+    #[cfg(target_vendor = "apple")]
+    pub fn surface_pixels(&self) -> Result<Vec<u8>, RendererError> {
+        let TargetKind::Surface { slots } = &self.target.kind else {
+            return Err(RendererError(
+                "the target is not a surface target".to_owned(),
+            ));
+        };
+        let slot = self
+            .last_surface
+            .and_then(|index| slots.get(index))
+            .ok_or_else(|| RendererError("no surface frame was rendered".to_owned()))?;
+        let size = self.target.size;
+        let row = slot.surface.bytes_per_row();
+        let mut seed = 0_u32;
+        let options = IOSurfaceLockOptions::ReadOnly;
+        // SAFETY: a live surface owned by this target, locked read-only for
+        // the copy and unlocked below.
+        let locked = unsafe { slot.surface.lock(options, &mut seed) };
+        if locked != 0 {
+            return Err(RendererError(format!(
+                "IOSurface lock failed with {locked}"
+            )));
+        }
+        let base = slot.surface.base_address().as_ptr().cast::<u8>();
+        let mut pixels = vec![0_u8; size.width as usize * size.height as usize * 4];
+        let tight = size.width as usize * 4;
+        // SAFETY: the lock guarantees `row` readable bytes per row; the base
+        // pointer addresses at least `row * height` readable bytes.
+        unsafe {
+            for (index, target) in pixels.chunks_exact_mut(tight).enumerate() {
+                let source = std::slice::from_raw_parts(base.add(index * row), tight);
+                target.copy_from_slice(source);
+            }
+            let unlocked = slot.surface.unlock(options, &mut seed);
+            if unlocked != 0 {
+                return Err(RendererError(format!(
+                    "IOSurface unlock failed with {unlocked}"
+                )));
+            }
+        }
+        // The IOSurface is BGRA8; the test asserts in RGBA8.
+        rgba8_from(vk::Format::B8G8R8A8_UNORM, &mut pixels)?;
+        Ok(pixels)
+    }
+
+    /// Submits the recorded command buffer and waits for it.
+    fn submit(&self) -> Result<(), RendererError> {
         let command_buffers = [self.target.command];
         let submit = vk::SubmitInfo::default().command_buffers(&command_buffers);
         // SAFETY: the command buffer was recorded and is not in use; the
@@ -287,15 +535,19 @@ impl VulkanRenderer {
                 .reset_fences(&[self.fence])
                 .map_err(RendererError::from)?;
         }
-
-        self.read_pixels()
+        Ok(())
     }
 
     /// Records the frame into the current command buffer.
-    fn record(&self, angle: f32) -> Result<(), RendererError> {
+    ///
+    /// `surface` names the IOSurface slot a surface target renders into;
+    /// a readback target ignores it and copies the image out instead.
+    fn record(&self, angle: f32, surface: Option<usize>) -> Result<(), RendererError> {
         let size = self.target.size;
         let (width, height) = (size.width, size.height);
         let command = self.target.command;
+        let framebuffer = self.target.framebuffer(surface)?;
+        let readback = self.target.readback_image();
 
         // SAFETY: the command buffer is not recording; the pool was created
         // with `RESET_COMMAND_BUFFER` and the previous submission completed.
@@ -321,7 +573,7 @@ impl VulkanRenderer {
         };
         let render_pass = vk::RenderPassBeginInfo::default()
             .render_pass(self.render_pass)
-            .framebuffer(self.target.framebuffer)
+            .framebuffer(framebuffer)
             .render_area(render_area)
             .clear_values(&clear_values);
 
@@ -337,7 +589,7 @@ impl VulkanRenderer {
 
         // SAFETY: the command buffer is recording, and every handle named
         // here belongs to this device and outlives the submission, which is
-        // waited on before `render` returns.
+        // waited on before the frame is returned.
         unsafe {
             self.device
                 .cmd_begin_render_pass(command, &render_pass, vk::SubpassContents::INLINE);
@@ -359,51 +611,55 @@ impl VulkanRenderer {
             self.device.cmd_draw(command, 3, 1, 0, 0);
             self.device.cmd_end_render_pass(command);
 
-            // The render pass leaves the image in TRANSFER_SRC_OPTIMAL; this
-            // copies it into the host-visible buffer.
-            let region = vk::BufferImageCopy::default()
-                .buffer_offset(0)
-                .buffer_row_length(0)
-                .buffer_image_height(0)
-                .image_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .mip_level(0)
-                        .base_array_layer(0)
-                        .layer_count(1),
-                )
-                .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
-                .image_extent(vk::Extent3D {
-                    width,
-                    height,
-                    depth: 1,
-                });
-            self.device.cmd_copy_image_to_buffer(
-                command,
-                self.target.image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                self.target.readback,
-                std::slice::from_ref(&region),
-            );
+            // A surface frame is shown straight from the image; only the
+            // readback target copies it into a host-visible buffer.
+            if let Some((image, buffer)) = readback {
+                // The render pass leaves the image in TRANSFER_SRC_OPTIMAL;
+                // this copies it into the host-visible buffer.
+                let region = vk::BufferImageCopy::default()
+                    .buffer_offset(0)
+                    .buffer_row_length(0)
+                    .buffer_image_height(0)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .mip_level(0)
+                            .base_array_layer(0)
+                            .layer_count(1),
+                    )
+                    .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                    .image_extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    });
+                self.device.cmd_copy_image_to_buffer(
+                    command,
+                    image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    buffer,
+                    std::slice::from_ref(&region),
+                );
 
-            // Make the copy visible to the host read after the fence.
-            let barrier = vk::BufferMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .buffer(self.target.readback)
-                .offset(0)
-                .size(vk::WHOLE_SIZE);
-            self.device.cmd_pipeline_barrier(
-                command,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(),
-                &[],
-                std::slice::from_ref(&barrier),
-                &[],
-            );
+                // Make the copy visible to the host read after the fence.
+                let barrier = vk::BufferMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(buffer)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE);
+                self.device.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    std::slice::from_ref(&barrier),
+                    &[],
+                );
+            }
             self.device
                 .end_command_buffer(command)
                 .map_err(RendererError::from)?;
@@ -413,7 +669,16 @@ impl VulkanRenderer {
 
     /// Copies the image's pixels out of the readback buffer and returns
     /// them as RGBA8.
+    #[allow(irrefutable_let_patterns)] // one target kind off Apple
     fn read_pixels(&self) -> Result<Vec<u8>, RendererError> {
+        let TargetKind::Readback {
+            readback_memory, ..
+        } = &self.target.kind
+        else {
+            return Err(RendererError(
+                "the target has no CPU readback buffer".to_owned(),
+            ));
+        };
         let size = self.target.size;
         let bytes = size.width as usize * size.height as usize * 4;
         let mut pixels = vec![0u8; bytes];
@@ -425,14 +690,14 @@ impl VulkanRenderer {
             let pointer = self
                 .device
                 .map_memory(
-                    self.target.readback_memory,
+                    *readback_memory,
                     0,
                     bytes as u64,
                     vk::MemoryMapFlags::empty(),
                 )
                 .map_err(RendererError::from)?;
             std::ptr::copy_nonoverlapping(pointer.cast::<u8>(), pixels.as_mut_ptr(), bytes);
-            self.device.unmap_memory(self.target.readback_memory);
+            self.device.unmap_memory(*readback_memory);
         }
 
         rgba8_from(self.format, &mut pixels)?;
@@ -464,8 +729,11 @@ impl Drop for VulkanRenderer {
 }
 
 impl Target {
-    /// Allocates the image, view, framebuffer, readback buffer and command
-    /// buffer for one size.
+    /// Allocates the command buffer and the target resources for one size:
+    /// an offscreen image with a readback buffer, or three IOSurface slots.
+    // The parameters are the Vulkan objects a target is built from plus the
+    // extent and delivery mode; grouping them would only rename the list.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         instance: &ash::Instance,
         physical_device: vk::PhysicalDevice,
@@ -474,21 +742,134 @@ impl Target {
         render_pass: vk::RenderPass,
         format: vk::Format,
         size: PhysicalSize,
+        delivery: Delivery,
     ) -> Result<Self, RendererError> {
         let extent = vk::Extent3D {
             width: size.width,
             height: size.height,
             depth: 1,
         };
-        let (image, image_memory) = create_image(
+        let command = allocate_command_buffer(device, command_pool)?;
+
+        let kind = match delivery {
+            Delivery::Readback => {
+                let (image, image_memory) = create_image(
+                    instance,
+                    physical_device,
+                    device,
+                    extent,
+                    format,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+                )?;
+                let subresource = vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .base_mip_level(0)
+                    .level_count(1)
+                    .base_array_layer(0)
+                    .layer_count(1);
+                let view_info = vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(subresource);
+                // SAFETY: the image is live and was created for this view type.
+                let image_view = unsafe { device.create_image_view(&view_info, None) }
+                    .map_err(RendererError::from)?;
+
+                let attachments = [image_view];
+                let framebuffer_info = vk::FramebufferCreateInfo::default()
+                    .render_pass(render_pass)
+                    .attachments(&attachments)
+                    .width(size.width)
+                    .height(size.height)
+                    .layers(1);
+                // SAFETY: the attachment matches the render pass's only
+                // attachment.
+                let framebuffer = unsafe { device.create_framebuffer(&framebuffer_info, None) }
+                    .map_err(RendererError::from)?;
+
+                let bytes = size.width as u64 * size.height as u64 * 4;
+                let (readback, readback_memory) = create_buffer(
+                    instance,
+                    physical_device,
+                    device,
+                    bytes,
+                    vk::BufferUsageFlags::TRANSFER_DST,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )?;
+                TargetKind::Readback {
+                    image,
+                    image_memory,
+                    image_view,
+                    framebuffer,
+                    readback,
+                    readback_memory,
+                }
+            }
+            #[cfg(target_vendor = "apple")]
+            Delivery::Surface => {
+                let mut slots = Vec::with_capacity(3);
+                for _ in 0..3 {
+                    slots.push(SurfaceSlot::new(
+                        instance,
+                        physical_device,
+                        device,
+                        render_pass,
+                        extent,
+                        format,
+                        size,
+                    )?);
+                }
+                TargetKind::Surface { slots }
+            }
+        };
+
+        Ok(Self {
+            size,
+            command,
+            kind,
+        })
+    }
+}
+
+/// Allocates one primary command buffer from `command_pool`.
+fn allocate_command_buffer(
+    device: &ash::Device,
+    command_pool: vk::CommandPool,
+) -> Result<vk::CommandBuffer, RendererError> {
+    let command_info = vk::CommandBufferAllocateInfo::default()
+        .command_pool(command_pool)
+        .level(vk::CommandBufferLevel::PRIMARY)
+        .command_buffer_count(1);
+    // SAFETY: the pool belongs to this device and has room for one primary
+    // buffer.
+    let command =
+        unsafe { device.allocate_command_buffers(&command_info) }.map_err(RendererError::from)?;
+    Ok(command[0])
+}
+
+#[cfg(target_vendor = "apple")]
+impl SurfaceSlot {
+    /// Creates one IOSurface and the MoltenVK image that aliases it.
+    fn new(
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        device: &ash::Device,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent3D,
+        format: vk::Format,
+        size: PhysicalSize,
+    ) -> Result<Self, RendererError> {
+        let surface = create_surface(size)?;
+        let (image, image_memory) = create_surface_image(
             instance,
             physical_device,
             device,
             extent,
             format,
-            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            &surface,
         )?;
-
         let subresource = vk::ImageSubresourceRange::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
             .base_mip_level(0)
@@ -503,7 +884,6 @@ impl Target {
         // SAFETY: the image is live and was created for this view type.
         let image_view =
             unsafe { device.create_image_view(&view_info, None) }.map_err(RendererError::from)?;
-
         let attachments = [image_view];
         let framebuffer_info = vk::FramebufferCreateInfo::default()
             .render_pass(render_pass)
@@ -514,35 +894,12 @@ impl Target {
         // SAFETY: the attachment matches the render pass's only attachment.
         let framebuffer = unsafe { device.create_framebuffer(&framebuffer_info, None) }
             .map_err(RendererError::from)?;
-
-        let bytes = size.width as u64 * size.height as u64 * 4;
-        let (readback, readback_memory) = create_buffer(
-            instance,
-            physical_device,
-            device,
-            bytes,
-            vk::BufferUsageFlags::TRANSFER_DST,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )?;
-
-        let command_info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(command_pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        // SAFETY: the pool belongs to this device and has room for one
-        // primary buffer.
-        let command = unsafe { device.allocate_command_buffers(&command_info) }
-            .map_err(RendererError::from)?[0];
-
         Ok(Self {
-            size,
+            surface,
             image,
             image_memory,
             image_view,
             framebuffer,
-            readback,
-            readback_memory,
-            command,
         })
     }
 }
@@ -565,6 +922,160 @@ pub fn rgba8_from(format: vk::Format, pixels: &mut [u8]) -> Result<(), RendererE
             other.as_raw()
         ))),
     }
+}
+
+/// The target format for a delivery mode: RGBA8 (preferred) or BGRA8 when
+/// the frame is read back, BGRA8 when it is an IOSurface the compositor
+/// shows.
+fn target_format(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    delivery: Delivery,
+) -> Option<vk::Format> {
+    match delivery {
+        Delivery::Readback => graphics_format(instance, physical_device),
+        #[cfg(target_vendor = "apple")]
+        Delivery::Surface => surface_format(instance, physical_device),
+    }
+}
+
+/// The IOSurface presentation format: BGRA8, the layout Core Animation
+/// composites and the one MoltenVK imports from an IOSurface.
+#[cfg(target_vendor = "apple")]
+fn surface_format(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+) -> Option<vk::Format> {
+    let format = vk::Format::B8G8R8A8_UNORM;
+    // SAFETY: `physical_device` belongs to `instance`.
+    let properties =
+        unsafe { instance.get_physical_device_format_properties(physical_device, format) };
+    properties
+        .optimal_tiling_features
+        .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
+        .then_some(format)
+}
+
+/// Creates a BGRA8, sRGB-tagged IOSurface of `size`, with the row stride
+/// IOSurface requires.
+#[cfg(target_vendor = "apple")]
+fn create_surface(size: PhysicalSize) -> Result<CFRetained<IOSurfaceRef>, RendererError> {
+    let width = size.width as usize;
+    let height = size.height as usize;
+    // SAFETY: IOSurface's property keys and alignment function.
+    let (keys, row) = unsafe {
+        (
+            [
+                kIOSurfaceWidth,
+                kIOSurfaceHeight,
+                kIOSurfaceBytesPerElement,
+                kIOSurfaceBytesPerRow,
+                kIOSurfacePixelFormat,
+            ],
+            IOSurfaceRef::align_property(kIOSurfaceBytesPerRow, width * 4),
+        )
+    };
+    let numbers = [
+        CFNumber::new_i64(width as i64),
+        CFNumber::new_i64(height as i64),
+        CFNumber::new_i32(4),
+        CFNumber::new_i64(row as i64),
+        CFNumber::new_i32(IOSURFACE_BGRA),
+    ];
+    let values: Vec<&CFType> = numbers.iter().map(|number| number.as_ref()).collect();
+    let properties = CFDictionary::<CFString, CFType>::from_slices(&keys, &values);
+    // SAFETY: the dictionary holds IOSurface properties with CFNumber values.
+    let surface = unsafe { IOSurfaceRef::new(properties.as_opaque()) }.ok_or_else(|| {
+        RendererError(format!(
+            "IOSurfaceCreate failed for {}x{size:?}",
+            size.width
+        ))
+    })?;
+    // The window server converts these sRGB pixels to the display on the GPU.
+    let srgb = CFString::from_static_str("kCGColorSpaceSRGB");
+    // SAFETY: the sRGB name is a valid IOSurface color-space value.
+    unsafe { surface.set_value(kIOSurfaceColorSpace, srgb.as_ref()) };
+    Ok(surface)
+}
+
+/// Creates a MoltenVK image aliasing `surface` and binds its memory.
+///
+/// MoltenVK keeps the IOSurface as the image's backing store; the memory
+/// allocation below satisfies the Vulkan image/bind contract without
+/// changing what the image points at. The image and the surface must agree
+/// on extent, element size and format, or the import is undefined; the
+/// surface above is built to match the image exactly.
+#[cfg(target_vendor = "apple")]
+fn create_surface_image(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    extent: vk::Extent3D,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    surface: &CFRetained<IOSurfaceRef>,
+) -> Result<(vk::Image, vk::DeviceMemory), RendererError> {
+    let io_surface = surface.as_ref() as *const IOSurfaceRef as *mut c_void as vk::IOSurfaceRef;
+    let mut import = vk::ImportMetalIOSurfaceInfoEXT::default().io_surface(io_surface);
+    let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(
+        vk::ExternalMemoryHandleTypeFlags::from_raw(MTLHEAP_HANDLE_TYPE),
+    );
+    let create_info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(extent)
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .push_next(&mut import)
+        .push_next(&mut external);
+    // SAFETY: the create info is fully initialised and the IOSurface matches
+    // its format and extent; the entry names the Metal heap handle type.
+    let image = unsafe { device.create_image(&create_info, None) }.map_err(RendererError::from)?;
+    // SAFETY: the image was just created by this device.
+    let requirements = unsafe { device.get_image_memory_requirements(image) };
+    let memory_type = match find_memory_type(
+        instance,
+        physical_device,
+        requirements.memory_type_bits,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    ) {
+        Ok(memory_type) => memory_type,
+        Err(error) => {
+            // SAFETY: the image was created here and owns no memory yet.
+            unsafe { device.destroy_image(image, None) };
+            return Err(error);
+        }
+    };
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    let allocate_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements.size)
+        .memory_type_index(memory_type)
+        .push_next(&mut dedicated);
+    // SAFETY: the requirements came from this image and the type was picked
+    // from the device's own memory types.
+    let memory = match unsafe { device.allocate_memory(&allocate_info, None) } {
+        Ok(memory) => memory,
+        Err(error) => {
+            // SAFETY: the image was created here and owns no memory.
+            unsafe { device.destroy_image(image, None) };
+            return Err(RendererError::from(error));
+        }
+    };
+    // SAFETY: the allocation satisfies the image's requirements.
+    if let Err(error) = unsafe { device.bind_image_memory(image, memory, 0) } {
+        // SAFETY: both objects were created here and are not in use.
+        unsafe {
+            device.free_memory(memory, None);
+            device.destroy_image(image, None);
+        }
+        return Err(RendererError::from(error));
+    }
+    Ok((image, memory))
 }
 
 /// The offscreen format: RGBA8 when it can be a colour attachment and a
@@ -934,12 +1445,34 @@ unsafe fn destroy_target(device: &ash::Device, command_pool: vk::CommandPool, ta
     // SAFETY: the caller's contract covers every call here: the device owns
     // the handles, the pool owns the command buffer, and nothing is in use.
     unsafe {
-        device.destroy_framebuffer(target.framebuffer, None);
-        device.destroy_image_view(target.image_view, None);
-        device.destroy_image(target.image, None);
-        device.free_memory(target.image_memory, None);
-        device.destroy_buffer(target.readback, None);
-        device.free_memory(target.readback_memory, None);
+        match &target.kind {
+            TargetKind::Readback {
+                image,
+                image_memory,
+                image_view,
+                framebuffer,
+                readback,
+                readback_memory,
+            } => {
+                device.destroy_framebuffer(*framebuffer, None);
+                device.destroy_image_view(*image_view, None);
+                device.destroy_image(*image, None);
+                device.free_memory(*image_memory, None);
+                device.destroy_buffer(*readback, None);
+                device.free_memory(*readback_memory, None);
+            }
+            #[cfg(target_vendor = "apple")]
+            TargetKind::Surface { slots } => {
+                for slot in slots {
+                    device.destroy_framebuffer(slot.framebuffer, None);
+                    device.destroy_image_view(slot.image_view, None);
+                    device.destroy_image(slot.image, None);
+                    device.free_memory(slot.image_memory, None);
+                    // The IOSurface is released with the `CFRetained` when
+                    // the slot drops.
+                }
+            }
+        }
         device.free_command_buffers(command_pool, &[target.command]);
     }
 }

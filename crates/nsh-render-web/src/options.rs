@@ -1,14 +1,16 @@
 //! Construction options for the web render runtime.
 //!
-//! These are the values [`WebSceneRuntime::request_with`] takes; the
+//! These are the values `WebSceneRuntime::request_with` takes; the
 //! module compiles off WebAssembly too, so the option and its range check
 //! are exercised by the host test run, not only by a browser.
 //!
-//! [`WebSceneRuntime::request_with`]: crate::WebSceneRuntime::request_with
 
 use nsh_render_core::{MAX_TARGET_SLOTS, MIN_TARGET_SLOTS, RenderError, TARGET_SLOTS};
 
-/// Construction options for a [`WebSceneRuntime`](crate::WebSceneRuntime).
+/// Construction options for the web scene runtime.
+///
+/// Not linked: `WebSceneRuntime` only exists for wasm32 with the `renderer`
+/// feature, so a link to it would break the host documentation build.
 ///
 /// One value so far: the frame pool's depth. The default, [`TARGET_SLOTS`],
 /// keeps every existing caller at the contract's depth.

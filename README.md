@@ -3,10 +3,30 @@
 # nsh-render
 
 A render viewport for [Native Shell](vendor/nsh) applications. Register a
-renderer you already own as a `Renderer` and hand NSH its frames, or
-describe a frame with the built-in `Scene` vocabulary and the framework
-draws it. Both run on the same host. NSH owns the native view, the render
-worker, the frame targets, input and presentation.
+renderer you already own as a `Renderer` and hand NSH its frames, or describe a
+frame with the built-in `Scene` vocabulary and the framework draws it. Both run
+on the same host: NSH owns the native view, the render worker, the frame
+targets, input and presentation.
+
+Three properties follow from that split, and each one is a reading rather than
+a promise:
+
+- **Zero-copy.** A finished frame reaches the screen as an IOSurface on Apple
+  platforms and as a shared D3D12 texture on Windows; the presenter composites
+  it without a pixel reaching the CPU. `frameStats` reports the path a frame
+  actually took — `presentMode`, and `readbackBytes`, which stays 0 on both.
+  A CPU renderer is not hidden by that number: the framework writes its pixels
+  once into the same kind of surface and the frame reports `upload`.
+- **One interface across platforms.** The same `Renderer` implementation, the
+  same `components!` body and the same TSX mount a viewport on macOS, Windows
+  and the web. Platform code lives in the host crates: an application names no
+  `nsh-platform-*` crate and carries no `cfg` for the three targets.
+- **Working out of the box.** `nsh run examples/dcc-demo` opens a working
+  viewport: the scene vocabulary supplies the camera, the lights, the meshes,
+  picking and the frame loop, so there is no device, swap chain or present
+  path to write. `examples/minimal-source` is the smallest complete
+  application, one Rust file and one TSX file, and it is the same code on all
+  three platforms.
 
 ![The dcc-demo on macOS: two stacked viewports show the same scene, an orange Lambert cube over a grid, with a side panel to reset the camera, pause the turntable and switch shading, plus live present statistics below.](docs/images/macos.png)
 
@@ -18,11 +38,14 @@ presented on a WebGPU canvas.
 
 ## Bring your own renderer
 
-A `Renderer` produces `Frame` values for a view: CPU pixels on any
-platform, an IOSurface on Apple platforms, a shared D3D12 texture on Windows.
-The host owns the view and the presenter; the source owns the device, its
-resources and, unless it asks to be driven, its loop. Registration is
-`register_renderer` inside one `components!` body.
+A `Renderer` produces `Frame` values for a view. On Apple platforms that is an
+IOSurface (`Frame::Surface`), on Windows a shared D3D12 texture
+(`Frame::Shared`), on the web CPU pixels (`Frame::Readback`). A CPU renderer on a
+native platform goes through the framework's one upload —
+`nsh_render::cpu::surface`, or `cpu::shared` on Windows — so its frames present
+the same way as a GPU engine's. The host owns the view and the presenter; the
+source owns the device, its resources and, unless it asks to be driven, its
+loop. Registration is `register_renderer` inside one `components!` body.
 
 ```rust
 use std::sync::Arc;

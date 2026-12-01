@@ -2,7 +2,13 @@
 
 # nsh-render
 
-给 [Native Shell](vendor/nsh) 应用用的渲染视口。用法有两种：把已有的渲染器注册成 `Renderer`，把它的帧交给 NSH，或者用内置的 `Scene` 词汇描述一帧，由框架绘制。两种用法共用同一个宿主。视图、渲染 worker、帧目标、输入和呈现都由 NSH 负责。
+给 [Native Shell](vendor/nsh) 应用用的渲染视口。两条路：把已有的渲染器注册成 `Renderer`，把它的帧交给 NSH；或者用内置的 `Scene` 词汇描述一帧，由框架绘制。两种用法共用同一个宿主：视图、渲染 worker、帧目标、输入和呈现都归 NSH。
+
+三条性质由这个分工直接带来，而且都能验：
+
+- **零拷贝。** 完成的帧以 IOSurface（Apple 平台）或共享 D3D12 纹理（Windows）上屏，由 presenter 直接合成，像素不经过 CPU。`frameStats` 报的是这一帧实际走的路：`presentMode`，以及两条快路上恒为 0 的 `readbackBytes`。CPU 渲染器不会被这个数字掩盖——框架把它的像素写一次进同类表面，这一帧如实报成 `upload`。
+- **跨平台同一套接口。** 同一份 `Renderer` 实现、同一个 `components!` 主体、同一段 TSX，在 macOS、Windows 和 web 上都挂出视口。平台代码在宿主 crate 里：应用不点名任何 `nsh-platform-*` crate，也不为这三个目标写 `cfg`。
+- **开箱即用。** `nsh run examples/dcc-demo` 直接打开一个能用的视口：相机、灯光、网格、拾取和帧循环都由场景词汇提供，不需要自己建设备、交换链或呈现路径。`examples/minimal-source` 是最小的完整应用，一个 Rust 文件加一个 TSX 文件，三个平台是同一份代码。
 
 ![macOS 上的 dcc-demo：上下两个视口显示同一个场景，橙色立方体放在网格上，右侧面板可以重置相机、暂停转台和切换着色，下面还有实时的呈现统计。](docs/images/macos.png)
 
@@ -12,7 +18,7 @@
 
 ## 自带渲染器
 
-`Renderer` 为视图产出 `Frame`：任何平台都可以交 CPU 像素，Apple 平台交 IOSurface，Windows 交共享的 D3D12 纹理。宿主管视图和 presenter。源管设备、资源和自己的循环，除非它选择被驱动。注册用 `components!` 主体里的 `register_renderer`。
+`Renderer` 为视图产出 `Frame`。Apple 平台上它是 IOSurface（`Frame::Surface`），Windows 上是共享 D3D12 纹理（`Frame::Shared`），web 上是 CPU 像素（`Frame::Readback`）。原生平台上的 CPU 渲染器走框架提供的那一次上传——`nsh_render::cpu::surface`，Windows 上是 `cpu::shared`——它的帧和 GPU 引擎的帧走同一条呈现路径。宿主管视图和 presenter；源管设备、资源和自己的循环，除非它选择被驱动。注册用 `components!` 主体里的 `register_renderer`。
 
 ```rust
 use std::sync::Arc;

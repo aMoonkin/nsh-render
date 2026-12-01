@@ -346,3 +346,104 @@ host), so their machine record in `bench/results/` is reconstructed from the CSV
 - The Windows presenter reports per-stage timings (adopt, keyed-mutex wait, draw,
   commit, consume, whole frame) in the stats and in the benchmark's CSV `note`,
   which is how the quarter-millisecond figure above was obtained.
+
+## The two groups, and what actually separates them
+
+The comparison splits cleanly once the question is "can a renderer we do not
+control put its frames inside this UI", not "how many frames per second".
+
+### Web-based stacks (Electron, Tauri)
+
+Their disadvantage is structural and it is not speed:
+
+- **Electron**: the frame belongs to Chromium's GPU process. A native renderer
+  can only get in through offscreen rendering plus a native compositor that takes
+  the `OffscreenSharedTexture` handle — code an application has to write — and
+  Chromium copies the canvas internally before it ever hands that handle over.
+  Every conformance check passes (overlay, radius, opacity, focus), and its 60 Hz
+  load ceiling is the highest measured (131k cubes) — but that ceiling belongs to
+  Chromium's own renderer, not to an integration.
+- **Tauri**: there is no offscreen path at all. The native renderer draws in the
+  window and a transparent webview sits over it. Measured consequences: the two
+  layers do composite correctly (a 50 % HTML panel really tints the Metal layer on
+  macOS — the earlier claim that it cannot was wrong), but **focus is split**
+  (`document.hasFocus()` is false until the webview is focused explicitly), and the
+  content cannot be clipped by the DOM.
+
+### Native stacks (egui, Qt, Slint, nsh)
+
+Cost parity is real **once the frame is inside the stack's device**: all four are
+zero-copy, zero readback, and within 3× of each other per draw (146 ns Tauri-class
+wgpu, 486 ns Qt, 428 ns Slint, ~150 ns for the wgpu group).
+
+The difference appears at the **boundary**, and this round measured it with a
+Vulkan renderer on its own device, in its own process, exporting an IOSurface:
+
+| adapter | mechanism | CPU bytes/frame | copies | work median |
+|---|---|---:|---|---:|
+| nsh | `Frame::Surface` → CALayer contents | 0 | 0 | **0.06 ms** |
+| egui | IOSurface → Metal texture on wgpu's device (`wgpu-hal`) | 0 | 0 | 0.47 ms |
+| Qt | IOSurface → CPU `QImage` → QRhi upload | 3,686,400 | 1 down + 1 up | 1.09 ms |
+| Slint | IOSurface → CPU → `Image` → GL upload | 3,686,400 | 1 down + 1 up | 2.56 ms |
+
+So zero-copy display of a **foreign device's** frame is available to two stacks on
+macOS, not one: nsh (which never imports the frame into a device at all) and egui
+(which imports it as a Metal texture through wgpu's HAL). Qt and Slint are bound to
+their own device; wired idiomatically they pay a 3.7 MB round trip every frame.
+
+### Composition and behaviour, tested rather than argued
+
+| stack | overlay | radius | opacity | stops when occluded | two layers blend |
+|---|---|---|---|---|---|
+| nsh | pass | pass | pass | **pass (0 frames)** | n/a |
+| egui | pass | n/a (no rounded scissor) | pass | pass (0 frames) | n/a |
+| qt | pass | **fail** (QML clip is rectangular) | pass | 2 frames | n/a |
+| slint | pass | pass | pass | **fail (77 frames)** | n/a |
+| tauri | pass | n/a | pass | 1 frame | blends, **focus splits** |
+| electron | pass | pass | pass | **fail (76 frames)** | one layer |
+
+### Latency, in frames in flight
+
+| stack | frames in flight | added at 60 Hz | response p50 |
+|---|---|---:|---:|
+| nsh | 1 (measured `pool_in_flight`) | **16.7 ms** | not run |
+| qt | 1 queued | 16.7 ms | 16.5 ms (p99 32.3) |
+| egui | 2 declared / ~1 measured | ≤33 ms | 16.8 ms |
+| tauri | 2 declared / ~1 measured | ≤33 ms | 15.0 ms |
+| slint | 2 inferred | ≤33 ms | 0.7 ms *(signal is pre-swap, not trusted)* |
+| electron | 2 inferred | ≤33 ms | 0.1 ms *(signal is pre-composite, not trusted)* |
+
+### What fits in a 60 Hz frame
+
+| stack | largest load holding 60 Hz | marginal cost per draw |
+|---|---:|---:|
+| electron | 131,071 | ≤127 ns (Chromium threshold effect) |
+| tauri | 92,927 | 146 ns |
+| egui | 90,109 | 151 ns |
+| slint | 32,763 | 428 ns |
+| qt | 29,631 | 486 ns |
+| nsh (driven) | **56** | presenter-paced, not draw-paced |
+| nsh (pushing) | 1,024 | 8–20 µs — the scene vocabulary clones per draw |
+
+### The four conclusions
+
+1. **The web stacks lose on the handoff, not on throughput.** Electron needs a
+   native compositor written by the application; Tauri has no offscreen path at
+   all and splits focus across two layers. Their high per-draw ceilings are their
+   own engines rendering, not evidence of integration.
+2. **Among native stacks, the seam is free and the boundary is everything.**
+   Inside a device all four are zero-copy. Across devices, nsh and egui take the
+   frame without copying; Qt and Slint pay 3.7 MB and a display interval.
+3. **nsh's differentiation is narrower than this document first claimed, and its
+   weakness is elsewhere.** It is the only stack that composites a foreign frame
+   without importing it into a device (0.06 ms against egui's 0.47 ms) and the only
+   one that passes every composition check including occlusion-driven idle. But it
+   is also the only stack whose *own* renderer costs 8–20 µs per draw (the scene
+   vocabulary clones and re-keys the mesh per draw, where the wgpu stacks take
+   146–151 ns), and its driven presenter caps the whole application at 56 cubes
+   against egui's 90,109. The seam is not the problem; the renderer and the driven
+   pacing are.
+4. **Two claims in this report were refuted by its own measurements**: that only
+   nsh can take a foreign device's frame without a copy (egui can, through Metal),
+   and that a Tauri webview cannot blend over native content (it can; focus is what
+   splits).

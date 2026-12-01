@@ -72,6 +72,21 @@ pub struct RenderStats {
     pub pool_slots: u32,
     /// The slots currently submitted and not yet collected.
     pub pool_in_flight: u32,
+    /// Frames the presenter took from the source but did not put on screen,
+    /// because showing them would have made the frame path wait: a newer
+    /// frame won before the window painted, the shared fence had not been
+    /// signalled yet, or the compositor had no room for another frame. A
+    /// source therefore never blocks on the presenter; what it loses is
+    /// counted here instead.
+    pub present_skipped: u64,
+    /// Of [`Self::present_skipped`], those dropped because the shared
+    /// frame's producer fence value was not complete: the frame was not
+    /// safe to copy yet, so it was released unread rather than waited for.
+    pub present_skipped_not_ready: u64,
+    /// Of [`Self::present_skipped`], those dropped because the composition
+    /// swap chain had no frame-latency token: the compositor was still
+    /// showing the frames it had, so presenting would have waited.
+    pub present_skipped_compositor: u64,
     /// Bytes this frame's presentation copies from the GPU to the CPU, in
     /// bytes. Always 0 on the IOSurface path; the whole padded target on
     /// the readback path.

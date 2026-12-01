@@ -5,7 +5,7 @@ use std::{
     cell::RefCell,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -48,6 +48,11 @@ pub(crate) struct WindowsHost<S: Renderer> {
     /// next `draw`. Holding the delivery holds the frame's release lease;
     /// replacing or consuming it is the release the source waits on.
     latest: Arc<Mutex<Option<FrameDelivery>>>,
+    /// Deliveries replaced by a newer one before any paint took them: the
+    /// newest frame wins rather than the window queueing to catch up. The
+    /// sink runs on the source's thread, so this is an atomic it can report
+    /// without touching the presenter's state.
+    superseded: Arc<AtomicU64>,
     /// `draw`'s side: the trait hands out `&self` there, so the cached
     /// bitmap, the resize bookkeeping and the capture request live in a
     /// cell, touched from the window's thread only.
@@ -92,11 +97,22 @@ impl<S: Renderer> WindowsHost<S> {
     pub(crate) fn new(context: ComponentContext, source: Arc<S>) -> Self {
         let alive = Arc::new(AtomicBool::new(true));
         let latest: Arc<Mutex<Option<FrameDelivery>>> = Arc::new(Mutex::new(None));
+        let superseded = Arc::new(AtomicU64::new(0));
         let frame_sink = gated_frame_sink(alive.clone(), {
             let context = context.clone();
             let latest = latest.clone();
+            let superseded = superseded.clone();
             move |delivery: FrameDelivery| {
-                *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(delivery);
+                let previous = latest
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .replace(delivery);
+                if previous.is_some() {
+                    // The window had not painted that frame yet: the newest
+                    // wins, and the one it replaced is counted as skipped.
+                    superseded.fetch_add(1, Ordering::Relaxed);
+                }
+                drop(previous);
                 context.redraw();
             }
         });
@@ -143,6 +159,7 @@ impl<S: Renderer> WindowsHost<S> {
         Self {
             alive,
             latest,
+            superseded,
             clock,
             source_id,
             pointer: RefCell::new(PointerAdapter::new()),
@@ -281,6 +298,11 @@ impl<S: Renderer> WindowsHost<S> {
     /// vsyncs of turnaround, which the default three slots could not cover —
     /// the viewport rendered 53 frames a second instead of 60. Opening every
     /// slot the pool carries is what lets a deeper pool actually help here.
+    ///
+    /// Returns whether the frame was dropped because its producer fence had
+    /// not been reached; the caller counts that as a skip. Every other return
+    /// is a frame the presenter never had a device for, which the existing
+    /// handshake already reports and retries.
     fn prepare_shared(
         &self,
         dc: &ID2D1DeviceContext,
@@ -290,12 +312,12 @@ impl<S: Renderer> WindowsHost<S> {
         value: u64,
         size: PhysicalSize,
         scale: f32,
-    ) {
+    ) -> bool {
         let Some(host) = state.host.as_ref() else {
             // No device to open, copy or draw on: the pool cannot be consumed
             // here, so the worker should rebuild one once the device is back.
             pool.reject(true);
-            return;
+            return false;
         };
         if state
             .shared
@@ -305,11 +327,11 @@ impl<S: Renderer> WindowsHost<S> {
             state.shared = open_shared_pool(host, pool);
         }
         let Some(open) = state.shared.as_mut() else {
-            return;
+            return false;
         };
         if !Arc::ptr_eq(&open.pool, pool) {
             // A pool the window already refused: its late frames are dropped.
-            return;
+            return false;
         }
         let current = open
             .snapshot
@@ -322,21 +344,34 @@ impl<S: Renderer> WindowsHost<S> {
                 // pool ends in CPU readback if the window still cannot make
                 // one.
                 pool.reject(true);
-                return;
+                return false;
             }
         }
         let Some(snapshot) = &open.snapshot else {
-            return;
+            return false;
         };
         let Some(source) = open.textures.get(slot) else {
-            return;
+            return false;
         };
-        // The copy must see the worker's writes: a GPU-side wait on the
-        // frame's fence, already signalled by the time the frame is delivered.
+        // The copy must see the worker's writes. The producer signals the
+        // frame's fence after submitting them, so a delivered frame is
+        // normally complete already; asking first means the presenter never
+        // queues an unsatisfied GPU wait behind the worker's queue. An
+        // incomplete frame is dropped unread (newest wins) and its slot is
+        // released at once, so the source never waits on this window.
+        // SAFETY: a query on the live shared fence.
+        if unsafe { open.produced.GetCompletedValue() } < value {
+            if let Err(error) = unsafe { host.ctx4.Signal(&open.consumed, value) } {
+                log::warn!("nsh-render-windows: cannot release a skipped frame: {error}");
+            }
+            return true;
+        }
+        // A satisfied wait is a GPU-side no-op; keeping it states the same
+        // ordering the copy relies on without ever blocking.
         if let Err(error) = unsafe { host.ctx4.Wait(&open.produced, value) } {
             log::warn!("nsh-render-windows: cannot wait for a shared frame: {error}");
             pool.reject(true);
-            return;
+            return false;
         }
         // SAFETY: two live RGBA8 textures of the frame's size on the window's
         // device; the shared one is only read here. The copy reports failures
@@ -347,17 +382,24 @@ impl<S: Renderer> WindowsHost<S> {
         if let Err(error) = unsafe { host.ctx4.Signal(&open.consumed, value) } {
             log::warn!("nsh-render-windows: cannot release a shared frame: {error}");
         }
+        false
     }
 
     /// Takes the newest delivered frame as `state`'s content at `physical`
     /// pixels and `scale`: the readback bitmap, or the source's shared frame
     /// copied into the window's own snapshot, which releases the slot.
+    ///
+    /// `compositor_blocked` says the window cannot present another frame
+    /// this turn (its swap chain has no frame-latency token). The frame is
+    /// still taken and its slot released — the source must never wait on a
+    /// slow compositor — but it is counted as skipped rather than shown.
     pub(crate) fn consume(
         &self,
         dc: &ID2D1DeviceContext,
         state: &mut PresenterState,
         physical: PhysicalSize,
         scale: f32,
+        compositor_blocked: bool,
     ) {
         let resized = (physical, scale.to_bits());
         if state.resized != Some(resized) {
@@ -377,6 +419,9 @@ impl<S: Renderer> WindowsHost<S> {
         let Some(delivery) = delivery else {
             return;
         };
+        // Whether the frame's own fence had not been reached: it is released
+        // unread and counted below, whatever the compositor was doing.
+        let mut not_ready = false;
         match &delivery.frame {
             #[cfg(feature = "readback-frames")]
             Frame::Readback(frame) => {
@@ -423,7 +468,7 @@ impl<S: Renderer> WindowsHost<S> {
                     // The previous generation's readback bitmap is stale once a
                     // shared frame arrives.
                     state.bitmap = None;
-                    self.prepare_shared(
+                    not_ready = self.prepare_shared(
                         dc,
                         state,
                         &shared.pool,
@@ -436,16 +481,35 @@ impl<S: Renderer> WindowsHost<S> {
             }
             _ => {}
         }
+        // This frame was taken (its slot is released) but cannot be shown.
+        // One reason per frame, with the frame's own fence taking precedence:
+        // it says the pixels were not safe to read, which is the more
+        // specific fact when the compositor was also behind.
+        if not_ready {
+            state.present_skipped += 1;
+            state.present_skipped_not_ready += 1;
+        } else if compositor_blocked {
+            state.present_skipped += 1;
+            state.present_skipped_compositor += 1;
+        }
         // The presenter is the ground truth of how this frame reached the
         // screen: a CPU source's shared frame is the framework's upload, a
         // GPU source's is the shared texture, and a readback build's is the
         // CPU copy.
-        (self.events)(RenderEvent::Stats(frame_stats(
+        let mut stats = frame_stats(
             &delivery.frame,
             delivery.serial(),
             delivery.generation(),
             delivery.frame.size(),
-        )));
+        );
+        // What this window dropped rather than waited for: the present-side
+        // policies below, plus the deliveries a newer frame replaced before
+        // any paint took them (counted on the source's thread).
+        let superseded = self.superseded.load(Ordering::Relaxed);
+        stats.present_skipped = state.present_skipped + superseded;
+        stats.present_skipped_not_ready = state.present_skipped_not_ready;
+        stats.present_skipped_compositor = state.present_skipped_compositor;
+        (self.events)(RenderEvent::Stats(stats));
     }
 
     /// Draws the content `state` holds across `size` points: the readback
@@ -563,7 +627,10 @@ impl<S: Renderer> NativeComponent for WindowsHost<S> {
             (size.0 * scale).round().max(0.0) as u32,
             (size.1 * scale).round().max(0.0) as u32,
         );
-        self.consume(dc, &mut state, physical, scale);
+        // The drawn path paints into the window's own surface, whose swap
+        // chain is already latency-gated by the platform: this frame is only
+        // skipped when the source's own frame was not ready.
+        self.consume(dc, &mut state, physical, scale, false);
         self.paint(dc, &state, size);
     }
 

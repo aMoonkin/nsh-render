@@ -2,7 +2,7 @@
 
 use nsh_platform_windows::{
     Placement,
-    windows::Win32::Foundation::{HWND, LPARAM},
+    windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0},
     windows::Win32::Graphics::{
         Direct2D::{
             Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT},
@@ -24,12 +24,13 @@ use nsh_platform_windows::{
             DXGI_SAMPLE_DESC,
         },
         Dxgi::{
-            DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-            DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice,
-            IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+            DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISurface,
+            IDXGISwapChain1, IDXGISwapChain2,
         },
     },
-    windows::Win32::System::Threading::GetCurrentProcessId,
+    windows::Win32::System::Threading::{GetCurrentProcessId, WaitForSingleObject},
     windows::Win32::UI::HiDpi::GetDpiForWindow,
     windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
@@ -95,6 +96,11 @@ pub(crate) struct ComposedPresenter {
     devices: Option<PresenterDevices>,
     /// The swap chain the frames go into, at its size in pixels.
     swap: Option<IDXGISwapChain1>,
+    /// That swap chain's frame-latency token: one frame in flight, so a
+    /// present only happens when the compositor already has room. Without
+    /// it `Present` stalls the window thread — and with it the frame path,
+    /// whose slots only come back when this thread takes the next frame.
+    latency: Option<Latency>,
     /// Buffer 0 of that swap chain, as a Direct2D target.
     target: Option<SwapChainTarget>,
     /// The frames and the device they are opened on: the drawn path's state,
@@ -116,6 +122,45 @@ pub(crate) struct PresenterDevices {
 pub(crate) struct SwapChainTarget {
     bitmap: ID2D1Bitmap1,
     size: PhysicalSize,
+}
+
+/// One composition swap chain's frame-latency waitable object: the token
+/// that says the compositor has room for another frame.
+///
+/// The chain is made with [`DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`]
+/// and told to keep one frame in flight, exactly as the platform's own
+/// window swap chains are. `Present` then never waits for the queue to
+/// drain; when the token is not available this presenter drops the frame
+/// instead of blocking the window thread behind it.
+struct Latency {
+    handle: HANDLE,
+}
+
+impl Latency {
+    /// Takes `chain`'s waitable object and sets it to one frame in flight.
+    fn new(chain: &IDXGISwapChain1) -> Option<Self> {
+        let chain: IDXGISwapChain2 = chain.cast().ok()?;
+        // SAFETY: COM calls on the live swap chain this presenter made.
+        let handle = unsafe {
+            chain.SetMaximumFrameLatency(1).ok()?;
+            chain.GetFrameLatencyWaitableObject()
+        };
+        (!handle.is_invalid()).then_some(Self { handle })
+    }
+
+    /// Takes the compositor's next frame slot if it is free; never waits.
+    fn ready(&self) -> bool {
+        // SAFETY: a zero-timeout poll of the live waitable object.
+        unsafe { WaitForSingleObject(self.handle, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for Latency {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from this swap chain's waitable object and
+        // is closed once, when the chain goes with it.
+        let _ = unsafe { CloseHandle(self.handle) };
+    }
 }
 
 impl PresenterDevices {
@@ -178,6 +223,7 @@ impl ComposedPresenter {
                 applied: None,
                 devices: None,
                 swap: None,
+                latency: None,
                 target: None,
                 frame: PresenterState {
                     capture,
@@ -199,6 +245,7 @@ impl ComposedPresenter {
             devices,
             inner,
             swap,
+            latency,
             target,
             frame,
             ..
@@ -212,8 +259,29 @@ impl ComposedPresenter {
         let scale = window_scale();
         let size = PhysicalSize::new(at.size.0.max(1) as u32, at.size.1.max(1) as u32);
         if target.as_ref().is_none_or(|target| target.size != size)
-            && !Self::resize(devices, inner, swap, target, frame, size)
+            && !Self::resize(devices, inner, swap, latency, target, frame, size)
         {
+            return;
+        }
+        if target.is_none() {
+            return;
+        }
+        owner.ensure_worker(&devices.context);
+        // Whether the compositor has room for another frame. The token is
+        // taken before any drawing, so a slow compositor costs neither GPU
+        // work nor a wait: the newest frame is taken off the source, counted
+        // and dropped. `None` means the chain's waitable object could not be
+        // made; present as before rather than never showing a frame.
+        let ready = latency.as_ref().is_none_or(Latency::ready);
+        // Take the frame in both cases: its slot must be released or the
+        // source stalls behind a compositor it cannot see.
+        owner.consume(&devices.context, frame, size, scale, !ready);
+        if !ready {
+            // The slot's release (and any snapshot copy) is queued on the
+            // immediate context; submit it so the source's fence can pass
+            // even while nothing is presented.
+            // SAFETY: a plain submission of queued commands.
+            unsafe { devices.host.imm.Flush() };
             return;
         }
         let Some(target) = target.as_mut() else {
@@ -227,8 +295,6 @@ impl ComposedPresenter {
             devices.context.SetDpi(96.0 * scale, 96.0 * scale);
             devices.context.BeginDraw();
         }
-        owner.ensure_worker(&devices.context);
-        owner.consume(&devices.context, frame, size, scale);
         owner.paint(
             &devices.context,
             frame,
@@ -241,9 +307,19 @@ impl ComposedPresenter {
         unsafe { devices.context.SetTarget(None) };
         if let Err(error) = drawn {
             log::warn!("nsh-render-windows: cannot draw a composed frame: {error}");
+            // The compositor's token was taken for this frame: present the
+            // buffer as it stands so the chain is usable again. A failed
+            // draw usually means the device is going away, and the next
+            // placement rebuilds it.
+            if let Some(chain) = swap.as_ref() {
+                // SAFETY: a plain call on the live swap chain.
+                let _ = unsafe { chain.Present(0, DXGI_PRESENT(0)) };
+            }
+            frame.present_skipped += 1;
             return;
         }
-        // SAFETY: plain call on the live swap chain.
+        // SAFETY: plain call on the live swap chain. With one frame in
+        // flight and its token held, this does not wait for the queue.
         if let Some(chain) = swap.as_ref()
             && let Err(error) = unsafe { chain.Present(0, DXGI_PRESENT(0)) }.ok()
         {
@@ -287,6 +363,7 @@ impl ComposedPresenter {
         devices: &PresenterDevices,
         inner: &IDCompositionVisual2,
         chains: &mut Option<IDXGISwapChain1>,
+        latency: &mut Option<Latency>,
         target: &mut Option<SwapChainTarget>,
         frame: &mut PresenterState,
         size: PhysicalSize,
@@ -309,7 +386,9 @@ impl ComposedPresenter {
                     Scaling: DXGI_SCALING_STRETCH,
                     SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                     AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                    Flags: 0,
+                    // Like the platform's own window chains: present only
+                    // when the compositor has room, never by waiting.
+                    Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
                 };
                 // SAFETY: plain call on the viewport's own device and factory.
                 let made = unsafe {
@@ -326,6 +405,7 @@ impl ComposedPresenter {
                             );
                             return false;
                         }
+                        *latency = Latency::new(&chain);
                         *chains = Some(chain);
                     }
                     Err(error) => {
@@ -346,7 +426,8 @@ impl ComposedPresenter {
                         size.width,
                         size.height,
                         DXGI_FORMAT_UNKNOWN,
-                        DXGI_SWAP_CHAIN_FLAG(0),
+                        // Must name the flags the chain was made with.
+                        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
                     )
                 };
                 if let Err(error) = resized {
@@ -354,6 +435,7 @@ impl ComposedPresenter {
                         "nsh-render-windows: cannot resize a composition swap chain: {error}"
                     );
                     *chains = None;
+                    *latency = None;
                     return false;
                 }
             }
@@ -398,11 +480,9 @@ impl ComposedPresenter {
             size.height
         );
         *target = Some(SwapChainTarget { bitmap, size });
-        let capture = frame.capture.take();
-        *frame = PresenterState {
-            capture,
-            ..PresenterState::default()
-        };
+        // A new target drops the old device-bound content but keeps the
+        // capture request and the cumulative skip counters.
+        frame.reset_for_target();
         true
     }
 

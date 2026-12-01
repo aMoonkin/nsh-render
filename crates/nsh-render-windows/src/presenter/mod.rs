@@ -29,6 +29,29 @@ pub(crate) struct PresenterState {
     /// Warn-once latches.
     pub(crate) host_warned: bool,
     pub(crate) capture_shared_warned: bool,
+    /// Frames the presenter dropped rather than waited for, cumulative for
+    /// the window's lifetime: `present_skipped` counts all of them, the two
+    /// reason counters the ones a presenter policy dropped. They survive a
+    /// target reset, so a resize does not hide what an earlier layout cost.
+    pub(crate) present_skipped: u64,
+    pub(crate) present_skipped_not_ready: u64,
+    pub(crate) present_skipped_compositor: u64,
+}
+
+impl PresenterState {
+    /// Forgets everything tied to the current target (its device, pool and
+    /// bitmaps) and keeps the capture request and the cumulative skip
+    /// counters: a resized target is a new set of resources, not a new run.
+    pub(crate) fn reset_for_target(&mut self) {
+        let capture = self.capture.take();
+        *self = PresenterState {
+            capture,
+            present_skipped: self.present_skipped,
+            present_skipped_not_ready: self.present_skipped_not_ready,
+            present_skipped_compositor: self.present_skipped_compositor,
+            ..PresenterState::default()
+        };
+    }
 }
 
 pub(crate) struct CachedBitmap {

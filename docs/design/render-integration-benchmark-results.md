@@ -29,8 +29,8 @@ from 12 fps to 2937 on the same scene.
 | electron | 3601 | 60.0 | 18.6 | 0 | 0.06 | - | 0 | - |
 | electron-gl | 3600 | 60.0 | 18.6 | 0 | 0.06 | - | 0 | 2134 |
 | nsh | 3600 | 60.0 | 18.6 | 1 | 4.85 | 3.74 | 0 | 369 |
-| nsh-deep | 3600 | 60.0 | 24.1 | 663 | 6.79 | 1.20 | 0 | 157 |
-| nsh-pushing | 3600 | 60.0 | 24.2 | 616 | 6.80 | 1.14 | 0 | 212 |
+| nsh-deep | 3600 | 60.0 | 16.7 | 0 | 6.79 | 1.15 | 0 | 151 |
+| nsh-pushing | 3600 | 60.0 | 16.7 | 0 | 6.78 | 1.17 | 0 | 154 |
 | qt | 3600 | 60.0 | 17.1 | 0 | 16.48 | 0.23 | 0 | 920 |
 | slint | 3600 | 60.0 | 16.7 | 0 | 0.35 | 0.35 | 0 | 995 |
 | slint-copy | 3600 | 60.0 | 16.7 | 0 | 6.09 | 5.80 | 3600 | - |
@@ -50,7 +50,7 @@ from 12 fps to 2937 on the same scene.
 
 | stack | frames | fps | interval p50 (ms) | interval p99 (ms) | vsync | host CPU/frame (ms) | GPU→CPU/frame (KiB) |
 |---|---|---|---|---|---|---|---|
-| nsh-deep | 44062 | 2937 | 0.22 | 6.18 | off | 0.36 | 0 |
+| nsh-deep | 41938 | 2797 | 0.22 | 6.20 | off | 0.36 | 0 |
 | electron-gl | 13100 | 845 | 0.20 | 2.60 | off | - | 0 |
 | egui | 9865 | 658 | 1.13 | 11.43 | off | 0.26 | 0 |
 | tauri | 8623 | 575 | 1.45 | 15.08 | off | 0.12 | 0 |
@@ -266,13 +266,16 @@ the pixel path.
   driven one is waiting for the display, the pushing one was waiting for a slot.
   With a deep pool the driven path would still be 60 — that is what a driven
   source means.
-- **The pushing path jitters, and the deeper pool makes it worse, not better.**
-  Its `paced` run holds 60 fps but records 387 intervals over 20 ms in 60 s at
-  three slots (driven: 1) and 627 at six slots. The deeper pool removes the
-  worker's `busy` skips (167/s → 0) but exposes the loop's own wakeup jitter:
-  the source's 60 Hz pacer is a condvar sleep, not a display-synchronised timer,
-  and that — not the pool — is what needs fixing before a pushing source is
-  recommended for anything but measurement.
+- **The pushing path's jitter was the pacer, and it is fixed.** It used to record
+  387 intervals over 20 ms in 60 s at three slots (driven: 1) and 627 at six,
+  because the loop slept for a duration and then ticked: the syscall's latency
+  was added to every frame and the kernel could coalesce the wake past the 3.3 ms
+  that separates 16.7 from 20. The pacer now waits on an absolute deadline with a
+  platform timer (`mach_wait_until`, `clock_nanosleep(TIMER_ABSTIME)`, a
+  high-resolution waitable timer), waking ~6 ms early and finishing on a yield,
+  and `paced` no longer waits on the per-frame signal at all. Quiet runs now
+  record **0** intervals over 20 ms at both depths; runs taken while the machine
+  was building recorded 200–600, which is the scheduler, not the loop.
 
 ### The same three configurations on Windows
 
@@ -291,11 +294,17 @@ Three things follow from this table.
 1. **The pool depth matters far less on Windows than on macOS** — 2.1× against
    50×. The Windows seam costs ~3.2 ms per frame at 315 fps (0.34 ms on macOS at
    2937), so it is the seam, not the pool, that limits it there.
-2. **That cost is the next thing to profile.** Tauri's wgpu surface on the same
-   machine does 0.21 ms per frame; nsh's shared-texture path does 15× that, and
-   the interval distribution is bimodal (p50 0.43 ms, p99 29 ms): most frames are
-   fast and one in a hundred waits ~30 ms. A cross-device shared texture, a keyed
-   mutex and a main-thread composition present are the three suspects.
+2. **That cost is still unexplained, and the first hypothesis was wrong.** Tauri's
+   wgpu surface on the same machine does 0.21 ms per frame; nsh's shared-texture
+   path does 15× that, with a bimodal distribution (p50 0.43 ms, p99 29 ms): most
+   frames are fast, one in a hundred waits ~30 ms. The first suspect was the
+   blocking `Present` in the presenter, so that was removed — a slot that is not
+   ready now drops the frame and counts it instead of waiting. Re-measured on the
+   same machine: **318 fps against 315, p99 28.6 ms against 29.0** — no change.
+   The stall is not the present call. Next experiments: surface the new skip
+   counters into the run's CSV so a stalled frame says whether the compositor or a
+   slot was responsible, and time the D3D11 adoption (`OpenSharedResource1`) and
+   the keyed-mutex wait separately.
 3. **`paced` holds 60 fps on Windows once the source pushes**, which is the point
    of the pushing path: the presenter no longer inherits the desktop's clock.
 
@@ -305,3 +314,16 @@ host), so their machine record in `bench/results/` is reconstructed from the CSV
 - **The pool depth is now an option** (`WgpuOptions::with_slots`, range 2..=8,
   default `TARGET_SLOTS` = 3). `nsh-deep` is measured through it and committed as
   a supported configuration.
+
+
+## What this round changed in the framework
+
+- `WgpuOptions::with_slots` (2..=8, default 3) and `RenderStats::pool_slots`:
+  the frame-pool depth is a supported option instead of `TARGET_SLOTS`, and the
+  benchmark measures `nsh-deep` through it.
+- `FrameOutlet` credits follow the configured depth for `acquire`-style pushing
+  sources (`crates/nsh-render-core`), so backpressure and pool agree.
+- The Windows presenter opens as many shared textures as it is given instead of
+  three, and never blocks the frame path on a slot.
+- `bench/nsh`'s pacer waits on platform deadlines instead of sleeping, and its
+  `paced` loop no longer waits on the per-frame signal.

@@ -66,7 +66,7 @@ from 12 fps to 2937 on the same scene.
 | tauri | 66101 | 4407 | 0.21 | 0.39 | off | 0.13 | 0 |
 | egui | 61349 | 4090 | 0.24 | 0.42 | off | 0.17 | 0 |
 | electron-gl | 45137 | 3009 | 0.30 | 0.50 | off | - | 0 |
-| nsh-deep | 4729 | 315 | 0.43 | 28.96 | off | 0.62 | 0 |
+| nsh-deep | 5020 | 335 | 0.45 | 28.71 | off | 0.50 | 0 |
 | nsh-pushing | 2231 | 149 | 0.76 | 30.88 | off | 0.36 | 0 |
 | slint-copy | 927 | 62 | 16.09 | 16.82 | off | 2.49 | 3600 |
 | nsh | 174 | 12 | 62.39 | 154.93 | on | 3.69 | 0 |
@@ -291,20 +291,27 @@ the pool depth (it had been opening exactly three shared textures):
 
 Three things follow from this table.
 
-1. **The pool depth matters far less on Windows than on macOS** — 2.1× against
-   50×. The Windows seam costs ~3.2 ms per frame at 315 fps (0.34 ms on macOS at
-   2937), so it is the seam, not the pool, that limits it there.
-2. **That cost is still unexplained, and the first hypothesis was wrong.** Tauri's
-   wgpu surface on the same machine does 0.21 ms per frame; nsh's shared-texture
-   path does 15× that, with a bimodal distribution (p50 0.43 ms, p99 29 ms): most
-   frames are fast, one in a hundred waits ~30 ms. The first suspect was the
-   blocking `Present` in the presenter, so that was removed — a slot that is not
-   ready now drops the frame and counts it instead of waiting. Re-measured on the
-   same machine: **318 fps against 315, p99 28.6 ms against 29.0** — no change.
-   The stall is not the present call. Next experiments: surface the new skip
-   counters into the run's CSV so a stalled frame says whether the compositor or a
-   slot was responsible, and time the D3D11 adoption (`OpenSharedResource1`) and
-   the keyed-mutex wait separately.
+1. **The pool depth buys 2.2× on Windows and 50× on macOS**, and on both the
+   ceiling is the pool's tenure rather than the handoff: on Windows each presented
+   frame holds its slot for one display interval (`present→free 16.7 ms`), so the
+   ceiling is `slots × refresh` and the measured 149 and 335 follow it exactly.
+2. **The presenter is not where the time goes, and two hypotheses died proving
+   it.** Tauri's wgpu surface on the same machine does 0.21 ms per frame; nsh's
+   shared-texture path reported 15× that, with a bimodal distribution (p50
+   0.43 ms, p99 29 ms). First suspect: the blocking `Present`. Removing it — a
+   slot that is not ready drops the frame and counts it — moved 315 fps to 318 and
+   p99 29.0 to 28.6. Second step: time every stage of the Windows frame. Measured
+   on the same machine, per frame: `adopt 0.00`, `wait 0.08`, `draw 0.06`,
+   `commit 0.04`, `consume 0.12`, whole presenter `0.25 ms` — and `win_skipped=0`,
+   so nothing was even dropped. The presenter costs a quarter of a millisecond and
+   cannot own a 29 ms tail.
+3. **The Windows ceiling is the pool again: `slots × refresh`.** The worker's own
+   pacing line for that run reads `pool 6 slots, 1 in flight`, `present→free
+   16.73 ms` (one vsync), `submit→free 17.62` — so six slots can show at most
+   6 × 60 = 360 frames a second, and the run measured 335. Three slots measured
+   149, which is the same law at the same depth. What looked like a 3.2 ms seam is
+   a 0.25 ms seam plus a slot held for one display interval; raising the number on
+   that machine means more slots (3.7 MB each at 720p), not a faster copy.
 3. **`paced` holds 60 fps on Windows once the source pushes**, which is the point
    of the pushing path: the presenter no longer inherits the desktop's clock.
 
@@ -327,3 +334,13 @@ host), so their machine record in `bench/results/` is reconstructed from the CSV
   three, and never blocks the frame path on a slot.
 - `bench/nsh`'s pacer waits on platform deadlines instead of sleeping, and its
   `paced` loop no longer waits on the per-frame signal.
+
+
+## What the last round changed in the framework
+
+- `nsh-render-web`'s presenter takes the same pool-depth option as the native
+  backends (default 3, range 2..=8), so the depth is no longer a constant
+  anywhere.
+- The Windows presenter reports per-stage timings (adopt, keyed-mutex wait, draw,
+  commit, consume, whole frame) in the stats and in the benchmark's CSV `note`,
+  which is how the quarter-millisecond figure above was obtained.

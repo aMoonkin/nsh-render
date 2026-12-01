@@ -123,6 +123,16 @@ impl SharedHandles {
         }
     }
 
+    /// How many texture handles the pool carries: one per slot, in the depth
+    /// the producer built the pool at.
+    ///
+    /// A presenter opens this many textures — not [`TARGET_SLOTS`] — so a
+    /// pool the application deepened (the wgpu backend's configurable
+    /// frame-pool depth) reaches the screen with every slot it has.
+    pub fn texture_count(&self) -> usize {
+        self.textures.len()
+    }
+
     /// Takes one texture's NT handle (a null one when it was taken before).
     pub fn take_texture(&mut self, index: usize) -> *mut c_void {
         match self.textures.get_mut(index) {

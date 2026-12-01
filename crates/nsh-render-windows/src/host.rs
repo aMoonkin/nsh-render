@@ -275,8 +275,9 @@ impl<S: Renderer> WindowsHost<S> {
     /// The copy is what makes the release early. The shared texture is read by
     /// that copy alone, so the worker may render into it again from its next
     /// tick; holding the slot until a newer frame replaced it cost about three
-    /// vsyncs of turnaround, which three slots could not cover — the viewport
-    /// rendered 53 frames a second instead of 60.
+    /// vsyncs of turnaround, which the default three slots could not cover —
+    /// the viewport rendered 53 frames a second instead of 60. Opening every
+    /// slot the pool carries is what lets a deeper pool actually help here.
     fn prepare_shared(
         &self,
         dc: &ID2D1DeviceContext,

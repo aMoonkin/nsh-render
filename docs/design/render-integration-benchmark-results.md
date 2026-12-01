@@ -66,6 +66,7 @@ from 12 fps to 2937 on the same scene.
 | tauri | 66101 | 4407 | 0.21 | 0.39 | off | 0.13 | 0 |
 | egui | 61349 | 4090 | 0.24 | 0.42 | off | 0.17 | 0 |
 | electron-gl | 45137 | 3009 | 0.30 | 0.50 | off | - | 0 |
+| nsh-deep8 | 6656 | 444 | 0.42 | 27.74 | off | 0.43 | 0 |
 | nsh-deep | 5020 | 335 | 0.45 | 28.71 | off | 0.50 | 0 |
 | nsh-pushing | 2231 | 149 | 0.76 | 30.88 | off | 0.36 | 0 |
 | slint-copy | 927 | 62 | 16.09 | 16.82 | off | 2.49 | 3600 |
@@ -305,13 +306,14 @@ Three things follow from this table.
    `commit 0.04`, `consume 0.12`, whole presenter `0.25 ms` — and `win_skipped=0`,
    so nothing was even dropped. The presenter costs a quarter of a millisecond and
    cannot own a 29 ms tail.
-3. **The Windows ceiling is the pool again: `slots × refresh`.** The worker's own
-   pacing line for that run reads `pool 6 slots, 1 in flight`, `present→free
-   16.73 ms` (one vsync), `submit→free 17.62` — so six slots can show at most
-   6 × 60 = 360 frames a second, and the run measured 335. Three slots measured
-   149, which is the same law at the same depth. What looked like a 3.2 ms seam is
-   a 0.25 ms seam plus a slot held for one display interval; raising the number on
-   that machine means more slots (3.7 MB each at 720p), not a faster copy.
+3. **The Windows ceiling is the pool again, and it is linear: `slots × refresh`.**
+   The worker's pacing line for the six-slot run reads `pool 6 slots, 1 in flight`,
+   `present→free 16.73 ms` (one display interval), `submit→free 17.62` — so six
+   slots can show at most 6 × 60 = 360 frames a second. Measured at three depths:
+   **3 slots 149 fps, 6 slots 335, 8 slots 444**, against a predicted 180 / 360 /
+   480 at the same depths. What looked like a 3.2 ms seam is a 0.25 ms seam plus a
+   slot held for one display interval; raising the number on that machine means
+   more slots (3.7 MB each at 720p), not a faster copy.
 3. **`paced` holds 60 fps on Windows once the source pushes**, which is the point
    of the pushing path: the presenter no longer inherits the desktop's clock.
 

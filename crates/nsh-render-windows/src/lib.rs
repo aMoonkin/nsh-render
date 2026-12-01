@@ -30,6 +30,10 @@ pub mod cpu;
 mod host;
 mod presenter;
 
+pub use presenter::stages::{
+    PresentStageStats, StageTiming, present_stage_note, present_stage_stats,
+};
+
 /// Registers a renderer as an NSH native component: every mounted view
 /// attaches to the source through the [`Renderer`] contract and shows
 /// the frames it produces.

@@ -324,7 +324,12 @@ impl<S: Renderer> WindowsHost<S> {
             .as_ref()
             .is_none_or(|open| !Arc::ptr_eq(&open.pool, pool))
         {
+            // Adoption is the one stage that is not per frame: a pool is
+            // opened when it first arrives and when a device replacement
+            // re-handshakes it, so its average belongs to those opens.
+            let adopt_at = Instant::now();
             state.shared = open_shared_pool(host, pool);
+            state.stages.adopt.record(adopt_at.elapsed());
         }
         let Some(open) = state.shared.as_mut() else {
             return false;
@@ -359,11 +364,13 @@ impl<S: Renderer> WindowsHost<S> {
         // queues an unsatisfied GPU wait behind the worker's queue. An
         // incomplete frame is dropped unread (newest wins) and its slot is
         // released at once, so the source never waits on this window.
+        let wait_at = Instant::now();
         // SAFETY: a query on the live shared fence.
         if unsafe { open.produced.GetCompletedValue() } < value {
             if let Err(error) = unsafe { host.ctx4.Signal(&open.consumed, value) } {
                 log::warn!("nsh-render-windows: cannot release a skipped frame: {error}");
             }
+            state.stages.wait.record(wait_at.elapsed());
             return true;
         }
         // A satisfied wait is a GPU-side no-op; keeping it states the same
@@ -382,6 +389,7 @@ impl<S: Renderer> WindowsHost<S> {
         if let Err(error) = unsafe { host.ctx4.Signal(&open.consumed, value) } {
             log::warn!("nsh-render-windows: cannot release a shared frame: {error}");
         }
+        state.stages.wait.record(wait_at.elapsed());
         false
     }
 

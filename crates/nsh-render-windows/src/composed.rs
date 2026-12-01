@@ -1,5 +1,7 @@
 //! The composed viewport: DirectComposition visuals and a swap chain.
 
+use std::time::Instant;
+
 use nsh_platform_windows::{
     Placement,
     windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0},
@@ -235,11 +237,28 @@ impl ComposedPresenter {
 
     /// Draws the newest frame into the swap chain the visual shows, at `at`.
     /// The window commits its composition after, so it appears as it is now.
+    ///
+    /// The call is timed as a whole and rolled into the diagnostic window in
+    /// [`PresenterState::stages`]; its stages record themselves as they run.
     pub(crate) fn present<S: Renderer>(
         &mut self,
         owner: &crate::host::WindowsHost<S>,
         at: &Placement,
     ) {
+        let started = Instant::now();
+        self.present_frame(owner, at);
+        let frame = &mut self.frame;
+        frame.stages.frame.record(started.elapsed());
+        frame.stages.roll((
+            frame.present_skipped,
+            frame.present_skipped_not_ready,
+            frame.present_skipped_compositor,
+        ));
+    }
+
+    /// The body of [`Self::present`], with its early returns free of the
+    /// window bookkeeping.
+    fn present_frame<S: Renderer>(&mut self, owner: &crate::host::WindowsHost<S>, at: &Placement) {
         self.place(at);
         let Self {
             devices,
@@ -256,12 +275,17 @@ impl ComposedPresenter {
         let Some(devices) = devices.as_mut() else {
             return;
         };
+        let scale_at = Instant::now();
         let scale = window_scale();
+        frame.stages.scale.record(scale_at.elapsed());
         let size = PhysicalSize::new(at.size.0.max(1) as u32, at.size.1.max(1) as u32);
-        if target.as_ref().is_none_or(|target| target.size != size)
-            && !Self::resize(devices, inner, swap, latency, target, frame, size)
-        {
-            return;
+        if target.as_ref().is_none_or(|target| target.size != size) {
+            let resize_at = Instant::now();
+            let resized = Self::resize(devices, inner, swap, latency, target, frame, size);
+            frame.stages.resize.record(resize_at.elapsed());
+            if !resized {
+                return;
+            }
         }
         if target.is_none() {
             return;
@@ -275,18 +299,23 @@ impl ComposedPresenter {
         let ready = latency.as_ref().is_none_or(Latency::ready);
         // Take the frame in both cases: its slot must be released or the
         // source stalls behind a compositor it cannot see.
+        let consume_at = Instant::now();
         owner.consume(&devices.context, frame, size, scale, !ready);
+        frame.stages.consume.record(consume_at.elapsed());
         if !ready {
             // The slot's release (and any snapshot copy) is queued on the
             // immediate context; submit it so the source's fence can pass
             // even while nothing is presented.
+            let flush_at = Instant::now();
             // SAFETY: a plain submission of queued commands.
             unsafe { devices.host.imm.Flush() };
+            frame.stages.flush.record(flush_at.elapsed());
             return;
         }
         let Some(target) = target.as_mut() else {
             return;
         };
+        let draw_at = Instant::now();
         // SAFETY: COM calls on the live context, its own target.
         unsafe {
             devices.context.SetTarget(&target.bitmap);
@@ -305,6 +334,7 @@ impl ComposedPresenter {
         let drawn = unsafe { devices.context.EndDraw(None, None) };
         // SAFETY: a COM call on the live context.
         unsafe { devices.context.SetTarget(None) };
+        frame.stages.draw.record(draw_at.elapsed());
         if let Err(error) = drawn {
             log::warn!("nsh-render-windows: cannot draw a composed frame: {error}");
             // The compositor's token was taken for this frame: present the
@@ -312,18 +342,23 @@ impl ComposedPresenter {
             // draw usually means the device is going away, and the next
             // placement rebuilds it.
             if let Some(chain) = swap.as_ref() {
+                let commit_at = Instant::now();
                 // SAFETY: a plain call on the live swap chain.
                 let _ = unsafe { chain.Present(0, DXGI_PRESENT(0)) };
+                frame.stages.commit.record(commit_at.elapsed());
             }
             frame.present_skipped += 1;
             return;
         }
         // SAFETY: plain call on the live swap chain. With one frame in
         // flight and its token held, this does not wait for the queue.
-        if let Some(chain) = swap.as_ref()
-            && let Err(error) = unsafe { chain.Present(0, DXGI_PRESENT(0)) }.ok()
-        {
-            log::warn!("nsh-render-windows: cannot present a composed frame: {error}");
+        if let Some(chain) = swap.as_ref() {
+            let commit_at = Instant::now();
+            let presented = unsafe { chain.Present(0, DXGI_PRESENT(0)) };
+            frame.stages.commit.record(commit_at.elapsed());
+            if let Err(error) = presented.ok() {
+                log::warn!("nsh-render-windows: cannot present a composed frame: {error}");
+            }
         }
     }
 

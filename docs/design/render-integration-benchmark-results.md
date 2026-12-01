@@ -42,6 +42,7 @@ from 12 fps to 2937 on the same scene.
 |---|---|---|---|---|---|---|---|---|
 | egui | 234 | 3.9 | 265.8 | 233 | 0.44 | 0.07 | 0 | 582 |
 | electron-gl | 3438 | 57.3 | 18.1 | 0 | 0.03 | - | 0 | 335 |
+| nsh-deep | 3600 | 60.0 | 17.2 | 0 | 12.05 | 0.34 | 0 | - |
 | slint-copy | 3704 | 61.7 | 16.7 | 0 | 2.58 | 2.31 | 3600 | 268 |
 | tauri | 351 | 5.8 | 265.6 | 230 | 0.49 | 0.18 | 0 | 1119 |
 
@@ -65,6 +66,8 @@ from 12 fps to 2937 on the same scene.
 | tauri | 66101 | 4407 | 0.21 | 0.39 | off | 0.13 | 0 |
 | egui | 61349 | 4090 | 0.24 | 0.42 | off | 0.17 | 0 |
 | electron-gl | 45137 | 3009 | 0.30 | 0.50 | off | - | 0 |
+| nsh-deep | 4729 | 315 | 0.43 | 28.96 | off | 0.62 | 0 |
+| nsh-pushing | 2231 | 149 | 0.76 | 30.88 | off | 0.36 | 0 |
 | slint-copy | 927 | 62 | 16.09 | 16.82 | off | 2.49 | 3600 |
 | nsh | 174 | 12 | 62.39 | 154.93 | on | 3.69 | 0 |
 
@@ -271,12 +274,34 @@ the pixel path.
   and that — not the pool — is what needs fixing before a pushing source is
   recommended for anything but measurement.
 
-### Still open
+### The same three configurations on Windows
 
-- **Windows nsh has no pushing row.** The Windows column's nsh entry is the
-  driven source against a 3.86 Hz compositor (12 fps); the pushing build has not
-  been run there. On that machine the pushing path would bypass `DwmFlush`
-  entirely, and its ceiling would be the pool, not the desktop.
+The pushing path was run there too, with the Windows presenter taught to follow
+the pool depth (it had been opening exactly three shared textures):
+
+| configuration | `max` fps | interval p50 | interval p99 |
+|---|---|---|---|
+| `nsh` — driven (the earlier run, against a 3.86 Hz compositor) | 12 | 62.4 ms | 154.9 ms |
+| `nsh-pushing` — pushing, 3 slots | 149 | 0.76 ms | 30.9 ms |
+| `nsh-deep` — pushing, 6 slots | **315** | 0.43 ms | 29.0 ms |
+| `nsh-deep` — pushing, 6 slots, `paced` | 60.0 | 16.6 ms | — |
+
+Three things follow from this table.
+
+1. **The pool depth matters far less on Windows than on macOS** — 2.1× against
+   50×. The Windows seam costs ~3.2 ms per frame at 315 fps (0.34 ms on macOS at
+   2937), so it is the seam, not the pool, that limits it there.
+2. **That cost is the next thing to profile.** Tauri's wgpu surface on the same
+   machine does 0.21 ms per frame; nsh's shared-texture path does 15× that, and
+   the interval distribution is bimodal (p50 0.43 ms, p99 29 ms): most frames are
+   fast and one in a hundred waits ~30 ms. A cross-device shared texture, a keyed
+   mutex and a main-thread composition present are the three suspects.
+3. **`paced` holds 60 fps on Windows once the source pushes**, which is the point
+   of the pushing path: the presenter no longer inherits the desktop's clock.
+
+The Windows nsh runs wrote no probe JSON (the app's finalizer did not run on that
+host), so their machine record in `bench/results/` is reconstructed from the CSV
+`note` and says so.
 - **The pool depth is now an option** (`WgpuOptions::with_slots`, range 2..=8,
   default `TARGET_SLOTS` = 3). `nsh-deep` is measured through it and committed as
   a supported configuration.

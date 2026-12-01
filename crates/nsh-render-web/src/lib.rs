@@ -28,17 +28,23 @@
 //! `RenderHost` per view. Every frame crosses the same `WebPresenter` the
 //! built-in renderer's scene path uses.
 //!
-//! Empty off WebAssembly, like NSH's other platform crates off their
-//! targets.
+//! The runtime, the presenter and the component registry exist only on
+//! WebAssembly, like NSH's other platform crates off their targets. The
+//! shared [`WebOptions`] compiles everywhere, so construction options and
+//! their validation are tested on the host.
 
-#![cfg(target_arch = "wasm32")]
-
+#[cfg(target_arch = "wasm32")]
 mod components;
+mod options;
+#[cfg(target_arch = "wasm32")]
 mod presenter;
-#[cfg(feature = "renderer")]
+#[cfg(all(target_arch = "wasm32", feature = "renderer"))]
 mod runtime;
 
+#[cfg(target_arch = "wasm32")]
 pub use components::{Components, HostFrame, RenderHost};
+pub use options::WebOptions;
+#[cfg(target_arch = "wasm32")]
 pub use presenter::{PresentedFrame, WebPresenter, WebSurface, png_bytes};
-#[cfg(feature = "renderer")]
+#[cfg(all(target_arch = "wasm32", feature = "renderer"))]
 pub use runtime::{TARGET_FORMAT, WebHandle, WebScene, WebSceneRuntime};

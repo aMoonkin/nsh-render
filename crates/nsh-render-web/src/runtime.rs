@@ -22,12 +22,13 @@ use std::sync::{
 
 use nsh_render_core::{
     DEFAULT_UPDATE_CAPACITY, EventSink, Frame, FrameOutlet, PhysicalSize, RenderError, RenderEvent,
-    RenderFrame, RenderStats, RenderUpdate, SourceCapabilities, TARGET_SLOTS, UpdateQueue,
-    protocol::codes,
+    RenderFrame, RenderStats, RenderUpdate, SourceCapabilities, UpdateQueue, protocol::codes,
 };
 use nsh_render_runtime::{Runtime, ViewHandle};
 use nsh_render_scene::{Frame as DrawFrame, PickResult, Scene, View};
 use nsh_render_scene_wgpu::SceneRenderer;
+
+use crate::options::WebOptions;
 
 /// The offscreen target's format: RGBA8 bytes, exactly what `RenderFrame`
 /// and the PNG encoder carry. Browsers display the PNG as sRGB, as the
@@ -82,10 +83,17 @@ unsafe impl<S> Send for WebSceneRuntime<S> {}
 unsafe impl<S> Sync for WebSceneRuntime<S> {}
 
 impl<S> WebSceneRuntime<S> {
-    /// Requests the browser's WebGPU adapter and device. Resolves with an
-    /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` error where WebGPU is missing
-    /// or only a software adapter answers.
+    /// Requests the browser's WebGPU adapter and device with the default
+    /// [`WebOptions`]. Resolves with an `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`
+    /// error where WebGPU is missing or only a software adapter answers.
     pub async fn request() -> Result<Self, RenderError> {
+        Self::request_with(WebOptions::default()).await
+    }
+
+    /// Requests the browser's WebGPU adapter and device with `options`,
+    /// which set the frame-pool depth every spawned view builds. Same
+    /// availability errors as [`Self::request`].
+    pub async fn request_with(options: WebOptions) -> Result<Self, RenderError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::BROWSER_WEBGPU,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -120,6 +128,7 @@ impl<S> WebSceneRuntime<S> {
                 device,
                 queue,
                 adapter: info,
+                options,
                 generation: AtomicU64::new(1),
                 views: Mutex::new(Vec::new()),
                 rate_listeners: Mutex::new(Vec::new()),
@@ -153,6 +162,9 @@ struct WebDomain<S> {
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter: wgpu::AdapterInfo,
+    /// The construction options every spawned worker builds its frame pool
+    /// from.
+    options: WebOptions,
     /// The device generation (1 at creation; a rebuild bumps it, once the
     /// device-loss recovery lands).
     generation: AtomicU64,
@@ -390,6 +402,9 @@ struct WorkerState<S> {
     outlet: FrameOutlet,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// The construction options: the frame-pool depth this worker builds
+    /// and reports.
+    options: WebOptions,
     /// The generation this worker renders with; the renderer is rebuilt
     /// when it moves (a device rebuild bumps the domain's generation).
     generation: u64,
@@ -414,12 +429,14 @@ impl<S: WebScene> WorkerState<S> {
         device: wgpu::Device,
         queue: wgpu::Queue,
         generation: u64,
+        options: WebOptions,
     ) -> Self {
         Self {
             scene,
             outlet,
             device,
             queue,
+            options,
             generation,
             renderer: None,
             renderer_generation: 0,
@@ -431,7 +448,7 @@ impl<S: WebScene> WorkerState<S> {
             stats: RenderStats {
                 present_mode: nsh_render_core::PresentMode::Readback,
                 generation,
-                pool_slots: TARGET_SLOTS as u32,
+                pool_slots: options.stats_slots(),
                 ..RenderStats::default()
             },
             window: DiagnosticWindow::default(),
@@ -491,7 +508,7 @@ impl<S: WebScene> WorkerState<S> {
                 return;
             }
         }
-        if self.slots.iter().filter(|slot| slot.in_flight).count() >= TARGET_SLOTS {
+        if self.slots.iter().filter(|slot| slot.in_flight).count() >= self.options.slots() {
             // Every slot is mapped: the frame is owed and retried on the
             // next tick, so a slow display side defers frames instead of
             // dropping them.
@@ -745,18 +762,16 @@ impl<S: WebScene> WorkerState<S> {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let padded_bytes_per_row =
             (size.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        self.slots = (0..TARGET_SLOTS)
-            .map(|_| Slot {
-                buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("nsh-render web readback"),
-                    size: u64::from(padded_bytes_per_row) * u64::from(size.height),
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                }),
-                padded_bytes_per_row,
-                in_flight: false,
-            })
-            .collect();
+        self.slots = self.options.build_slots(|| Slot {
+            buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nsh-render web readback"),
+                size: u64::from(padded_bytes_per_row) * u64::from(size.height),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
+            padded_bytes_per_row,
+            in_flight: false,
+        });
         self.slots_generation += 1;
         self.target = Some((texture, view, size));
     }
@@ -784,6 +799,7 @@ impl<S: WebScene + Send> Runtime for WebSceneRuntime<S> {
                 self.inner.device.clone(),
                 self.inner.queue.clone(),
                 generation,
+                self.inner.options,
             )),
         });
         self.inner.register(&view);
@@ -808,6 +824,12 @@ impl<S: WebScene + Send> Runtime for WebSceneRuntime<S> {
 
     fn update_capacity(&self) -> usize {
         UPDATE_CAPACITY
+    }
+
+    fn pool_slots(&self) -> usize {
+        // The host builds the view's `FrameOutlet` credits from this, so a
+        // pushing source's backpressure matches the pool it draws into.
+        self.inner.options.slots()
     }
 
     fn max_frame_rate(&self) -> Option<u32> {

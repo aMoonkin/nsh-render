@@ -149,10 +149,23 @@ keeps asking.
   Electron (57.3) hold their rate because their present does not wait on the
   compositor. Every Windows `paced` row is marked `unreliable`; only `max` and
   `idle` are compared across stacks.
-- **nsh's Windows run was 1920×1080**, not the contract's 1280×720 (the app's
-  window sizing on Windows is in points, and the session runs at 150 %). Its
-  Windows number is therefore at 2.25× the pixel count of the others; since it
-  is vsync-locked anyway, the note matters more than the number.
+- **egui now measures the contract's viewport.** The egui rows above come from
+  runs that put the 32 px header inside a 1280×720 window, a 1280×688 viewport
+  4.4 % smaller than every other stack. The corrected macOS runs are committed
+  as `egui-macos-20261201-085348` (paced), `egui-macos-20261201-090559` (max)
+  and `egui-macos-20261201-085534` (idle); each note says "scene viewport
+  1280x720 physical under the header" and each probe records 1280×720. The
+  measured numbers are unchanged at the table's precision (`paced` 60.0 fps,
+  `max` 657.7 fps, `idle` 2 frames), so the comparison stands. The egui Windows
+  rows were not re-measured and still describe the 1280×688 viewport.
+- **nsh's committed Windows run was 1920×1080**, not the contract's 1280×720:
+  the host sizes its window in points at the window's DPI, and the session runs
+  at 150 %. Its Windows number is therefore at 2.25× the pixel count of the
+  others; since it is vsync-locked anyway, the note matters more than the
+  number. The launcher now asks for the point size that is 1280×752 physical at
+  the current DPI and the app sizes its header as `32 / pixelRatio()` points, so
+  a future Windows run measures the contract's viewport; this run predates the
+  change and no Windows machine was available to re-measure it.
 - **Qt has no Windows column.** The Windows machine has no Qt SDK, CMake or
   Python; installing a Qt kit is a 2 GB download and was out of scope for this
   round. This is a tooling gap, not a platform claim: `QQuickRhiItem` is
@@ -161,8 +174,10 @@ keeps asking.
   git repository, so each stack directory was initialised as its own repo and
   the probe carries that local commit.
 - Run identifiers are UTC for nsh and local time for the others.
-- The 32 px header means every app measured a 1280×720 viewport in a 1280×752
-  window (a seventh correction to the original contract text).
+- The 32 px header means every app in the current macOS matrix measured a
+  1280×720 viewport in a 1280×752 window (a seventh correction to the original
+  contract text); the older egui Windows and nsh Windows runs noted above did
+  not.
 
 ## Arguments against using these numbers as a league table
 

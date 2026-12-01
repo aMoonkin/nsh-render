@@ -107,7 +107,7 @@ pub struct PresentStageStats {
 
 impl PresentStageStats {
     /// The CSV note fragment this snapshot contributes: `;`-separated, no
-    /// commas (bench/CONTRACT.md's `note` rule), with each stage as its
+    /// commas (the rule CONTRACT.md states for a benchmark row's `note`), with each stage as its
     /// average/worst case in milliseconds and the skip counters as
     /// `total/not-ready/compositor`.
     pub fn note(&self) -> String {

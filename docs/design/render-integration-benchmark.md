@@ -95,20 +95,21 @@ One scene, one size, one duration, one CSV schema.
   same orbit, so the GPU work is comparable.
 - **Size and rate**: 1280×720 physical, 60 Hz, 60 s per run, after a 5 s warm-up.
 - **CSV**: `run,stack,platform,frame,submit_ms,present_ms,host_cpu_ms,bytes_readback,note`.
-- **Runner**: `bench/run-all.sh` runs the six applications one at a time and
+- **Runner**: `run-all.sh` in [`nsh-bench`](https://github.com/aMoonkin/nsh-bench) runs the six applications one at a time and
   refuses to start while another one is running; each application writes the
-  CSV itself, from its own frame loop, and `bench/aggregate.py` turns the
+  CSV itself, from its own frame loop, and `aggregate.py` turns the
   files into tables. The machine's compositor probe (`CVDisplayLink` rate on
   macOS, `DwmFlush` timing on Windows) is recorded beside each run.
 - **Reporting**: [`render-integration-benchmark-results.md`](render-integration-benchmark-results.md)
   with one table per platform, the machine's facts beside each table, and the
-  raw runs committed under `bench/results/` (gzipped CSV plus its probe JSON).
+  runs an adapter writes under its own `results/`, which stays out of the
+  repository the way build output does.
 
 ## 4. Phases
 
 | Phase | Work | Needs | Estimate |
 |---|---|---|---|
-| P0 | Scene spec, CSV schema, `bench/run-all.sh`, the compositor probes, the Aqua runner | nothing new | 1 day |
+| P0 | Scene spec, CSV schema, `run-all.sh`, the compositor probes, the Aqua runner | nothing new | 1 day |
 | P1 | egui and Slint apps (both are Rust crates, no extra toolchain) | cargo only | 2 days |
 | P2 | Electron (shared-texture OSR and the canvas fallback) and Tauri (native wgpu under a transparent webview) | Node.js + npm | 2 days |
 | P3 | Qt Quick app (`QQuickRhiItem`, with the underlay variant for comparison) | Qt 6.7+ | 2 days |
@@ -134,14 +135,14 @@ toolchain is added to the picture.
 
 ## 6. Outcome (November 2026)
 
-The benchmark was built and run: six applications under `bench/`, one scene,
+The benchmark was built and run in [`nsh-bench`](https://github.com/aMoonkin/nsh-bench): six applications, one scene,
 one CSV, one machine, plus Slint's readback variant for the CPU floor. Numbers,
 methodology corrections and threats to validity are in
 [`render-integration-benchmark-results.md`](render-integration-benchmark-results.md).
 
 Three claims in the plan did not survive contact with the runs:
 
-- **`scripts/bench-render.sh` became `bench/run-all.sh`**: the harness has to
+- **`scripts/bench-render.sh` became `run-all.sh`**: the harness has to
   drive six applications, not one, and has to keep them apart in time.
 - **submit→present is not a fair cross-stack metric.** §5 assumed the app's own
   present signal is comparable. It is not: Qt's `afterRendering` fires a vsync

@@ -3,8 +3,10 @@
 Six stacks drew the same scene on two platforms, one at a time, in three modes,
 and recorded what their integration cost. The plan is in
 [`render-integration-benchmark.md`](render-integration-benchmark.md), the rules
-every run follows are in [`../../bench/CONTRACT.md`](../../bench/CONTRACT.md),
-and the raw runs are in `bench/results/`.
+every run follows are in [`CONTRACT.md`](https://github.com/aMoonkin/nsh-bench/blob/main/CONTRACT.md),
+and the adapters are in the [`nsh-bench`](https://github.com/aMoonkin/nsh-bench) repository. Raw runs are
+not committed anywhere: each adapter writes them into its own `results/` and the
+tables below are the record.
 
 | | macOS | Windows |
 |---|---|---|
@@ -201,14 +203,18 @@ keeps asking.
 
 ## Reproducing
 
+Check [`nsh-bench`](https://github.com/aMoonkin/nsh-bench) out beside a
+nsh-render checkout of the same commit (its adapters borrow that checkout's
+crates and vendored runtime), then from the repository root:
+
 ```sh
-bench/run-all.sh                    # every stack, all three modes, serially
-bench/run-all.sh --mode max egui qt # one mode, two stacks
-python3 bench/aggregate.py          # tables from bench/results/
+./run-all.sh                        # every stack, all three modes, serially
+./run-all.sh --mode max egui qt     # one mode, two stacks
+python3 aggregate.py                # tables from results/
 ```
 
-On Windows the launchers are `bench/run-in-session.ps1` (console session) and the
-per-stack `run.ps1`; see [`../../bench/README.md`](../../bench/README.md).
+On Windows the launchers are `run-in-session.ps1` (console session) and the
+per-stack `run.ps1`; see the [`nsh-bench` README](https://github.com/aMoonkin/nsh-bench#readme).
 
 ## nsh: three configurations, three different ceilings
 
@@ -318,7 +324,7 @@ Three things follow from this table.
    of the pushing path: the presenter no longer inherits the desktop's clock.
 
 The Windows nsh runs wrote no probe JSON (the app's finalizer did not run on that
-host), so their machine record in `bench/results/` is reconstructed from the CSV
+host), so their machine record is reconstructed from the CSV
 `note` and says so.
 - **The pool depth is now an option** (`WgpuOptions::with_slots`, range 2..=8,
   default `TARGET_SLOTS` = 3). `nsh-deep` is measured through it and committed as
@@ -334,7 +340,7 @@ host), so their machine record in `bench/results/` is reconstructed from the CSV
   sources (`crates/nsh-render-core`), so backpressure and pool agree.
 - The Windows presenter opens as many shared textures as it is given instead of
   three, and never blocks the frame path on a slot.
-- `bench/nsh`'s pacer waits on platform deadlines instead of sleeping, and its
+- the nsh adapter's pacer waits on platform deadlines instead of sleeping, and its
   `paced` loop no longer waits on the per-frame signal.
 
 

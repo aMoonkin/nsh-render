@@ -18,6 +18,7 @@ fn metal_targets_use_iosurfaces_without_readback_buffers() {
         PhysicalSize::new(64, 32),
         &cx.capabilities(),
         false,
+        TARGET_SLOTS,
     )
     .expect("an IOSurface pool");
     assert_eq!(pool.slots.len(), TARGET_SLOTS);
@@ -52,6 +53,7 @@ fn present_mode_maps_both_backings() {
         PhysicalSize::new(64, 64),
         &cx.capabilities(),
         false,
+        TARGET_SLOTS,
     )
     .expect("an IOSurface pool");
     let facts = pool.facts();
@@ -74,7 +76,8 @@ fn readback_facts_report_the_copied_bytes() {
     let mut capabilities = cx.capabilities();
     capabilities.format = wgpu::TextureFormat::Rgba8Unorm;
     let size = PhysicalSize::new(64, 64);
-    let pool = TargetPool::build(&cx.device, size, &capabilities, false).expect("a readback pool");
+    let pool = TargetPool::build(&cx.device, size, &capabilities, false, TARGET_SLOTS)
+        .expect("a readback pool");
     let facts = pool.facts();
     assert_eq!(pool.plan(), PoolPlan::Readback);
     assert_eq!(facts.present_mode, PresentMode::Readback);

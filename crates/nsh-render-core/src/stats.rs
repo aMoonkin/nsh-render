@@ -66,7 +66,9 @@ pub struct RenderStats {
     /// The byte count of one pooled target: width × height × the format's
     /// texel size.
     pub target_bytes: u64,
-    /// The number of slots in the target pool.
+    /// The number of slots in the target pool: the depth the pool was
+    /// actually built with (see `WgpuOptions::slots`), so a run can prove
+    /// which configuration it measured.
     pub pool_slots: u32,
     /// The slots currently submitted and not yet collected.
     pub pool_in_flight: u32,

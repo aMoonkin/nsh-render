@@ -20,6 +20,7 @@ fn an_apple_surface_is_not_reused_while_it_is_on_screen_or_in_use() {
         PhysicalSize::new(64, 64),
         &cx.capabilities(),
         false,
+        TARGET_SLOTS,
     )
     .expect("an IOSurface pool");
     assert_eq!(pool.plan(), PoolPlan::IoSurface);
@@ -54,8 +55,14 @@ fn a_readback_slot_is_free_again_as_soon_as_its_frame_was_collected() {
     let cx = test_context();
     let mut capabilities = cx.capabilities();
     capabilities.format = wgpu::TextureFormat::Rgba8Unorm;
-    let pool = TargetPool::build(&cx.device, PhysicalSize::new(64, 64), &capabilities, false)
-        .expect("a readback pool");
+    let pool = TargetPool::build(
+        &cx.device,
+        PhysicalSize::new(64, 64),
+        &capabilities,
+        false,
+        TARGET_SLOTS,
+    )
+    .expect("a readback pool");
     assert_eq!(pool.plan(), PoolPlan::Readback);
     for index in 0..pool.slots.len() {
         // The CPU has the frame once the completion was collected, so
@@ -72,7 +79,7 @@ fn the_presenter_falls_back_from_iosurfaces_to_cpu_readback() {
     // The Apple presenter's ladder: an IOSurface first, whether or not a
     // shared texture was ever allowed on this platform.
     for allow_shared in [false, true] {
-        let pool = TargetPool::build(&cx.device, size, &capabilities, allow_shared)
+        let pool = TargetPool::build(&cx.device, size, &capabilities, allow_shared, TARGET_SLOTS)
             .expect("an IOSurface pool");
         assert_eq!(pool.plan(), PoolPlan::IoSurface);
         assert!(
@@ -89,7 +96,7 @@ fn the_presenter_falls_back_from_iosurfaces_to_cpu_readback() {
     // production native presenter never reads the frame back.
     let mut other_capabilities = capabilities;
     other_capabilities.format = wgpu::TextureFormat::Rgba8Unorm;
-    let result = TargetPool::build(&cx.device, size, &other_capabilities, false);
+    let result = TargetPool::build(&cx.device, size, &other_capabilities, false, TARGET_SLOTS);
     #[cfg(any(feature = "readback-frames", test))]
     {
         let pool = result.expect("a readback pool");

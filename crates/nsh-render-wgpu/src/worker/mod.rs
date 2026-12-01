@@ -232,6 +232,7 @@ impl<S: WgpuScene> Worker<S> {
             pool_size,
             &capabilities,
             self.presenter.allow_shared(),
+            self.options.slots,
         )?;
         let zero_copy = pool.facts().zero_copy;
         if first_generation {
@@ -339,7 +340,13 @@ impl<S: WgpuScene> Worker<S> {
             let Some(generation) = self.generation.as_mut() else {
                 return;
             };
-            match TargetPool::build(&generation.cx.device, size, &capabilities, rebuild_shared) {
+            match TargetPool::build(
+                &generation.cx.device,
+                size,
+                &capabilities,
+                rebuild_shared,
+                self.options.slots,
+            ) {
                 Ok(pool) => generation.pool = pool,
                 Err(error) => {
                     (self.event_sink)(RenderEvent::Error(error));

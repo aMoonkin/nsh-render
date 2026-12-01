@@ -232,6 +232,7 @@ impl<S: WgpuScene> Worker<S> {
                 self.control.size(),
                 &capabilities,
                 self.presenter.allow_shared(),
+                self.options.slots,
             ) {
                 Ok(pool) => pool,
                 Err(error) => {

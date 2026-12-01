@@ -40,9 +40,22 @@ use crate::PhysicalSize;
 ))]
 use crate::RenderFrame;
 
-/// The number of target slots in every presenter's pool: enough frames in
-/// flight to cover a display side that holds the last one shown.
+/// The default number of target slots in a presenter's pool: enough frames
+/// in flight to cover a display side that holds the last one shown.
+///
+/// A backend may let the application choose a different depth (the wgpu
+/// backend's `WgpuOptions::slots`); this constant is that option's default,
+/// so every existing caller keeps its meaning.
 pub const TARGET_SLOTS: usize = 3;
+
+/// The fewest target slots a pool may have: one being rendered and one the
+/// display side may still hold.
+pub const MIN_TARGET_SLOTS: usize = 2;
+
+/// The most target slots a pool may have. Each slot costs
+/// `width × height × 4` bytes of GPU memory, and beyond this point the
+/// memory is spent without buying hidden latency.
+pub const MAX_TARGET_SLOTS: usize = 8;
 
 /// A Windows display adapter's Locally Unique Identifier: the per-boot
 /// identity DXGI, D3D11 and D3D12 all agree on. A presenter that shares GPU
@@ -78,16 +91,28 @@ impl AdapterLuid {
 /// API dependency; a presenter converts them to its own `HANDLE` type.
 #[cfg(target_os = "windows")]
 pub struct SharedHandles {
-    textures: [*mut c_void; TARGET_SLOTS],
+    textures: Vec<*mut c_void>,
     produced: *mut c_void,
     consumed: *mut c_void,
 }
 
 #[cfg(target_os = "windows")]
 impl SharedHandles {
-    /// Wraps the pool's live handles, taking ownership of them.
+    /// Wraps a pool of the default depth's live handles, taking ownership of
+    /// them.
     pub fn new(
         textures: [*mut c_void; TARGET_SLOTS],
+        produced: *mut c_void,
+        consumed: *mut c_void,
+    ) -> Self {
+        Self::from_handles(textures.into_iter().collect(), produced, consumed)
+    }
+
+    /// Wraps a pool's live handles, taking ownership of them. One handle per
+    /// texture, in slot order; the pool may have a depth other than
+    /// [`TARGET_SLOTS`] (the wgpu backend's configurable frame-pool depth).
+    pub fn from_handles(
+        textures: Vec<*mut c_void>,
         produced: *mut c_void,
         consumed: *mut c_void,
     ) -> Self {
@@ -123,7 +148,7 @@ impl Drop for SharedHandles {
         // SAFETY: every handle is one this pool exported and nobody closed;
         // taken handles are null and skipped.
         unsafe {
-            for handle in self.textures {
+            for handle in self.textures.drain(..) {
                 close(handle);
             }
             close(self.produced);
@@ -459,8 +484,11 @@ impl FrameOutlet {
         self.generation.store(generation, Ordering::Release);
     }
 
-    /// The deliveries a pushing source may have in flight at once: the same
-    /// [`TARGET_SLOTS`] the presenters' own pools use.
+    /// The deliveries a pushing source may have in flight at once: the
+    /// contract's default [`TARGET_SLOTS`]. An outlet is created by the host,
+    /// before any backend option, so a backend that lets an application widen
+    /// its own frame pool (the wgpu backend's `WgpuOptions::slots`) does not
+    /// change these credits.
     pub fn credits(&self) -> usize {
         TARGET_SLOTS
     }

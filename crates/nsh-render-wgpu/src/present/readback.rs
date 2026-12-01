@@ -4,17 +4,17 @@
 use nsh_render_core::PhysicalSize;
 
 use super::{TargetBacking, TargetSlot};
-use crate::TARGET_SLOTS;
 use crate::capabilities::TargetCapabilities;
 
-/// Builds the portable pool: `TARGET_SLOTS` render textures, each with the
-/// staging buffer its presented frame is copied into.
+/// Builds the portable pool: `slots` render textures, each with the staging
+/// buffer its presented frame is copied into.
 pub(super) fn slots(
     device: &wgpu::Device,
     size: PhysicalSize,
     capabilities: &TargetCapabilities,
+    slots: usize,
 ) -> Vec<TargetSlot> {
-    (0..TARGET_SLOTS)
+    (0..slots)
         .map(|_| {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("nsh-render readback target"),

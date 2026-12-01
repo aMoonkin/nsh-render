@@ -12,23 +12,24 @@ use objc2_metal::{
 use nsh_render_core::PhysicalSize;
 
 use super::{TargetBacking, TargetSlot};
-use crate::TARGET_SLOTS;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 const BGRA: i32 = 0x4247_5241;
 
-/// Makes three IOSurface targets, or `None` if this is not a Metal device or
-/// any surface/texture allocation fails. The caller then uses readback slots.
-/// `sample_count` is the granted capability's; it is 1 today (multisampled
-/// presentation is not implemented, and `resolve` grants no more).
+/// Makes `slots` IOSurface targets, or `None` if this is not a Metal device
+/// or any surface/texture allocation fails. The caller then uses readback
+/// slots. `sample_count` is the granted capability's; it is 1 today
+/// (multisampled presentation is not implemented, and `resolve` grants no
+/// more).
 pub(super) fn slots(
     device: &wgpu::Device,
     size: PhysicalSize,
     sample_count: u32,
+    slots: usize,
 ) -> Option<Vec<TargetSlot>> {
     // SAFETY: this only checks the device's actual backend.
     unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
-    (0..TARGET_SLOTS)
+    (0..slots)
         .map(|_| slot(device, size, sample_count))
         .collect::<Option<Vec<_>>>()
 }

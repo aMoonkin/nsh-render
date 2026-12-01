@@ -16,7 +16,7 @@ and the raw runs are in `bench/results/`.
 The first round of this benchmark compared the stacks at 60 Hz and found them
 identical. That was the benchmark's fault: at 60 Hz every stack waits for the same
 clock. The `max` mode removes the clock, and the differences appear immediately —
-from 12 fps to 4488 on the same scene.
+from 12 fps to 2937 on the same scene.
 
 ## The tables
 
@@ -25,10 +25,11 @@ from 12 fps to 4488 on the same scene.
 
 | stack | frames | fps | interval p99 (ms) | >20 ms | submit→present (ms) | host CPU/frame (ms) | GPU→CPU/frame (KiB) | startup (ms) |
 |---|---|---|---|---|---|---|---|---|
-| egui | 3600 | 60.0 | 17.0 | 0 | 0.44 | 0.44 | 0 | 735 |
+| egui | 3600 | 60.0 | 17.0 | 0 | 0.43 | 0.43 | 0 | 847 |
 | electron | 3601 | 60.0 | 18.6 | 0 | 0.06 | - | 0 | - |
 | electron-gl | 3600 | 60.0 | 18.6 | 0 | 0.06 | - | 0 | 2134 |
 | nsh | 3600 | 60.0 | 18.6 | 1 | 4.85 | 3.74 | 0 | 369 |
+| nsh-deep | 3600 | 60.0 | 24.1 | 663 | 6.79 | 1.20 | 0 | 157 |
 | nsh-pushing | 3600 | 60.0 | 24.2 | 616 | 6.80 | 1.14 | 0 | 212 |
 | qt | 3600 | 60.0 | 17.1 | 0 | 16.48 | 0.23 | 0 | 920 |
 | slint | 3600 | 60.0 | 16.7 | 0 | 0.35 | 0.35 | 0 | 995 |
@@ -48,9 +49,9 @@ from 12 fps to 4488 on the same scene.
 
 | stack | frames | fps | interval p50 (ms) | interval p99 (ms) | vsync | host CPU/frame (ms) | GPU→CPU/frame (KiB) |
 |---|---|---|---|---|---|---|---|
-| nsh-deep | 67333 | 4488 | 0.21 | 0.40 | off | 0.36 | 0 |
+| nsh-deep | 44062 | 2937 | 0.22 | 6.18 | off | 0.36 | 0 |
 | electron-gl | 13100 | 845 | 0.20 | 2.60 | off | - | 0 |
-| egui | 9848 | 657 | 0.73 | 10.97 | off | 0.26 | 0 |
+| egui | 9865 | 658 | 1.13 | 11.43 | off | 0.26 | 0 |
 | tauri | 8623 | 575 | 1.45 | 15.08 | off | 0.12 | 0 |
 | qt | 7634 | 509 | 0.57 | 18.82 | off | 0.11 | 0 |
 | nsh-pushing | 904 | 60 | 17.49 | 21.94 | off | 1.17 | 0 |
@@ -71,9 +72,9 @@ from 12 fps to 4488 on the same scene.
 
 | stack | frames presented | process CPU (%) | startup (ms) |
 |---|---|---|---|
-| egui | 2 | 0.08 | 717 |
+| egui | 2 | 0.08 | 700 |
 | electron-gl | 0 | 0.27 | 600 |
-| nsh | 0 | 0.99 | 187 |
+| nsh-deep | 0 | 0.99 | 187 |
 | nsh-pushing | 0 | 0.10 | 145 |
 | qt | 2 | 0.16 | 527 |
 | slint | 2 | 0.46 | 735 |
@@ -122,8 +123,9 @@ stack's window handling as much as of the stack itself, so any claim of the form
 path.** Its driven source renders once per display tick (60 fps), and its default
 three-slot frame pool holds a presented surface for ~38 ms before recycling it, so
 *any* source that wants to run ahead is capped at ~66 fps. Run the same binary as
-a pushing source with a six-slot pool and it reaches **4488 fps** — the fastest
-thing measured on macOS, ahead of Tauri (575) and egui (657). On the Windows
+a pushing source with a six-slot pool (`WgpuOptions::with_slots(6)`) and it reaches
+**2937 fps** — the fastest thing measured on macOS, ahead of Tauri (575) and egui
+(658). On the Windows
 machine, whose compositor runs at 3.86 Hz, the driven path costs it 12 fps; the
 pushing path was not measured there. See "nsh: three configurations" below.
 
@@ -214,12 +216,14 @@ was only half the story, and the second half changes the ranking:
 |---|---|---|---|
 | `nsh` — driven source, 3 slots (the default) | 60 | 16.66 ms | the display clock: a driven source renders once per vsync |
 | `nsh-pushing` — pushing source, 3 slots | 60 | 17.49 ms | **the frame pool**: 3 IOSurfaces × ~38 ms of on-screen tenure |
-| `nsh-deep` — pushing source, 6 slots | **4488** | 0.21 ms | the seam itself, with the pool out of the way |
+| `nsh-deep` — pushing source, 6 slots (`WgpuOptions::with_slots`) | **2937** | 0.22 ms | the seam itself, with the pool out of the way |
 
 `nsh-deep` is the fastest configuration measured on macOS in this round — ahead
-of Tauri (575), egui (657) and Qt (509), and behind only the browser canvas
+of Tauri (575), egui (658) and Qt (509), and behind only the browser canvas
 (845). The same binary, on the same machine, with the same zero-copy IOSurface
-path.
+path. Repeated runs of the supported configuration landed between 2.1k and 2.9k
+fps depending on the host build; the number to trust is the ratio to the 3-slot
+row, not the third digit.
 
 ### What set the 60 fps ceiling
 
@@ -259,10 +263,13 @@ the pixel path.
   driven one is waiting for the display, the pushing one was waiting for a slot.
   With a deep pool the driven path would still be 60 — that is what a driven
   source means.
-- **The pushing path jitters.** Its `paced` run holds 60 fps but records 616
-  intervals over 20 ms in 60 s (driven: 1) — a condvar-driven loop and a
-  slot-starved pool do not make a smooth clock. That is worth fixing before the
-  pushing path is recommended for anything but measurement.
+- **The pushing path jitters, and the deeper pool makes it worse, not better.**
+  Its `paced` run holds 60 fps but records 387 intervals over 20 ms in 60 s at
+  three slots (driven: 1) and 627 at six slots. The deeper pool removes the
+  worker's `busy` skips (167/s → 0) but exposes the loop's own wakeup jitter:
+  the source's 60 Hz pacer is a condvar sleep, not a display-synchronised timer,
+  and that — not the pool — is what needs fixing before a pushing source is
+  recommended for anything but measurement.
 
 ### Still open
 
@@ -270,7 +277,6 @@ the pixel path.
   driven source against a 3.86 Hz compositor (12 fps); the pushing build has not
   been run there. On that machine the pushing path would bypass `DwmFlush`
   entirely, and its ceiling would be the pool, not the desktop.
-- **The 6-slot number came from a temporary local build** (`TARGET_SLOTS = 6`,
-  reverted immediately). The run is committed as `nsh-deep` with that fact in its
-  `note`, because the number is worth keeping and the mechanism is reproducible;
-  it is not a configuration this repository ships.
+- **The pool depth is now an option** (`WgpuOptions::with_slots`, range 2..=8,
+  default `TARGET_SLOTS` = 3). `nsh-deep` is measured through it and committed as
+  a supported configuration.

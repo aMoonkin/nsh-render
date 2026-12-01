@@ -318,7 +318,9 @@ impl WebPresenter {
             previous.attached.view.shutdown();
         }
         let binding = ViewBinding {
-            outlet: FrameOutlet::new(sink),
+            // The outlet's credits are the depth of the pool the runtime
+            // builds, so a pushing source's backpressure matches it.
+            outlet: FrameOutlet::with_credits(sink, source.outlet_credits()),
             events: Arc::clone(&self.events),
             size: state.physical,
             scale: state.scale as f32,

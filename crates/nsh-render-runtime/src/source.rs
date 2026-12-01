@@ -78,6 +78,10 @@ where
         }
     }
 
+    fn outlet_credits(&self) -> usize {
+        self.runtime.pool_slots()
+    }
+
     fn id(&self) -> u64 {
         self.runtime.id()
     }

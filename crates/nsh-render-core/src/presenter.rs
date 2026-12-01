@@ -12,10 +12,11 @@
 //! that reports when the host dropped the delivery. That release is the
 //! backpressure a pushing source respects: it takes a lease with
 //! [`FrameOutlet::acquire`] before producing a frame and is never more than
-//! [`TARGET_SLOTS`] frames ahead of the presenter. A source with its own
-//! target pool — the contract's driven model, whose pool slots already
-//! bound production — presents through [`FrameOutlet::present`], and the
-//! lease still reports the host's hold.
+//! the outlet's [`credits`](FrameOutlet::credits) — the depth of the pool
+//! the host's backend built — frames ahead of the presenter. A source with
+//! its own target pool — the contract's driven model, whose pool slots
+//! already bound production — presents through [`FrameOutlet::present`],
+//! and the lease still reports the host's hold.
 //!
 //! A frame carries no identity of its own either: the outlet stamps each
 //! delivery with the view's serial and with the generation last reported
@@ -457,8 +458,8 @@ impl FrameDelivery {
 ///   frame the presenter has not released: it takes a lease with
 ///   [`Self::acquire`] *before* producing and hands both to
 ///   [`Self::deliver`]. When `acquire` returns `None` the presenter holds
-///   [`TARGET_SLOTS`] deliveries and the source must skip, coalesce or
-///   wait — it must not produce anyway.
+///   all [`Self::credits`] deliveries and the source must skip, coalesce
+///   or wait — it must not produce anyway.
 ///
 /// The outlet also owns the frame identity: every delivery is stamped with
 /// the view's serial — the order of this outlet's deliveries, which is the
@@ -470,16 +471,33 @@ pub struct FrameOutlet {
     ledger: Arc<ReleaseLedger>,
     serial: AtomicU64,
     generation: AtomicU64,
+    credits: usize,
 }
 
 impl FrameOutlet {
     /// Wraps the host's frame sink: one outlet per attached view.
+    ///
+    /// The outlet offers [`TARGET_SLOTS`] credits. A host whose backend
+    /// builds a pool at another depth passes it through
+    /// [`Self::with_credits`] instead.
     pub fn new(sink: FrameSink) -> Self {
+        Self::with_credits(sink, TARGET_SLOTS)
+    }
+
+    /// Wraps the host's frame sink with `credits` deliveries a pushing
+    /// source may have in flight at once.
+    ///
+    /// A host passes the depth its backend built the view's target pool
+    /// at, so [`Self::credits`] and the pool's depth agree. A source that
+    /// [`Self::present`]s (the driven model) never draws on the credits;
+    /// its pool remains its brake.
+    pub fn with_credits(sink: FrameSink, credits: usize) -> Self {
         Self {
             sink,
             ledger: Arc::new(ReleaseLedger::default()),
             serial: AtomicU64::new(0),
             generation: AtomicU64::new(0),
+            credits,
         }
     }
 
@@ -494,13 +512,17 @@ impl FrameOutlet {
         self.generation.store(generation, Ordering::Release);
     }
 
-    /// The deliveries a pushing source may have in flight at once: the
-    /// contract's default [`TARGET_SLOTS`]. An outlet is created by the host,
-    /// before any backend option, so a backend that lets an application widen
-    /// its own frame pool (the wgpu backend's `WgpuOptions::slots`) does not
-    /// change these credits.
+    /// The deliveries a pushing source may have in flight at once.
+    ///
+    /// The number is the depth the host's backend built the view's target
+    /// pool at — for the wgpu backend, `WgpuOptions::slots`, the same value
+    /// `RenderStats::pool_slots` reports — so a pushing source's
+    /// backpressure matches the pool it draws into. A host that does not
+    /// configure a depth (or an outlet made with [`Self::new`]) offers the
+    /// contract's default [`TARGET_SLOTS`]; [`Self::with_credits`] sets
+    /// another.
     pub fn credits(&self) -> usize {
-        TARGET_SLOTS
+        self.credits
     }
 
     /// The deliveries the host has not dropped yet.
@@ -514,7 +536,7 @@ impl FrameOutlet {
         self.ledger
             .held
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-                (held < TARGET_SLOTS).then_some(held + 1)
+                (held < self.credits).then_some(held + 1)
             })
             .ok()
             .map(|_| FrameLease {
@@ -692,6 +714,20 @@ mod tests {
         assert!(outlet.acquire().is_none());
         outlet.deliver(lease, frame());
         assert_eq!(outlet.in_flight(), TARGET_SLOTS);
+    }
+
+    #[test]
+    fn an_outlet_offers_the_credits_it_was_built_with() {
+        let (sink, _held) = holding_sink();
+        let outlet = FrameOutlet::with_credits(sink, 6);
+        assert_eq!(outlet.credits(), 6);
+        let mut delivered = 0;
+        while let Some(lease) = outlet.acquire() {
+            delivered += 1;
+            outlet.deliver(lease, frame());
+        }
+        assert_eq!(delivered, 6);
+        assert_eq!(outlet.in_flight(), 6);
     }
 
     #[test]

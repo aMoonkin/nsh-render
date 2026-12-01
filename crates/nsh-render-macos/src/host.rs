@@ -64,7 +64,9 @@ impl MacHost {
         });
         let (size, scale) = extent(&view);
         let attached = source.attach(ViewBinding {
-            outlet: FrameOutlet::new(frame_sink),
+            // The outlet's credits are the depth of the pool the backend
+            // builds, so a pushing source's backpressure matches it.
+            outlet: FrameOutlet::with_credits(frame_sink, source.outlet_credits()),
             events: event_sink,
             size,
             scale,

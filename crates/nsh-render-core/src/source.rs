@@ -36,8 +36,10 @@
 //!   visible/hidden, size and scale and never ticks it; it presents when
 //!   it has a frame. It must not outrun the presenter: it takes a lease
 //!   with [`FrameOutlet::acquire`] *before* producing a frame and hands
-//!   both to [`FrameOutlet::deliver`], so it is never more than
-//!   [`crate::TARGET_SLOTS`] frames ahead of what the presenter released.
+//!   both to [`FrameOutlet::deliver`], so it is never more than the
+//!   outlet's credits ([`crate::FrameOutlet::credits`], normally the
+//!   depth of the source's target pool) frames ahead of what the
+//!   presenter released.
 //!
 //! A hidden or zero-sized view receives no work either way: the host
 //! reports it through [`SourceView::set_visible`] and
@@ -409,6 +411,19 @@ pub trait Renderer: Send + Sync + 'static {
     /// safe to drive from any thread; production itself belongs to the
     /// source's own threads or the tick.
     fn attach(&self, view: ViewBinding) -> AttachedView;
+
+    /// The credits the host puts on every view's [`crate::FrameOutlet`]:
+    /// the depth of the target pool this source draws into, so a pushing
+    /// source's backpressure matches the pool it produces into.
+    ///
+    /// The default is the contract's [`crate::TARGET_SLOTS`]. A backend
+    /// whose pool depth is configurable (the wgpu backend's
+    /// `WgpuOptions::slots`) reports the depth its workers build, so
+    /// [`crate::FrameOutlet::credits`] and `RenderStats::pool_slots` agree
+    /// for every view. A driven source never draws on the credits.
+    fn outlet_credits(&self) -> usize {
+        crate::TARGET_SLOTS
+    }
 
     /// A diagnostics label, useful in log lines and statistics. The
     /// default hands out process-unique ids from a process-wide counter,

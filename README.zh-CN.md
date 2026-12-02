@@ -2,7 +2,7 @@
 
 # nsh-render
 
-面向 [Native Shell](vendor/nsh) 应用的渲染视口框架。它提供两种接入方式：将自有的渲染引擎注册为 `Renderer` 并把帧交给 NSH 呈现，或者使用内置的 `Scene` 场景词汇描述画面，由框架负责绘制。无论哪种方式，视图管理、渲染 worker、帧目标、输入分发与上屏呈现均由同一个 NSH 宿主统一接管。
+面向 [Native Shell](https://github.com/longbridge/nsh) 应用的渲染视口框架。它提供两种接入方式：将自有的渲染引擎注册为 `Renderer` 并把帧交给 NSH 呈现，或者使用内置的 `Scene` 场景词汇描述画面，由框架负责绘制。无论哪种方式，视图管理、渲染 worker、帧目标、输入分发与上屏呈现均由同一个 NSH 宿主统一接管。
 
 这一分工直接带来三个可验证的核心特性：
 

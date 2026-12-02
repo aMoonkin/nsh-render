@@ -2,11 +2,11 @@
 
 # nsh-render
 
-A render viewport for [Native Shell](vendor/nsh) applications. Register a
-renderer you already own as a `Renderer` and hand NSH its frames, or describe a
-frame with the built-in `Scene` vocabulary and the framework draws it. Both run
-on the same host: NSH owns the native view, the render worker, the frame
-targets, input and presentation.
+A render viewport for [Native Shell](https://github.com/longbridge/nsh)
+applications. Register a renderer you already own as a `Renderer` and hand NSH
+its frames, or describe a frame with the built-in `Scene` vocabulary and the
+framework draws it. Both run on the same host: NSH owns the native view, the
+render worker, the frame targets, input and presentation.
 
 Three properties follow from that split, and each one is a reading rather than a
 promise:

@@ -218,6 +218,58 @@ const Viewport = renderComponent("app.viewport", {
 });
 ```
 
+## How it compares
+
+Six stacks drew the same scene under one contract: this crate, egui, Qt
+Quick, Slint, Tauri and Electron
+([nsh-bench](https://github.com/aMoonkin/nsh-bench) holds the harness, the
+adapters and their runs). Two questions decided the ordering, and neither is
+frames per second.
+
+**Who owns the device.** A frame this crate presents comes from a renderer the
+application owns: its own instance, its own loop, its own memory, handed over
+as an IOSurface on macOS or a shared D3D12 texture on Windows. Electron cannot
+take that frame: it belongs to Chromium's GPU process, so a native renderer
+enters only through offscreen rendering plus a compositor the application
+writes, and Chromium copies the canvas internally first. Tauri has no offscreen
+path at all — the renderer draws in the window and a transparent webview sits
+over it; the two layers do composite correctly, but focus splits between them.
+
+**What the boundary costs.** Handed a frame from a foreign Vulkan device in a
+separate process on macOS, as `examples/vulkan-source` does:
+
+| Integration | Copied per frame | Copies | Adapter work (median) |
+| --- | ---: | --- | ---: |
+| `Frame::Surface` into the layer's contents (this crate) | 0 | 0 | 0.06 ms |
+| egui: IOSurface imported as a Metal texture through wgpu's HAL | 0 | 0 | 0.47 ms |
+| Qt Quick: IOSurface to a CPU image, then an RHI upload | 3.7 MB | down and up | 1.09 ms |
+| Slint: IOSurface to a CPU image, then a GL upload | 3.7 MB | down and up | 2.56 ms |
+
+Inside one device all four are zero-copy and within about 3x of each other per
+draw (146–151 ns for the wgpu stacks, 428–486 ns for Slint and Qt), so cost
+parity holds once the frame is already there. What differs is the price of a frame
+that starts outside the framework's device: two stacks take it without a
+copy, two pay for it every frame.
+
+**What compositing gives back.** The frame is a layer, so the system applies
+placement, rounded clipping, opacity and transforms without redrawing, and a
+covered viewport stops presenting: measured 0 frames while occluded, against 77
+for Slint and 76 for Electron with their loops still running. The composition
+run also found Qt's rounded clip rectangular, and showed that a Tauri webview
+does tint native content — focus, not blending, is what splits there.
+
+**Where this crate is not the fastest.** The scene vocabulary costs 8–20 µs per
+draw against 146–151 ns for the wgpu stacks, because it clones and re-keys the
+mesh for every draw: a 60 Hz frame holds 1,024 cubes from a pushing source or
+56 from a driven one, against egui's 90,109. The seam is not the bottleneck;
+the renderer and the driven presenter are, and both are measured in the report
+rather than assumed.
+
+The method, the per-stack composition matrix, the latency figures and the
+threats to validity are in
+[the report](docs/design/render-integration-benchmark-results.md); the harness
+and every run are in [nsh-bench](https://github.com/aMoonkin/nsh-bench).
+
 ## Platforms
 
 - macOS: the wgpu backend renders with Metal into retained IOSurfaces shown as
@@ -258,7 +310,9 @@ recovery and PNG capture work on the native platforms.
 - The scene vocabulary is small. No MSAA (a 4x request is granted 1x and
   reported as a downgrade), textures, blending, multiple passes or custom
   shaders. `register_wgpu_scene` with a `WgpuScene` is the escape hatch.
-- No published performance data; `scripts/verify.sh` is the check.
+- Performance is published for one machine, one scene and six stacks
+  ([the report](docs/design/render-integration-benchmark-results.md));
+  `scripts/verify.sh` is still the correctness check.
 - Visibility is a domain-wide paint gate: a covered viewport keeps
   rendering while its domain paints. A composed viewport does not rebuild
   its device after a device loss.

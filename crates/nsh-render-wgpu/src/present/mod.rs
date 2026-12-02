@@ -14,7 +14,7 @@ use std::time::Instant;
 
 #[cfg(not(any(feature = "readback-frames", test)))]
 use nsh_render_core::protocol::codes;
-use nsh_render_core::{PhysicalSize, PresentMode, RenderError};
+use nsh_render_core::{MAX_TARGET_SLOTS, MIN_TARGET_SLOTS, PhysicalSize, PresentMode, RenderError};
 
 use crate::capabilities::TargetCapabilities;
 #[cfg(target_os = "windows")]
@@ -168,8 +168,8 @@ pub(crate) fn decide(
     PoolDecision::Fallback(PoolPlan::Readback)
 }
 
-/// The target pool of one device generation: `TARGET_SLOTS` slots built for
-/// one plan, plus the facts they imply.
+/// The target pool of one device generation: `slots` targets built for one
+/// plan, plus the facts they imply.
 pub(crate) struct TargetPool {
     pub(crate) slots: Vec<TargetSlot>,
     size: PhysicalSize,
@@ -182,13 +182,25 @@ impl TargetPool {
     /// IOSurfaces on Apple. A production native build has no fallback: a
     /// platform that cannot build its zero-copy target is an error, not a
     /// silent CPU readback.
+    ///
+    /// `slots` is the pool's depth; a value outside
+    /// [`MIN_TARGET_SLOTS`]`..=`[`MAX_TARGET_SLOTS`] is an explicit error,
+    /// never a clamped pool that would misreport its own depth in
+    /// [`PresenterFacts::pool_slots`].
     pub(crate) fn build(
         device: &wgpu::Device,
         size: PhysicalSize,
         capabilities: &TargetCapabilities,
         allow_shared: bool,
+        slots: usize,
     ) -> Result<Self, RenderError> {
-        let (slots, plan) = Self::build_slots(device, size, capabilities, allow_shared)?;
+        if !(MIN_TARGET_SLOTS..=MAX_TARGET_SLOTS).contains(&slots) {
+            return Err(RenderError::invalid(format!(
+                "the frame-pool depth must be between {MIN_TARGET_SLOTS} and \
+                 {MAX_TARGET_SLOTS} slots, not {slots}"
+            )));
+        }
+        let (slots, plan) = Self::build_slots(device, size, capabilities, allow_shared, slots)?;
         Ok(Self {
             slots,
             size,
@@ -206,9 +218,12 @@ impl TargetPool {
         size: PhysicalSize,
         capabilities: &TargetCapabilities,
         allow_shared: bool,
+        slots: usize,
     ) -> Result<(Vec<TargetSlot>, PoolPlan), RenderError> {
         #[cfg(target_os = "windows")]
-        if allow_shared && let Some(slots) = shared_texture::slots(device, size, capabilities) {
+        if allow_shared
+            && let Some(slots) = shared_texture::slots(device, size, capabilities, slots)
+        {
             log::info!(
                 "render target presentation: shared D3D12 texture ({:?})",
                 capabilities.format
@@ -219,7 +234,7 @@ impl TargetPool {
         let _ = allow_shared;
         #[cfg(target_vendor = "apple")]
         if capabilities.format == wgpu::TextureFormat::Bgra8Unorm
-            && let Some(slots) = iosurface::slots(device, size, capabilities.sample_count)
+            && let Some(slots) = iosurface::slots(device, size, capabilities.sample_count, slots)
         {
             log::info!("render target presentation: IOSurface (BGRA8Unorm)");
             return Ok((slots, PoolPlan::IoSurface));
@@ -233,7 +248,7 @@ impl TargetPool {
                 capabilities.format
             );
             Ok((
-                readback::slots(device, size, capabilities),
+                readback::slots(device, size, capabilities, slots),
                 PoolPlan::Readback,
             ))
         }

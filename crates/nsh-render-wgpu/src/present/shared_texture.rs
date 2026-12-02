@@ -1,4 +1,4 @@
-//! The Windows shared-texture pool: three D3D12 textures created as shared
+//! The Windows shared-texture pool: D3D12 textures created as shared
 //! committed resources, adopted by wgpu, and opened by the host's D3D11
 //! device through their NT handles.
 //!
@@ -115,7 +115,7 @@ mod platform {
         },
     };
 
-    use nsh_render_core::{AdapterLuid, PhysicalSize, SharedHandles, TARGET_SLOTS, TexturePool};
+    use nsh_render_core::{AdapterLuid, PhysicalSize, SharedHandles, TexturePool};
     use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_FENCE_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED,
@@ -183,8 +183,8 @@ mod platform {
         /// waits for it before reusing the slot.
         consumed: ID3D12Fence,
         /// The `produced` value each slot's last frame carried (0: never
-        /// used).
-        slot_values: [AtomicU64; TARGET_SLOTS],
+        /// used); one per slot of a pool whose depth the application chose.
+        slot_values: Vec<AtomicU64>,
         /// The next value to signal on `produced`.
         next_value: AtomicU64,
     }
@@ -306,13 +306,14 @@ mod platform {
         }
     }
 
-    /// Builds three shared targets for `size`, or `None` when this device
+    /// Builds `slots` shared targets for `size`, or `None` when this device
     /// cannot share a target (another format or sample count, or a driver
     /// that refuses a shareable render target at every rung).
     pub(crate) fn slots(
         device: &wgpu::Device,
         size: PhysicalSize,
         capabilities: &TargetCapabilities,
+        slots: usize,
     ) -> Option<Vec<TargetSlot>> {
         if capabilities.format != wgpu::TextureFormat::Rgba8Unorm || capabilities.sample_count != 1
         {
@@ -345,22 +346,22 @@ mod platform {
             }
         };
         for (flags, description) in LADDER {
-            let mut textures = match rung(device, &d3d12, size, flags) {
+            let mut textures = match rung(device, &d3d12, size, flags, slots) {
                 Ok(textures) => textures,
                 Err(error) => {
                     log::debug!("shared texture rung ({description}) failed: {error}");
                     continue;
                 }
             };
-            let mut handles = [HANDLE(std::ptr::null_mut()); TARGET_SLOTS];
+            let mut handles = vec![HANDLE(std::ptr::null_mut()); slots];
             for (index, texture) in textures.iter_mut().enumerate() {
                 handles[index] = mem::replace(&mut texture.handle, HANDLE(std::ptr::null_mut()));
             }
             let pool = Arc::new(SharedTexturePool {
                 adapter_luid,
                 size,
-                handles: Mutex::new(Some(SharedHandles::new(
-                    handles.map(|handle| handle.0),
+                handles: Mutex::new(Some(SharedHandles::from_handles(
+                    handles.into_iter().map(|handle| handle.0).collect(),
                     produced_handle.0,
                     consumed_handle.0,
                 ))),
@@ -368,7 +369,7 @@ mod platform {
                 queue,
                 produced,
                 consumed,
-                slot_values: [const { AtomicU64::new(0) }; TARGET_SLOTS],
+                slot_values: (0..slots).map(|_| AtomicU64::new(0)).collect(),
                 next_value: AtomicU64::new(1),
             });
             log::debug!("shared texture pool built as a {description}");
@@ -411,17 +412,19 @@ mod platform {
         copy_target: Option<wgpu::Texture>,
     }
 
-    /// Creates the three textures of one rung, or the reason it cannot work.
+    /// Creates the `slots` textures of one rung, or the reason it cannot
+    /// work.
     fn rung(
         device: &wgpu::Device,
         d3d12: &ID3D12Device,
         size: PhysicalSize,
         flags: D3D12_RESOURCE_FLAGS,
+        slots: usize,
     ) -> Result<Vec<RungTexture>, String> {
         let direct = flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
-        let mut textures = Vec::with_capacity(TARGET_SLOTS);
+        let mut textures = Vec::with_capacity(slots);
         let mut handles = Handles::default();
-        for _ in 0..TARGET_SLOTS {
+        for _ in 0..slots {
             let (shared, handle) = shared_texture(
                 d3d12,
                 size,

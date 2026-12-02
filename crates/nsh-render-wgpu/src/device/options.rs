@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use nsh_render_core::{MAX_TARGET_SLOTS, MIN_TARGET_SLOTS, RenderError, TARGET_SLOTS};
 #[cfg(target_os = "windows")]
 use nsh_render_runtime::AdapterPreference;
 use nsh_render_runtime::RenderOptions;
@@ -55,6 +56,20 @@ pub struct WgpuOptions {
     /// among its visible viewports, and each worker also skips a tick that
     /// arrives sooner than its own cap.
     pub frame_rate: Option<u32>,
+    /// The depth of every worker's frame pool, in target slots.
+    ///
+    /// The pool is the throughput ceiling of a source that runs ahead of the
+    /// display: a slot is reusable only after its frame's release from the
+    /// presenter, so the achievable rate is roughly `slots / present→free`.
+    /// A deeper pool trades memory for that ceiling — each slot costs
+    /// `width × height × 4` bytes of GPU memory — and the default
+    /// [`TARGET_SLOTS`] suits a vsync-paced application, which never has
+    /// more than a couple of frames in flight. Values outside
+    /// [`MIN_TARGET_SLOTS`]`..=`[`MAX_TARGET_SLOTS`] are rejected by
+    /// [`Self::with_slots`] and by the pool builder, never clamped: a
+    /// silently different depth would misreport the ceiling the run
+    /// measured.
+    pub slots: usize,
 }
 
 impl Default for WgpuOptions {
@@ -71,7 +86,28 @@ impl Default for WgpuOptions {
             recovery: RecoveryOptions::default(),
             target: TargetPreference::default(),
             frame_rate: None,
+            slots: TARGET_SLOTS,
         }
+    }
+}
+
+impl WgpuOptions {
+    /// Sets the frame-pool depth, rejecting a value outside
+    /// [`MIN_TARGET_SLOTS`]`..=`[`MAX_TARGET_SLOTS`].
+    ///
+    /// Unsupported input is an error, never a clamp: a pool built at a
+    /// different depth than the caller asked for would make every reading
+    /// of the throughput ceiling — and of `RenderStats::pool_slots` —
+    /// describe a configuration the run did not use.
+    pub fn with_slots(mut self, slots: usize) -> Result<Self, RenderError> {
+        if !(MIN_TARGET_SLOTS..=MAX_TARGET_SLOTS).contains(&slots) {
+            return Err(RenderError::invalid(format!(
+                "the frame-pool depth must be between {MIN_TARGET_SLOTS} and \
+                 {MAX_TARGET_SLOTS} slots, not {slots}"
+            )));
+        }
+        self.slots = slots;
+        Ok(self)
     }
 }
 
@@ -160,6 +196,30 @@ impl RecoveryOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_frame_pool_depth_defaults_to_the_contract_constant() {
+        assert_eq!(WgpuOptions::default().slots, TARGET_SLOTS);
+    }
+
+    #[test]
+    fn the_slots_builder_accepts_the_range_and_rejects_the_rest() {
+        for slots in MIN_TARGET_SLOTS..=MAX_TARGET_SLOTS {
+            let options = WgpuOptions::default()
+                .with_slots(slots)
+                .expect("an in-range depth");
+            assert_eq!(options.slots, slots);
+        }
+        for slots in [0, 1, MAX_TARGET_SLOTS + 1, usize::MAX] {
+            let error = WgpuOptions::default()
+                .with_slots(slots)
+                .expect_err("an out-of-range depth is rejected");
+            assert_eq!(
+                error.code,
+                nsh_render_core::protocol::codes::INVALID_OPERATION
+            );
+        }
+    }
 
     #[test]
     fn render_options_map_onto_the_target_preference() {

@@ -63,6 +63,10 @@ impl<S: WgpuScene> Runtime for WgpuRuntime<S> {
         self.domain.update_capacity()
     }
 
+    fn pool_slots(&self) -> usize {
+        self.domain.pool_slots()
+    }
+
     fn max_frame_rate(&self) -> Option<u32> {
         self.domain.max_frame_rate()
     }

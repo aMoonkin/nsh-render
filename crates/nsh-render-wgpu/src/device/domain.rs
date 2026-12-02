@@ -122,6 +122,15 @@ impl WgpuDeviceDomain {
         self.inner.options.update_capacity
     }
 
+    /// The depth of every worker's target pool, in target slots: the value
+    /// the pool is built with, also reported by `RenderStats::pool_slots`.
+    /// A host uses it for a view's
+    /// [`FrameOutlet`](nsh_render_core::FrameOutlet) credits, so a pushing
+    /// source's backpressure matches the pool it draws into.
+    pub fn pool_slots(&self) -> usize {
+        self.inner.options.slots
+    }
+
     /// Starts a scene that shares this domain's device and resource cache.
     /// The worker presents the scene's frames through `outlet`.
     pub fn spawn<S: WgpuScene>(

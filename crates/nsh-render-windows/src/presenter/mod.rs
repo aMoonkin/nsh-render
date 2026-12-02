@@ -11,6 +11,7 @@ pub(crate) use shared::{HostDevices, HostPool};
 #[cfg_attr(not(feature = "readback-frames"), allow(dead_code))]
 pub(crate) mod readback;
 pub(crate) mod shared;
+pub(crate) mod stages;
 
 #[derive(Default)]
 pub(crate) struct PresenterState {
@@ -29,6 +30,35 @@ pub(crate) struct PresenterState {
     /// Warn-once latches.
     pub(crate) host_warned: bool,
     pub(crate) capture_shared_warned: bool,
+    /// Frames the presenter dropped rather than waited for, cumulative for
+    /// the window's lifetime: `present_skipped` counts all of them, the two
+    /// reason counters the ones a presenter policy dropped. They survive a
+    /// target reset, so a resize does not hide what an earlier layout cost.
+    pub(crate) present_skipped: u64,
+    pub(crate) present_skipped_not_ready: u64,
+    pub(crate) present_skipped_compositor: u64,
+    /// What each stage of the composed frame cost this diagnostic second.
+    /// They survive a target reset for the same reason the skip counters do:
+    /// a new layout is a new set of resources, not a new run.
+    pub(crate) stages: stages::Stages,
+}
+
+impl PresenterState {
+    /// Forgets everything tied to the current target (its device, pool and
+    /// bitmaps) and keeps the capture request and the cumulative skip
+    /// counters: a resized target is a new set of resources, not a new run.
+    pub(crate) fn reset_for_target(&mut self) {
+        let capture = self.capture.take();
+        let stages = std::mem::take(&mut self.stages);
+        *self = PresenterState {
+            capture,
+            present_skipped: self.present_skipped,
+            present_skipped_not_ready: self.present_skipped_not_ready,
+            present_skipped_compositor: self.present_skipped_compositor,
+            stages,
+            ..PresenterState::default()
+        };
+    }
 }
 
 pub(crate) struct CachedBitmap {

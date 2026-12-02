@@ -24,7 +24,7 @@ fn dropping_a_generation_releases_adopted_textures_before_the_device() {
     };
     let size = PhysicalSize::new(64, 64);
     let capabilities = cx.capabilities();
-    let Ok(pool) = TargetPool::build(&cx.device, size, &capabilities, true) else {
+    let Ok(pool) = TargetPool::build(&cx.device, size, &capabilities, true, TARGET_SLOTS) else {
         eprintln!("skipped: this adapter cannot export a shared texture");
         return;
     };

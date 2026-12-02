@@ -226,6 +226,20 @@ fn stats_report_the_presenter_and_the_pool() {
 }
 
 #[test]
+fn a_six_slot_domain_reports_its_pool_depth() {
+    // The domain's configured depth must reach the built pool and the stats
+    // snapshot that proves which depth the run used.
+    let rig = spawn_rig(WgpuOptions {
+        slots: 6,
+        ..WgpuOptions::default()
+    });
+    let stats = settled(&rig);
+    assert_eq!(stats.pool_slots, 6);
+    assert!(stats.pool_in_flight <= 6);
+    rig.shutdown();
+}
+
+#[test]
 fn stats_carry_the_target_size_and_bytes() {
     let rig = spawn_rig(WgpuOptions::default());
     let stats = settled(&rig);

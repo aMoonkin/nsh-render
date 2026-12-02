@@ -37,8 +37,8 @@ use crate::scene::{CLICK_DRAG_THRESHOLD, Picking, Scene};
 /// panel consume them.
 #[derive(JsObject)]
 pub struct WebFrame {
-    /// The frame as a `data:image/png;base64,` URL.
-    pub png: String,
+    /// The frame as PNG bytes; the view makes a `Blob` URL from them.
+    pub png: Vec<u8>,
     /// The frame's pixel size.
     pub width: u32,
     /// The frame's pixel height.

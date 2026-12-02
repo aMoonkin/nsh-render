@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use nsh_render_core::{EventSink, FrameOutlet, PhysicalSize, RenderUpdate};
+use nsh_render_core::{EventSink, FrameOutlet, PhysicalSize, RenderUpdate, TARGET_SLOTS};
 
 #[cfg(target_os = "windows")]
 use nsh_render_core::AdapterLuid;
@@ -45,6 +45,15 @@ pub trait Runtime: Clone + Send + Sync + 'static {
 
     /// The maximum ordered updates waiting in each worker channel.
     fn update_capacity(&self) -> usize;
+
+    /// The depth of the target pool the runtime's workers draw into, in
+    /// target slots. A host uses it for the view's
+    /// [`FrameOutlet`](nsh_render_core::FrameOutlet) credits, so a pushing
+    /// source's backpressure matches the pool it draws into. The default is
+    /// the contract's [`TARGET_SLOTS`].
+    fn pool_slots(&self) -> usize {
+        TARGET_SLOTS
+    }
 
     /// The highest frame-rate cap among the runtime's visible viewports
     /// (`None`: one is uncapped, so the platform's clock runs at the

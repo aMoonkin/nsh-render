@@ -1,7 +1,7 @@
 //! The framework's one copy for a CPU source: pixels into shared textures.
 //!
 //! A source that renders on the CPU cannot export a D3D12 resource of its
-//! own, so the framework owns a process-level D3D12 device, three shared
+//! own, so the framework owns a process-level D3D12 device, a pool of shared
 //! textures and the two shared fences that order them with the window. Each
 //! [`shared`] call uploads the pixels into a free texture once and returns a
 //! [`SharedFrame`]; the presenter opens the pool through its NT handles and
@@ -14,12 +14,12 @@
 use std::mem::ManuallyDrop;
 use std::sync::{
     Arc, Mutex, OnceLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use nsh_render_core::{
-    AdapterLuid, PhysicalSize, RenderError, SharedFrame, SharedHandles, TARGET_SLOTS, TexturePool,
-    protocol::codes,
+    AdapterLuid, MAX_TARGET_SLOTS, MIN_TARGET_SLOTS, PhysicalSize, RenderError, SharedFrame,
+    SharedHandles, TARGET_SLOTS, TexturePool, protocol::codes,
 };
 use windows::Win32::Foundation::{GENERIC_ALL, HANDLE};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
@@ -52,6 +52,44 @@ struct Device {
 
 static DEVICE: OnceLock<Result<Device, String>> = OnceLock::new();
 static POOLS: Mutex<Vec<(PhysicalSize, Arc<Pool>)>> = Mutex::new(Vec::new());
+
+/// The depth of the CPU-upload pool: [`TARGET_SLOTS`] until an application
+/// configures it.
+///
+/// This is the CPU source's own pool; the wgpu backend's worker pool is a
+/// different object configured through `WgpuOptions::slots`. An application
+/// that chose a depth for the worker mirrors the same number here, at
+/// startup, so its CPU-sourced views do not silently run at the default.
+static POOL_SLOTS: AtomicUsize = AtomicUsize::new(TARGET_SLOTS);
+
+/// The depth a CPU-upload pool built after this call will have.
+pub fn pool_slots() -> usize {
+    POOL_SLOTS.load(Ordering::Acquire)
+}
+
+/// Sets the depth of CPU-upload pools built from now on, rejecting a value
+/// outside [`MIN_TARGET_SLOTS`]`..=`[`MAX_TARGET_SLOTS`].
+///
+/// The wgpu backend configures its worker's pool through `WgpuOptions::slots`;
+/// a CPU source presents through this module's pool instead, so an application
+/// that picks a depth for the worker calls this with the same number to keep
+/// the CPU path at that configuration. Unsupported input is an error, never a
+/// clamp: a pool built at a different depth than the caller asked for would
+/// misreport the throughput ceiling it gives.
+///
+/// A pool already built for a size keeps its depth, so call this before the
+/// first CPU frame — as the backend's options are set before its device
+/// exists.
+pub fn set_pool_slots(slots: usize) -> Result<(), RenderError> {
+    if !(MIN_TARGET_SLOTS..=MAX_TARGET_SLOTS).contains(&slots) {
+        return Err(RenderError::invalid(format!(
+            "the CPU frame-pool depth must be between {MIN_TARGET_SLOTS} and \
+             {MAX_TARGET_SLOTS} slots, not {slots}"
+        )));
+    }
+    POOL_SLOTS.store(slots, Ordering::Release);
+    Ok(())
+}
 
 fn device() -> Result<&'static Device, RenderError> {
     DEVICE
@@ -143,8 +181,9 @@ struct Slot {
     last_value: u64,
 }
 
-/// Three shared textures, the two shared fences and the handle record the
-/// presenter opens.
+/// A pool of shared textures, the two shared fences and the handle record the
+/// presenter opens. The depth is [`pool_slots`]'s, read when the pool is
+/// built.
 struct Pool {
     luid: AdapterLuid,
     size: PhysicalSize,
@@ -164,21 +203,20 @@ impl Pool {
         let luid = unsafe { device.device.GetAdapterLuid() };
         let (produced, produced_handle) = create_shared_fence(&device.device)?;
         let (consumed, consumed_handle) = create_shared_fence(&device.device)?;
-        let mut slots = Vec::with_capacity(TARGET_SLOTS);
-        let mut textures = Vec::with_capacity(TARGET_SLOTS);
-        for _ in 0..TARGET_SLOTS {
+        // The same depth the wgpu side's options select, mirrored by the
+        // application: this pool belongs to the CPU path, not to a worker.
+        let depth = pool_slots();
+        let mut slots = Vec::with_capacity(depth);
+        let mut handles = Vec::with_capacity(depth);
+        for _ in 0..depth {
             let (texture, handle) = create_shared_texture(&device.device, size)?;
-            textures.push(handle);
+            handles.push(handle.0);
             slots.push(create_slot(&device.device, size, texture)?);
-        }
-        let mut handles = [std::ptr::null_mut(); TARGET_SLOTS];
-        for (index, handle) in textures.iter().enumerate() {
-            handles[index] = handle.0;
         }
         let pool = Arc::new(Self {
             luid: AdapterLuid::new(luid.HighPart as u32, luid.LowPart),
             size,
-            handles: Mutex::new(Some(SharedHandles::new(
+            handles: Mutex::new(Some(SharedHandles::from_handles(
                 handles,
                 produced_handle.0,
                 consumed_handle.0,
@@ -501,4 +539,29 @@ fn create_resource(
     unsafe { device.CreateCommittedResource(&heap, heap_flags, desc, state, None, &mut resource) }
         .map_err(|error| windows_error("cannot create a D3D12 resource", error))?;
     resource.ok_or_else(|| RenderError::unavailable("D3D12 returned no resource"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The CPU pool takes the same range the wgpu backend's
+    /// `WgpuOptions::slots` accepts; a value outside it is an error, never a
+    /// clamp, and a rejected value changes nothing.
+    #[test]
+    fn the_cpu_pool_depth_rejects_a_value_outside_the_contracts_range() {
+        let saved = pool_slots();
+        assert!(
+            set_pool_slots(MIN_TARGET_SLOTS - 1).is_err(),
+            "below the minimum is rejected"
+        );
+        assert!(
+            set_pool_slots(MAX_TARGET_SLOTS + 1).is_err(),
+            "above the maximum is rejected"
+        );
+        assert_eq!(pool_slots(), saved, "a rejected value changes nothing");
+        assert!(set_pool_slots(6).is_ok());
+        assert_eq!(pool_slots(), 6);
+        assert!(set_pool_slots(saved).is_ok());
+    }
 }

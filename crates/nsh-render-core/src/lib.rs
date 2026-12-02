@@ -54,7 +54,8 @@ pub use presentation::{AlphaMode, ColorSpace, FrameFormat, PresentMode};
 #[cfg(target_vendor = "apple")]
 pub use presenter::SharedSurface;
 pub use presenter::{
-    AdapterLuid, Frame, FrameDelivery, FrameLease, FrameOutlet, FrameSink, TARGET_SLOTS,
+    AdapterLuid, Frame, FrameDelivery, FrameLease, FrameOutlet, FrameSink, MAX_TARGET_SLOTS,
+    MIN_TARGET_SLOTS, TARGET_SLOTS,
 };
 #[cfg(target_os = "windows")]
 pub use presenter::{SharedFrame, SharedHandles, TexturePool};

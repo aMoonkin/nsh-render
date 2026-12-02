@@ -157,6 +157,48 @@ const Viewport = renderComponent("app.viewport", {
 });
 ```
 
+## 与其他方案的区别
+
+六个栈用同一份契约画同一个场景：本 crate、egui、Qt Quick、Slint、Tauri 和
+Electron（[nsh-bench](https://github.com/aMoonkin/nsh-bench) 里是测试装置、各栈
+适配器和运行记录）。决定排序的是两个问题，都不是帧率。
+
+**帧属于谁。** 本 crate 呈现的帧来自应用自己的渲染器：自己的实例、自己的循环、
+自己的显存，以 macOS 的 IOSurface 或 Windows 的共享 D3D12 纹理交出。Electron
+接不了这种帧：它属于 Chromium 的 GPU 进程，原生渲染器只能走离屏渲染再加一个由
+应用自写的合成器，而且 Chromium 会先在内部拷一份画布。Tauri 根本没有离屏通道：
+渲染器画在窗口里，上面叠一层透明 webview；两层确实能正确合成，但焦点在两者之间
+是分裂的。
+
+**边界的代价。** 在 macOS 上把一个**独立进程**中、**外部 Vulkan 设备**产出的帧
+交进来（`examples/vulkan-source` 就是这么做的）：
+
+| 集成方式 | 每帧拷贝 | 拷贝次数 | 适配层耗时（中位数） |
+| --- | ---: | --- | ---: |
+| `Frame::Surface` 直接作为图层内容（本 crate） | 0 | 0 | 0.06 ms |
+| egui：IOSurface 经 wgpu 的 HAL 导入为 Metal 纹理 | 0 | 0 | 0.47 ms |
+| Qt Quick：IOSurface 转 CPU 图像，再走 RHI 上传 | 3.7 MB | 下行 + 上行 | 1.09 ms |
+| Slint：IOSurface 转 CPU 图像，再走 GL 上传 | 3.7 MB | 下行 + 上行 | 2.56 ms |
+
+在同一个设备内，这四者都是零拷贝，每次绘制的开销相差约 3 倍以内（wgpu 系列
+146–151 ns，Slint 与 Qt 428–486 ns），所以帧一旦进了设备，成本是对齐的。差别在
+于帧来自框架之外的设备时要付多少：两个栈免拷贝，两个栈每帧都付。
+
+**合成带来什么。** 帧是一个图层，因此位置、圆角裁剪、透明度和变换由系统施加，
+不需要重画；被遮挡的视口会停止呈现：实测被完全遮挡时为 0 帧，而 Slint 与 Electron
+的循环还在跑（77 帧、76 帧）。同一次合成测试还发现 Qt 的圆角裁剪实际是矩形，以及
+Tauri 的 webview **确实**能给原生内容上色——那里分裂的是焦点，不是混合。
+
+**本 crate 不占优的地方。** 场景词汇每次绘制要 8–20 µs，而 wgpu 系列是
+146–151 ns，因为它为每次绘制克隆并重建网格键：60 Hz 的一帧里，pushing 源能放
+1,024 个立方体，driven 源只有 56 个，而 egui 是 90,109 个。瓶颈不在接缝，而在
+渲染器和 driven presenter——这两点报告里都是实测，不是推测。
+
+方法、各栈合成能力对照表、延迟数据和有效性威胁都在
+[报告](docs/design/render-integration-benchmark-results.md)里；测试装置与全部运行
+记录在 [nsh-bench](https://github.com/aMoonkin/nsh-bench)。
+
+
 ## 平台
 
 - macOS：wgpu 后端用 Metal 渲染进保留的 IOSurface，作为图层的 contents 显示。每个视图有自己的 display link，带可见性调度和帧率上限。无法成为 IOSurface 的目标会报错；CPU 源的像素由框架上传（`upload`）。
@@ -172,7 +214,7 @@ const Viewport = renderComponent("app.viewport", {
 - 没有移动端目标。
 - 原生 presenter 只显示零拷贝帧：Apple 平台是 IOSurface，Windows 是共享 D3D12 纹理。GPU 源必须交其中一种（`Frame::Surface`，或 `Frame::Shared` 加自己的 `TexturePool`），`examples/vulkan-source` 两种都演示了。CPU 源用 `nsh_render::cpu::surface` / `cpu::shared`，也就是框架的唯一一次上传，报告为 `upload`。`Frame::Readback` 只存在于 web，或仅供测试的 `readback-frames` feature 下；无法导出的目标会报错，绝不悄悄回读。
 - 场景词汇很小，没有 MSAA（请求 4x 会被授予 1x，并报告为降级），也没有纹理、混合、多 pass 和自定义着色器。逃生门是 `register_wgpu_scene` 配 `WgpuScene`。
-- 没有公布的性能数据，检查靠 `scripts/verify.sh`。
+- 性能数据公开自一台机器、一个场景和六个栈（[报告](docs/design/render-integration-benchmark-results.md)）；`scripts/verify.sh` 仍是正确性检查。
 - 可见性是 domain 级的 paint gate：被遮挡的视口在 domain 仍在绘制时照样渲染。组合视口在设备丢失后不会重建自己的设备。
 - Web 上每个场景视口有自己的 WebGPU 设备，每帧以 PNG 回读呈现。没有 id pass，拾取一律返回空，demo 靠自己 CPU 侧的近似做选中。设备丢失后还不会重建设备（后续任务“web device-loss recovery”）。
 

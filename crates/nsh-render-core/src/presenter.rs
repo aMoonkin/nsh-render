@@ -12,10 +12,11 @@
 //! that reports when the host dropped the delivery. That release is the
 //! backpressure a pushing source respects: it takes a lease with
 //! [`FrameOutlet::acquire`] before producing a frame and is never more than
-//! [`TARGET_SLOTS`] frames ahead of the presenter. A source with its own
-//! target pool — the contract's driven model, whose pool slots already
-//! bound production — presents through [`FrameOutlet::present`], and the
-//! lease still reports the host's hold.
+//! the outlet's [`credits`](FrameOutlet::credits) — the depth of the pool
+//! the host's backend built — frames ahead of the presenter. A source with
+//! its own target pool — the contract's driven model, whose pool slots
+//! already bound production — presents through [`FrameOutlet::present`],
+//! and the lease still reports the host's hold.
 //!
 //! A frame carries no identity of its own either: the outlet stamps each
 //! delivery with the view's serial and with the generation last reported
@@ -40,9 +41,22 @@ use crate::PhysicalSize;
 ))]
 use crate::RenderFrame;
 
-/// The number of target slots in every presenter's pool: enough frames in
-/// flight to cover a display side that holds the last one shown.
+/// The default number of target slots in a presenter's pool: enough frames
+/// in flight to cover a display side that holds the last one shown.
+///
+/// A backend may let the application choose a different depth (the wgpu
+/// backend's `WgpuOptions::slots`); this constant is that option's default,
+/// so every existing caller keeps its meaning.
 pub const TARGET_SLOTS: usize = 3;
+
+/// The fewest target slots a pool may have: one being rendered and one the
+/// display side may still hold.
+pub const MIN_TARGET_SLOTS: usize = 2;
+
+/// The most target slots a pool may have. Each slot costs
+/// `width × height × 4` bytes of GPU memory, and beyond this point the
+/// memory is spent without buying hidden latency.
+pub const MAX_TARGET_SLOTS: usize = 8;
 
 /// A Windows display adapter's Locally Unique Identifier: the per-boot
 /// identity DXGI, D3D11 and D3D12 all agree on. A presenter that shares GPU
@@ -78,16 +92,28 @@ impl AdapterLuid {
 /// API dependency; a presenter converts them to its own `HANDLE` type.
 #[cfg(target_os = "windows")]
 pub struct SharedHandles {
-    textures: [*mut c_void; TARGET_SLOTS],
+    textures: Vec<*mut c_void>,
     produced: *mut c_void,
     consumed: *mut c_void,
 }
 
 #[cfg(target_os = "windows")]
 impl SharedHandles {
-    /// Wraps the pool's live handles, taking ownership of them.
+    /// Wraps a pool of the default depth's live handles, taking ownership of
+    /// them.
     pub fn new(
         textures: [*mut c_void; TARGET_SLOTS],
+        produced: *mut c_void,
+        consumed: *mut c_void,
+    ) -> Self {
+        Self::from_handles(textures.into_iter().collect(), produced, consumed)
+    }
+
+    /// Wraps a pool's live handles, taking ownership of them. One handle per
+    /// texture, in slot order; the pool may have a depth other than
+    /// [`TARGET_SLOTS`] (the wgpu backend's configurable frame-pool depth).
+    pub fn from_handles(
+        textures: Vec<*mut c_void>,
         produced: *mut c_void,
         consumed: *mut c_void,
     ) -> Self {
@@ -96,6 +122,16 @@ impl SharedHandles {
             produced,
             consumed,
         }
+    }
+
+    /// How many texture handles the pool carries: one per slot, in the depth
+    /// the producer built the pool at.
+    ///
+    /// A presenter opens this many textures — not [`TARGET_SLOTS`] — so a
+    /// pool the application deepened (the wgpu backend's configurable
+    /// frame-pool depth) reaches the screen with every slot it has.
+    pub fn texture_count(&self) -> usize {
+        self.textures.len()
     }
 
     /// Takes one texture's NT handle (a null one when it was taken before).
@@ -123,7 +159,7 @@ impl Drop for SharedHandles {
         // SAFETY: every handle is one this pool exported and nobody closed;
         // taken handles are null and skipped.
         unsafe {
-            for handle in self.textures {
+            for handle in self.textures.drain(..) {
                 close(handle);
             }
             close(self.produced);
@@ -422,8 +458,8 @@ impl FrameDelivery {
 ///   frame the presenter has not released: it takes a lease with
 ///   [`Self::acquire`] *before* producing and hands both to
 ///   [`Self::deliver`]. When `acquire` returns `None` the presenter holds
-///   [`TARGET_SLOTS`] deliveries and the source must skip, coalesce or
-///   wait — it must not produce anyway.
+///   all [`Self::credits`] deliveries and the source must skip, coalesce
+///   or wait — it must not produce anyway.
 ///
 /// The outlet also owns the frame identity: every delivery is stamped with
 /// the view's serial — the order of this outlet's deliveries, which is the
@@ -435,16 +471,33 @@ pub struct FrameOutlet {
     ledger: Arc<ReleaseLedger>,
     serial: AtomicU64,
     generation: AtomicU64,
+    credits: usize,
 }
 
 impl FrameOutlet {
     /// Wraps the host's frame sink: one outlet per attached view.
+    ///
+    /// The outlet offers [`TARGET_SLOTS`] credits. A host whose backend
+    /// builds a pool at another depth passes it through
+    /// [`Self::with_credits`] instead.
     pub fn new(sink: FrameSink) -> Self {
+        Self::with_credits(sink, TARGET_SLOTS)
+    }
+
+    /// Wraps the host's frame sink with `credits` deliveries a pushing
+    /// source may have in flight at once.
+    ///
+    /// A host passes the depth its backend built the view's target pool
+    /// at, so [`Self::credits`] and the pool's depth agree. A source that
+    /// [`Self::present`]s (the driven model) never draws on the credits;
+    /// its pool remains its brake.
+    pub fn with_credits(sink: FrameSink, credits: usize) -> Self {
         Self {
             sink,
             ledger: Arc::new(ReleaseLedger::default()),
             serial: AtomicU64::new(0),
             generation: AtomicU64::new(0),
+            credits,
         }
     }
 
@@ -459,10 +512,17 @@ impl FrameOutlet {
         self.generation.store(generation, Ordering::Release);
     }
 
-    /// The deliveries a pushing source may have in flight at once: the same
-    /// [`TARGET_SLOTS`] the presenters' own pools use.
+    /// The deliveries a pushing source may have in flight at once.
+    ///
+    /// The number is the depth the host's backend built the view's target
+    /// pool at — for the wgpu backend, `WgpuOptions::slots`, the same value
+    /// `RenderStats::pool_slots` reports — so a pushing source's
+    /// backpressure matches the pool it draws into. A host that does not
+    /// configure a depth (or an outlet made with [`Self::new`]) offers the
+    /// contract's default [`TARGET_SLOTS`]; [`Self::with_credits`] sets
+    /// another.
     pub fn credits(&self) -> usize {
-        TARGET_SLOTS
+        self.credits
     }
 
     /// The deliveries the host has not dropped yet.
@@ -476,7 +536,7 @@ impl FrameOutlet {
         self.ledger
             .held
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-                (held < TARGET_SLOTS).then_some(held + 1)
+                (held < self.credits).then_some(held + 1)
             })
             .ok()
             .map(|_| FrameLease {
@@ -654,6 +714,20 @@ mod tests {
         assert!(outlet.acquire().is_none());
         outlet.deliver(lease, frame());
         assert_eq!(outlet.in_flight(), TARGET_SLOTS);
+    }
+
+    #[test]
+    fn an_outlet_offers_the_credits_it_was_built_with() {
+        let (sink, _held) = holding_sink();
+        let outlet = FrameOutlet::with_credits(sink, 6);
+        assert_eq!(outlet.credits(), 6);
+        let mut delivered = 0;
+        while let Some(lease) = outlet.acquire() {
+            delivered += 1;
+            outlet.deliver(lease, frame());
+        }
+        assert_eq!(delivered, 6);
+        assert_eq!(outlet.in_flight(), 6);
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! Picking tests for the software runtime: the answers come from the id
 //! buffer the worker rasterises for a frame that owes a pick.
 
+mod host_targets;
+
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},

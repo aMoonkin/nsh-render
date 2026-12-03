@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use nsh_core::prelude::*;
 use nsh_render::{
-    AttachedView, EventSink, Frame, FrameClock, PhysicalSize, RenderEvent, Renderer,
-    SourceCapabilities, SourceView, ViewBinding,
+    AttachedView, EventSink, Frame, FrameClock, FrameFormat, PhysicalSize, RenderEvent, Renderer,
+    SourceCapabilities, SourceView, TargetCompletion, TargetHandle, Targets, ViewBinding,
 };
 use vello_cpu::kurbo::{Circle, Rect, Shape};
 use vello_cpu::peniko::color::{AlphaColor, Srgb};
@@ -61,18 +61,33 @@ impl Renderer for Vello {
             let start = Instant::now();
             let mut delivered: u64 = 0;
             while !loop_view.shutdown.load(Ordering::Relaxed) {
-                let size = *loop_view.size.lock().unwrap();
+                // Stage 2: the host's pool is the authority for the extent.
+                // Stage 1 keeps the view's own size.
+                let size = match &binding.targets {
+                    Some(targets) => targets.description().size,
+                    None => *loop_view.size.lock().unwrap(),
+                };
                 let scale = *loop_view.scale.lock().unwrap();
                 if loop_view.visible.load(Ordering::Relaxed) && !size.is_empty() {
                     let pixels = render(size, scale, start.elapsed().as_secs_f32(), &mut resources);
-                    if let Some(lease) = binding.outlet.acquire() {
-                        let checksum: u64 = pixels.iter().step_by(997).map(|b| *b as u64).sum();
-                        let Some(frame) = upload(&loop_view, size, &pixels) else {
-                            drop(lease);
-                            break;
-                        };
-                        binding.outlet.deliver(lease, frame);
+                    let presented = match &binding.targets {
+                        // Write Vello's rows straight into the host's mapped
+                        // slot: no upload and no intermediate IOSurface.
+                        Some(targets) => present_into_targets(&loop_view, targets, &pixels),
+                        // Stage 1: the framework's one upload.
+                        None => {
+                            match present_through_outlet(&binding.outlet, &loop_view, size, &pixels)
+                            {
+                                Some(presented) => presented,
+                                // A failed upload is fatal to the stage 1 loop,
+                                // exactly as before stage 2 existed.
+                                None => break,
+                            }
+                        }
+                    };
+                    if presented {
                         delivered += 1;
+                        let checksum: u64 = pixels.iter().step_by(997).map(|b| *b as u64).sum();
                         if delivered % 30 == 1
                             && let Some(path) = std::env::var_os("NSH_VELLO_TRACE")
                         {
@@ -96,6 +111,98 @@ impl Renderer for Vello {
         });
         AttachedView::new(view)
     }
+}
+
+/// Writes Vello's tightly packed RGBA8 rows straight into a host-owned CPU
+/// slot and submits it.
+///
+/// The host's description decides the extent and channel order. Returns
+/// `false` when the pool is busy or grants no CPU-mapped slot; the loop then
+/// simply tries again on its next pass.
+fn present_into_targets(view: &VelloView, targets: &Arc<dyn Targets>, pixels: &[u8]) -> bool {
+    let Some(mut target) = targets.acquire() else {
+        return false;
+    };
+    let size = target.size();
+    let format = targets.description().format;
+    let written = match target.handle() {
+        TargetHandle::CpuPixels {
+            bytes,
+            padded_bytes_per_row,
+        } => write_rows(bytes, padded_bytes_per_row, size, pixels, format),
+        _ => false,
+    };
+    if !written {
+        // A GPU-backed pool has no mapped pixels; return the slot unused.
+        drop(target);
+        return false;
+    }
+    match target.submit(TargetCompletion::ready(1)) {
+        Ok(()) => true,
+        Err(error) => {
+            (view.events)(RenderEvent::Error(error));
+            false
+        }
+    }
+}
+
+/// Stage 1: uploads the pixels through the framework's one copy and delivers
+/// the frame on the outlet. `None` reports a failed upload, which stops the
+/// loop; `Some(false)` means no outlet lease was available this pass.
+fn present_through_outlet(
+    outlet: &nsh_render::FrameOutlet,
+    view: &VelloView,
+    size: PhysicalSize,
+    pixels: &[u8],
+) -> Option<bool> {
+    let lease = outlet.acquire()?;
+    let Some(frame) = upload(view, size, pixels) else {
+        drop(lease);
+        return None;
+    };
+    outlet.deliver(lease, frame);
+    Some(true)
+}
+
+/// Copies tightly packed RGBA8 rows into a host slot at its stride, swapping
+/// red and blue for the `Bgra8` grant. Returns `false` for an HDR grant or an
+/// under-sized mapping, never panicking.
+fn write_rows(
+    bytes: &mut [u8],
+    padded_bytes_per_row: u32,
+    size: PhysicalSize,
+    pixels: &[u8],
+    format: FrameFormat,
+) -> bool {
+    if format == FrameFormat::Rgba16Float {
+        return false;
+    }
+    let width = size.width as usize;
+    let height = size.height as usize;
+    let tight = width * 4;
+    let stride = padded_bytes_per_row as usize;
+    if stride < tight {
+        return false;
+    }
+    let source_len = tight * height;
+    let required = if height == 0 {
+        0
+    } else {
+        stride * (height - 1) + tight
+    };
+    if pixels.len() < source_len || bytes.len() < required {
+        return false;
+    }
+    for y in 0..height {
+        let destination = &mut bytes[y * stride..y * stride + tight];
+        destination.copy_from_slice(&pixels[y * tight..y * tight + tight]);
+        if format == FrameFormat::Bgra8 {
+            for pixel in destination.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+        }
+    }
+    true
 }
 
 /// Writes the rasterised pixels into presentation memory through the

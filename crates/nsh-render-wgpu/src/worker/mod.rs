@@ -10,13 +10,16 @@ use std::{
 };
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
-use nsh_render_core::{PhysicalSize, RenderError, RenderStats, UpdateQueue, protocol::codes};
+use nsh_render_core::{
+    PhysicalSize, RenderError, RenderStats, Targets, UpdateQueue, protocol::codes,
+};
 
 use crate::control::ViewportControl;
 use crate::gpu_profiler::GpuProfiler;
 #[cfg(target_os = "windows")]
 use crate::present::PoolDecision;
 use crate::present::TargetPool;
+use crate::present::host::HostTargets;
 use crate::texel_readback::TexelReadbackService;
 use crate::{
     EventSink, FrameOutlet, OverloadLatch, RenderEvent, WgpuDeviceDomain, WgpuOptions, WgpuScene,
@@ -58,6 +61,10 @@ pub(crate) struct Worker<S> {
     pub(crate) domain: WgpuDeviceDomain,
     pub(crate) rx: Receiver<WorkerMessage>,
     pub(crate) outlet: FrameOutlet,
+    /// The host's own target pool, when a view attached with one. The
+    /// worker then renders into the host's slots and submits them back
+    /// instead of presenting through `outlet` (stage 2).
+    pub(crate) targets: Option<Arc<dyn Targets>>,
     pub(crate) event_sink: EventSink,
     pub(crate) options: WgpuOptions,
     pub(crate) diagnostics: Diagnostics,
@@ -111,6 +118,9 @@ pub(crate) struct Worker<S> {
     /// readback fallback: the error was reported and no new pool is built.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) presenter_failed: bool,
+    /// The host's target handle cannot be imported on this backend: the
+    /// unsupported error was reported once.
+    pub(crate) host_unsupported_reported: bool,
 }
 
 /// Why the worker wakes without a message: to collect a frame completion
@@ -141,6 +151,7 @@ const STALL_AFTER: Duration = Duration::from_millis(50);
 const COMPLETION_POLL: Duration = Duration::from_millis(1);
 
 impl<S: WgpuScene> Worker<S> {
+    #[allow(clippy::too_many_arguments)] // one worker per view; the parts are its identity
     pub(crate) fn new(
         id: u64,
         scene: S,
@@ -148,6 +159,7 @@ impl<S: WgpuScene> Worker<S> {
         rx: Receiver<WorkerMessage>,
         outlet: FrameOutlet,
         event_sink: EventSink,
+        targets: Option<Arc<dyn Targets>>,
         shared: WorkerShared,
     ) -> Self {
         let WorkerShared {
@@ -164,6 +176,7 @@ impl<S: WgpuScene> Worker<S> {
             domain,
             rx,
             outlet,
+            targets,
             event_sink,
             options,
             diagnostics: Diagnostics::from_env(),
@@ -189,6 +202,7 @@ impl<S: WgpuScene> Worker<S> {
             timings: Timings::default(),
             running: true,
             presenter_failed: false,
+            host_unsupported_reported: false,
         }
     }
 
@@ -243,14 +257,25 @@ impl<S: WgpuScene> Worker<S> {
         // consume shared textures now even if it could not before.
         self.presenter.reset();
         self.presenter_failed = false;
-        let pool = TargetPool::build(
-            &cx.device,
-            pool_size,
-            &capabilities,
-            self.presenter.allow_shared(),
-            self.options.slots,
-        )?;
-        let zero_copy = pool.facts().zero_copy;
+        // Stage 2: a host-owned pool replaces the worker's own presentation
+        // pool. The import cache and every in-flight target live on the
+        // generation (and die before its device on a restart).
+        let host = self.targets.clone().map(HostTargets::new);
+        let pool = if host.is_some() {
+            None
+        } else {
+            Some(TargetPool::build(
+                &cx.device,
+                pool_size,
+                &capabilities,
+                self.presenter.allow_shared(),
+                self.options.slots,
+            )?)
+        };
+        let zero_copy = match &host {
+            Some(host) => host.facts().zero_copy,
+            None => pool.as_ref().is_some_and(|pool| pool.facts().zero_copy),
+        };
         if first_generation {
             // The worker's first device: reports which backend and adapter
             // the domain granted, before the first frame's statistics. It
@@ -284,9 +309,18 @@ impl<S: WgpuScene> Worker<S> {
             }
         }
         let readback = TexelReadbackService::new(cx.device.clone());
-        let profiler = GpuProfiler::new(&cx.device, &cx.queue, self.options.slots);
+        // The profiler's ring follows the active pool's depth: the worker's
+        // own slots or the host's.
+        let profile_slots = match (&host, &pool) {
+            (Some(host), _) => host.description().slot_count,
+            (None, Some(pool)) => pool.slots.len(),
+            (None, None) => self.options.slots,
+        }
+        .max(1);
+        let profiler = GpuProfiler::new(&cx.device, &cx.queue, profile_slots);
         self.generation = Some(DeviceGeneration {
             pool,
+            host,
             readback,
             profiler,
             cx,
@@ -323,13 +357,15 @@ impl<S: WgpuScene> Worker<S> {
             }
             let Some((plan, handshake, in_flight, size, capabilities)) = (|| {
                 let generation = self.generation.as_ref()?;
-                let plan = generation.pool.plan();
-                let pool = generation.pool.shared_pool()?;
-                let in_flight = generation.pool.any_in_flight();
-                let size = generation.pool.size();
+                // Stage 2 has no worker-owned shared pool to maintain.
+                let pool = generation.pool.as_ref()?;
+                let plan = pool.plan();
+                let shared = pool.shared_pool()?;
+                let in_flight = pool.any_in_flight();
+                let size = pool.size();
                 Some((
                     plan,
-                    pool.handshake(),
+                    shared.handshake(),
                     in_flight,
                     size,
                     generation.cx.capabilities(),
@@ -369,7 +405,7 @@ impl<S: WgpuScene> Worker<S> {
                 rebuild_shared,
                 self.options.slots,
             ) {
-                Ok(pool) => generation.pool = pool,
+                Ok(pool) => generation.pool = Some(pool),
                 Err(error) => {
                     (self.event_sink)(RenderEvent::Error(error));
                     self.presenter_failed = true;
@@ -494,7 +530,7 @@ impl<S: WgpuScene> Worker<S> {
     fn frame_in_flight(&self) -> bool {
         self.generation
             .as_ref()
-            .is_some_and(|generation| generation.pool.any_in_flight())
+            .is_some_and(DeviceGeneration::any_in_flight)
     }
 
     /// When the worker next wakes without a message, and why: while a

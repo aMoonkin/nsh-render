@@ -64,11 +64,13 @@ where
             events,
             size,
             scale,
-            // Stage 2: the runtime keeps its own target pool for now, so the
-            // sustained host-owned path is not wired here yet.
-            targets: _,
+            // Stage 2: the runtime renders into the host's pool when the
+            // binding carries one, and keeps its own pool otherwise.
+            targets,
         } = view;
-        let handle = self.runtime.spawn((self.make_content)(), outlet, events);
+        let handle =
+            self.runtime
+                .spawn_with_targets((self.make_content)(), outlet, events, targets);
         handle.resize(size);
         handle.set_scale_factor(scale);
         let updates: UpdateSink = {

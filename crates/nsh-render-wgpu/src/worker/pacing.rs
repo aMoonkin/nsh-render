@@ -244,7 +244,7 @@ impl<S> Worker<S> {
         let facts = self
             .generation
             .as_ref()
-            .map(|generation| generation.pool.facts());
+            .map(super::generation::DeviceGeneration::facts);
         let (update, update_max) = (self.timings.update.0, self.timings.update.1);
         let (encode, encode_max) = (self.timings.encode.0, self.timings.encode.1);
         let encode_p95 = self.timings.encode_p95;

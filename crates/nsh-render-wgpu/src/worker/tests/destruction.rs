@@ -34,7 +34,8 @@ fn dropping_a_generation_releases_adopted_textures_before_the_device() {
     let profiler = GpuProfiler::new(&cx.device, &cx.queue, TARGET_SLOTS);
     let (completed_tx, completed) = crossbeam_channel::unbounded();
     let generation = DeviceGeneration {
-        pool,
+        pool: Some(pool),
+        host: None,
         readback,
         profiler,
         cx,

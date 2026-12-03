@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use nsh_render_core::{FrameFormat, RenderError, SourceCapabilities};
+use nsh_render_core::{FrameFormat, RenderError, SourceCapabilities, Targets};
 
 use crate::capabilities::{self, TargetCapabilities};
 use crate::clock::{DomainClock, FrameRateListener, WakeListener};
@@ -157,7 +157,24 @@ impl WgpuDeviceDomain {
         outlet: FrameOutlet,
         event_sink: EventSink,
     ) -> WgpuHandle {
-        crate::spawn(self.clone(), scene, outlet, event_sink)
+        self.spawn_with_targets(scene, outlet, event_sink, None)
+    }
+
+    /// Starts a scene like [`Self::spawn`], rendering into the host's own
+    /// target pool when `targets` is `Some`.
+    ///
+    /// Stage 2: the worker acquires the host's slots, imports their
+    /// platform handles once per slot and submits each target back when the
+    /// GPU finishes it. `None` keeps the stage 1 model, where the worker
+    /// owns its presentation pool.
+    pub fn spawn_with_targets<S: WgpuScene>(
+        &self,
+        scene: S,
+        outlet: FrameOutlet,
+        event_sink: EventSink,
+        targets: Option<Arc<dyn Targets>>,
+    ) -> WgpuHandle {
+        crate::spawn_with_targets(self.clone(), scene, outlet, event_sink, targets)
     }
 
     /// What this domain's workers can deliver for a view on this platform,

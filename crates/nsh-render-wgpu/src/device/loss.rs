@@ -38,10 +38,11 @@ impl WgpuDeviceDomain {
                 _ => return false,
             }
         };
-        shared.device.destroy();
-        // `Device::poll` would deliver the lost callback, but a hidden
-        // worker blocks and never polls: record the notice and wake every
-        // worker directly, so a hidden viewport recovers too.
+        // Record the notice before destroying the device so any worker
+        // checking `restart_cause` sees the loss before its buffers enter
+        // wgpu's destroyed state. `Device::poll` would deliver the lost
+        // callback, but a hidden worker blocks and never polls, so wake
+        // every worker directly too.
         *lock(&self.inner.lost_details) = Some(LostNotice {
             generation: shared.generation,
             reason: wgpu::DeviceLostReason::Destroyed,
@@ -50,6 +51,7 @@ impl WgpuDeviceDomain {
         self.inner
             .lost_generation
             .fetch_max(shared.generation, Ordering::Release);
+        shared.device.destroy();
         self.wake_workers();
         true
     }

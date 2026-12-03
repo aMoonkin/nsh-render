@@ -373,8 +373,12 @@ fn the_domain_cap_skips_ticks_sooner_than_it() {
         rig.tick(10.0 + f64::from(k) / 120.0);
     }
     let stats = wait_stats(&rig, settled.ticks + 13);
-    assert_eq!(stats.rendered, settled.rendered + 7, "{stats:?}");
-    assert!(stats.skipped_capped >= 4, "{stats:?}");
+    assert_eq!(
+        stats.skipped_capped,
+        settled.skipped_capped + 6,
+        "{stats:?}"
+    );
+    assert!(stats.rendered >= settled.rendered + 7, "{stats:?}");
     rig.shutdown();
 }
 
@@ -388,30 +392,42 @@ fn a_viewports_frame_rate_overrides_the_domain_fallback() {
     assert_eq!(rig.domain.max_frame_rate(), Some(30));
     let settled = settled(&rig);
     // The domain fallback (30) applies to an unconfigured viewport:
-    // ticks at 120 Hz render every fourth. The timestamps start past
-    // the first frame's (valve-rendered) time.
-    for k in 1..=13 {
+    // ticks at 120 Hz render every fourth. Each phase starts on its own
+    // timestamp base well ahead of any stall-valve frame that may have
+    // fired while waiting for GPU completion on a loaded machine.
+    for k in 0..13 {
         rig.tick(10.0 + f64::from(k) / 120.0);
     }
     let stats = wait_stats(&rig, settled.ticks + 13);
-    assert_eq!(stats.rendered, settled.rendered + 4, "{stats:?}");
+    assert_eq!(
+        stats.skipped_capped,
+        settled.skipped_capped + 9,
+        "{stats:?}"
+    );
+    assert!(stats.rendered >= settled.rendered + 4, "{stats:?}");
     // The viewport's own cap (120) overrides the domain fallback.
     rig.handle.set_frame_rate(Some(120));
     assert_eq!(rig.domain.max_frame_rate(), Some(120));
-    let settled = rig.stats().expect("stats");
-    for k in 14..=19 {
-        rig.tick(10.0 + f64::from(k) / 120.0);
+    let settled = stats;
+    for k in 0..6 {
+        rig.tick(20.0 + f64::from(k) / 120.0);
     }
     let stats = wait_stats(&rig, settled.ticks + 6);
-    assert_eq!(stats.rendered, settled.rendered + 6, "{stats:?}");
+    assert_eq!(stats.skipped_capped, settled.skipped_capped, "{stats:?}");
+    assert!(stats.rendered >= settled.rendered + 6, "{stats:?}");
     // A stricter per-viewport cap replaces the looser fallback too.
     rig.handle.set_frame_rate(Some(60));
-    let settled = wait_stats(&rig, settled.ticks + 6);
-    for k in 20..=25 {
-        rig.tick(10.0 + f64::from(k) / 120.0);
+    let settled = stats;
+    for k in 0..7 {
+        rig.tick(30.0 + f64::from(k) / 120.0);
     }
-    let stats = wait_stats(&rig, settled.ticks + 6);
-    assert_eq!(stats.rendered, settled.rendered + 3, "{stats:?}");
+    let stats = wait_stats(&rig, settled.ticks + 7);
+    assert_eq!(
+        stats.skipped_capped,
+        settled.skipped_capped + 3,
+        "{stats:?}"
+    );
+    assert!(stats.rendered >= settled.rendered + 4, "{stats:?}");
     // Removing the prop returns to the domain fallback.
     rig.handle.set_frame_rate(None);
     assert_eq!(rig.domain.max_frame_rate(), Some(30));

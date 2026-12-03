@@ -115,20 +115,43 @@ impl<S: WgpuScene> Worker<S> {
                             {
                                 let format = generation.cx.target_format();
                                 let texel = format.block_copy_size(None).unwrap_or(4).max(1);
-                                let mapped = buffer.slice(..).get_mapped_range();
                                 let frame_size = slot.size;
-                                let mut pixels = vec![
-                                    0_u8;
-                                    (frame_size.width * frame_size.height * texel)
-                                        as usize
-                                ];
                                 let tight = (frame_size.width * texel) as usize;
-                                for (row, target) in pixels.chunks_exact_mut(tight).enumerate() {
-                                    let start = row * *padded_bytes_per_row as usize;
-                                    target.copy_from_slice(&mapped[start..start + tight]);
-                                }
-                                drop(mapped);
-                                buffer.unmap();
+                                let padded = *padded_bytes_per_row as usize;
+                                // A concurrent device loss can destroy the readback
+                                // buffer between its map callback and this read;
+                                // reading or unmapping a destroyed buffer panics
+                                // inside wgpu. Turn that into a restart instead of
+                                // crashing the worker thread.
+                                let read =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        let mut pixels = vec![
+                                            0_u8;
+                                            (frame_size.width * frame_size.height * texel)
+                                                as usize
+                                        ];
+                                        {
+                                            let mapped = buffer.slice(..).get_mapped_range();
+                                            for (row, target) in
+                                                pixels.chunks_exact_mut(tight).enumerate()
+                                            {
+                                                let start = row * padded;
+                                                target
+                                                    .copy_from_slice(&mapped[start..start + tight]);
+                                            }
+                                        }
+                                        buffer.unmap();
+                                        pixels
+                                    }));
+                                let Ok(mut pixels) = read else {
+                                    if cause.is_none() {
+                                        cause = Some(RenderError::new(
+                                            codes::DEVICE_LOST,
+                                            "frame readback buffer was destroyed before it was read",
+                                        ));
+                                    }
+                                    continue;
+                                };
                                 if format == wgpu::TextureFormat::Bgra8Unorm {
                                     for pixel in pixels.as_chunks_mut::<4>().0 {
                                         pixel.swap(0, 2);

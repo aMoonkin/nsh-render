@@ -385,11 +385,11 @@ impl<S: WgpuScene> Worker<S> {
             self.running = false;
             return;
         }
-        if let Some(cause) = self.collect_completed() {
+        if let Some(cause) = self.restart_cause() {
             self.restart(cause);
             return;
         }
-        if let Some(cause) = self.restart_cause() {
+        if let Some(cause) = self.collect_completed() {
             self.restart(cause);
             return;
         }

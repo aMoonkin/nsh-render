@@ -336,11 +336,16 @@ fn a_clean_viewport_stops_receiving_ticks_and_wakes_on_every_dirty_transition() 
 
     // A device recovery publishes demand again: the hidden-to-visible
     // equivalent of a worker that rebuilds its generation while idle.
+    // Check the monotonic wake counter rather than polling `needs_tick()`
+    // after recovery, because once the recovery backoff elapses past
+    // `STALL_AFTER` the stall valve can draw the recovered frame and settle
+    // back to clean before the test thread polls `needs_tick()`.
+    let wakes = rig.wakes();
     assert!(rig.domain.force_device_lost());
     wait_for("the recovery", || {
         rig.observed.recovered.load(Ordering::Acquire) >= 1
     });
-    wait_for("recovery to publish demand", || rig.domain.needs_tick());
+    wait_for("recovery to wake the clock", || rig.wakes() > wakes);
     rig.tick(16.0);
     wait_for("a frame of the recovered generation", || {
         rig.observed

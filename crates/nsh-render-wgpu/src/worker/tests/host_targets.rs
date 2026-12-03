@@ -102,15 +102,19 @@ struct MockTargets {
 }
 
 impl MockTargets {
-    /// A two-generation pool at `size` granting `sample_count`.
-    fn new(size: PhysicalSize, slot_count: usize, sample_count: u32) -> Self {
+    /// A two-generation pool at `size` granting `slot_count` slots.
+    ///
+    /// Like [`MacTargetPool`], the grant is always single-sampled: an
+    /// IOSurface has no multisampled storage, so the worker's negotiated
+    /// sample count is what decides the render pass, not this description.
+    fn new(size: PhysicalSize, slot_count: usize) -> Self {
         let description = TargetDescription::new(
             1,
             size,
             FrameFormat::Bgra8,
             ColorSpace::Srgb,
             AlphaMode::Opaque,
-            sample_count,
+            1,
             slot_count,
         );
         let slots = Self::build_slots(size, 1, slot_count);
@@ -431,10 +435,14 @@ impl HostRig {
 }
 
 /// Spawns one stage 2 viewport over an IOSurface pool of `slot_count` slots
-/// at `size`, granting `sample_count`.
+/// at `size`, with the worker negotiating `sample_count`.
 fn spawn_rig(size: PhysicalSize, slot_count: usize, sample_count: u32) -> HostRig {
     let domain = WgpuDeviceDomain::new(WgpuOptions {
         allow_software_adapter: true,
+        target: TargetPreference {
+            sample_count,
+            ..Default::default()
+        },
         recovery: RecoveryOptions {
             max_attempts: 3,
             initial_backoff: Duration::from_millis(20),
@@ -442,7 +450,7 @@ fn spawn_rig(size: PhysicalSize, slot_count: usize, sample_count: u32) -> HostRi
         },
         ..Default::default()
     });
-    let targets = Arc::new(MockTargets::new(size, slot_count, sample_count));
+    let targets = Arc::new(MockTargets::new(size, slot_count));
     let observed = Arc::new(Observed::default());
     let frame_sink: FrameSink = {
         let observed = observed.clone();
@@ -554,6 +562,14 @@ fn host_owned_targets_render_and_cache_their_imports() {
 fn a_multisampled_host_target_resolves_into_the_imported_surface() {
     let size = PhysicalSize::new(32, 32);
     let rig = spawn_rig(size, 2, 4);
+    // The host grants a single-sampled IOSurface even though the worker
+    // negotiated a four-sample render pass. The description's sample count
+    // must not clobber the worker's grant.
+    assert_eq!(
+        rig.targets.description().sample_count,
+        1,
+        "an IOSurface host pool is always single-sampled"
+    );
     rig.handle.set_continuous(true);
     rig.tick(0.0);
     rig.tick(1.0 / 120.0);
@@ -569,7 +585,10 @@ fn a_multisampled_host_target_resolves_into_the_imported_surface() {
     let observations = lock(&rig.scene.observations);
     let observed = observations.last().expect("a rendered frame");
     assert_eq!(observed.size, size);
-    assert_eq!(observed.sample_count, 4);
+    assert_eq!(
+        observed.sample_count, 4,
+        "the render pass follows the worker's negotiated sample count"
+    );
     assert!(
         observed.multisampled,
         "a four-sample target resolves into the single-sample surface"

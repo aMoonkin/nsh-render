@@ -60,27 +60,56 @@ pub(crate) fn stats_snapshot(
 /// identity is the outlet's to stamp, so a completion carries no serial.
 pub(crate) type Completion = (usize, Instant, Result<(), String>);
 
-/// Everything derived from one device generation: the target pool (or the
-/// host-owned target adapter), the generation's texel readback service and
-/// the shared context, plus the completion channel.
+/// The presentation targets of one device generation.
+///
+/// A worker either owns its presentation pool (stage 1) or renders into the
+/// host's pool (stage 2); the two are mutually exclusive, so a generation
+/// carries exactly one. Both variants own GPU resources that must die before
+/// the generation's device.
+pub(crate) enum PresentationPool {
+    /// The worker's own presentation pool: readback, IOSurface or shared
+    /// textures.
+    Owned(TargetPool),
+    /// The host-owned adapter and its per-slot import cache.
+    Host(HostTargets),
+}
+
+impl PresentationPool {
+    /// The presenter facts the active pool reports.
+    pub(crate) fn facts(&self) -> PresenterFacts {
+        match self {
+            Self::Owned(pool) => pool.facts(),
+            Self::Host(host) => host.facts(),
+        }
+    }
+
+    /// Whether any frame (worker-owned or host-owned) is in flight.
+    pub(crate) fn any_in_flight(&self) -> bool {
+        match self {
+            Self::Owned(pool) => pool.any_in_flight(),
+            Self::Host(host) => host.any_in_flight(),
+        }
+    }
+}
+
+/// Everything derived from one device generation: the presentation targets,
+/// the generation's texel readback service and the shared context, plus the
+/// completion channel.
 ///
 /// Field order is the ownership contract: `pool` (whose Windows slots hold
-/// adopted D3D12 textures), `host` (whose imported textures and in-flight
-/// leases belong to the device and the host's slots) and `readback` (whose
-/// staging buffers belong to the device) come before `cx`. Fields drop in
-/// declaration order, so those resources die before the device they belong
-/// to — the spike crashed when an adopted texture outlived its device. A
-/// restart drops the whole value, releasing every unsubmitted host target
-/// back to the host's pool and every imported texture with the lost device;
-/// late completion callbacks then fail to send on the dropped channel, so no
-/// stale frame can be delivered.
+/// adopted D3D12 textures and whose host variant holds imported textures and
+/// in-flight leases), `readback` (whose staging buffers belong to the device)
+/// and `profiler` come before `cx`. Fields drop in declaration order, so
+/// those resources die before the device they belong to — the spike crashed
+/// when an adopted texture outlived its device. A restart drops the whole
+/// value, releasing every unsubmitted host target back to the host's pool
+/// and every imported texture with the lost device; late completion callbacks
+/// then fail to send on the dropped channel, so no stale frame can be
+/// delivered.
 pub(crate) struct DeviceGeneration {
-    /// The worker's own presentation pool; `None` when the worker renders
-    /// into a host-owned pool (stage 2).
-    pub(crate) pool: Option<TargetPool>,
-    /// The host-owned target adapter and its per-slot import cache; `None`
-    /// in the stage 1 model, where the worker owns its pool.
-    pub(crate) host: Option<HostTargets>,
+    /// The generation's presentation targets: the worker's own pool or the
+    /// host-owned adapter.
+    pub(crate) pool: PresentationPool,
     pub(crate) readback: TexelReadbackService,
     /// The generation's timestamp query ring. Declared before `cx` for the
     /// same reason as the pool and the readback service: its query sets and
@@ -93,26 +122,14 @@ pub(crate) struct DeviceGeneration {
 }
 
 impl DeviceGeneration {
-    /// The presenter facts the active pool reports: the host's when the
-    /// worker renders into host-owned targets, the worker's own pool
-    /// otherwise.
+    /// The presenter facts the active pool reports.
     pub(crate) fn facts(&self) -> PresenterFacts {
-        match &self.host {
-            Some(host) => host.facts(),
-            None => self
-                .pool
-                .as_ref()
-                .expect("a device generation has a target pool or a host pool")
-                .facts(),
-        }
+        self.pool.facts()
     }
 
     /// Whether any frame (worker-owned or host-owned) is in flight.
     pub(crate) fn any_in_flight(&self) -> bool {
-        match &self.host {
-            Some(host) => host.any_in_flight(),
-            None => self.pool.as_ref().is_some_and(TargetPool::any_in_flight),
-        }
+        self.pool.any_in_flight()
     }
 
     /// The generation, presenter facts and byte counters a stats snapshot

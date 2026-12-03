@@ -27,9 +27,13 @@
 //! # Multisampling
 //!
 //! Host targets are always single-sampled (the presentation surface is not a
-//! multisampled texture). A description with `sample_count > 1` renders into
-//! a cached multisampled attachment and resolves into the imported surface,
-//! reusing the worker pool's [`MsaaTarget`].
+//! multisampled texture), so `TargetDescription::sample_count` is always
+//! `1` for an IOSurface or a shared texture. The render-pass sample count is
+//! the worker's negotiated grant
+//! ([`WgpuContext::capabilities`](crate::WgpuContext::capabilities)); at more
+//! than one sample the pass renders into a cached multisampled attachment
+//! and resolves into the imported single-sampled surface, reusing the worker
+//! pool's [`MsaaTarget`].
 //!
 //! # Completion
 //!
@@ -42,7 +46,7 @@
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use crossbeam_channel::{Receiver, Sender};
-use nsh_render_core::{AcquiredTarget, PhysicalSize, TargetDescription, Targets};
+use nsh_render_core::{AcquiredTarget, PhysicalSize, PresentMode, TargetDescription, Targets};
 #[cfg(target_vendor = "apple")]
 use nsh_render_core::{FrameFormat, TargetHandle};
 
@@ -107,6 +111,9 @@ pub(crate) struct InFlightTarget {
     pub(crate) target: AcquiredTarget,
     /// Keeps the imported texture alive while the frame is in flight.
     _texture_keepalive: wgpu::Texture,
+    /// Keeps the multisampled attachment alive while the frame is in
+    /// flight, even if an immediate resize drops the per-slot import cache.
+    _msaa_keepalive: Option<wgpu::Texture>,
     /// When the frame was submitted (the pacing window's base).
     pub(crate) submitted_at: Instant,
 }
@@ -165,9 +172,18 @@ impl HostTargets {
     /// The presenter facts a stats snapshot reports for host-owned frames.
     pub(crate) fn facts(&self) -> PresenterFacts {
         let description = self.description;
+        // The host surface's import path is the platform's zero-copy path:
+        // an IOSurface on Apple, a shared texture on Windows and a CPU
+        // readback everywhere else.
+        #[cfg(target_vendor = "apple")]
+        let present_mode = PresentMode::IoSurface;
+        #[cfg(target_os = "windows")]
+        let present_mode = PresentMode::SharedTexture;
+        #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
+        let present_mode = PresentMode::Readback;
         PresenterFacts {
-            present_mode: nsh_render_core::PresentMode::IoSurface,
-            zero_copy: cfg!(target_vendor = "apple"),
+            present_mode,
+            zero_copy: cfg!(any(target_vendor = "apple", target_os = "windows")),
             readback_bytes: 0,
             target: description.size,
             target_bytes: description.bytes_per_target(),
@@ -183,10 +199,16 @@ impl HostTargets {
 
     /// Acquires a host target and returns its imported attachment.
     ///
-    /// A cached import is reused when the slot's extent, format and sample
-    /// count still match; a generation bump drops every cached import first.
-    /// The host's description is the authority for the extent, not the
+    /// A cached import is reused when the slot's extent, format and render
+    /// sample count still match; a generation bump drops every cached import
+    /// first. The host's description is the authority for the extent, not the
     /// viewport's requested size.
+    ///
+    /// `sample_count` is the worker's negotiated render-pass sample count.
+    /// The host surface itself is single-sampled (`description.sample_count`
+    /// is `1` for an IOSurface or a shared texture), so at more than one
+    /// sample the frame renders into a cached [`MsaaTarget`] and resolves
+    /// into the imported surface.
     pub(crate) fn acquire_and_import(
         &mut self,
         device: &wgpu::Device,
@@ -197,15 +219,9 @@ impl HostTargets {
         if description.size.is_empty() {
             return AcquireOutcome::Empty;
         }
-        // The live description outranks the caller's snapshot: a rebuild
-        // between its read and this acquire may have changed the sample
-        // count along with the extent.
-        let sample_count = if description.sample_count == 0 {
-            sample_count
-        } else {
-            description.sample_count
-        }
-        .max(1);
+        // The render-pass sample count is the worker's grant, never the
+        // host surface's own (always single-sampled) description.
+        let sample_count = sample_count.max(1);
         #[cfg(target_vendor = "apple")]
         {
             self.acquire_apple(device, sample_count, description)
@@ -326,6 +342,7 @@ impl HostTargets {
             InFlightTarget {
                 target: frame.target,
                 _texture_keepalive: frame.texture,
+                _msaa_keepalive: frame._msaa_texture,
                 submitted_at: Instant::now(),
             },
         );

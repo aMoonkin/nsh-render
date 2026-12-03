@@ -21,8 +21,8 @@ use nsh_render_core::SharedSurface;
 use nsh_render_core::{RenderError, TargetCompletion, protocol::codes};
 
 use super::Worker;
-use super::generation::stats_snapshot;
-use crate::present::host::{AcquireOutcome, HostTargets};
+use super::generation::{PresentationPool, stats_snapshot};
+use crate::present::host::AcquireOutcome;
 use crate::present::{TargetBacking, TargetPool};
 use crate::{RenderEvent, WgpuScene, WgpuTarget};
 
@@ -61,7 +61,7 @@ impl<S: WgpuScene> Worker<S> {
         if self
             .generation
             .as_ref()
-            .is_some_and(|generation| generation.host.is_some())
+            .is_some_and(|generation| matches!(generation.pool, PresentationPool::Host(_)))
         {
             return self.collect_host_completed();
         }
@@ -77,15 +77,11 @@ impl<S: WgpuScene> Worker<S> {
             // The handle commits `index` only if the presenter confirms it
             // actually took this frame; a delivery a newer one supersedes
             // never advances the slot the layer shows.
-            #[cfg(target_vendor = "apple")]
-            let commit = generation
-                .pool
-                .as_ref()
-                .expect("a worker pool generation holds its pool")
-                .commit_handle();
-            let Some(pool) = generation.pool.as_mut() else {
+            let PresentationPool::Owned(pool) = &mut generation.pool else {
                 continue;
             };
+            #[cfg(target_vendor = "apple")]
+            let commit = pool.commit_handle();
             let Some(slot) = pool.slots.get_mut(index) else {
                 continue;
             };
@@ -279,11 +275,13 @@ impl<S: WgpuScene> Worker<S> {
     fn collect_host_completed(&mut self) -> Option<RenderError> {
         let mut cause = None;
         loop {
-            let completion = self
-                .generation
-                .as_ref()
-                .and_then(|generation| generation.host.as_ref())
-                .and_then(HostTargets::try_completed);
+            let completion =
+                self.generation
+                    .as_ref()
+                    .and_then(|generation| match &generation.pool {
+                        PresentationPool::Host(host) => host.try_completed(),
+                        PresentationPool::Owned(_) => None,
+                    });
             let Some((flight_id, callback_at, result)) = completion else {
                 break;
             };
@@ -293,11 +291,11 @@ impl<S: WgpuScene> Worker<S> {
             };
             let live = generation.live_facts();
             let source_generation = generation.cx.generation;
-            let Some(frame) = generation
-                .host
-                .as_mut()
-                .and_then(|host| host.take(flight_id))
-            else {
+            let frame = match &mut generation.pool {
+                PresentationPool::Host(host) => host.take(flight_id),
+                PresentationPool::Owned(_) => None,
+            };
+            let Some(frame) = frame else {
                 continue;
             };
             self.pacing
@@ -359,7 +357,7 @@ impl<S: WgpuScene> Worker<S> {
         if self
             .generation
             .as_ref()
-            .is_some_and(|generation| generation.host.is_some())
+            .is_some_and(|generation| matches!(generation.pool, PresentationPool::Host(_)))
         {
             return self.render_host_frame(now, queued_at);
         }
@@ -389,7 +387,9 @@ impl<S: WgpuScene> Worker<S> {
             self.schedule.dirty = false;
             return None;
         }
-        let pool = generation.pool.as_ref()?;
+        let PresentationPool::Owned(pool) = &generation.pool else {
+            return None;
+        };
         let rebuild = !size.is_empty() && pool.size() != size;
         let rebuild_blocked = rebuild && pool.any_in_flight();
         if rebuild_blocked {
@@ -405,21 +405,21 @@ impl<S: WgpuScene> Worker<S> {
         }
         if rebuild {
             let capabilities = generation.cx.capabilities();
-            generation.pool = match TargetPool::build(
+            match TargetPool::build(
                 &generation.cx.device,
                 size,
                 &capabilities,
                 self.presenter.allow_shared(),
                 self.options.slots,
             ) {
-                Ok(pool) => Some(pool),
+                Ok(pool) => generation.pool = PresentationPool::Owned(pool),
                 Err(error) => {
                     // A native presenter has no readback fallback: report
                     // the unavailable zero-copy target and restart.
                     (self.event_sink)(RenderEvent::Error(error.clone()));
                     return Some(error);
                 }
-            };
+            }
             self.schedule.dirty = true;
         }
 
@@ -444,7 +444,9 @@ impl<S: WgpuScene> Worker<S> {
             }
         }
         self.pacing.tick_to_render.record(queued_at.elapsed());
-        let pool = generation.pool.as_mut()?;
+        let PresentationPool::Owned(pool) = &mut generation.pool else {
+            return None;
+        };
         let shown = pool.committed_slot();
         let Some(index) = pool.free_slot(shown) else {
             self.stats.skipped_busy += 1;
@@ -711,10 +713,18 @@ impl<S: WgpuScene> Worker<S> {
             self.stats.skipped_invisible += 1;
             return None;
         }
-        let description = {
+        let (description, sample_count) = {
             let generation = self.generation.as_ref()?;
-            let host = generation.host.as_ref()?;
-            host.description()
+            let PresentationPool::Host(host) = &generation.pool else {
+                return None;
+            };
+            // The host surface is always single-sampled; the render pass
+            // follows the worker's negotiated grant, resolving into the
+            // imported surface when multisampled.
+            (
+                host.description(),
+                generation.cx.capabilities().sample_count.max(1),
+            )
         };
         if description.size.is_empty() {
             self.stats.skipped_invisible += 1;
@@ -754,10 +764,11 @@ impl<S: WgpuScene> Worker<S> {
             }
         }
         self.pacing.tick_to_render.record(queued_at.elapsed());
-        let sample_count = description.sample_count.max(1);
         let outcome = {
             let generation = self.generation.as_mut()?;
-            let host = generation.host.as_mut()?;
+            let PresentationPool::Host(host) = &mut generation.pool else {
+                return None;
+            };
             host.acquire_and_import(&generation.cx.device, sample_count)
         };
         let frame = match outcome {
@@ -848,10 +859,9 @@ impl<S: WgpuScene> Worker<S> {
         generation.profiler.submit(&self.wake);
         // Stash the lease under a fresh flight id and wake the worker when
         // the GPU finishes; nothing here blocks on the host.
-        let host = generation
-            .host
-            .as_mut()
-            .expect("a host-owned generation holds its adapter");
+        let PresentationPool::Host(host) = &mut generation.pool else {
+            return None;
+        };
         host.submit(&generation.cx.queue, frame, &self.wake);
         self.stats.submitted += 1;
         self.stats.rendered += 1;

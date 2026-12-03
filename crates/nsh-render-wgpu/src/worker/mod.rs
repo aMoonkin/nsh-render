@@ -37,7 +37,7 @@ mod tests;
 
 pub(crate) use message::WorkerMessage;
 
-use generation::{DeviceGeneration, PresenterState};
+use generation::{DeviceGeneration, PresentationPool, PresenterState};
 use pacing::{PacingWindow, Timings};
 use recovery::Diagnostics;
 use schedule::RenderSchedule;
@@ -260,22 +260,17 @@ impl<S: WgpuScene> Worker<S> {
         // Stage 2: a host-owned pool replaces the worker's own presentation
         // pool. The import cache and every in-flight target live on the
         // generation (and die before its device on a restart).
-        let host = self.targets.clone().map(HostTargets::new);
-        let pool = if host.is_some() {
-            None
-        } else {
-            Some(TargetPool::build(
+        let pool = match self.targets.clone() {
+            Some(targets) => PresentationPool::Host(HostTargets::new(targets)),
+            None => PresentationPool::Owned(TargetPool::build(
                 &cx.device,
                 pool_size,
                 &capabilities,
                 self.presenter.allow_shared(),
                 self.options.slots,
-            )?)
+            )?),
         };
-        let zero_copy = match &host {
-            Some(host) => host.facts().zero_copy,
-            None => pool.as_ref().is_some_and(|pool| pool.facts().zero_copy),
-        };
+        let zero_copy = pool.facts().zero_copy;
         if first_generation {
             // The worker's first device: reports which backend and adapter
             // the domain granted, before the first frame's statistics. It
@@ -309,18 +304,18 @@ impl<S: WgpuScene> Worker<S> {
             }
         }
         let readback = TexelReadbackService::new(cx.device.clone());
-        // The profiler's ring follows the active pool's depth: the worker's
-        // own slots or the host's.
-        let profile_slots = match (&host, &pool) {
-            (Some(host), _) => host.description().slot_count,
-            (None, Some(pool)) => pool.slots.len(),
-            (None, None) => self.options.slots,
-        }
-        .max(1);
+        // The profiler's ring must cover every slot the frame can name: a
+        // host may grant more slots than the worker's own options.
+        let profile_slots = self
+            .targets
+            .as_ref()
+            .map_or(self.options.slots, |targets| {
+                targets.description().slot_count.max(self.options.slots)
+            })
+            .max(1);
         let profiler = GpuProfiler::new(&cx.device, &cx.queue, profile_slots);
         self.generation = Some(DeviceGeneration {
             pool,
-            host,
             readback,
             profiler,
             cx,
@@ -358,7 +353,9 @@ impl<S: WgpuScene> Worker<S> {
             let Some((plan, handshake, in_flight, size, capabilities)) = (|| {
                 let generation = self.generation.as_ref()?;
                 // Stage 2 has no worker-owned shared pool to maintain.
-                let pool = generation.pool.as_ref()?;
+                let PresentationPool::Owned(pool) = &generation.pool else {
+                    return None;
+                };
                 let plan = pool.plan();
                 let shared = pool.shared_pool()?;
                 let in_flight = pool.any_in_flight();
@@ -405,7 +402,7 @@ impl<S: WgpuScene> Worker<S> {
                 rebuild_shared,
                 self.options.slots,
             ) {
-                Ok(pool) => generation.pool = Some(pool),
+                Ok(pool) => generation.pool = PresentationPool::Owned(pool),
                 Err(error) => {
                     (self.event_sink)(RenderEvent::Error(error));
                     self.presenter_failed = true;

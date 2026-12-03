@@ -3,7 +3,7 @@
 use crate::gpu_profiler::GpuProfiler;
 use crate::present::{PoolPlan, TargetPool};
 use crate::texel_readback::TexelReadbackService;
-use crate::worker::generation::DeviceGeneration;
+use crate::worker::generation::{DeviceGeneration, PresentationPool};
 use crate::*;
 
 #[test]
@@ -34,8 +34,7 @@ fn dropping_a_generation_releases_adopted_textures_before_the_device() {
     let profiler = GpuProfiler::new(&cx.device, &cx.queue, TARGET_SLOTS);
     let (completed_tx, completed) = crossbeam_channel::unbounded();
     let generation = DeviceGeneration {
-        pool: Some(pool),
-        host: None,
+        pool: PresentationPool::Owned(pool),
         readback,
         profiler,
         cx,

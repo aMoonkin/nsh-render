@@ -573,3 +573,89 @@ fn host_targets_recover_after_a_device_loss() {
         "the worker acquired host slots"
     );
 }
+
+#[test]
+fn a_host_pool_resize_and_device_loss_storm_leaks_no_slots() {
+    let mut size = PhysicalSize::new(32, 24);
+    let targets = Arc::new(MockTargets::new(size, 2));
+    let rig = spawn_rig_with_targets(targets, size, storm_options(1));
+    rig.handle.set_continuous(true);
+    let now = std::cell::Cell::new(0.0);
+
+    wait_for("the first device to render", || {
+        rig.tick(now.get());
+        now.set(now.get() + 1.0 / 120.0);
+        rig.stats().is_some_and(|stats| stats.displayed >= 1)
+    });
+
+    // Interleave host pool generations (each one an extent change) with
+    // forced device losses. The extents grow and shrink, so an import cache
+    // from a larger generation meets a smaller one and vice versa.
+    let extents = [
+        PhysicalSize::new(48, 36),
+        PhysicalSize::new(24, 18),
+        PhysicalSize::new(40, 30),
+        PhysicalSize::new(28, 20),
+        PhysicalSize::new(36, 28),
+    ];
+    for extent in extents {
+        size = extent;
+        rig.targets.resize(size);
+        rig.handle.resize(size);
+        rig.handle.set_continuous(true);
+        for _ in 0..2 {
+            rig.tick(now.get());
+            now.set(now.get() + 1.0 / 120.0);
+        }
+        // A loss requested while a previous one is still recovering
+        // legitimately reports `false`; the storm only requires that the
+        // worker keeps rebuilding and rendering.
+        let _ = rig.domain.force_device_lost();
+    }
+
+    // The storm must not have spent the recovery budget.
+    assert!(
+        rig.errors()
+            .iter()
+            .all(|error| error.code != "ERR_NSH_RENDER_RECOVERY_EXHAUSTED"),
+        "the storm exhausted recovery: {:?}",
+        rig.errors()
+    );
+
+    // Settle: a fresh device renders a clean frame at the final host extent.
+    wait_for_at_most(
+        "a clean frame at the final host extent",
+        Duration::from_secs(20),
+        || {
+            rig.tick(now.get());
+            now.set(now.get() + 1.0 / 120.0);
+            rig.targets.submissions().iter().any(|submission| {
+                submission.size == size && submission.completion.source_generation >= 2
+            })
+        },
+    );
+    let stats = rig.wait_stats("stats at the final extent", |stats| {
+        stats.target == size && stats.displayed >= 1 && stats.generation >= 2
+    });
+    assert_eq!(stats.present_mode, PresentMode::IoSurface);
+    assert_eq!(stats.readback_bytes, 0);
+    assert!(
+        rig.scene.renders.load(Ordering::SeqCst) > 0,
+        "the recovered device rendered a host target"
+    );
+    assert!(
+        rig.scene.teardowns.load(Ordering::SeqCst) >= 1,
+        "a lost generation was torn down during the storm"
+    );
+
+    rig.shutdown();
+    assert_eq!(
+        rig.targets.total_outstanding(),
+        0,
+        "the resize/loss storm leaked a host slot"
+    );
+    assert!(
+        rig.targets.acquire_calls() > 0,
+        "the storm acquired host slots"
+    );
+}

@@ -431,6 +431,23 @@ fn an_undersized_mapping_is_rejected_instead_of_panicking() {
 }
 
 #[test]
+fn an_oversized_source_frame_from_a_shrink_resize_is_rejected() {
+    // A frame rendered at the old, larger extent must not be copied into a
+    // newly shrunk target: its rows are at the old stride, so a per-row copy
+    // would shear the image. The exact-length check rejects it.
+    let size = PhysicalSize::new(4, 4);
+    let mut bytes = vec![0_u8; size.width as usize * size.height as usize * 4];
+    let stale = vec![0_u8; 8 * 6 * 4];
+    let error = write_rows(&mut bytes, size.width * 4, size, &stale, FrameFormat::Rgba8)
+        .expect_err("a source frame larger than the granted extent is an error");
+    assert_eq!(error.code, codes::INVALID_OPERATION);
+    assert!(
+        bytes.iter().all(|byte| *byte == 0),
+        "a rejected frame writes nothing into the target"
+    );
+}
+
+#[test]
 fn a_source_without_targets_presents_through_stage_one() {
     let size = PhysicalSize::new(8, 6);
     let runtime = CpuRuntime::<RedScene>::new(RenderOptions::default());

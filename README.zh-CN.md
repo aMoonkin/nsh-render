@@ -33,6 +33,8 @@
 
 `Renderer` 负责为指定视图产出 `Frame`：Apple 平台为 `IOSurface`（`Frame::Surface`），Windows 平台为共享 D3D12 纹理（`Frame::Shared`），web 平台为 CPU 像素缓冲（`Frame::Readback`）。原生平台上的 CPU 渲染器可通过框架提供的单次上传接口（macOS 使用 `nsh_render::cpu::surface`，Windows 使用 `cpu::shared`）接入，与 GPU 引擎共享同一条呈现通路。
 
+宿主也可以反向持有渲染目标（Stage 2）：当 presenter 提供目标池时，`ViewBinding::targets` 会向渲染源交付一个 `AcquiredTarget`，源可直接渲染至 `IOSurface`、共享 D3D12 纹理或映射后的 CPU 像素，并以 `TargetCompletion` 提交，而不再交付 `Frame`。`examples/minimal-source` 与 `examples/vello-source` 已接入该路径；当宿主未提供目标池时，它们自动回退到 `Frame` 通路。
+
 在职责划分上，宿主负责管理视图生命周期与 presenter；渲染源（source）全权掌控图形设备、显存资源与渲染循环（除非主动选择由宿主驱动）。通过 `components!` 宏中的 `register_renderer` 完成注册：
 
 ```rust
@@ -222,7 +224,7 @@ const Viewport = renderComponent("app.viewport", {
 
 - **暂不支持 Linux**（规划在 Phase 2）：`FrameKinds::DMA_BUF` 已在协议中声明且上游 `vendor/nsh` 已有 `nsh-platform-linux`，但尚未落地 `nsh-render-linux` 与 `Frame::DmaBuf`。
 - **暂不支持移动端**（规划在 Phase 4：先复用 IOSurface/Metal 落地 iOS，再基于 `AHardwareBuffer` 推进 Android）。
-- **严格零拷贝策略**：原生 presenter 仅接受零拷贝帧（Apple 平台为 `IOSurface`，Windows 为共享 D3D12 纹理）。GPU 源必须交付其中之一（`Frame::Surface`，或搭配自有 `TexturePool` 的 `Frame::Shared`，参考 `examples/vulkan-source`）；CPU 源必须使用 `nsh_render::cpu::surface` / `cpu::shared` 执行单次上传（报告为 `upload`）。`Frame::Readback` 仅限 web 或 `readback-frames` 测试 feature 使用，不支持导出的目标会直接报错，绝不静默回读。
+- **严格零拷贝策略**：原生 presenter 仅接受零拷贝帧（Apple 平台为 `IOSurface`，Windows 为共享 D3D12 纹理）。GPU 源必须交付其中之一（`Frame::Surface`，或搭配自有 `TexturePool` 的 `Frame::Shared`，参考 `examples/vulkan-source`）；CPU 源可使用 `nsh_render::cpu::surface` / `cpu::shared` 执行 Stage 1 的单次上传（报告为 `upload`），或在 Stage 2 宿主目标池下直接写入宿主映射的 `CpuPixels` 槽位。`Frame::Readback` 仅限 web 或 `readback-frames` 测试 feature 使用，不支持导出的目标会直接报错，绝不静默回读。
 - **起步场景词汇边界**：内置 `Scene` 已支持 flat/Lambert 网格、实例化绘制、线段、4× MSAA、HDR、预乘透明及拾取/辅助缓冲查询，但刻意不包含纹理贴图、alpha 混合、自定义多 pass 及自定义着色器。需要完整 GPU 能力时，请使用 `register_wgpu_scene` 搭配 `WgpuScene` 逃生舱。
 - **延后至上游 `vendor/nsh` 演进的能力**（Phase 3，仓库 public 后视反馈推进）：
   - **web 零拷贝**：web 端仍通过 PNG/Blob 回读上屏，需等待上游 `nsh-platform-web` 暴露 wasm 可寻址 `<canvas>` / `GPUCanvasContext`（[docs/design/web-canvas.md](docs/design/web-canvas.md) Route C）；此外每个 `WebSceneRuntime` 仍持有独立 WebGPU 设备。
@@ -271,7 +273,7 @@ scripts/verify.sh --quick  # 仅运行格式检查、clippy、单元测试与文
 scripts/check-apps.sh      # 使用 nsh 检查并打包全部四个示例应用
 ```
 
-完整的 `verify.sh` 包含 22 个步骤：代码格式化与 clippy（`-D warnings`）、workspace 单元测试与文档生成（含空目标文档检查）、demo 宿主检查、应用打包检查、facade feature 矩阵编译、Windows 与 wasm 交叉编译检查、独立 web host 检查，以及 crate 依赖方向 / 零词汇泄漏 / 可移除渲染器 / 应用禁带 `readback-frames` 守卫。`cargo test --workspace` 共包含 319 个测试用例（含多视口、resize 风暴、device-loss 风暴、Rust↔TS 协议一致性与吞吐回归套件），各步骤详细日志输出在 `target/verify/` 目录下。
+完整的 `verify.sh` 包含 22 个步骤：代码格式化与 clippy（`-D warnings`）、workspace 单元测试与文档生成（含空目标文档检查）、demo 宿主检查、应用打包检查、facade feature 矩阵编译、Windows 与 wasm 交叉编译检查、独立 web host 检查，以及 crate 依赖方向 / 零词汇泄漏 / 可移除渲染器 / 应用禁带 `readback-frames` 守卫。`cargo test --workspace` 共包含 354 个测试用例（含多视口、resize 风暴、device-loss 风暴、Rust↔TS 协议一致性与吞吐回归套件），各步骤详细日志输出在 `target/verify/` 目录下。
 
 `check-apps.sh` 会依次在 `$NSH`、`PATH` 和 `vendor/nsh/target/debug/` 中查找 NSH CLI 并对全部四个示例（`dcc-demo`、`minimal-source`、`vello-source`、`vulkan-source`）执行类型检查与打包；若均未找到则自动跳过（避免触发完整 CLI 重编）。
 

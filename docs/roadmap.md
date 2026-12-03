@@ -62,10 +62,14 @@ verified against the code: **done**, **partial**, **not started** or
     storm, soak and performance regression CI (item 14).
 - **Phase 2 — Medium term (v0.3): BYOR Stage 2 architecture & desktop
   completeness.**
-  - Implement Stage 2 host-owned render targets (`docs/design/target-handoff.md`,
-    item 16) additively via `ViewBinding::targets` on macOS and Windows first,
-    unifying pool lifecycle, removing the CPU upload copy and anchoring target
-    capability negotiation.
+  - Stage 2 host-owned render targets (`docs/design/target-handoff.md`,
+    item 16) have landed additively via `ViewBinding::targets` on macOS
+    (`MacTargetPool` + `IOSurface` + CPU `IOSurfaceLock`), Windows
+    (`WindowsTargetPool` + D3D11↔D3D12 shared textures and fences) and the
+    CPU backend (direct `TargetHandle::CpuPixels` write), with the
+    `HostTargets` adapter (per-slot import cache, MSAA resolve) and the
+    `minimal-source`/`vello-source` BYOR examples consuming them. The Linux
+    DMA-BUF presenter is the remaining Phase 2 BYOR piece.
   - Build the Linux presenter (`crates/nsh-render-linux`, item 7): portable
     GTK/`GdkMemoryTexture` readback first, followed by `Frame::DmaBuf` with
     Vulkan external memory and sync fds for full three-desktop zero-copy.
@@ -105,7 +109,7 @@ verified against the code: **done**, **partial**, **not started** or
 | 13 | Statistics, GPU timestamps, percentiles & diagnostics | P2 | **done** | Phase 1 |
 | 14 | Automated verification (stress, soak, throughput regression) | P2 | **partial** (multi-config perf baselines open) | Phase 1+ |
 | 15 | Built-in scene throughput and driven pacing | P2 | **done** | Phase 1 |
-| 16 | Host-owned render targets (Stage 2) & BYOR ecosystem | P3 | **not started** | Phase 2 / Phase 4 |
+| 16 | Host-owned render targets (Stage 2) & BYOR ecosystem | P3 | **partial** (macOS/Windows/CPU landed; Linux, web Route C & Stage 1 removal/1.0 freeze remain) | Phase 2 / Phase 3 / Phase 4 |
 | 17 | Mobile presenters (iOS and Android) | P3 | **not started** | Phase 4 |
 
 ## Target structure
@@ -471,8 +475,9 @@ names only what the source produces. `examples/vulkan-source` demonstrates
 both GPU paths, and `examples/minimal-source` / `examples/vello-source` use
 the CPU helper.
 
-**What remains.** Stage 2 host-owned targets (`docs/design/target-handoff.md`,
-item 16 — Phase 2) will remove the CPU helper's upload copy as well. On the
+**What remains.** Stage 2 host-owned targets have landed (item 16): a CPU
+source attached to a host pool writes the mapped slot directly, so the upload
+copy above is the stage 1 fallback only. On the
 web, zero-copy presentation over `GPUCanvasContext::getCurrentTexture()`
 (Route C in `docs/design/web-canvas.md`) is **deferred (upstream)** until
 `vendor/nsh` exposes a wasm-addressable canvas handle.
@@ -551,9 +556,10 @@ stays pixel-exact at any scale.
 
 **Remaining.** Per-platform capability detection beyond the wgpu format
 features (the D3D shared-texture format set and DMA-BUF modifiers), and
-wide-gamut color spaces beyond extended linear sRGB. In Phase 2, target
-capability negotiation converges onto `TargetDescription` in Stage 2
-host-owned targets (`docs/design/target-handoff.md`, item 16).
+wide-gamut color spaces beyond extended linear sRGB. Target capability
+negotiation now also travels through Stage 2's `TargetDescription`/`TargetHint`
+(`docs/design/target-handoff.md`, item 16): the host grants the shape it can
+show and the source treats it as the authority.
 
 ### 9. Picking and asynchronous queries — done
 
@@ -771,7 +777,7 @@ versus continuous, zero-copy versus readback, UI responsiveness with a busy
 GPU, CPU/GPU/memory and frame-pool high-water marks).
 
 **Today.** `scripts/verify.sh` runs a 22-step local matrix (format, clippy
-with `-D warnings`, 319 workspace tests, docs, demo host check, facade feature
+with `-D warnings`, 354 workspace tests, docs, demo host check, facade feature
 matrix, Windows and wasm cross-checks, dependency-direction and
 vocabulary-free guards, no-`readback-frames`-in-apps guard, and app packaging
 checks for all four examples). Unit and integration tests cover queue coalescing, overflow and
@@ -848,37 +854,52 @@ sorting/binning pass could merge runs at the cost of submission order.
 
 ## P3 — BYOR architecture evolution and platform reach
 
-### 16. Host-owned render targets (Stage 2) and BYOR ecosystem — not started (Phase 2 / Phase 4)
+### 16. Host-owned render targets (Stage 2) and BYOR ecosystem — partial (Phase 2 / Phase 3 / Phase 4)
 
 **Goal.** Invert presentation memory ownership from source-owned pools to
 host-owned render targets (`docs/design/target-handoff.md`), and establish
 `nsh-render` as the standard zero-copy host for external engines. A source
-acquires a `Target` from `ViewBinding::targets`, draws into the host's
-native handle (`IOSurfaceRef`, `ID3D12Resource`, `wgpu::Texture`, or — once
-upstream lands — web `GPUCanvasContext` texture), and submits completion
-with its fence and generation.
+acquires an `AcquiredTarget` from `ViewBinding::targets`, draws into the host's
+native handle (`IOSurfaceRef`, `ID3D12Resource`, mapped `CpuPixels`, or — once
+upstream lands — web `GPUCanvasContext` texture), and submits a
+`TargetCompletion` with its fence and generation.
 
-**Today.** The Stage 2 design is documented in
-`docs/design/target-handoff.md`, and the web half (Route C) is analyzed in
-`docs/design/web-canvas.md`. Today, every source owns its presentation pool:
-`examples/vulkan-source` demonstrates zero-copy `Frame::Surface` (macOS) and
-`Frame::Shared` + `TexturePool` (Windows), while `examples/minimal-source`
-and `examples/vello-source` pay one framework upload via `cpu::surface` /
-`cpu::shared`.
+**Today.** Stage 2 is implemented on macOS, Windows and the CPU backend:
+
+- **Contract** (`nsh-render-core/src/targets.rs`): `Targets`,
+  `TargetDescription`, `TargetHint`, `AcquiredTarget`, `TargetHandle`,
+  `TargetCompletion`, `TargetSync`, `TargetLease`, plus
+  `ViewBinding::targets` and `Renderer::target_hint`. The stage 1 `FrameOutlet`
+  and `Frame::Surface`/`Frame::Shared` paths remain untouched.
+- **macOS** (`MacTargetPool`): generation pools of `IOSurface` slots; a CPU
+  source maps one with `IOSurfaceLock` and writes BGRA8 rows directly. The
+  worker reports completion off the main thread through
+  `queue.on_submitted_work_done`; the coalescing mailbox presents the target
+  without the main thread ever waiting.
+- **Windows** (`WindowsTargetPool`): generation pools of D3D11 shared textures
+  and two shared fences. The D3D12 worker opens the NT handles, renders and
+  signals `produced`; the D3D11 host waits on the GPU before its copy and
+  signals `consumed`.
+- **`nsh-render-wgpu`** (`HostTargets`): a per-slot import cache keyed by
+  `(size, format, sample_count)`, rebuilt on a `pool_generation` bump; MSAA
+  renders into a cached multisampled attachment and resolves into the host's
+  single-sampled target.
+- **`nsh-render-cpu`** writes `TargetHandle::CpuPixels` directly and rejects a
+  source frame whose length is not exactly the granted extent, so a shrink
+  resize cannot copy sheared rows.
+- **Examples**: `minimal-source` and `vello-source` consume host targets when
+  a binding carries them and fall back to stage 1 otherwise.
 
 **Remaining.**
-- **Phase 2 (additive contract + native hosts):** Add `Targets`, `Target`,
-  `TargetDescription`, `TargetHandle`, `Completion` and `ViewBinding::targets`
-  in `nsh-render-core`; implement host-owned pools on macOS and Windows; wire
-  `nsh-render-wgpu` and CPU sources (direct write into host-mapped memory,
-  removing the extra upload copy); converge target capability negotiation
-  (item 8) onto `TargetDescription`.
-- **Phase 3 (deferred — upstream):** Wire WebGPU Route C
+- **Phase 2 (Linux BYOR):** build `crates/nsh-render-linux` — portable
+  GTK/`GdkMemoryTexture` readback first, then `Frame::DmaBuf` over Vulkan
+  external memory and sync fds (item 7).
+- **Phase 3 (deferred — upstream):** wire WebGPU Route C
   (`context.getCurrentTexture()`) once `vendor/nsh` exposes a wasm-addressable
   canvas handle.
-- **Phase 4 (ecosystem & 1.0):** Provide reference BYOR adapters/templates
-  for external engines (C/C++ Vulkan/Metal/DX12 via FFI, GPU Vello,
-  Bevy/custom engines), retire legacy source-owned compatibility paths after
+- **Phase 4 (ecosystem & 1.0):** provide reference BYOR adapters/templates for
+  external engines (C/C++ Vulkan/Metal/DX12 via FFI, GPU Vello, Bevy/custom
+  engines), retire the stage 1 source-owned compatibility paths after
   migration, and freeze the `1.0` bridge contract.
 
 ### 17. Mobile presenters (iOS and Android) — not started (Phase 4)
@@ -918,8 +939,9 @@ diagnostics.
    capture/reset APIs, revisioned resource cache/budget, GPU timestamps and
    storm/soak/regression CI (items 11–14).
 2. **Phase 2 (Medium term — BYOR architecture & Linux):** Stage 2 host-owned
-   render targets on macOS and Windows (item 16); Linux presenter starting
-   with GTK readback and advancing to `Frame::DmaBuf` zero-copy (item 7).
+   render targets on macOS, Windows and the CPU backend **landed** (item 16);
+   the Linux presenter starting with GTK readback and advancing to
+   `Frame::DmaBuf` zero-copy remains (item 7).
 3. **Phase 3 (Post-public — Upstream `vendor/nsh` coordination):** Revisit
    once public feedback lands: WebGPU zero-copy Route C (`nsh-platform-web`),
    Windows per-view visibility and per-window DPI (`nsh-platform-windows`).
@@ -936,8 +958,9 @@ Phase 1 has closed the built-in foundation gaps (items 8–15): instanced scene
 submission with stable geometry identity, coalescing presentation and
 pause-when-clean clocking, real picking, input and target capabilities,
 public capture/reset APIs, a revisioned resource cache, GPU profiling, and
-multi-viewport storm/soak/regression coverage. The path forward is now the
-**medium-term** Stage 2 host-owned render targets and the Linux presenter,
-then the **long-term** double-down on `nsh-render`'s real moat — a
-host-owned, zero-copy BYOR presentation bridge spanning macOS, Windows,
-Linux, web (post-public upstream) and mobile.
+multi-viewport storm/soak/regression coverage. Stage 2 host-owned render
+targets have since landed on macOS, Windows and the CPU backend, so the path
+forward is the **medium-term** Linux DMA-BUF presenter, then the **long-term**
+double-down on `nsh-render`'s real moat — a host-owned, zero-copy BYOR
+presentation bridge spanning macOS, Windows, Linux, web (post-public upstream)
+and mobile.

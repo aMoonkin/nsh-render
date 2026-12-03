@@ -73,7 +73,7 @@ impl Renderer for Vello {
                     let presented = match &binding.targets {
                         // Write Vello's rows straight into the host's mapped
                         // slot: no upload and no intermediate IOSurface.
-                        Some(targets) => present_into_targets(&loop_view, targets, &pixels),
+                        Some(targets) => present_into_targets(&loop_view, targets, size, &pixels),
                         // Stage 1: the framework's one upload.
                         None => {
                             match present_through_outlet(&binding.outlet, &loop_view, size, &pixels)
@@ -117,13 +117,25 @@ impl Renderer for Vello {
 /// slot and submits it.
 ///
 /// The host's description decides the extent and channel order. Returns
-/// `false` when the pool is busy or grants no CPU-mapped slot; the loop then
-/// simply tries again on its next pass.
-fn present_into_targets(view: &VelloView, targets: &Arc<dyn Targets>, pixels: &[u8]) -> bool {
+/// `false` when the pool is busy, grants no CPU-mapped slot, or hands out a
+/// target at an extent other than the one `pixels` was rendered for; the loop
+/// then simply tries again on its next pass.
+fn present_into_targets(
+    view: &VelloView,
+    targets: &Arc<dyn Targets>,
+    size: PhysicalSize,
+    pixels: &[u8],
+) -> bool {
     let Some(mut target) = targets.acquire() else {
         return false;
     };
-    let size = target.size();
+    // A resize between rendering and acquiring leaves the frame at the old
+    // extent: return the slot unused instead of shearing rows into the new
+    // target.
+    if target.size() != size {
+        drop(target);
+        return false;
+    }
     let format = targets.description().format;
     let written = match target.handle() {
         TargetHandle::CpuPixels {
@@ -165,8 +177,10 @@ fn present_through_outlet(
 }
 
 /// Copies tightly packed RGBA8 rows into a host slot at its stride, swapping
-/// red and blue for the `Bgra8` grant. Returns `false` for an HDR grant or an
-/// under-sized mapping, never panicking.
+/// red and blue for the `Bgra8` grant. Returns `false` for an HDR grant, a
+/// source frame whose length is not exactly this extent (a shrink-resize
+/// mismatch would shear the rows), or an under-sized mapping, never
+/// panicking.
 fn write_rows(
     bytes: &mut [u8],
     padded_bytes_per_row: u32,
@@ -190,7 +204,7 @@ fn write_rows(
     } else {
         stride * (height - 1) + tight
     };
-    if pixels.len() < source_len || bytes.len() < required {
+    if pixels.len() != source_len || bytes.len() < required {
         return false;
     }
     for y in 0..height {

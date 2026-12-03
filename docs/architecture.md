@@ -218,6 +218,9 @@ crates/nsh-render-core/src/
   event.rs            EventSink, RenderEvent
   source.rs           Renderer, FrameClock, SourceCapabilities,
                       FrameKinds, SourceView, ViewBinding, AttachedView
+  targets.rs          Targets, TargetDescription, TargetHint,
+                      AcquiredTarget, TargetHandle, TargetCompletion,
+                      TargetSync, TargetLease
   presentation.rs     PresentMode, ColorSpace, AlphaMode, FrameFormat
                       (wire values unchanged)
   stats.rs            RenderStats
@@ -243,6 +246,8 @@ crates/nsh-render-cpu/src/
   lib.rs              crate documentation and exports
   runtime.rs          CpuRuntime/CpuHandle: Runtime and ViewHandle, worker,
                       pick answers
+  runtime/targets.rs  direct writes into TargetHandle::CpuPixels (exact-extent
+                      guard, BGRA swap)
   raster.rs           the software rasteriser (meshes, shading, lines, ids,
                       on-demand depth/normal/UV buffers)
 
@@ -262,7 +267,9 @@ crates/nsh-render-wgpu/src/
   capabilities.rs     target capability preference/grant/negotiation
   neutral.rs          NeutralScene: any scene::Scene as a WgpuScene
   present/            TargetPool, TargetSlot, TargetBacking, PresenterFacts,
-                      PoolPlan/PoolDecision, readback/iosurface/shared_texture
+                      PoolPlan/PoolDecision, host.rs (HostTargets: per-slot
+                      import cache, MSAA resolve, completion),
+                      readback/iosurface/shared_texture
   gpu_profiler.rs     GpuProfiler: one timestamp query ring per target slot,
                       named pass scopes, opportunistic map collection
   texel_readback.rs   one generation's staging buffers and pending readbacks
@@ -282,9 +289,9 @@ crates/nsh-render-component/src/
                       portable key names -> Key + Modifiers
   pending.rs          PreSpawnQueue (bounded pre-spawn messages)
 
-crates/nsh-render-macos/src/    lib.rs, host.rs, view.rs, presenter.rs, mailbox.rs,
-                                capture.rs, input.rs, clock.rs
-crates/nsh-render-windows/src/  lib.rs, host.rs, presenter/{mod,stages,shared,readback}.rs,
+crates/nsh-render-macos/src/    lib.rs, host.rs, view.rs, presenter.rs, targets.rs,
+                                mailbox.rs, capture.rs, input.rs, clock.rs
+crates/nsh-render-windows/src/  lib.rs, host.rs, targets.rs, presenter/{mod,stages,shared,readback}.rs,
                                 composed.rs, clock.rs, capture.rs
 crates/nsh-render-web/src/      lib.rs (crate documentation, re-exports;
                                 empty off wasm32)
@@ -328,8 +335,9 @@ structs are generic over the source alone.
 - **The source** implements `Renderer`. It declares what it can deliver
   (`SourceCapabilities`) and who owns its clock (`FrameClock`), and it
   attaches one `SourceView` per view through `Renderer::attach`, which
-  hands it a `ViewBinding`: the view's `FrameOutlet`, its event sink, and
-  its size and scale at attach.
+  hands it a `ViewBinding`: the view's `FrameOutlet`, its event sink, its
+  size and scale at attach, and — on a host that owns one — its stage 2
+  `Targets` pool (`ViewBinding::targets`).
 - **The host** owns the view, the presenter and — for a driven source —
   the clock. It asks for the capabilities before paying for a handoff,
   reports visibility, size and scale through the `SourceView` (state, not
@@ -416,6 +424,41 @@ and an extent, and the gate's staleness rule is the library's
 bookkeeping, not the source's. `FrameGate` drops what goes backwards, so
 a frame from a superseded generation never reaches the presenter.
 
+### Host-owned targets (stage 2)
+
+Presentation memory ownership is inverted additively. A presenter that can
+offer slots attaches a `Targets` pool on `ViewBinding::targets`; a source that
+finds one acquires an `AcquiredTarget`, renders into the platform object from
+`AcquiredTarget::handle` and submits a `TargetCompletion`. Everything else —
+`FrameOutlet`, `Frame::Surface`/`Frame::Shared`, the credits and the mailbox —
+stays as the stage 1 compatibility path.
+
+- **Platform pools.** `nsh-render-macos`'s `MacTargetPool` owns a generation
+  of `IOSurface`s, maps one with `IOSurfaceLock` for a CPU source, and routes
+  a submitted target through the same outlet the stage 1 presenter drains, so
+  the coalescing mailbox and capture need no second path. A submitted target
+  stays borrowed while it waits in the mailbox; the layer never blocks.
+  `nsh-render-windows`'s `WindowsTargetPool` owns a generation of D3D11 shared
+  textures and two shared fences; the D3D12 worker opens the NT handles,
+  signals `produced`, and the D3D11 host waits on the GPU before its copy and
+  signals `consumed`.
+- **Worker adapter.** `nsh-render-wgpu` wraps the host's pool in `HostTargets`
+  inside `PresentationPool::Host`. It caches one import per slot keyed by
+  `(size, format, sample_count)`, drops the cache when `pool_generation`
+  bumps, renders through a cached multisampled attachment and resolves into
+  the host's single-sampled target. Completion is non-blocking:
+  `queue.on_submitted_work_done` reports the flight off the render path and
+  the lease returns on a later turn.
+- **CPU direct write.** `nsh-render-cpu` writes `TargetHandle::CpuPixels`
+  straight into the mapped slot at `padded_bytes_per_row` (`Bgra8` swaps red
+  and blue in place), so a CPU source pays no upload and no intermediate
+  allocation. It rejects a handle that is not CPU pixels, an HDR grant, an
+  under-sized mapping and a source frame whose length is not exactly the
+  granted extent (a stale frame from a shrink resize would shear rows).
+  `examples/minimal-source` and `examples/vello-source` consume this path;
+  without a host pool they keep the stage 1 `FrameOutlet` /
+  `cpu::surface` / `cpu::shared` route.
+
 ### The content-driven layer above the interface
 
 `Runtime` and `ViewHandle` live in `nsh-render-runtime` as the
@@ -443,13 +486,15 @@ feature (tests and the software backend), so a native presenter can never
 receive a frame it would have to copy. A GPU source that cannot export
 reports `FEATURE_UNAVAILABLE` instead of falling back.
 
-A CPU source does not construct a platform frame itself: it calls the
+A stage 1 CPU source does not construct a platform frame itself: it calls the
 framework's helper — `nsh_render::cpu::surface` on Apple,
 `nsh_render::cpu::shared` on Windows — which writes the pixels into
 presentation memory once and returns the zero-copy frame. The presenter
 reports that copy as `PresentMode::Upload` with `readbackBytes` set to the
 frame's bytes; a GPU source's frame reports `iosurface`/`sharedTexture`
-with `readbackBytes` 0.
+with `readbackBytes` 0. A CPU source attached to a stage 2 host pool skips the
+helper and writes `TargetHandle::CpuPixels` directly (see *Host-owned targets*
+above), so no upload happens at all.
 
 ### Bringing your own renderer
 

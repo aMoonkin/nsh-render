@@ -228,6 +228,21 @@ fn test_options(sample_count: u32) -> WgpuOptions {
     }
 }
 
+/// The wider bounds the resize/loss storm tests use: enough attempts that a
+/// deliberately brutal storm cannot exhaust the budget, and a short stable
+/// window (`max_backoff * 8`) so each generation that survives the storm
+/// resets it.
+fn storm_options(sample_count: u32) -> WgpuOptions {
+    WgpuOptions {
+        recovery: RecoveryOptions {
+            max_attempts: 16,
+            initial_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(10),
+        },
+        ..test_options(sample_count)
+    }
+}
+
 #[cfg(target_vendor = "apple")]
 mod apple;
 

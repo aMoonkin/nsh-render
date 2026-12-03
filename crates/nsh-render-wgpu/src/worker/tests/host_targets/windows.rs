@@ -19,6 +19,7 @@ use nsh_render_core::{
 };
 
 use super::*;
+use crate::worker::tests::support::wait_for_at_most;
 
 /// The NT-handle access rights the mock exports its textures with.
 const TEXTURE_ACCESS: u32 = DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0;
@@ -52,6 +53,8 @@ struct MockInner {
     /// Handles of replaced generations, kept open until the mock drops
     /// so an in-flight lease can still complete its open.
     retired: Mutex<Vec<HANDLE>>,
+    /// Outstanding leases per host pool generation.
+    leased: Mutex<std::collections::HashMap<u64, usize>>,
     submissions: Mutex<Vec<Submission>>,
     blocked: AtomicBool,
     acquired: AtomicUsize,
@@ -137,6 +140,7 @@ impl MockTargets {
                 }),
                 description: Mutex::new(description),
                 retired: Mutex::new(Vec::new()),
+                leased: Mutex::new(std::collections::HashMap::new()),
                 submissions: Mutex::new(Vec::new()),
                 blocked: AtomicBool::new(false),
                 acquired: AtomicUsize::new(0),
@@ -198,6 +202,19 @@ impl MockTargets {
         // SAFETY: a completed-value query on the live shared fence.
         unsafe { self.inner.produced.GetCompletedValue() >= value }
     }
+
+    /// The outstanding leases of `generation`.
+    fn outstanding(&self, generation: u64) -> usize {
+        lock(&self.inner.leased)
+            .get(&generation)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The outstanding leases of every generation.
+    fn total_outstanding(&self) -> usize {
+        lock(&self.inner.leased).values().copied().sum()
+    }
 }
 
 impl Targets for MockTargets {
@@ -217,6 +234,7 @@ impl Targets for MockTargets {
         let size = generation.size;
         let texture_handle = generation.handles[slot];
         drop(generation);
+        *lock(&self.inner.leased).entry(number).or_insert(0) += 1;
         let value = self.inner.next_value.fetch_add(1, Ordering::SeqCst);
         Some(AcquiredTarget::new(
             number,
@@ -251,6 +269,12 @@ unsafe impl Send for MockLease {}
 impl MockLease {
     /// Returns the slot to its own generation, if that slot still exists.
     fn finish(&self) {
+        {
+            let mut leased = lock(&self.inner.leased);
+            if let Some(count) = leased.get_mut(&self.generation) {
+                *count = count.saturating_sub(1);
+            }
+        }
         let mut generation = lock(&self.inner.generation);
         if generation.generation == self.generation
             && let Some(borrowed) = generation.borrowed.get_mut(self.slot)
@@ -559,4 +583,111 @@ fn a_windows_host_pool_resize_reimports_the_new_extent() {
     );
     assert!(rig.errors().is_empty(), "{:?}", rig.errors());
     rig.shutdown();
+}
+
+#[test]
+fn a_windows_resize_and_device_loss_storm_reopens_handles_without_leaking() {
+    let mut size = PhysicalSize::new(32, 24);
+    let Some(targets) = MockTargets::new(size, 2) else {
+        return;
+    };
+    let targets = Arc::new(targets);
+    let mut options = storm_options(1);
+    options.adapter = Some(targets.adapter_luid());
+    let rig = spawn_rig_with_targets(targets, size, options);
+    rig.handle.set_continuous(true);
+    let now = std::cell::Cell::new(0.0);
+
+    wait_for("the first D3D12 device to render", || {
+        rig.tick(now.get());
+        now.set(now.get() + 1.0 / 120.0);
+        rig.stats().is_some_and(|stats| stats.displayed >= 1)
+    });
+
+    // Interleave host generations (each one a fresh set of D3D11 shared
+    // textures) with forced D3D12 device losses, so the worker must re-open
+    // the NT handles of a new extent on a fresh device every round.
+    let extents = [
+        PhysicalSize::new(48, 36),
+        PhysicalSize::new(24, 18),
+        PhysicalSize::new(40, 30),
+        PhysicalSize::new(28, 20),
+        PhysicalSize::new(36, 28),
+    ];
+    for extent in extents {
+        size = extent;
+        rig.targets.resize(size);
+        rig.handle.resize(size);
+        rig.handle.set_continuous(true);
+        for _ in 0..2 {
+            rig.tick(now.get());
+            now.set(now.get() + 1.0 / 120.0);
+        }
+        // `false` means the previous loss is still recovering; the storm
+        // only requires that the worker keeps rebuilding and rendering.
+        let _ = rig.domain.force_device_lost();
+    }
+
+    assert!(
+        rig.errors()
+            .iter()
+            .all(|error| error.code != "ERR_NSH_RENDER_RECOVERY_EXHAUSTED"),
+        "the storm exhausted recovery: {:?}",
+        rig.errors()
+    );
+
+    // Settle: a fresh device renders at the final host extent.
+    wait_for_at_most(
+        "a clean frame at the final host extent",
+        Duration::from_secs(20),
+        || {
+            rig.tick(now.get());
+            now.set(now.get() + 1.0 / 120.0);
+            rig.targets.submissions().iter().any(|submission| {
+                submission.size == size && submission.completion.source_generation >= 2
+            })
+        },
+    );
+    let stats = rig.wait_stats("stats at the final extent", |stats| {
+        stats.target == size && stats.displayed >= 1 && stats.generation >= 2
+    });
+    assert_eq!(stats.present_mode, PresentMode::SharedTexture);
+    assert_eq!(stats.readback_bytes, 0);
+
+    // The final frame's produced value crossed the D3D12 -> D3D11 fence on
+    // the recovered device, on a texture opened from the final generation.
+    let last = rig
+        .targets
+        .submissions()
+        .iter()
+        .filter(|submission| submission.size == size)
+        .filter_map(|submission| match submission.completion.sync {
+            TargetSync::FenceValue(value) => Some(value),
+            _ => None,
+        })
+        .max()
+        .expect("a produced fence value at the final extent");
+    wait_for("the recovered device's produced fence", || {
+        rig.targets.produced_reaches(last)
+    });
+    assert!(
+        rig.scene.teardowns.load(Ordering::SeqCst) >= 1,
+        "a lost generation was torn down during the storm"
+    );
+
+    rig.shutdown();
+    assert_eq!(
+        rig.targets.outstanding(1),
+        0,
+        "the first host generation drained"
+    );
+    assert_eq!(
+        rig.targets.total_outstanding(),
+        0,
+        "the resize/loss storm leaked a host slot"
+    );
+    assert!(
+        rig.targets.acquire_calls() > 0,
+        "the storm acquired host slots"
+    );
 }

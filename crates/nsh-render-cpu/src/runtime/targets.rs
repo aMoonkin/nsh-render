@@ -18,9 +18,10 @@ use nsh_render_core::{
 /// `padded_bytes_per_row`, which may exceed the tightly packed width.
 ///
 /// A handle that is not CPU pixels, an HDR format the 8-bit rasteriser
-/// cannot fill, or storage too small for the granted extent is reported as
-/// an error. The caller then returns the slot unused and falls back to stage
-/// 1 rather than panicking on an under-sized mapping.
+/// cannot fill, a source frame of any extent other than the granted one, or
+/// storage too small for the granted extent is reported as an error. The
+/// caller then returns the slot unused and falls back to stage 1 rather than
+/// panicking or copying sheared rows out of a stale buffer.
 pub(crate) fn write_pixels_into_target(
     target: &mut AcquiredTarget,
     pixels: &[u8],
@@ -73,13 +74,16 @@ pub(crate) fn write_rows(
     let source_len = tight.checked_mul(height).ok_or_else(|| {
         RenderError::new(codes::INVALID_OPERATION, "the source frame overflows usize")
     })?;
-    if pixels.len() < source_len {
+    // The source must describe exactly this extent. A larger buffer is a
+    // stale frame from a shrink resize: copying its rows would shear the
+    // image (each row at the old, larger stride), so an over-sized source is
+    // rejected alongside an under-sized one.
+    if pixels.len() != source_len {
         return Err(RenderError::new(
             codes::INVALID_OPERATION,
             format!(
-                "the source frame holds {} bytes, {} required",
-                pixels.len(),
-                source_len
+                "the source frame holds {} bytes, exactly {source_len} required",
+                pixels.len()
             ),
         ));
     }

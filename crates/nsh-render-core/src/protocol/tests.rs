@@ -169,18 +169,21 @@ fn the_typescript_declarations_are_in_sync() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ts/render-component.ts");
     let source =
         std::fs::read_to_string(path).unwrap_or_else(|error| panic!("cannot read {path}: {error}"));
+    // Normalize CRLF checkouts on Windows (`core.autocrlf = true`) so the
+    // parity check compares the generated block rather than host line endings.
+    let normalized = source.replace("\r\n", "\n");
     assert_eq!(
-        source.matches(TYPESCRIPT_BEGIN_MARKER).count(),
+        normalized.matches(TYPESCRIPT_BEGIN_MARKER).count(),
         1,
         "{path} must embed exactly one generated block"
     );
     assert_eq!(
-        source.matches(TYPESCRIPT_END_MARKER).count(),
+        normalized.matches(TYPESCRIPT_END_MARKER).count(),
         1,
         "{path} must close exactly one generated block"
     );
     assert!(
-        source.contains(&typescript_declarations()),
+        normalized.contains(&typescript_declarations()),
         "{path} is out of sync with nsh-render-core::protocol::typescript_declarations()"
     );
 }

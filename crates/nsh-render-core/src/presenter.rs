@@ -526,11 +526,19 @@ impl FrameDelivery {
 /// ordering the gate observes — and with the generation last reported
 /// through [`Self::set_generation`] (0 until then). A source never numbers
 /// its own frames.
+///
+/// An outlet is cheap to clone. The clone shares the sink, the release
+/// ledger, the serial and the generation, so a host that presents from two
+/// places — its stage 1 frame path and a stage 2 target pool that submits
+/// into the same view — still stamps one serial order and one ledger. Two
+/// independently constructed outlets would number their deliveries apart
+/// and could make the gate drop a current frame as stale.
+#[derive(Clone)]
 pub struct FrameOutlet {
     sink: FrameSink,
     ledger: Arc<ReleaseLedger>,
-    serial: AtomicU64,
-    generation: AtomicU64,
+    serial: Arc<AtomicU64>,
+    generation: Arc<AtomicU64>,
     credits: usize,
 }
 
@@ -555,8 +563,8 @@ impl FrameOutlet {
         Self {
             sink,
             ledger: Arc::new(ReleaseLedger::default()),
-            serial: AtomicU64::new(0),
-            generation: AtomicU64::new(0),
+            serial: Arc::new(AtomicU64::new(0)),
+            generation: Arc::new(AtomicU64::new(0)),
             credits,
         }
     }

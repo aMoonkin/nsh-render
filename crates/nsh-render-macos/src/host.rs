@@ -14,7 +14,7 @@ use nsh_platform_macos::{
 use nsh_render_component::{CaptureRequest, HostProp, forward_event, gated_frame_sink};
 use nsh_render_core::{
     AlphaMode, AttachedView, ColorSpace, Frame, FrameDelivery, FrameOutlet, RenderEvent,
-    RenderUpdate, Renderer, ViewBinding,
+    RenderUpdate, Renderer, Targets, ViewBinding,
     protocol::{CaptureCommand, commands},
 };
 use objc2_core_foundation::{CFRetained, CGRect};
@@ -25,6 +25,7 @@ use serde_json::Value as JsonValue;
 use crate::clock;
 use crate::mailbox::CoalescingMailbox;
 use crate::presenter::MainThreadPresenter;
+use crate::targets::MacTargetPool;
 use crate::view::{NativeRenderView, NativeRenderViewIvars, extent, resize};
 
 /// One delivery queued for the main queue, with the surface it shows kept
@@ -75,6 +76,9 @@ pub(crate) struct MacHost {
     view: Retained<NativeRenderView>,
     attached: AttachedView,
     presenter: MainThreadPresenter,
+    /// The host-owned slots a stage 2 source renders into; torn down with
+    /// the host so a late acquire hands out nothing.
+    targets: MacTargetPool,
     /// Queued frames waiting for the main queue; drained on drop, so a
     /// torn-down component releases every delivery (and its slot) at once.
     mailbox: Arc<CoalescingMailbox<QueuedDelivery>>,
@@ -155,16 +159,28 @@ impl MacHost {
             }
         });
         let (size, scale) = extent(&view);
+        // The outlet's credits are the depth of the pool the backend
+        // builds, so a pushing source's backpressure matches it.
+        let outlet = FrameOutlet::with_credits(frame_sink, source.outlet_credits());
+        // The pool submits through a clone of the view's outlet, so a
+        // target takes the same serial order and ledger as a stage 1 frame.
+        let targets = MacTargetPool::new(
+            source.target_hint(),
+            capabilities,
+            size,
+            outlet.clone(),
+            presenter.alive.clone(),
+        );
+        let binding_targets: Arc<dyn Targets> = Arc::new(targets.clone());
         let attached = source.attach(ViewBinding {
-            // The outlet's credits are the depth of the pool the backend
-            // builds, so a pushing source's backpressure matches it.
-            outlet: FrameOutlet::with_credits(frame_sink, source.outlet_credits()),
+            outlet,
             events: event_sink,
             size,
             scale,
-            targets: None,
+            targets: Some(binding_targets),
         });
         view.ivars().view.replace(Some(attached.view.clone()));
+        view.ivars().targets.replace(Some(targets.clone()));
         view.ivars().updates.replace(attached.updates.clone());
         view.ivars()
             .self_weak
@@ -181,6 +197,7 @@ impl MacHost {
             view,
             attached,
             presenter,
+            targets,
             mailbox,
         }
     }
@@ -189,6 +206,9 @@ impl MacHost {
 impl Drop for MacHost {
     fn drop(&mut self) {
         self.presenter.alive.store(false, Ordering::Release);
+        // No later acquire hands out a slot, and a target submitted while
+        // the host tears down is released instead of presented.
+        self.targets.shutdown();
         // A frame still queued for the main queue is dropped, not
         // presented: its surface retention and its target slot are
         // released with it.
@@ -196,6 +216,9 @@ impl Drop for MacHost {
         // The clock goes first: no link fires and no notification reaches
         // the view after this.
         self.view.ivars().clock.replace(None);
+        // The view's pool reference goes with the host, so a view that
+        // outlives its component retains no slots.
+        self.view.ivars().targets.replace(None);
         // The window-key observers go next: no late focus or cancel can
         // reach the source after its view's shutdown.
         self.view.observe_window_key_status(None);

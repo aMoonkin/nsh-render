@@ -23,6 +23,7 @@ mod host;
 mod input;
 mod mailbox;
 mod presenter;
+mod targets;
 mod view;
 
 /// Registers a renderer as an NSH native component: every mounted view

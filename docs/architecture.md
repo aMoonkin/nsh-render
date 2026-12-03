@@ -220,7 +220,8 @@ crates/nsh-render-core/src/
                       (wire values unchanged)
   stats.rs            RenderStats
   error.rs            RenderError
-  protocol.rs         events/props/codes, stats_json, error_json
+  protocol.rs         events/props/commands/codes, stats_json, error_json,
+                      typescript_declarations (Rust<->TS parity tested)
 
 crates/nsh-render-runtime/src/
   lib.rs              re-exports only
@@ -230,20 +231,24 @@ crates/nsh-render-runtime/src/
   readback.rs         ReadbackRequest/Result, MAX_READBACK_BYTES
 
 crates/nsh-render-scene/src/
-  lib.rs              Scene, View, Frame (draw list), Mesh, Material,
-                      Shading, Lines, Light, Draw, DrawId, Pick, PickId,
-                      PickResult
+  lib.rs              Scene, View, Frame (single & instanced draw list),
+                      Mesh (id-keyed, optional UVs), Material, Shading,
+                      Lines, Light, Draw, DrawId, Pick, PickId, PickKind,
+                      PickChannels, PickQuery, PickResult,
+                      SelectionCoordinator
 
 crates/nsh-render-cpu/src/
   lib.rs              crate documentation and exports
   runtime.rs          CpuRuntime/CpuHandle: Runtime and ViewHandle, worker,
                       pick answers
-  raster.rs           the software rasteriser (meshes, shading, lines, ids)
+  raster.rs           the software rasteriser (meshes, shading, lines, ids,
+                      on-demand depth/normal/UV buffers)
 
 crates/nsh-render-scene-wgpu/src/
-  lib.rs              SceneRenderer: pipelines, depth, per-draw storage
-                      records, instanced batching, on-demand id target,
-                      id-keyed mesh cache; raw wgpu handles only
+  lib.rs              SceneRenderer: pipelines (1x & MSAA), depth, per-draw
+                      storage records, instanced batching, on-demand id and
+                      depth/normal/UV targets, id-keyed mesh cache; raw wgpu
+                      handles only
   neutral.wgsl        one vertex path per primitive, shading and id entries
 
 crates/nsh-render-wgpu/src/
@@ -281,20 +286,24 @@ crates/nsh-render-windows/src/  lib.rs, host.rs, presenter/{mod,stages,shared,re
                                 composed.rs, clock.rs, capture.rs
 crates/nsh-render-web/src/      lib.rs (crate documentation, re-exports;
                                 empty off wasm32)
+                                borrow.rs (re-entrancy-safe RefCell borrow
+                                helper for rAF ticks)
+                                png.rs (portable RGBA PNG encoder with
+                                premultiplied/opaque alpha handling)
                                 presenter.rs (WebPresenter: attach and
                                 attach_erased, rAF clock, visibility, resize,
                                 scale, rate cap, shutdown, PNG-bytes
-                                presentation)
+                                presentation, queued capture)
                                 components.rs (Components: the source table
                                 and finish; RenderHost: the TSX-mounted
-                                class, props, pointer input, pre-start
-                                replay, events)
+                                class, props, pointer/key/text/focus/pinch
+                                input, pre-start replay, events)
                                 recovery.rs (the pure device-recovery policy
                                 and phase, shared with the host tests)
                                 runtime.rs (renderer feature: WebSceneRuntime,
                                 PlainWebScene, the per-view worker, readback
-                                slots, stats, lazy acquisition and
-                                device.lost recovery)
+                                slots, WebGPU picking, stats, lazy acquisition
+                                and device.lost recovery)
 ```
 
 ## Frame sources
@@ -816,7 +825,9 @@ Events: `deviceReady`, `deviceRecovered`, `targetChanged`,
 Props interpreted by the host: `paused`, `frameRate`, `renderScale`.
 Commands the host interprets: `reset`, `recover`, `capture` (they are the
 `HOST_COMMANDS` list in `protocol.rs`; every other command and input is
-forwarded to the scene). A capture answers with one `captureReady` carrying
+forwarded to the scene). A capture asks an idle/on-demand source for a
+frame through the non-destructive `SourceView::request_frame` hook (never
+triggering a device rebuild) and answers with one `captureReady` carrying
 PNG bytes or the written path.
 `renderScale` is clamped to `0.25..=2.0`; the physical extent is
 `round(logical × display_scale × render_scale)` and the effective scale a
@@ -841,10 +852,12 @@ Error codes: `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`,
 `rendered`, `skippedInvisible`, `skippedCapped`, `skippedBusy`,
 `tickTimestamp`, `tickInterval`, `effectiveRate`, `presentMode`,
 `generation`, `targetWidth`, `targetHeight`, `targetBytes`, `poolSlots`,
-`poolInFlight`, `readbackBytes`, `sceneReadbackBytes`, `cacheBytes`,
-`updateMs`, `updateMsMax`, `encodeMs`, `encodeMsMax`, `encodeMsP95`, `gpuMs`,
-`gpuMsMax`, `gpuMsP95`, `presentMs`, `presentMsMax`, `presentMsP95`,
-`slotCycleMs`, `slotCycleMsMax`, `renderScale`. `readbackBytes` is the
+`poolInFlight`, `presentSkipped`, `presentSkippedNotReady`,
+`presentSkippedCompositor`, `readbackBytes`, `sceneReadbackBytes`,
+`cacheBytes`, `updateMs`, `updateMsMax`, `encodeMs`, `encodeMsMax`,
+`encodeMsP95`, `gpuMs`, `gpuMsMax`, `gpuMsP95`, `presentMs`,
+`presentMsMax`, `presentMsP95`, `slotCycleMs`, `slotCycleMsMax`,
+`renderScale`. `readbackBytes` is the
 presentation copy (0 on a zero-copy path); `sceneReadbackBytes` counts the
 scene's own pick and auxiliary copies. `presentMode` is `iosurface`,
 `sharedTexture`, `dmaBuf`, `upload` or `readback`; the target format is
@@ -994,9 +1007,10 @@ source's PNG frames.
 An example under `examples/` is an NSH application and a Rust crate at once.
 `cargo check` sees only the crate: it does not know that the crate needs a
 `#[native_module]` (the app contract), nor that the TSX has to import and
-bundle. `scripts/check-apps.sh` runs `nsh check` and `nsh build` on both
-examples, and `scripts/verify.sh` calls it, so an app that would not start
-fails before a push rather than at run time.
+bundle. `scripts/check-apps.sh` runs `nsh check` and `nsh build` on all four
+examples (`dcc-demo`, `minimal-source`, `vello-source`, `vulkan-source`),
+and `scripts/verify.sh` calls it, so an app that would not start fails
+before a push rather than at run time.
 
 `components!` emits its registration entries for macOS, Windows and the web.
 On any other target nothing uses the application's own items, and `clippy -D

@@ -1,8 +1,8 @@
 # Phase 1 Implementation Plan (v0.2)
 
-Status: active execution plan.
+Status: **completed** (landed on `phase-1/dcc-foundation`; verified with `scripts/verify.sh` 22/22, `soak -- --ignored`, `golden`, and all wgpu parity/throughput/regression suites).
 
-This document specifies the complete engineering plan for **Phase 1** of
+This document records the engineering specification executed for **Phase 1** of
 [docs/roadmap.md](../roadmap.md): closing the gaps in the built-in DCC
 rendering foundation without modifying upstream `vendor/nsh`.
 

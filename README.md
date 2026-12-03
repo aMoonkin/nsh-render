@@ -111,10 +111,11 @@ frame back.
 - **Small.** Six methods across two traits (three on `Renderer`, three on
   `SourceView`), two structs and one registration. No serial, no generation, no
   id, no platform cfg. `set_visible`, `resize` and `shutdown` are required
-  because they gate production; `id` and the loop refinements (`set_continuous`,
-  `set_frame_rate`, `set_scale_factor`) are defaults the library already answers
-  better. `examples/minimal-source` runs this shape end to end against a CPU
-  gradient on macOS, Windows and the web.
+  because they gate production; `id`, loop refinements (`set_continuous`,
+  `set_frame_rate`, `set_scale_factor`, `set_render_scale`) and non-destructive
+  control hooks (`request_frame`, `reset`, `recover`) all have safe defaults.
+  `examples/minimal-source` runs this shape end to end against a CPU gradient
+  on macOS, Windows and the web.
 - **Past a fixture.** `examples/vello-source` rasterises a vector scene on the
   CPU with `vello_cpu`. `examples/vulkan-source` brings a real Vulkan device
   (its own instance, pipeline and offscreen image) and delivers frames from its
@@ -147,10 +148,11 @@ frame back.
 
 A scene receives ordered updates (props, commands, animation and input) and,
 once per frame, describes what to draw: a clear color, one camera, one
-directional light, triangle meshes with a flat or lambert material, and line
-segments. `Frame::draw` returns a `DrawId`, `Frame::pick(position)` records a
-pick and returns the id the frame assigned, and the answer arrives in
-`Scene::picked`.
+directional light, triangle meshes (single draws or `Frame::draw_instanced`)
+with a flat or lambert material, and line segments. `Frame::draw` returns a
+`DrawId`; `Frame::pick`, `Frame::pick_hover`, `Frame::pick_box` and
+`Frame::pick_query` (optional on-demand depth, normal and UV buffers) record
+asynchronous picks whose answers arrive in `Scene::picked`.
 
 ```rust
 use nsh_render::prelude::*;
@@ -193,38 +195,36 @@ impl Scene for MyScene {
 }
 ```
 
-Implement `Scene`, then register it on both native platforms with one
+Implement `Scene`, then register it across macOS, Windows and the web with one
 `components!` body at the crate's root:
 
 ```rust
 nsh_render::components!(fn register(components: &nsh_render::Components) {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let mut options = RenderOptions::default();
-        options.sample_count = 4; // a request; the backend may grant less
+    let mut options = RenderOptions::default();
+    options.sample_count = 4; // granted when the adapter supports it; otherwise downgraded explicitly
 
-        nsh_render::register_scene(components, "app.viewport", options, MyScene::new);
-    }
+    nsh_render::register_scene(components, "app.viewport", options, MyScene::new);
 });
 ```
 
 The macro stamps the two per-platform `#[native_components(...)]` entries the
 generated hosts call and a web entry the crate's `#[native_module]` calls; the
-application names no `nsh-platform-*` crate and imports nothing extra;
-`nsh-core` is already its dependency for `#[native_module]`. The scene
-registration is native-only (`register_scene` has no web arm yet), so it sits
-under the `#[cfg]`; the demo's web path is its own `WebHost` class.
+application names no `nsh-platform-*` crate and imports nothing extra
+(`nsh-core` is already its dependency for `#[native_module]`). On the web,
+`register_scene` wraps the scene in a lazily initialized WebGPU runtime, so one
+un-`cfg`'d registration compiles on every target.
 
 ### Mounting it from TSX
 
 The TSX side declares the viewport with
 `renderComponent("app.viewport", { props, events })` from
-`ts/render-component.ts`. That helper adds the host's own props (`paused`,
-`frameRate`) and events (`deviceReady`, `deviceRecovered`,
-`overloadRecovered`, `targetChanged`, `frameStats`, `error`) to the list, so the
-shared protocol is written once instead of in every application.
-`examples/dcc-demo` uses this mode end to end; the `nsh check` and `nsh build`
-commands type-check and bundle it.
+`ts/render-component.ts`. That helper merges the host's three props (`paused`,
+`frameRate`, `renderScale`), seven events (`deviceReady`, `deviceRecovered`,
+`overloadRecovered`, `targetChanged`, `frameStats`, `captureReady`, `error`)
+and three typed host commands (`reset`, `recover`, `capture`) — generated from
+and verified against `nsh-render-core/src/protocol.rs` so Rust and TypeScript
+never drift. `examples/dcc-demo` uses this mode end to end; `scripts/check-apps.sh`
+type-checks and bundles all four examples with the NSH CLI.
 
 A bring-your-own-renderer viewport mounts on the web too. Pass `module`, the app
 set's specifier, and import that set once for its side effect, so a packaged
@@ -288,13 +288,18 @@ their loops still running. The composition run also found Qt's rounded clip
 rectangular, and showed that a Tauri webview does tint native content — focus,
 not blending, is what splits there.
 
-### 4. Where this crate is not the fastest
+### 4. Where the benchmark found bottlenecks (and what Phase 1 fixed)
 
-The scene vocabulary costs 8–20 µs per draw against 146–151 ns for the wgpu
-stacks, because it clones and re-keys the mesh for every draw: a 60 Hz frame
-holds 1,024 cubes from a pushing source or 56 from a driven one, against egui's
-90,109. The seam is not the bottleneck; the renderer and the driven presenter
-are, and both are measured in the report rather than assumed.
+In the published six-stack run, the starter scene vocabulary cost 8–20 µs per
+draw against 146–151 ns for the direct wgpu stacks because it hashed meshes on
+every draw and issued one unbatched uniform bind per draw (1,024 cubes at 60 Hz
+pushing, 56 driven, against egui's 90,109). Phase 1 subsequently replaced that
+path with `Mesh::id()` caching, flat 96-byte storage records, contiguous
+instanced batching, non-blocking macOS mailbox hand-off and direct completion
+wakes (`crates/nsh-render-wgpu/tests/bench_regression.rs` now records 10,000
+same-mesh draws in one instanced call at ~0.1–0.2 µs per draw on macOS; the
+cross-stack report keeps the original pre-Phase-1 run until `nsh-bench` is
+re-measured across all six stacks).
 
 The method, the per-stack composition matrix, the latency figures and the
 threats to validity are in [the
@@ -303,54 +308,71 @@ every run are in [nsh-bench](https://github.com/aMoonkin/nsh-bench).
 
 ## Platforms
 
-- **macOS.** The wgpu backend renders with Metal into retained IOSurfaces shown
-  as the layer's contents. Each view has its own `CADisplayLink` with visibility
-  scheduling and frame-rate caps. A target that cannot be an IOSurface is an
-  error; a CPU source's pixels are uploaded by the framework (`upload`).
-- **Windows.** The wgpu backend renders with D3D12 into shared textures
-  composited through a DirectComposition visual. A paint-gated clock paces the
-  worker. A target that cannot be a shared texture is an error; a CPU source's
-  pixels are uploaded by the framework (`upload`).
+- **macOS.** The wgpu backend renders with Metal into retained IOSurfaces (SDR
+  BGRA8 or HDR `Rgba16Float`, with optional 4× MSAA resolve and premultiplied
+  alpha) handed to `CALayer.contents` through a non-blocking coalescing
+  mailbox. Each view has its own `CADisplayLink` with visibility scheduling,
+  pause-when-clean clocking and frame-rate caps. A target that cannot be an
+  IOSurface is an error; a CPU source's pixels are uploaded by the framework
+  (`upload`).
+- **Windows.** The wgpu backend renders with D3D12 into shared textures (SDR or
+  HDR `R16G16B16A16_FLOAT` scRGB, with 4× MSAA resolve and premultiplied alpha)
+  composited through a DirectComposition visual with bounded device-loss
+  recovery. A paint-gated clock paces the worker. A target that cannot be a
+  shared texture is an error; a CPU source's pixels are uploaded by the
+  framework (`upload`).
 - **Web.** The scene vocabulary renders with WebGPU into an offscreen target
-  read back as PNG bytes shown through a Blob URL. The host is the same renderer
-  interface the native platforms use — a `RuntimeSource` handed to a presenter
-  written against the core alone, driven by a `requestAnimationFrame` clock. A
-  bare `Renderer` crosses the same presenter. The app's `components!`
-  registration reaches the crate's `#[native_module]`, and `renderComponent`
-  mounts each view through the `RenderHost` class and an `<Image>`.
-- **Tests.** The `nsh-render-cpu` software rasteriser draws the same scene
-  vocabulary.
+  read back as PNG bytes shown through a Blob URL, with lazy `register_scene`
+  initialization, `device.lost` automatic recovery and real WebGPU picking /
+  auxiliary buffer queries. Both built-in scenes and bare `Renderer` sources
+  cross the same core presenter driven by `requestAnimationFrame`, mounted by
+  `renderComponent` through `RenderHost` and `<Image>`.
+- **Tests.** The `nsh-render-cpu` software rasteriser draws and picks the same
+  scene vocabulary deterministically without a GPU.
 
-Input is pointer, modifiers and keyboard, plus trackpad pinch on macOS; there is
-no text input. Runtime picking, `frameStats` statistics, device-loss recovery
-and PNG capture work on the native platforms.
+Input covers pointers (hover, enter/leave, multi-button chords, capture, pen
+pressure/tilt and multi-touch), modifiers, portable keyboard mapping, scroll,
+pinch/rotation, focus, text/IME (`NSTextInputClient` on macOS, command payloads
+on Windows and web) and camera-generation tags. Runtime picking (point, hover,
+box select, on-demand depth/normal/UV), `frameStats` (including opportunistic
+GPU timestamps and p95 percentiles), revisioned shared resource caching with
+memory budgets, device-loss recovery and zero-copy-safe PNG capture work across
+macOS, Windows and the web.
 
 ## Limitations
 
-- No Linux presenter. `FrameKinds::DMA_BUF` is declared; no `Frame` carries one
-  and nothing presents it.
-- No mobile targets.
-- Native presenters show zero-copy frames only: an IOSurface on Apple platforms,
-  a shared D3D12 texture on Windows. A GPU source must hand over one of those
-  (`Frame::Surface`, or `Frame::Shared` with its own `TexturePool`);
-  `examples/vulkan-source` demonstrates both. A CPU source uses
-  `nsh_render::cpu::surface` / `cpu::shared`, the framework's one upload,
-  reported as `upload`. `Frame::Readback` exists only on the web or under the
-  test-only `readback-frames` feature, and a target that cannot export is an
-  error, never a silent readback.
-- The scene vocabulary is small. No MSAA (a 4x request is granted 1x and
-  reported as a downgrade), textures, blending, multiple passes or custom
-  shaders. `register_wgpu_scene` with a `WgpuScene` is the escape hatch.
-- Performance is published for one machine, one scene and six stacks ([the
-  report](docs/design/render-integration-benchmark-results.md));
-  `scripts/verify.sh` is still the correctness check.
-- Visibility is a domain-wide paint gate: a covered viewport keeps rendering
-  while its domain paints. A composed viewport does not rebuild its device after
-  a device loss.
-- On web every scene viewport gets its own WebGPU device and every frame is
-  presented as a PNG readback. There is no id pass, so picks are answered empty
-  and the demo selects through its own CPU-side approximation, and a lost device
-  is not yet rebuilt (the "web device-loss recovery" follow-up).
+- **No Linux presenter yet** (planned for Phase 2). `FrameKinds::DMA_BUF` is
+  declared, and upstream `vendor/nsh` ships `nsh-platform-linux`, but no
+  `nsh-render-linux` crate or `Frame::DmaBuf` variant exists yet.
+- **No mobile targets yet** (planned for Phase 4: iOS via IOSurface/Metal, then
+  Android via `AHardwareBuffer`).
+- **Native presenters are strictly zero-copy:** Apple platforms accept
+  `Frame::Surface` (IOSurface), Windows accepts `Frame::Shared` (shared D3D12
+  texture with `TexturePool`); `examples/vulkan-source` demonstrates both. CPU
+  sources use `nsh_render::cpu::surface` / `cpu::shared` (the framework's
+  single upload, reported as `upload`). `Frame::Readback` exists only on the
+  web or under the test-only `readback-frames` feature, and a native target
+  that cannot export fails explicitly instead of silently reading back.
+- **Starter scene vocabulary scope:** supports flat/Lambert meshes, instanced
+  draws, lines, 4× MSAA, HDR, premultiplied alpha and picking/aux queries —
+  deliberately no textures, blending, multiple custom passes or custom shaders.
+  `register_wgpu_scene` with a `WgpuScene` is the escape hatch.
+- **Deferred upstream (`vendor/nsh`) capabilities** (Phase 3, post-public):
+  - **Web zero-copy:** web still presents via PNG/Blob readback until
+    `nsh-platform-web` exposes a wasm-addressable `<canvas>` /
+    `GPUCanvasContext` (Route C in
+    [docs/design/web-canvas.md](docs/design/web-canvas.md)). Each
+    `WebSceneRuntime` also owns its own WebGPU device.
+  - **Windows visibility & multi-monitor DPI:** Windows visibility is a
+    domain-wide paint gate (covered viewports keep rendering while their domain
+    paints), and window DPI is read from the process's first visible window
+    until `nsh-platform-windows` provides per-view visibility callbacks and
+    per-window scale in `Placement`.
+- **Cross-stack benchmark scope:** the published six-stack comparison covers
+  one machine per platform and predates the Phase 1 scene/pacing speedups
+  ([the report](docs/design/render-integration-benchmark-results.md));
+  `crates/nsh-render-wgpu/tests/bench_regression.rs` guards the Phase 1
+  draw-submission budget in CI.
 
 ## Running the demo
 
@@ -399,27 +421,35 @@ the vendored CLI (`0.2.129` today).
 ```sh
 scripts/verify.sh          # the full local matrix, 22 steps
 scripts/verify.sh --quick  # fmt, clippy, tests and docs only
-scripts/check-apps.sh      # nsh check and nsh build for both examples
+scripts/check-apps.sh      # nsh check and nsh build for all four examples
 ```
 
 `verify.sh` runs formatting, clippy with `-D warnings`, the workspace tests, the
-docs build, the demo host check, the facade feature matrix, the Windows and wasm
-cross-checks, the dependency-direction check and the app check. A full run is 22
-steps, and `cargo test --workspace` reports 184 tests. Each step logs under
-`target/verify/`.
+docs build (including empty-target doc checks), the demo host check, the app
+check, the facade feature matrix, the Windows and wasm cross-checks, the
+standalone web host check, the dependency-direction / vocabulary-free /
+renderer-removable guards and the no-`readback-frames`-in-apps guard. A full run
+is 22 steps, and `cargo test --workspace` runs 319 tests (including
+multi-viewport, resize-storm, loss-storm, Rust↔TS protocol parity and
+throughput regression suites). Each step logs under `target/verify/`.
 
-The app check type-checks and bundles both examples with the NSH CLI. It finds
+The app check type-checks and bundles all four examples (`dcc-demo`,
+`minimal-source`, `vello-source`, `vulkan-source`) with the NSH CLI. It finds
 the CLI in `$NSH`, on `PATH` or in `vendor/nsh/target/debug/`, and skips when
 there is none, because building the vendored CLI is a Rust build of its own.
 
-### Headless rendering tests
+### Headless rendering, parity and stress tests
 
-The rendering tests need no window:
+The rendering, parity and stress tests need no window:
 
 ```sh
-cargo test -p nsh-render-cpu --test golden           # the software backend against a committed image
-cargo test -p nsh-render-wgpu --test neutral_parity  # wgpu and the software backend draw the same scene
-cargo test -p nsh-render-wgpu --test pick_parity     # both backends pick the same draw
+cargo test -p nsh-render-cpu --test golden              # software backend against committed golden image
+cargo test -p nsh-render-wgpu --test neutral_parity     # wgpu and software backend draw the same scene
+cargo test -p nsh-render-wgpu --test pick_parity        # point, hover, box, depth, normal and UV pick parity
+cargo test -p nsh-render-wgpu --test line_pick_parity   # line occlusion across CPU, 1x wgpu and 4x MSAA
+cargo test -p nsh-render-wgpu --test msaa_pick          # 4x MSAA render and auxiliary pick channels
+cargo test -p nsh-render-wgpu --test bench_regression   # 1,000 / 10,000 draw batching and CPU budget
+cargo test -p nsh-render-wgpu --test soak -- --ignored  # opt-in multi-viewport soak test
 ```
 
 After an intentional rendering change, regenerate the image with
@@ -466,7 +496,8 @@ GitHub Actions runs this matrix on every pull request and every push to `main`.
 The Linux and Windows jobs run `scripts/verify.sh --quick --portable` and the
 native Windows check on hosted runners; the macOS half (the workspace tests
 against a real Metal device, the macOS presenter and the full clippy pass) runs
-on a self-hosted runner.
+on a self-hosted runner, which also exposes an opt-in `workflow_dispatch`
+`soak` job.
 
 That runner only accepts the repository owner's commits
 (`github.actor == github.repository_owner`). A self-hosted runner executes
@@ -475,26 +506,31 @@ the hosted runners.
 
 ## Repository layout
 
-| Crate | Role |
+| Crate / Path | Role |
 | --- | --- |
 | `crates/nsh-render` | Facade: re-exports the contract and pairs a backend with a platform (`components!`, `register_scene`, `register_wgpu_scene`, `register_renderer`) |
-| `crates/nsh-render-core` | The bridge contract: the renderer and presenter interfaces, updates, input, statistics, wire protocol |
+| `crates/nsh-render-core` | The bridge contract: renderer and presenter interfaces, updates, input (incl. text/IME), statistics, wire protocol and TS declaration generator |
 | `crates/nsh-render-runtime` | The hosting contract: `Runtime`, `RuntimeSource`, options, readback |
-| `crates/nsh-render-scene` | The starter scene vocabulary: `Scene` and its draw list |
-| `crates/nsh-render-wgpu` | The wgpu backend: device domain, workers, target pools, presenters, picking, recovery |
-| `crates/nsh-render-scene-wgpu` | The scene vocabulary recorded on wgpu, shared by the native worker and the web runtime |
-| `crates/nsh-render-cpu` | Software backend and its golden-image test |
-| `crates/nsh-render-component` | Platform-independent host rules: props, capture, event forwarding, pointer adapter; native and web |
-| `crates/nsh-render-macos` | macOS component: view, presenter, `CADisplayLink` clock, input |
-| `crates/nsh-render-windows` | Windows component: presenters, DirectComposition, clock thread |
-| `crates/nsh-render-web` | Web host: the presenter, the `Components` source table, the `RenderHost` class; the `renderer` feature adds the WebGPU scene runtime |
-| `examples/dcc-demo` | The demo: a TSX workspace and the `native/` Rust crate |
-| `examples/minimal-source` | A bridge-only app: one viewport, a driven CPU source on macOS, Windows and the web |
-| `ts/render-component.ts` | The viewport protocol every application shares, and the web mount helper, as one module |
+| `crates/nsh-render-scene` | The starter scene vocabulary: `Scene`, `Frame` (single/instanced draws, picking/aux queries), `SelectionCoordinator` |
+| `crates/nsh-render-wgpu` | The wgpu backend: device domain, revisioned resource cache, GPU profiler, workers, target pools (MSAA/HDR), presenters, picking, recovery |
+| `crates/nsh-render-scene-wgpu` | The scene vocabulary recorded on wgpu (storage-buffer instancing, MSAA, on-demand ID/aux targets), shared by native and web |
+| `crates/nsh-render-cpu` | Software backend (color, ID, depth/normal/UV picking) and its golden-image test |
+| `crates/nsh-render-component` | Platform-independent host rules: props, capture, event forwarding, chord/multi-touch pointer adapter, portable keymap; native and web |
+| `crates/nsh-render-macos` | macOS component: view, coalescing mailbox presenter, pause-when-clean `CADisplayLink` clock, native input/IME/touch, capture |
+| `crates/nsh-render-windows` | Windows component: DirectComposition & drawn presenters, composed device-loss recovery, D3D11 staging capture, clock thread |
+| `crates/nsh-render-web` | Web host: presenter, `Components` source table, `RenderHost` class; the `renderer` feature adds lazy WebGPU `WebSceneRuntime`, `device.lost` recovery and WebGPU picking |
+| `examples/dcc-demo` | Full DCC demo: two viewports sharing a scene, TSX controls and live diagnostics |
+| `examples/minimal-source` | Bridge-only app: one viewport, a driven CPU source on macOS, Windows and the web |
+| `examples/vello-source` | Bring-your-own CPU vector renderer using `vello_cpu` |
+| `examples/vulkan-source` | Bring-your-own Vulkan engine delivering zero-copy IOSurface (macOS) and shared D3D12 (Windows) frames |
+| `ts/render-component.ts` | Shared viewport protocol (verified against `protocol.rs`) and web mount helper, as one module |
 
 ## Documentation
 
-[docs/architecture.md](docs/architecture.md) covers the crate boundaries, the
-renderer contract, the scene vocabulary, GPU lifetime and the wire protocol;
-[docs/roadmap.md](docs/roadmap.md) tracks each planned piece.
-[examples/dcc-demo](examples/dcc-demo) is the demo.
+- [docs/architecture.md](docs/architecture.md) — crate boundaries, renderer contract, scene vocabulary, GPU lifetime, wire protocol and verification matrix.
+- [docs/roadmap.md](docs/roadmap.md) — strategic direction (short-term DCC foundation, long-term BYOR zero-copy host) and phased status.
+- [docs/design/phase-1-plan.md](docs/design/phase-1-plan.md) — completed Phase 1 (v0.2) work-package specification.
+- [docs/design/target-handoff.md](docs/design/target-handoff.md) — Stage 2 host-owned render targets design (Phase 2).
+- [docs/design/web-canvas.md](docs/design/web-canvas.md) — web zero-copy presentation analysis (Route C, Phase 3 upstream).
+- [docs/design/render-integration-benchmark-results.md](docs/design/render-integration-benchmark-results.md) — six-stack integration benchmark results and methodology ([plan](docs/design/render-integration-benchmark.md)).
+- [examples/dcc-demo](examples/dcc-demo) — runnable demo application.

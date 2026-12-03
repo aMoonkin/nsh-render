@@ -85,6 +85,29 @@ verified against the code: **done**, **partial**, **not started** or
     completes, freeze the `nsh-render-core` contract and wire protocol, and
     cut `1.0`.
 
+## Status at a glance
+
+| # | Area | Priority | Status | Phase |
+| --- | --- | --- | --- | --- |
+| 1 | Shared device domain per surface | P0 | **done** | P0 |
+| 2 | Zero-copy macOS presenter (IOSurface + coalescing mailbox) | P0 | **done** | P0 / Phase 1 |
+| 3 | Lifecycle recovery (native, Windows composed, web `device.lost`) | P0 | **done** | P0 / Phase 1 |
+| 4 | Native frame clock & pause-when-clean visibility scheduling | P0 | **done** (Win per-view **deferred (upstream)**) | P0 / Phase 1 / Phase 3 |
+| 5 | Backpressure and overload recovery | P0 | **done** | P0 |
+| 6 | Windows presenter (D3D12 shared texture + DirectComposition) | P1 | **done** (per-window DPI **deferred (upstream)**) | P1 / Phase 1 / Phase 3 |
+| 6b | Zero-copy frame contract (`Frame::Surface` / `Frame::Shared`) | P1 | **done** (web Route C **deferred (upstream)**) | P1 / Phase 2 / Phase 3 |
+| 7 | Linux presenter and capability negotiation (`Frame::DmaBuf`) | P1 | **not started** | Phase 2 |
+| 8 | Render target capability protocol (MSAA, HDR, alpha, `renderScale`) | P1 | **done** (Stage 2 convergence in Phase 2) | Phase 1 / Phase 2 |
+| 9 | Picking and asynchronous queries (point/hover/box/aux + web) | P1 | **done** | Phase 1 |
+| 10 | Complete input model (pointer/chords/touch/IME/keymap) | P1 | **done** | Phase 1 |
+| 11 | Registration, TS declaration sync, public capture & reset/recover | P2 | **done** | Phase 1 |
+| 12 | Revisioned resource cache, memory budget, async upload & hot reload | P2 | **done** | Phase 1 |
+| 13 | Statistics, GPU timestamps, percentiles & diagnostics | P2 | **done** | Phase 1 |
+| 14 | Automated verification (stress, soak, throughput regression) | P2 | **partial** (multi-config perf baselines open) | Phase 1+ |
+| 15 | Built-in scene throughput and driven pacing | P2 | **done** | Phase 1 |
+| 16 | Host-owned render targets (Stage 2) & BYOR ecosystem | P3 | **not started** | Phase 2 / Phase 4 |
+| 17 | Mobile presenters (iOS and Android) | P3 | **not started** | Phase 4 |
+
 ## Target structure
 
 One NSH surface owns one render device domain; every viewport of that
@@ -183,7 +206,7 @@ a failed frame completion or a failing `setup`/`render` the same way:
 report the cause as an `error` event, `teardown`, exponential backoff
 (`WgpuOptions::recovery`), acquire the domain's device — creating the next
 generation when its own is still current — `setup`, rebuild the target pool
-(the IOSurface→readback fallback is re-evaluated each time), then redraw.
+(re-probing platform capabilities for the new device), then redraw.
 Attempts are bounded; a generation that dies before `stable_for` counts
 against the same budget, and exhaustion is one terminal
 `ERR_NSH_RENDER_RECOVERY_EXHAUSTED` error before the worker stops. Device
@@ -239,7 +262,8 @@ every tick, and a tick is skipped and counted while the viewport is
 invisible or zero-sized (`skipped_invisible`), ahead of its frame-rate cap
 (`skipped_capped`) or finding every frame slot still held by the display
 side (`skipped_busy`). A busy tick owes its frame: the render stays
-pending and is retried on the 4 ms completion poll, so a slot freed
+pending and is retried on the 1 ms fallback completion poll (with direct
+wakes from the GPU completion callback), so a slot freed
 mid-vsync is picked up within the same tick interval and only a newer
 tick supersedes it. (Measured: under a compositor that holds an
 IOSurface for two to three vsyncs after present, retrying only on the
@@ -746,11 +770,11 @@ performance baselines (one versus four viewports, 1080p and 4K, on-demand
 versus continuous, zero-copy versus readback, UI responsiveness with a busy
 GPU, CPU/GPU/memory and frame-pool high-water marks).
 
-**Today.** `scripts/verify.sh` runs a 21-step local matrix (format, clippy
-with `-D warnings`, the workspace tests, docs, demo host check, facade feature
+**Today.** `scripts/verify.sh` runs a 22-step local matrix (format, clippy
+with `-D warnings`, 319 workspace tests, docs, demo host check, facade feature
 matrix, Windows and wasm cross-checks, dependency-direction and
 vocabulary-free guards, no-`readback-frames`-in-apps guard, and app packaging
-checks). Unit and integration tests cover queue coalescing, overflow and
+checks for all four examples). Unit and integration tests cover queue coalescing, overflow and
 ordering (`crates/nsh-render-core/src/update.rs`), concurrent device and
 resource sharing (`crates/nsh-render-wgpu/src/device/domain.rs`), IOSurface
 target allocation, credit backpressure (`tests/credits.rs`), device-loss

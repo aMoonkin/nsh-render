@@ -213,7 +213,14 @@ impl WindowsTargetPool {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let identity = host.identity as usize;
-        if state.size == size && state.device_identity == identity && state.current.is_some() {
+        // An empty extent with the same device is already settled: `current`
+        // is legitimately `None` there, and re-entering this path for every
+        // 0x0 resize (a minimized window reports one per frame) would bump
+        // `pool_generation` spuriously and drop the pending submission.
+        if state.size == size
+            && state.device_identity == identity
+            && (size.is_empty() || state.current.is_some())
+        {
             return;
         }
         state.pool_generation = state.pool_generation.saturating_add(1);

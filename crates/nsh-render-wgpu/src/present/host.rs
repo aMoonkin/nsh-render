@@ -113,27 +113,15 @@ pub(crate) struct HostFrame {
 }
 
 /// One slot's imported texture and the cached attachments beside it.
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", target_os = "windows"))]
 struct ImportedTarget {
+    /// The presentable texture: an imported IOSurface on Apple, the host's
+    /// shared resource (or the worker's private render target) on Windows.
     texture: wgpu::Texture,
     view: wgpu::TextureView,
-    /// The multisampled attachment; `None` at one sample.
-    msaa: Option<MsaaTarget>,
-    size: PhysicalSize,
-    format: wgpu::TextureFormat,
-    sample_count: u32,
-}
-
-/// One Windows slot's adopted shared texture and the cached attachments
-/// beside it.
-#[cfg(target_os = "windows")]
-struct ImportedTarget {
-    /// The presentable texture: the host's shared resource when it allows
-    /// render-target use, else the worker's private render target.
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
-    /// The host's shared texture a copy-mode frame is copied into; `None`
-    /// when the host's resource is the render target itself.
+    /// The host's shared texture a copy-mode Windows frame is copied into;
+    /// `None` elsewhere and when the host's resource is the render target.
+    #[cfg(target_os = "windows")]
     copy_target: Option<wgpu::Texture>,
     /// The multisampled attachment; `None` at one sample.
     msaa: Option<MsaaTarget>,
@@ -174,13 +162,10 @@ pub(crate) struct HostTargets {
     #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     imports: Vec<Option<ImportedTarget>>,
     /// The host's `produced` fence, opened on the worker's device once per
-    /// host pool generation.
+    /// host pool generation. The `consumed` fence needs no worker-side open:
+    /// the host's own pool checks `GetCompletedValue` in `claim_slot`.
     #[cfg(target_os = "windows")]
     produced_fence: Option<ID3D12Fence>,
-    /// The host's `consumed` fence, opened on the worker's device once per
-    /// host pool generation.
-    #[cfg(target_os = "windows")]
-    consumed_fence: Option<ID3D12Fence>,
     /// Submitted frames awaiting their GPU completion, keyed by flight id.
     in_flight: HashMap<u64, InFlightTarget>,
     /// The next flight id; monotonic for the lifetime of the generation.
@@ -207,8 +192,6 @@ impl HostTargets {
             imports: Vec::new(),
             #[cfg(target_os = "windows")]
             produced_fence: None,
-            #[cfg(target_os = "windows")]
-            consumed_fence: None,
             in_flight: HashMap::new(),
             next_flight_id: 1,
             completed_tx,
@@ -387,7 +370,8 @@ impl HostTargets {
     /// A resource that allows render-target use is adopted directly; one
     /// that does not is rendered privately and copied into, reusing stage
     /// 1's copy-target fallback. The first acquire of a pool generation also
-    /// opens the host's two shared fences.
+    /// opens the host's `produced` fence; the `consumed` fence is only ever
+    /// waited on by the host's own pool.
     #[cfg(target_os = "windows")]
     fn acquire_windows(
         &mut self,
@@ -410,7 +394,6 @@ impl HostTargets {
             self.pool_generation = target.pool_generation();
             self.imports.clear();
             self.produced_fence = None;
-            self.consumed_fence = None;
         }
         let size = target.size();
         let Some(format) = texture_format(description.format) else {
@@ -420,19 +403,15 @@ impl HostTargets {
         };
         let sample_count = sample_count.max(1);
         let index = target.slot_index();
-        let (texture_handle, produced_handle, consumed_handle, fence_value) = match target.handle()
-        {
+        let (texture_handle, produced_handle, fence_value) = match target.handle() {
             TargetHandle::SharedD3d12 {
                 texture_handle,
                 produced_fence,
-                consumed_fence,
+                // The host's own pool gates reuse on the consumed fence, so
+                // the worker never opens it.
+                consumed_fence: _,
                 next_fence_value,
-            } => (
-                texture_handle,
-                produced_fence,
-                consumed_fence,
-                next_fence_value,
-            ),
+            } => (texture_handle, produced_fence, next_fence_value),
             // A CPU-pixel lease has no shared texture to adopt.
             _ => {
                 drop(target);
@@ -442,15 +421,6 @@ impl HostTargets {
         if self.produced_fence.is_none() {
             match open_shared_fence(&raw, produced_handle) {
                 Some(fence) => self.produced_fence = Some(fence),
-                None => {
-                    drop(target);
-                    return AcquireOutcome::Unsupported;
-                }
-            }
-        }
-        if self.consumed_fence.is_none() {
-            match open_shared_fence(&raw, consumed_handle) {
-                Some(fence) => self.consumed_fence = Some(fence),
                 None => {
                     drop(target);
                     return AcquireOutcome::Unsupported;

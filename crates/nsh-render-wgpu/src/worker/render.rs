@@ -923,28 +923,9 @@ impl<S: WgpuScene> Worker<S> {
             {
                 return Some(error);
             }
-            self.stats.submitted += 1;
-            self.stats.rendered += 1;
             // The host shows the frame when its GPU reaches `value`; returning
             // the lease is the worker's ground truth that it was handed over.
             self.stats.displayed += 1;
-            self.schedule.busy_deferred = false;
-            self.schedule.last_render_now = Some(now);
-            self.schedule.rate_frames += 1;
-            if self.schedule.rate_start.is_none() {
-                self.schedule.rate_start = Some(now);
-            }
-            self.schedule.dirty = false;
-            if !self.diagnostics.forced_loss_fired
-                && self.diagnostics.force_device_lost_at == Some(serial)
-            {
-                self.diagnostics.forced_loss_fired = true;
-                log::warn!("NSH_RENDER_FORCE_DEVICE_LOST: destroying the device at frame {serial}");
-                generation.cx.device.destroy();
-            }
-            // The submitted frame's one authoritative snapshot.
-            self.emit_stats();
-            None
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -954,25 +935,31 @@ impl<S: WgpuScene> Worker<S> {
                 return None;
             };
             host.submit(&generation.cx.queue, frame, &self.wake);
-            self.stats.submitted += 1;
-            self.stats.rendered += 1;
-            self.schedule.busy_deferred = false;
-            self.schedule.last_render_now = Some(now);
-            self.schedule.rate_frames += 1;
-            if self.schedule.rate_start.is_none() {
-                self.schedule.rate_start = Some(now);
-            }
-            self.schedule.dirty = false;
-            if !self.diagnostics.forced_loss_fired
-                && self.diagnostics.force_device_lost_at == Some(serial)
-            {
-                self.diagnostics.forced_loss_fired = true;
-                log::warn!("NSH_RENDER_FORCE_DEVICE_LOST: destroying the device at frame {serial}");
-                generation.cx.device.destroy();
-            }
-            // No submit-time stats: the host frame's completion emits the one
-            // authoritative snapshot.
-            None
         }
+        // The bookkeeping every submitted frame shares, whichever platform
+        // took the hand-off above.
+        self.stats.submitted += 1;
+        self.stats.rendered += 1;
+        self.schedule.busy_deferred = false;
+        self.schedule.last_render_now = Some(now);
+        self.schedule.rate_frames += 1;
+        if self.schedule.rate_start.is_none() {
+            self.schedule.rate_start = Some(now);
+        }
+        self.schedule.dirty = false;
+        if !self.diagnostics.forced_loss_fired
+            && self.diagnostics.force_device_lost_at == Some(serial)
+        {
+            self.diagnostics.forced_loss_fired = true;
+            log::warn!("NSH_RENDER_FORCE_DEVICE_LOST: destroying the device at frame {serial}");
+            generation.cx.device.destroy();
+        }
+        // Windows hands the lease back at once, so it emits the submitted
+        // frame's one authoritative snapshot here — after the counters above,
+        // so the snapshot includes this frame. The non-Windows host emits it
+        // when the completion is collected.
+        #[cfg(target_os = "windows")]
+        self.emit_stats();
+        None
     }
 }

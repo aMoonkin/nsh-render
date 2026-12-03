@@ -277,6 +277,36 @@ fn a_rebuild_bumps_the_generation_and_changes_the_extent() {
 }
 
 #[test]
+fn repeated_empty_resizes_keep_the_pool_generation() {
+    let Some(host) = host() else {
+        return;
+    };
+    let (pool, _alive) = pool(&host, PhysicalSize::new(8, 8), 2);
+    assert_eq!(pool.description().pool_generation, 1);
+
+    // The first transition to an empty extent drops the generation once.
+    let empty = PhysicalSize::new(0, 0);
+    pool.resize_or_rebuild(&host, empty);
+    assert_eq!(pool.description().pool_generation, 2);
+    assert_eq!(pool.description().size, empty);
+    assert!(
+        pool.acquire().is_none(),
+        "an empty extent hands out no slot"
+    );
+
+    // A minimized window keeps reporting 0x0: every further resize must be
+    // a no-op, not another rebuild.
+    for _ in 0..4 {
+        pool.resize_or_rebuild(&host, empty);
+    }
+    assert_eq!(
+        pool.description().pool_generation,
+        2,
+        "repeated empty resizes must not bump the generation"
+    );
+}
+
+#[test]
 fn a_readback_source_is_offered_no_pool() {
     let Some(host) = host() else {
         return;

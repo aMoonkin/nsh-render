@@ -236,7 +236,10 @@ impl WindowsGenerationPool {
         unsafe { ctx4.Signal(&self.consumed, value) }
     }
 
-    /// Whether the GPU has passed the consumed signal at `value`.
+    /// Whether the GPU has passed the consumed signal at `value`. The live
+    /// `claim_slot` path queries the fence directly; this probe exists for
+    /// the slot-lifecycle tests.
+    #[cfg(test)]
     pub(crate) fn consumed_reached(&self, value: u64) -> bool {
         // SAFETY: a completed-value query on the live shared fence.
         unsafe { self.consumed.GetCompletedValue() >= value }

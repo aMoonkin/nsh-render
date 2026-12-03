@@ -425,6 +425,12 @@ function App() {
                 shading={shading()}
                 onDeviceReady={({ domainId, backend: granted, generation }) => {
                   backend.set(granted.toUpperCase());
+                  // `targetChanged` fires only when a preference is downgraded;
+                  // reaching `deviceReady` without one means the requested 4×
+                  // sRGB target was granted as asked.
+                  if (target() === "Target · negotiating…") {
+                    target.set("Target · sRGB · MSAA 4×");
+                  }
                   console.log(
                     `viewport attached to shared device domain ${domainId} (${granted}, generation ${generation})`,
                   );
@@ -481,6 +487,7 @@ function App() {
                   presentMs,
                   presentMsMax,
                   encodeMs,
+                  gpuMs,
                   updateMs,
                 }) => {
                   frames.set(
@@ -498,12 +505,13 @@ function App() {
                   presenter.set(
                     `Present · ${mode} · ${targetWidth}×${targetHeight} · gen ${generation}`,
                   );
+                  const gpu = gpuMs > 0 ? ` · gpu ${gpuMs.toFixed(2)} ms` : "";
                   const readback =
                     readbackBytes > 0
                       ? ` · readback ${(readbackBytes / 1_000_000).toFixed(1)} MB`
                       : "";
                   pool.set(
-                    `Slots ${poolSlots} (${poolInFlight} in flight) · present ${presentMs.toFixed(1)} ms (max ${presentMsMax.toFixed(1)}) · encode ${encodeMs.toFixed(1)} ms · update ${updateMs.toFixed(1)} ms${readback}`,
+                    `Slots ${poolSlots} (${poolInFlight} in flight) · present ${presentMs.toFixed(1)} ms (max ${presentMsMax.toFixed(1)}) · encode ${encodeMs.toFixed(1)} ms${gpu} · update ${updateMs.toFixed(1)} ms${readback}`,
                   );
                 }}
                 onError={({ message }) => frames.set(`Render error · ${message}`)}

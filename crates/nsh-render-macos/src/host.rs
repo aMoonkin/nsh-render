@@ -162,6 +162,7 @@ impl MacHost {
             events: event_sink,
             size,
             scale,
+            targets: None,
         });
         view.ivars().view.replace(Some(attached.view.clone()));
         view.ivars().updates.replace(attached.updates.clone());

@@ -142,6 +142,7 @@ fn test_binding() -> ViewBinding {
         events: Arc::new(|_: RenderEvent| {}),
         size: PhysicalSize::new(640, 480),
         scale: 2.0,
+        targets: None,
     }
 }
 

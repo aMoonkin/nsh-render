@@ -326,6 +326,7 @@ fn a_scene_driven_runtime_reaches_the_frame_source_interface() {
         events,
         size: SIZE,
         scale: 1.0,
+        targets: None,
     });
     let updates = attached
         .updates

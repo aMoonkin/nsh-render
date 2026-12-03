@@ -64,6 +64,9 @@ where
             events,
             size,
             scale,
+            // Stage 2: the runtime keeps its own target pool for now, so the
+            // sustained host-owned path is not wired here yet.
+            targets: _,
         } = view;
         let handle = self.runtime.spawn((self.make_content)(), outlet, events);
         handle.resize(size);

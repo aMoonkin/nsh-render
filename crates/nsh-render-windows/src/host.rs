@@ -168,6 +168,7 @@ impl<S: Renderer> WindowsHost<S> {
                     events: event_sink,
                     size: PhysicalSize::new(1, 1),
                     scale: 1.0,
+                    targets: None,
                 })
             }
         };

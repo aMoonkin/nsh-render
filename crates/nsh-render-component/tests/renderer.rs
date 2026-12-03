@@ -94,6 +94,7 @@ fn attach<S: Renderer>(source: S, size: PhysicalSize) -> Rig<S> {
         events,
         size,
         scale: 1.0,
+        targets: None,
     });
     Rig {
         source,

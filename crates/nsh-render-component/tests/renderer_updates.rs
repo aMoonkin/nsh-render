@@ -128,6 +128,7 @@ impl Host {
             events,
             size: PhysicalSize::new(640, 480),
             scale: 2.0,
+            targets: None,
         });
         Self {
             attached,

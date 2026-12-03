@@ -414,6 +414,7 @@ impl WebPresenter {
             events: Arc::clone(&self.events),
             size: state.physical,
             scale: state.effective_scale(),
+            targets: None,
         };
         let attached = source.attach(binding);
         // The binding carries the effective factor; the raw render scale is

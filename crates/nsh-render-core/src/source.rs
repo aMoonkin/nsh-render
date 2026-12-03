@@ -406,6 +406,15 @@ pub struct ViewBinding {
     /// The view's scale factor at attach; [`SourceView::set_scale_factor`]
     /// reports every change.
     pub scale: f32,
+    /// Stage 2: the host's own target pool, when the presenter has one.
+    ///
+    /// A source attached with a pool renders into the host's slots — it
+    /// acquires an [`crate::AcquiredTarget`], draws into
+    /// [`crate::AcquiredTarget::handle`] and submits it back — instead of
+    /// producing a [`crate::Frame`] of its own. `None` keeps the stage 1
+    /// model: the source owns its presentation memory and presents through
+    /// [`Self::outlet`].
+    pub targets: Option<Arc<dyn crate::Targets>>,
 }
 
 /// One attached view: its control channel and, when the source asks for
@@ -470,6 +479,24 @@ pub trait Renderer: Send + Sync + 'static {
     /// for every view. A driven source never draws on the credits.
     fn outlet_credits(&self) -> usize {
         crate::TARGET_SLOTS
+    }
+
+    /// The target shape this source would like a host-owned pool to grant.
+    ///
+    /// The default derives the shape from [`Self::capabilities`] — its
+    /// texel format, color space and alpha mode — and the pool depth from
+    /// [`Self::outlet_credits`], so a source that declares what it produces
+    /// and how deep its pipeline is needs no extra method. A presenter that
+    /// builds a pool from the hint may still grant what it can show; the
+    /// source reads the granted [`crate::TargetDescription`] from the pool.
+    fn target_hint(&self) -> crate::TargetHint {
+        let capabilities = self.capabilities();
+        crate::TargetHint::new(
+            capabilities.format,
+            capabilities.color_space,
+            capabilities.alpha,
+            self.outlet_credits(),
+        )
     }
 
     /// A diagnostics label, useful in log lines and statistics. The

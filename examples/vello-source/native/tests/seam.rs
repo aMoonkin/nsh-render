@@ -41,6 +41,7 @@ fn the_vello_source_presents_through_the_host_path() {
         events: Arc::new(|_| {}) as EventSink,
         size,
         scale: 1.0,
+        targets: None,
     });
 
     let deadline = Instant::now() + Duration::from_secs(5);

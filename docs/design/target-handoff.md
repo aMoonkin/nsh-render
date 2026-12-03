@@ -1,6 +1,6 @@
 # Host-owned render targets (stage 2)
 
-Status: design, not implemented. This is the evolution after the zero-copy
+Status: design, planned for **Phase 2** ([roadmap](../roadmap.md), item 16). This is the evolution after the zero-copy
 contract: instead of a source producing a frame and handing it over, the host
 owns the target pool and a source renders into a target the host can show.
 

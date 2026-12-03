@@ -120,8 +120,11 @@ fn spawn_rig(preference: TargetPreference) -> Rig {
 
 #[test]
 fn target_downgrades_are_reported_once_as_target_changed() {
+    // A count wgpu never supports (not a power of two) is a deterministic
+    // downgrade on every adapter; a supported 4x is covered by the MSAA
+    // grant test.
     let rig = spawn_rig(TargetPreference {
-        sample_count: 4,
+        sample_count: 3,
         ..Default::default()
     });
     wait_for("the targetChanged report", || {
@@ -130,18 +133,19 @@ fn target_downgrades_are_reported_once_as_target_changed() {
     let events = rig.target_changed();
     assert_eq!(events.len(), 1, "{events:?}");
     let event = &events[0];
-    assert_eq!(event["requested"]["sampleCount"], 4);
+    assert_eq!(event["requested"]["sampleCount"], 3);
     assert_eq!(event["requested"]["colorSpace"], "srgb");
     assert_eq!(event["requested"]["alpha"], "opaque");
     assert_eq!(event["granted"]["sampleCount"], 1);
     assert_eq!(event["granted"]["colorSpace"], "srgb");
     assert_eq!(event["granted"]["alpha"], "opaque");
     assert_eq!(event["granted"]["copySource"], true);
-    assert_eq!(
-        event["granted"]["format"],
-        JsonValue::from(format!("{:?}", capabilities::platform_format()))
-    );
-    assert_eq!(event["reasons"], json!(["msaa-not-implemented"]));
+    #[cfg(target_vendor = "apple")]
+    let expected_format = "bgra8";
+    #[cfg(not(target_vendor = "apple"))]
+    let expected_format = "rgba8";
+    assert_eq!(event["granted"]["format"], JsonValue::from(expected_format));
+    assert_eq!(event["reasons"], json!(["msaa-sample-count-not-supported"]));
     // Frames keep flowing; the report is not repeated.
     let frames = rig.frames();
     wait_for("more frames", || rig.frames() >= frames + 3);

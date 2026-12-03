@@ -21,6 +21,7 @@ mod clock;
 pub mod cpu;
 mod host;
 mod input;
+mod mailbox;
 mod presenter;
 mod view;
 

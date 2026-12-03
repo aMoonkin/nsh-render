@@ -4,7 +4,7 @@ use nsh_platform_windows::windows::Win32::Graphics::Direct2D::{
     Common::D2D_RECT_F, D2D1_INTERPOLATION_MODE_LINEAR, ID2D1Bitmap1, ID2D1DeviceContext,
 };
 use nsh_render_component::CaptureRequest;
-use nsh_render_core::PhysicalSize;
+use nsh_render_core::{PhysicalSize, RenderError};
 
 pub(crate) use shared::{HostDevices, HostPool};
 
@@ -27,9 +27,12 @@ pub(crate) struct PresenterState {
     pub(crate) host: Option<HostDevices>,
     /// The shared pool currently open on the host, if shared frames flow.
     pub(crate) shared: Option<HostPool>,
+    /// A device-loss cause one stage of this turn saw. The composed
+    /// presenter takes it after `consume` and rebuilds its device; the drawn
+    /// path (NSH owns that device) ignores it.
+    pub(crate) device_lost: Option<RenderError>,
     /// Warn-once latches.
     pub(crate) host_warned: bool,
-    pub(crate) capture_shared_warned: bool,
     /// Frames the presenter dropped rather than waited for, cumulative for
     /// the window's lifetime: `present_skipped` counts all of them, the two
     /// reason counters the ones a presenter policy dropped. They survive a
@@ -68,11 +71,7 @@ pub(crate) struct CachedBitmap {
     pub(crate) generation: u64,
 }
 
-/// The window's D3D11 device set, derived from the Direct2D device context it
-/// draws with: the device that must sit on the worker's adapter, the
-/// interfaces that open and synchronize shared resources on it, and its
-/// identity, which tells a replaced device from the same one.
-
+/// Draws `bitmap` across `size` points, stretching it to the viewport.
 pub(crate) fn draw_bitmap(dc: &ID2D1DeviceContext, bitmap: &ID2D1Bitmap1, size: (f32, f32)) {
     let dest = D2D_RECT_F {
         left: 0.0,

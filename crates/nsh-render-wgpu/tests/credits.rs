@@ -46,6 +46,10 @@ fn a_pushing_sources_credits_follow_the_domains_pool_depth() {
         6,
         "the runtime reports the same depth"
     );
+    assert!(
+        runtime.reports_frame_stats(),
+        "the workers emit the authoritative per-frame stats"
+    );
 
     let source = RuntimeSource::new(runtime, SourceCapabilities::default(), || IdleScene);
     assert_eq!(

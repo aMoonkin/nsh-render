@@ -8,13 +8,28 @@
 //! same extent produces the same bytes.
 
 use nsh_render_core::PhysicalSize;
-use nsh_render_scene::{Draw, DrawId, Frame, Light, Material, Mesh, Shading};
+use nsh_render_scene::{Draw, DrawId, Frame, Light, Material, Mesh, PickChannels, Shading};
 
 type Mat4 = [[f32; 4]; 4];
 
 /// Vertices at or behind this clip-space `w` are clipped against the near
 /// plane before projection, so the perspective divide never sees zero.
 const NEAR_W: f32 = 1.0e-5;
+
+/// The buffers a frame that owes picks rasterises: an id per texel plus the
+/// auxiliary channels the frame's picks requested.
+pub(crate) struct PickBuffers {
+    /// One draw id + 1 per texel; 0 means nothing was drawn. Always
+    /// allocated, because it also tells a point pick whether a surface is
+    /// there at all.
+    pub ids: Vec<u32>,
+    /// Clip-space depth in `0..=1`, when the frame requested it.
+    pub depth: Option<Vec<f32>>,
+    /// World-space unit normals, when the frame requested them.
+    pub normal: Option<Vec<[f32; 3]>>,
+    /// Interpolated texture coordinates, when the frame requested them.
+    pub uv: Option<Vec<[f32; 2]>>,
+}
 
 /// Rasterises `frame` at `size` into premultiplied RGBA8.
 pub(crate) fn rasterize(frame: &Frame, size: PhysicalSize) -> Vec<u8> {
@@ -35,7 +50,7 @@ pub(crate) fn rasterize(frame: &Frame, size: PhysicalSize) -> Vec<u8> {
             ..
         } = draw
         {
-            raster.mesh(mesh, *material, model, &camera, light, None);
+            raster.mesh(mesh, *material, model, &camera, light, Pass::Color);
         }
     }
     for draw in frame.draws() {
@@ -51,18 +66,33 @@ pub(crate) fn rasterize(frame: &Frame, size: PhysicalSize) -> Vec<u8> {
     raster.into_color()
 }
 
-/// Rasterises the draw list's meshes a second time into a draw-id buffer:
-/// one `u32` per texel, holding [`DrawId`] + 1, and 0 where nothing was
-/// drawn. The same triangle rasteriser and strict depth test as
-/// [`rasterize`], so the id under a position is the surface the colour pass
-/// kept there. Lines are not pickable and are never rasterised here.
-pub(crate) fn rasterize_ids(frame: &Frame, size: PhysicalSize) -> Vec<u32> {
+/// Rasterises the draw list's meshes a second time for picking: one `u32`
+/// id per texel (holding [`DrawId`] + 1, 0 where nothing was drawn) plus the
+/// requested auxiliary channels.
+///
+/// The same triangle rasteriser and strict depth test as [`rasterize`], so
+/// the surface a pick samples is the surface the colour pass kept. Lines are
+/// not pickable and take no id, but they still write depth, so a line in
+/// front of a mesh hides it from a pick exactly as it hides it on screen.
+pub(crate) fn rasterize_picks(
+    frame: &Frame,
+    size: PhysicalSize,
+    channels: PickChannels,
+) -> PickBuffers {
     let width = size.width as usize;
     let height = size.height as usize;
-    let mut raster = Raster::new(size, Output::Ids(vec![0; width * height]));
+    let mut raster = Raster::new(
+        size,
+        Output::Picks(PickBuffers {
+            ids: vec![0; width * height],
+            depth: channels.depth.then(|| vec![1.0; width * height]),
+            normal: channels.normal.then(|| vec![[0.0; 3]; width * height]),
+            uv: channels.uv.then(|| vec![[0.0; 2]; width * height]),
+        }),
+    );
     raster.clear(frame.clear_color());
     if width == 0 || height == 0 {
-        return raster.into_ids();
+        return raster.into_picks();
     }
     let camera = frame.camera();
     let light = frame.light();
@@ -74,13 +104,21 @@ pub(crate) fn rasterize_ids(frame: &Frame, size: PhysicalSize) -> Vec<u32> {
             model,
         } = draw
         {
-            raster.mesh(mesh, *material, model, &camera, light, Some(*id));
+            raster.mesh(
+                mesh,
+                *material,
+                model,
+                &camera,
+                light,
+                Pass::Pick {
+                    id: *id,
+                    depth: channels.depth,
+                    normal: channels.normal,
+                    uv: channels.uv,
+                },
+            );
         }
     }
-    // Lines take no id, but they take depth exactly as in the colour pass.
-    // The wgpu backend tests the id pass against the colour pass's depth
-    // buffer, where a nearer line already hides the mesh behind it; the
-    // software id pass mirrors that so both answer the same way.
     for draw in frame.draws() {
         if let Draw::Lines {
             lines,
@@ -91,15 +129,38 @@ pub(crate) fn rasterize_ids(frame: &Frame, size: PhysicalSize) -> Vec<u32> {
             raster.lines(&lines.positions, *color, model, &camera);
         }
     }
-    raster.into_ids()
+    raster.into_picks()
 }
 
 /// What one rasteriser pass fills.
 enum Output {
     /// Premultiplied RGBA8, tightly packed.
     Color(Vec<u8>),
-    /// One draw id + 1 per texel; 0 means nothing was drawn.
-    Ids(Vec<u32>),
+    /// The pick buffers: an id per texel and the requested channels.
+    Picks(PickBuffers),
+}
+
+/// Which pass a mesh is rasterised for.
+#[derive(Clone, Copy)]
+enum Pass {
+    /// Shaded colour into the RGBA8 target.
+    Color,
+    /// A draw id into the pick buffers, plus the requested channels.
+    Pick {
+        id: DrawId,
+        depth: bool,
+        normal: bool,
+        uv: bool,
+    },
+}
+
+impl Pass {
+    fn normal_needed(self) -> bool {
+        match self {
+            Self::Color => true,
+            Self::Pick { normal, .. } => normal,
+        }
+    }
 }
 
 struct Raster {
@@ -125,14 +186,19 @@ impl Raster {
     fn into_color(self) -> Vec<u8> {
         match self.output {
             Output::Color(pixels) => pixels,
-            Output::Ids(_) => Vec::new(),
+            Output::Picks(_) => Vec::new(),
         }
     }
 
-    fn into_ids(self) -> Vec<u32> {
+    fn into_picks(self) -> PickBuffers {
         match self.output {
-            Output::Ids(ids) => ids,
-            Output::Color(_) => Vec::new(),
+            Output::Picks(buffers) => buffers,
+            Output::Color(_) => PickBuffers {
+                ids: Vec::new(),
+                depth: None,
+                normal: None,
+                uv: None,
+            },
         }
     }
 
@@ -144,7 +210,18 @@ impl Raster {
                     pixel.copy_from_slice(&stored);
                 }
             }
-            Output::Ids(ids) => ids.fill(0),
+            Output::Picks(buffers) => {
+                buffers.ids.fill(0);
+                if let Some(depth) = &mut buffers.depth {
+                    depth.fill(1.0);
+                }
+                if let Some(normal) = &mut buffers.normal {
+                    normal.fill([0.0; 3]);
+                }
+                if let Some(uv) = &mut buffers.uv {
+                    uv.fill([0.0; 2]);
+                }
+            }
         }
         self.depth.fill(1.0);
     }
@@ -156,11 +233,13 @@ impl Raster {
         model: &Mat4,
         camera: &Mat4,
         light: Light,
-        id: Option<DrawId>,
+        pass: Pass,
     ) {
         let positions = mesh.positions();
         let normals = mesh.normals();
+        let uvs = mesh.uvs();
         let indices = mesh.indices();
+        let reads_normals = pass.normal_needed();
         for triangle in indices.as_chunks::<3>().0 {
             let corners = *triangle;
             let Some([p0, p1, p2]) = corners
@@ -174,10 +253,10 @@ impl Raster {
             let mut polygon = Vec::with_capacity(3);
             for (index, position) in corners.into_iter().zip([p0, p1, p2]) {
                 let world = transform_point(model, position);
-                // The id pass shades nothing, so only the colour pass has a
-                // use for the transformed normal.
+                // The id pass shades nothing, so only a pass that reads
+                // normals transforms them.
                 let normal = match normals.get(index as usize) {
-                    Some(normal) if id.is_none() => normalize(transform_direction(model, *normal)),
+                    Some(normal) if reads_normals => normalize(transform_direction(model, *normal)),
                     // Filled per triangle below from its winding.
                     _ => [0.0; 3],
                 };
@@ -185,6 +264,7 @@ impl Raster {
                     clip: transform_point4(camera, world),
                     world,
                     normal,
+                    uv: uvs.get(index as usize).copied().unwrap_or([0.0, 0.0]),
                 });
             }
             let polygon = clip_near(&polygon);
@@ -195,7 +275,7 @@ impl Raster {
                 material,
                 light,
                 has_normals: !normals.is_empty(),
-                id,
+                pass,
             };
             for i in 1..polygon.len() - 1 {
                 self.triangle(&polygon[0], &polygon[i], &polygon[i + 1], surface);
@@ -208,7 +288,7 @@ impl Raster {
             material,
             light,
             has_normals,
-            id,
+            pass,
         } = surface;
         let (Some(a), Some(b), Some(c)) = (self.project(a), self.project(b), self.project(c))
         else {
@@ -243,34 +323,83 @@ impl Raster {
                     continue;
                 }
                 self.depth[index] = depth;
-                if let Some(id) = id {
-                    self.write_id(index, id);
-                    continue;
-                }
-                let normal = if has_normals {
-                    let one_over_w = wa * a.inv_w + wb * b.inv_w + wc * c.inv_w;
-                    if one_over_w.abs() < f32::EPSILON {
-                        continue;
+                match pass {
+                    Pass::Color => {
+                        let normal = if has_normals {
+                            interpolate(&a, &b, &c, wa, wb, wc, |vertex| vertex.normal)
+                                .map(normalize)
+                                .unwrap_or(geometric)
+                        } else {
+                            geometric
+                        };
+                        self.write_color(index, store(shade(material, normal, light)));
                     }
-                    normalize([
-                        (wa * a.normal[0] * a.inv_w
-                            + wb * b.normal[0] * b.inv_w
-                            + wc * c.normal[0] * c.inv_w)
-                            / one_over_w,
-                        (wa * a.normal[1] * a.inv_w
-                            + wb * b.normal[1] * b.inv_w
-                            + wc * c.normal[1] * c.inv_w)
-                            / one_over_w,
-                        (wa * a.normal[2] * a.inv_w
-                            + wb * b.normal[2] * b.inv_w
-                            + wc * c.normal[2] * c.inv_w)
-                            / one_over_w,
-                    ])
-                } else {
-                    geometric
-                };
-                self.write_color(index, store(shade(material, normal, light)));
+                    Pass::Pick {
+                        id,
+                        depth: write_depth,
+                        normal: write_normal,
+                        uv: write_uv,
+                    } => {
+                        self.write_id(index, id);
+                        self.write_pick_channels(
+                            index,
+                            depth,
+                            &a,
+                            &b,
+                            &c,
+                            wa,
+                            wb,
+                            wc,
+                            (write_depth, write_normal, write_uv),
+                            has_normals,
+                            geometric,
+                        );
+                    }
+                }
             }
+        }
+    }
+
+    /// Writes the auxiliary channels a point pick requested for one accepted
+    /// fragment: depth, the perspective-correct world-space normal, and the
+    /// perspective-correct UV.
+    #[allow(clippy::too_many_arguments)]
+    fn write_pick_channels(
+        &mut self,
+        index: usize,
+        depth: f32,
+        a: &ScreenVertex,
+        b: &ScreenVertex,
+        c: &ScreenVertex,
+        wa: f32,
+        wb: f32,
+        wc: f32,
+        channels: (bool, bool, bool),
+        has_normals: bool,
+        geometric: [f32; 3],
+    ) {
+        let (write_depth, write_normal, write_uv) = channels;
+        let Output::Picks(buffers) = &mut self.output else {
+            return;
+        };
+        if write_depth && let Some(values) = &mut buffers.depth {
+            values[index] = depth;
+        }
+        if write_normal && let Some(values) = &mut buffers.normal {
+            let normal = if has_normals {
+                interpolate(a, b, c, wa, wb, wc, |vertex| vertex.normal)
+                    .map(normalize)
+                    .unwrap_or(geometric)
+            } else {
+                geometric
+            };
+            values[index] = normal;
+        }
+        if write_uv
+            && let Some(values) = &mut buffers.uv
+            && let Some(uv) = interpolate(a, b, c, wa, wb, wc, |vertex| vertex.uv)
+        {
+            values[index] = uv;
         }
     }
 
@@ -281,9 +410,9 @@ impl Raster {
     }
 
     fn write_id(&mut self, index: usize, id: DrawId) {
-        if let Output::Ids(ids) = &mut self.output {
+        if let Output::Picks(buffers) = &mut self.output {
             // 0 means "nothing here", so a draw id of 0 is stored as 1.
-            ids[index] = id.0 + 1;
+            buffers.ids[index] = id.0 + 1;
         }
     }
 
@@ -306,6 +435,7 @@ impl Raster {
             inv_w,
             world: vertex.world,
             normal: vertex.normal,
+            uv: vertex.uv,
         })
     }
 
@@ -344,21 +474,42 @@ impl Raster {
                 let index = y as usize * self.width + x as usize;
                 if depth < self.depth[index] {
                     self.depth[index] = depth;
-                    self.write_color(index, stored);
+                    match &mut self.output {
+                        Output::Color(pixels) => {
+                            pixels[index * 4..index * 4 + 4].copy_from_slice(&stored);
+                        }
+                        Output::Picks(buffers) => {
+                            // Lines are not pickable: a nearer line hides the
+                            // mesh behind it, so the texel resolves to no
+                            // draw and its auxiliary channels hold no
+                            // surface (matching the GPU id pass, where the
+                            // line writes no id).
+                            buffers.ids[index] = 0;
+                            if let Some(values) = &mut buffers.depth {
+                                values[index] = 1.0;
+                            }
+                            if let Some(values) = &mut buffers.normal {
+                                values[index] = [0.0; 3];
+                            }
+                            if let Some(values) = &mut buffers.uv {
+                                values[index] = [0.0; 2];
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-/// What a mesh's fragments produce: shaded colour, or the draw's id.
+/// What a mesh's fragments produce: shaded colour, or a pick's id and
+/// auxiliary channels.
 #[derive(Clone, Copy)]
 struct Surface {
     material: Material,
     light: Light,
     has_normals: bool,
-    /// `Some` in the id pass; `None` in the colour pass.
-    id: Option<DrawId>,
+    pass: Pass,
 }
 
 #[derive(Clone, Copy)]
@@ -366,6 +517,7 @@ struct ClipVertex {
     clip: [f32; 4],
     world: [f32; 3],
     normal: [f32; 3],
+    uv: [f32; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -376,6 +528,7 @@ struct ScreenVertex {
     inv_w: f32,
     world: [f32; 3],
     normal: [f32; 3],
+    uv: [f32; 2],
 }
 
 /// Clips a polygon against `w >= NEAR_W` (Sutherland–Hodgman on one plane).
@@ -402,6 +555,10 @@ fn lerp_vertex(a: &ClipVertex, b: &ClipVertex, t: f32) -> ClipVertex {
         clip: lerp4(a.clip, b.clip, t),
         world: lerp3(a.world, b.world, t),
         normal: lerp3(a.normal, b.normal, t),
+        uv: [
+            a.uv[0] + (b.uv[0] - a.uv[0]) * t,
+            a.uv[1] + (b.uv[1] - a.uv[1]) * t,
+        ],
     }
 }
 
@@ -443,6 +600,7 @@ fn project_segment(vertex: [f32; 4], width: usize, height: usize) -> Option<Scre
         inv_w,
         world: [0.0; 3],
         normal: [0.0; 3],
+        uv: [0.0; 2],
     })
 }
 
@@ -493,8 +651,37 @@ fn clip_segment_2d(
         inv_w: a.inv_w,
         world: a.world,
         normal: a.normal,
+        uv: a.uv,
     };
     Some((at(t0), at(t1)))
+}
+
+/// Perspective-correct interpolation of a per-vertex `N`-component value at
+/// a fragment. `wa`/`wb`/`wc` are the screen-space barycentrics; the vertices'
+/// `inv_w` values turn them into the perspective divide. `None` when the
+/// denominator vanishes, in which case the caller keeps its fallback.
+fn interpolate<const N: usize>(
+    a: &ScreenVertex,
+    b: &ScreenVertex,
+    c: &ScreenVertex,
+    wa: f32,
+    wb: f32,
+    wc: f32,
+    value: impl Fn(&ScreenVertex) -> [f32; N],
+) -> Option<[f32; N]> {
+    let one_over_w = wa * a.inv_w + wb * b.inv_w + wc * c.inv_w;
+    if one_over_w.abs() < f32::EPSILON {
+        return None;
+    }
+    let (va, vb, vc) = (value(a), value(b), value(c));
+    let mut out = [0.0; N];
+    for (component, slot) in out.iter_mut().enumerate() {
+        *slot = (wa * va[component] * a.inv_w
+            + wb * vb[component] * b.inv_w
+            + wc * vc[component] * c.inv_w)
+            / one_over_w;
+    }
+    Some(out)
 }
 
 /// Lambert shading, or the flat material color, in straight RGBA.

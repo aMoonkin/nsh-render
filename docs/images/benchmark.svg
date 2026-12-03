@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 430" width="1120" height="430" role="img" aria-label="nsh-render benchmark comparison: foreign-device Vulkan handoff cost, occluded frame rendering, and Phase 1 built-in Scene draw throughput speedup">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1118"/>
+      <stop offset="100%" stop-color="#131924"/>
+    </linearGradient>
+    <linearGradient id="accentBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f39a54"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <style>
+      .font { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { font-size: 17px; font-weight: 700; fill: #f1f5f9; }
+      .sub { font-size: 11.5px; fill: #94a3b8; }
+      .panel-title { font-size: 13.5px; font-weight: 700; fill: #f8fafc; }
+      .panel-sub { font-size: 11px; fill: #94a3b8; }
+      .row-label { font-size: 12.5px; font-weight: 600; fill: #e2e8f0; }
+      .row-meta { font-size: 10.5px; fill: #94a3b8; }
+      .val { font-size: 12px; font-weight: 700; }
+      .badge { font-size: 10px; font-weight: 700; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1120" height="430" rx="16" fill="url(#bg)" stroke="#232e42" stroke-width="1.5"/>
+  <rect x="0" y="0" width="1120" height="4" rx="2" fill="url(#accentBar)"/>
+
+  <!-- Header -->
+  <text x="32" y="36" class="font title">Measured Integration &amp; Rendering Performance</text>
+  <text x="32" y="55" class="font sub">macOS Apple Silicon · 1280×720 viewport · Six-stack nsh-bench measurements + Phase 1 bench_regression.rs</text>
+
+  <!-- LEFT PANEL: Foreign Vulkan Device Handoff -->
+  <g transform="translate(28, 76)">
+    <rect width="522" height="326" rx="12" fill="#161d2b" stroke="#253247" stroke-width="1.2"/>
+    <text x="20" y="30" class="font panel-title">External Vulkan Process → UI Handoff (macOS)</text>
+    <text x="20" y="48" class="font panel-sub">Median adapter cost per frame (lower is better) · IOSurface boundary</text>
+
+    <!-- Grid lines (0 to 2.56 ms across 276px: 150..426) -->
+    <line x1="150" y1="74" x2="150" y2="276" stroke="#263348" stroke-width="1"/>
+    <line x1="242" y1="74" x2="242" y2="276" stroke="#1e293b" stroke-dasharray="3,4"/>
+    <line x1="334" y1="74" x2="334" y2="276" stroke="#1e293b" stroke-dasharray="3,4"/>
+    <line x1="426" y1="74" x2="426" y2="276" stroke="#1e293b" stroke-dasharray="3,4"/>
+
+    <!-- Row 1: nsh-render (0.06 ms) -->
+    <text x="20" y="100" class="font row-label" fill="#f39a54">nsh-render</text>
+    <text x="20" y="116" class="font row-meta">CALayer contents</text>
+    <rect x="150" y="86" width="9" height="24" rx="4" fill="#f39a54"/>
+    <text x="167" y="102" class="mono val" fill="#f39a54">0.06 ms</text>
+    <rect x="234" y="88" width="94" height="20" rx="10" fill="#34d399" fill-opacity="0.16"/>
+    <text x="281" y="102" text-anchor="middle" class="font badge" fill="#34d399">0 B · 0 COPIES</text>
+
+    <!-- Row 2: egui (0.47 ms -> 51px) -->
+    <text x="20" y="152" class="font row-label">egui</text>
+    <text x="20" y="168" class="font row-meta">wgpu HAL import</text>
+    <rect x="150" y="138" width="51" height="24" rx="4" fill="#38bdf8"/>
+    <text x="209" y="154" class="mono val" fill="#e2e8f0">0.47 ms</text>
+    <rect x="276" y="140" width="94" height="20" rx="10" fill="#38bdf8" fill-opacity="0.14"/>
+    <text x="323" y="154" text-anchor="middle" class="font badge" fill="#38bdf8">0 B · 0 COPIES</text>
+
+    <!-- Row 3: Qt Quick (1.09 ms -> 118px) -->
+    <text x="20" y="204" class="font row-label">Qt Quick</text>
+    <text x="20" y="220" class="font row-meta">CPU QImage → RHI</text>
+    <rect x="150" y="190" width="118" height="24" rx="4" fill="#64748b"/>
+    <text x="276" y="206" class="mono val" fill="#cbd5e1">1.09 ms</text>
+    <rect x="344" y="192" width="118" height="20" rx="10" fill="#f87171" fill-opacity="0.16"/>
+    <text x="403" y="206" text-anchor="middle" class="font badge" fill="#f87171">3.7 MB · 2 COPIES</text>
+
+    <!-- Row 4: Slint (2.56 ms -> 276px) -->
+    <text x="20" y="256" class="font row-label">Slint</text>
+    <text x="20" y="272" class="font row-meta">CPU Image → GL</text>
+    <rect x="150" y="242" width="276" height="24" rx="4" fill="#475569"/>
+    <text x="434" y="258" class="mono val" fill="#cbd5e1">2.56 ms</text>
+    <text x="150" y="294" class="font row-meta">0 ms</text>
+    <text x="242" y="294" text-anchor="middle" class="font row-meta">0.85 ms</text>
+    <text x="334" y="294" text-anchor="middle" class="font row-meta">1.70 ms</text>
+    <text x="426" y="294" text-anchor="middle" class="font row-meta">2.56 ms</text>
+    <text x="20" y="313" class="font row-meta">7.8× faster than egui HAL import · 18× faster than Qt · 42× faster than Slint</text>
+  </g>
+
+  <!-- RIGHT TOP PANEL: Occluded Frames Presented -->
+  <g transform="translate(570, 76)">
+    <rect width="522" height="154" rx="12" fill="#161d2b" stroke="#253247" stroke-width="1.2"/>
+    <text x="20" y="28" class="font panel-title">Occlusion-Driven Idle (Fully Covered Viewport)</text>
+    <text x="20" y="46" class="font panel-sub">Frames rendered while window is occluded (0 = ideal)</text>
+
+    <!-- nsh-render / egui: 0 -->
+    <text x="20" y="76" class="font row-label" fill="#34d399">nsh-render</text>
+    <rect x="132" y="63" width="6" height="18" rx="3" fill="#34d399"/>
+    <text x="146" y="76" class="mono val" fill="#34d399">0 frames (CADisplayLink stopped)</text>
+
+    <!-- Electron: 76 -->
+    <text x="20" y="106" class="font row-label">Electron</text>
+    <rect x="132" y="93" width="286" height="18" rx="4" fill="#475569"/>
+    <text x="426" y="106" class="mono val" fill="#cbd5e1">76 frames</text>
+
+    <!-- Slint: 77 -->
+    <text x="20" y="136" class="font row-label">Slint</text>
+    <rect x="132" y="123" width="290" height="18" rx="4" fill="#475569"/>
+    <text x="430" y="136" class="mono val" fill="#cbd5e1">77 frames</text>
+  </g>
+
+  <!-- RIGHT BOTTOM PANEL: Phase 1 Built-in Scene Speedup -->
+  <g transform="translate(570, 248)">
+    <rect width="522" height="154" rx="12" fill="#161d2b" stroke="#253247" stroke-width="1.2"/>
+    <text x="20" y="28" class="font panel-title">Built-in Scene Per-Draw CPU Cost (Phase 1 Speedup)</text>
+    <text x="20" y="46" class="font panel-sub">Mesh::id() cache + 96B storage buffer + contiguous instanced batching</text>
+
+    <!-- Pre-Phase-1 -->
+    <text x="20" y="82" class="font row-label">Pre-Phase 1</text>
+    <rect x="132" y="68" width="280" height="20" rx="4" fill="#64748b"/>
+    <text x="420" y="82" class="mono val" fill="#cbd5e1">8–20 µs/draw</text>
+
+    <!-- Phase 1 -->
+    <text x="20" y="116" class="font row-label" fill="#f39a54">Phase 1 (v0.2)</text>
+    <rect x="132" y="102" width="10" height="20" rx="4" fill="#f39a54"/>
+    <text x="150" y="116" class="mono val" fill="#f39a54">~0.1–0.2 µs/draw</text>
+    <rect x="304" y="102" width="198" height="20" rx="10" fill="#f39a54" fill-opacity="0.16"/>
+    <text x="403" y="116" text-anchor="middle" class="font badge" fill="#f39a54">10,000 DRAWS → 1 DRAW CALL</text>
+
+    <text x="20" y="142" class="font row-meta">Verified in crates/nsh-render-wgpu/tests/bench_regression.rs &amp; wp1_throughput.rs</text>
+  </g>
+</svg>

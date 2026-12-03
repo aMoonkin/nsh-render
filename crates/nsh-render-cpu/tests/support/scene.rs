@@ -66,7 +66,7 @@ impl Scene for CubeOnGrid {
 }
 
 /// The six faces of a cube centred at `(0, 1, 0)` with half-extent 0.9,
-/// one normal per position and two triangles per face.
+/// one normal and one UV per position and two triangles per face.
 fn cube_mesh() -> Mesh {
     let faces: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
         ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
@@ -78,6 +78,7 @@ fn cube_mesh() -> Mesh {
     ];
     let mut positions = Vec::new();
     let mut normals = Vec::new();
+    let mut uvs = Vec::new();
     let mut indices = Vec::new();
     for (normal, tangent, bitangent) in faces {
         let base = positions.len() as u32;
@@ -88,10 +89,11 @@ fn cube_mesh() -> Mesh {
                 normal[2] * 0.9 + tangent[2] * (u * 0.9) + bitangent[2] * (v * 0.9),
             ]);
             normals.push(normal);
+            uvs.push([(u + 1.0) * 0.5, (v + 1.0) * 0.5]);
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
-    Mesh::new(&positions, &normals, &indices)
+    Mesh::with_uvs(&positions, &normals, &uvs, &indices)
 }
 
 /// A `-10..=10` grid of unit lines on the ground plane.

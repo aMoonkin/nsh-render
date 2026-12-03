@@ -10,6 +10,7 @@ fn render_stats_defaults_to_an_empty_iosurface_pool() {
     assert_eq!(stats.pool_slots, 0);
     assert_eq!(stats.pool_in_flight, 0);
     assert_eq!(stats.readback_bytes, 0);
+    assert_eq!(stats.render_scale, 1.0);
     for timing in [
         stats.update_ms,
         stats.update_ms_max,

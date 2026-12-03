@@ -9,29 +9,39 @@ license.workspace = true
 [dependencies]
 # The construction options (`WebOptions`) are target-independent, so their
 # range check is exercised by the host test run rather than only in a
-# browser.
+# browser. PNG encoding is too: it is pure byte manipulation, so the alpha
+# and size rules are tested on the host.
 nsh-render-core.workspace = true
+png.workspace = true
 
 # Every other dependency is WebAssembly-only; off it the crate is just the
-# options module. The presenter builds on the bridge contract alone; the
-# `renderer` feature adds the built-in renderer (the hosting contract, the
+# options and PNG modules. The presenter builds on the bridge contract alone;
+# the `renderer` feature adds the built-in renderer (the hosting contract, the
 # starter vocabulary, its wgpu renderer and wgpu itself).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+# `wasm-bindgen-futures`, `js-sys` and `serde_json` are renderer-only: the
+# presenter alone acquires nothing and emits no device events, so the
+# no-default-features build carries its documented dependency set exactly.
+js-sys = { workspace = true, optional = true }
 nsh-core.workspace = true
 nsh-render-component.workspace = true
 nsh-render-runtime = { workspace = true, optional = true }
 nsh-render-scene = { workspace = true, optional = true }
 nsh-render-scene-wgpu = { workspace = true, optional = true }
-png.workspace = true
+serde_json = { workspace = true, optional = true }
 wgpu = { workspace = true, features = ["webgpu"], optional = true }
 wasm-bindgen.workspace = true
+wasm-bindgen-futures = { workspace = true, optional = true }
 web-sys.workspace = true
 
 [features]
 default = ["renderer"]
 renderer = [
+    "dep:js-sys",
     "dep:nsh-render-runtime",
     "dep:nsh-render-scene",
     "dep:nsh-render-scene-wgpu",
+    "dep:serde_json",
+    "dep:wasm-bindgen-futures",
     "dep:wgpu",
 ]

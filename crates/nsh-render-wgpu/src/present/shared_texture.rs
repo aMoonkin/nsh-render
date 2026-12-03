@@ -115,7 +115,7 @@ mod platform {
         },
     };
 
-    use nsh_render_core::{AdapterLuid, PhysicalSize, SharedHandles, TexturePool};
+    use nsh_render_core::{AdapterLuid, FrameFormat, PhysicalSize, SharedHandles, TexturePool};
     use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_FENCE_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED,
@@ -126,7 +126,9 @@ mod platform {
         D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12CommandQueue, ID3D12Device, ID3D12DeviceChild,
         ID3D12Fence, ID3D12Resource,
     };
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+    };
     use windows::core::{Interface, PCWSTR};
 
     use super::{Handshake, slot_reusable};
@@ -168,6 +170,9 @@ mod platform {
     pub struct SharedTexturePool {
         adapter_luid: AdapterLuid,
         size: PhysicalSize,
+        /// The wgpu format the pool's textures carry (RGBA8 for SDR,
+        /// RGBA16Float for HDR).
+        format: wgpu::TextureFormat,
         /// The handles to open on the host, taken once.
         handles: Mutex<Option<SharedHandles>>,
         /// The [`Handshake`], as an atomic byte.
@@ -198,6 +203,14 @@ mod platform {
         /// The pool's physical extent.
         pub fn size(&self) -> PhysicalSize {
             self.size
+        }
+
+        /// The texel format the pool's textures carry.
+        pub fn frame_format(&self) -> FrameFormat {
+            match self.format {
+                wgpu::TextureFormat::Rgba16Float => FrameFormat::Rgba16Float,
+                _ => FrameFormat::Rgba8,
+            }
         }
 
         /// The handles to open on the host's device, or `None` when they were
@@ -293,6 +306,10 @@ mod platform {
             SharedTexturePool::size(self)
         }
 
+        fn format(&self) -> FrameFormat {
+            SharedTexturePool::frame_format(self)
+        }
+
         fn take_handles(&self) -> Option<SharedHandles> {
             SharedTexturePool::take_handles(self)
         }
@@ -315,13 +332,11 @@ mod platform {
         capabilities: &TargetCapabilities,
         slots: usize,
     ) -> Option<Vec<TargetSlot>> {
-        if capabilities.format != wgpu::TextureFormat::Rgba8Unorm || capabilities.sample_count != 1
-        {
-            log::debug!(
-                "shared texture pool skipped: {:?} with {} samples",
-                capabilities.format,
-                capabilities.sample_count
-            );
+        // The presentable shared texture is always single-sampled; a
+        // multisampled pass resolves into it from the pool's attachment.
+        let format = capabilities.format;
+        if dxgi_format(format).is_none() {
+            log::debug!("shared texture pool skipped: unsupported {format:?}");
             return None;
         }
         // SAFETY: the device outlives the borrow, and the hal context is
@@ -346,7 +361,7 @@ mod platform {
             }
         };
         for (flags, description) in LADDER {
-            let mut textures = match rung(device, &d3d12, size, flags, slots) {
+            let mut textures = match rung(device, &d3d12, size, format, flags, slots) {
                 Ok(textures) => textures,
                 Err(error) => {
                     log::debug!("shared texture rung ({description}) failed: {error}");
@@ -360,6 +375,7 @@ mod platform {
             let pool = Arc::new(SharedTexturePool {
                 adapter_luid,
                 size,
+                format,
                 handles: Mutex::new(Some(SharedHandles::from_handles(
                     handles.into_iter().map(|handle| handle.0).collect(),
                     produced_handle.0,
@@ -380,6 +396,7 @@ mod platform {
                     .map(|(index, texture)| TargetSlot {
                         texture: texture.target,
                         view: texture.view,
+                        msaa: None,
                         size,
                         in_flight: false,
                         backing: TargetBacking::SharedTexture {
@@ -389,6 +406,7 @@ mod platform {
                         },
                         submitted_at: None,
                         presented_at: None,
+                        presenter_held: Default::default(),
                     })
                     .collect(),
             );
@@ -418,6 +436,7 @@ mod platform {
         device: &wgpu::Device,
         d3d12: &ID3D12Device,
         size: PhysicalSize,
+        format: wgpu::TextureFormat,
         flags: D3D12_RESOURCE_FLAGS,
         slots: usize,
     ) -> Result<Vec<RungTexture>, String> {
@@ -428,6 +447,7 @@ mod platform {
             let (shared, handle) = shared_texture(
                 d3d12,
                 size,
+                format,
                 flags,
                 if direct {
                     "render target"
@@ -439,7 +459,13 @@ mod platform {
             let (target, view, copy_target) = if direct {
                 // The host shows the shared texture itself; the worker
                 // renders into it directly and copies nothing out of it.
-                let texture = adopt(device, shared, size, wgpu::TextureUsages::RENDER_ATTACHMENT)?;
+                let texture = adopt(
+                    device,
+                    shared,
+                    size,
+                    format,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT,
+                )?;
                 let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
                 (texture, view, None)
             } else {
@@ -449,14 +475,14 @@ mod platform {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
                 });
                 let view = private.create_view(&wgpu::TextureViewDescriptor::default());
                 // The shared target is only ever a copy destination; the
                 // private render texture above is the copy source.
-                let shared = adopt(device, shared, size, wgpu::TextureUsages::COPY_DST)?;
+                let shared = adopt(device, shared, size, format, wgpu::TextureUsages::COPY_DST)?;
                 (private, view, Some(shared))
             };
             textures.push((target, view, copy_target));
@@ -495,6 +521,16 @@ mod platform {
         }
     }
 
+    /// The DXGI format a shared target of `format` is created in, or `None`
+    /// when the format cannot be shared with the host's D2D device.
+    fn dxgi_format(format: wgpu::TextureFormat) -> Option<DXGI_FORMAT> {
+        match format {
+            wgpu::TextureFormat::Rgba8Unorm => Some(DXGI_FORMAT_R8G8B8A8_UNORM),
+            wgpu::TextureFormat::Rgba16Float => Some(DXGI_FORMAT_R16G16B16A16_FLOAT),
+            _ => None,
+        }
+    }
+
     /// The physical extent of `size`, at least one texel (a pooled target is
     /// never zero-sized).
     fn extent(size: PhysicalSize) -> wgpu::Extent3d {
@@ -511,10 +547,12 @@ mod platform {
     fn shared_texture(
         device: &ID3D12Device,
         size: PhysicalSize,
+        format: wgpu::TextureFormat,
         flags: D3D12_RESOURCE_FLAGS,
         description: &str,
     ) -> Result<(ID3D12Resource, HANDLE), String> {
         let extent = extent(size);
+        let format = dxgi_format(format).ok_or_else(|| format!("{description}: no DXGI format"))?;
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Alignment: 0,
@@ -522,7 +560,7 @@ mod platform {
             Height: extent.height,
             DepthOrArraySize: 1,
             MipLevels: 1,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -582,6 +620,7 @@ mod platform {
         device: &wgpu::Device,
         shared: ID3D12Resource,
         size: PhysicalSize,
+        format: wgpu::TextureFormat,
         usage: wgpu::TextureUsages,
     ) -> Result<wgpu::Texture, String> {
         let descriptor = wgpu::TextureDescriptor {
@@ -590,17 +629,17 @@ mod platform {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format,
             usage,
             view_formats: &[],
         };
         // SAFETY: `shared` is the raw D3D12 resource this descriptor describes
-        // exactly (Rgba8Unorm, one mip, one sample, 2D) in the COMMON state,
-        // and the adopted texture takes the resource over.
+        // exactly (one mip, one sample, 2D) in the COMMON state, and the
+        // adopted texture takes the resource over.
         let hal = unsafe {
             wgpu::hal::dx12::Device::texture_from_raw(
                 shared,
-                wgpu::TextureFormat::Rgba8Unorm,
+                format,
                 wgpu::TextureDimension::D2,
                 descriptor.size,
                 1,

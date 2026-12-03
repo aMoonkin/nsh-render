@@ -1,7 +1,7 @@
 //! The main-thread presenter: IOSurface/CGImage layer contents.
 
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -10,6 +10,7 @@ use nsh_platform_macos::objc2::{DefinedClass, rc::Retained, runtime::AnyObject};
 use nsh_render_core::RenderFrame;
 use nsh_render_core::{
     EventSink, Frame, FrameDelivery, PresentMode, RenderEvent, RenderStats, SharedSurface,
+    protocol::{CaptureCommand, capture_ready_json, events},
 };
 #[cfg(any(target_arch = "wasm32", feature = "readback-frames"))]
 use objc2_core_graphics::{
@@ -18,38 +19,62 @@ use objc2_core_graphics::{
     kCGColorSpaceSRGB,
 };
 
-use crate::capture::capture_window;
+use crate::capture::{capture_frame, capture_window};
 use crate::view::NativeRenderView;
 
 #[derive(Clone)]
 pub(crate) struct MainThreadPresenter {
     address: usize,
-    /// The thread the view was built on: the presenter may run a frame here
-    /// directly, and only has to hop to the main queue from another one.
-    main_thread: std::thread::ThreadId,
     pub(crate) alive: Arc<AtomicBool>,
     /// Where the per-frame statistics go.
     events: EventSink,
+    /// Capture requests waiting for the next presented frame.
+    captures: Arc<Mutex<Vec<CaptureCommand>>>,
+    /// Whether the presenter reports statistics. A driven source's worker
+    /// emits the authoritative snapshot once per presented frame; a pushing
+    /// source has no worker, so the presenter reports for it. Emitting from
+    /// both paths would serialize `frameStats` twice for every frame.
+    reports_stats: bool,
+    /// The granted target's bytes per texel, for `targetBytes` (4 for SDR,
+    /// 8 for an HDR half-float surface).
+    bytes_per_texel: u32,
 }
 
 impl MainThreadPresenter {
-    pub(crate) fn new(view: &NativeRenderView, events: EventSink) -> Self {
+    pub(crate) fn new(
+        view: &NativeRenderView,
+        events: EventSink,
+        reports_stats: bool,
+        bytes_per_texel: u32,
+    ) -> Self {
         Self {
             address: view as *const NativeRenderView as usize,
-            main_thread: std::thread::current().id(),
             alive: Arc::new(AtomicBool::new(true)),
             events,
+            captures: Arc::new(Mutex::new(Vec::new())),
+            reports_stats,
+            bytes_per_texel,
         }
     }
 
-    /// Whether the calling thread is the one the view was built on.
-    pub(crate) fn on_main_thread(&self) -> bool {
-        std::thread::current().id() == self.main_thread
+    /// Queues one capture: the next presented frame answers it with one
+    /// `captureReady` (or `error`).
+    pub(crate) fn request_capture(&self, command: CaptureCommand) {
+        self.captures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(command);
+    }
+
+    /// Reports one event through the host's sink (a malformed capture
+    /// command, say).
+    pub(crate) fn report(&self, event: RenderEvent) {
+        (self.events)(event);
     }
 
     pub(crate) fn present(self, delivery: FrameDelivery) {
-        // The frame sink already gated the generation; a queued hop can
-        // still outlive the component, so the liveness check stays.
+        // The frame sink already gated the generation; a queued delivery
+        // can still outlive the component, so the liveness check stays.
         if !self.alive.load(Ordering::Acquire) {
             return;
         }
@@ -57,7 +82,14 @@ impl MainThreadPresenter {
         // the view until its Drop sets `alive` false on that same thread, so a
         // queued presentation can never dereference the view after teardown.
         let view = unsafe { &*(self.address as *const NativeRenderView) };
-        present(view, delivery, &self.events);
+        present(
+            view,
+            delivery,
+            &self.events,
+            &self.captures,
+            self.reports_stats,
+            self.bytes_per_texel,
+        );
     }
 }
 
@@ -67,19 +99,49 @@ unsafe impl Send for MainThreadPresenter {}
 // SAFETY: the same main-queue-only dereference rule permits sharing the value.
 unsafe impl Sync for MainThreadPresenter {}
 
-fn present(view: &NativeRenderView, delivery: FrameDelivery, events: &EventSink) {
+fn present(
+    view: &NativeRenderView,
+    mut delivery: FrameDelivery,
+    events: &EventSink,
+    captures: &Mutex<Vec<CaptureCommand>>,
+    reports_stats: bool,
+    bytes_per_texel: u32,
+) {
     let serial = delivery.serial();
     // The delivery is borrowed here and dropped at the end of the call:
     // that drop is the release a renderer's backpressure waits on,
     // after the layer took the frame's contents.
     let size = delivery.frame.size();
+    let mut presented = false;
     match &delivery.frame {
         #[cfg(any(target_arch = "wasm32", feature = "readback-frames"))]
-        Frame::Readback(frame) => present_readback(view, frame),
-        Frame::Surface(surface) => present_surface(view, surface),
+        Frame::Readback(frame) => {
+            present_readback(view, frame);
+            presented = true;
+        }
+        Frame::Surface(surface) => {
+            present_surface(view, surface);
+            presented = true;
+        }
         _ => {}
     }
-    emit_stats(events, &delivery, serial, size);
+    if presented {
+        // The layer now holds this frame: the source may commit its slot as
+        // the one on screen. A delivery the mailbox superseded never
+        // reaches this point.
+        delivery.confirm_presented();
+    }
+    if reports_stats {
+        emit_stats(
+            events,
+            &delivery,
+            serial,
+            size,
+            bytes_per_texel,
+            view.ivars().render_scale.get(),
+        );
+    }
+    answer_captures(&delivery.frame, captures, events);
     let capture = view
         .ivars()
         .capture
@@ -87,6 +149,46 @@ fn present(view: &NativeRenderView, delivery: FrameDelivery, events: &EventSink)
         .take_if(|capture| capture.wants(serial));
     if let Some(capture) = capture {
         capture_window(view, capture.path());
+    }
+}
+
+/// Answers every queued capture from the frame the layer just took.
+///
+/// The surface is still alive (the delivery is borrowed for this call), so
+/// a zero-copy frame is captured from the exact pixels that were shown.
+fn answer_captures(frame: &Frame, captures: &Mutex<Vec<CaptureCommand>>, sink: &EventSink) {
+    let commands: Vec<CaptureCommand> = {
+        let mut captures = captures.lock().unwrap_or_else(|e| e.into_inner());
+        captures.drain(..).collect()
+    };
+    for command in commands {
+        match capture_frame(frame) {
+            Ok(captured) => {
+                let (path, png) = match &command.path {
+                    Some(path) => match std::fs::write(path, &captured.png) {
+                        Ok(()) => (Some(path.as_str()), None),
+                        Err(error) => {
+                            (sink)(RenderEvent::Error(nsh_render_core::RenderError::invalid(
+                                format!("capture: cannot write {path}: {error}"),
+                            )));
+                            continue;
+                        }
+                    },
+                    None => (None, Some(captured.png.as_slice())),
+                };
+                (sink)(RenderEvent::Business {
+                    name: events::CAPTURE_READY.into(),
+                    data: capture_ready_json(
+                        command.request_id,
+                        captured.width,
+                        captured.height,
+                        path,
+                        png,
+                    ),
+                });
+            }
+            Err(error) => (sink)(RenderEvent::Error(error)),
+        }
     }
 }
 
@@ -98,8 +200,17 @@ fn emit_stats(
     delivery: &FrameDelivery,
     serial: u64,
     size: nsh_render_core::PhysicalSize,
+    bytes_per_texel: u32,
+    render_scale: f32,
 ) {
-    let stats = frame_stats(&delivery.frame, serial, delivery.generation(), size);
+    let mut stats = frame_stats(
+        &delivery.frame,
+        serial,
+        delivery.generation(),
+        size,
+        bytes_per_texel,
+    );
+    stats.render_scale = render_scale;
     (events)(RenderEvent::Stats(stats));
 }
 
@@ -110,12 +221,15 @@ pub(crate) fn frame_stats(
     serial: u64,
     generation: u64,
     size: nsh_render_core::PhysicalSize,
+    bytes_per_texel: u32,
 ) -> RenderStats {
     let mut stats = RenderStats {
         displayed: serial,
         generation,
         target: size,
-        target_bytes: u64::from(size.width) * u64::from(size.height) * 4,
+        target_bytes: u64::from(size.width)
+            * u64::from(size.height)
+            * u64::from(bytes_per_texel.max(1)),
         ..RenderStats::default()
     };
     match frame {
@@ -224,7 +338,7 @@ mod tests {
     #[test]
     fn a_gpu_surface_reports_iosurface_and_no_readback() {
         let size = PhysicalSize::new(4, 2);
-        let stats = frame_stats(&surface_frame(size), 9, 3, size);
+        let stats = frame_stats(&surface_frame(size), 9, 3, size, 4);
         assert_eq!(stats.present_mode, PresentMode::IoSurface);
         assert_eq!(stats.readback_bytes, 0);
         assert_eq!(stats.displayed, 9);
@@ -236,7 +350,7 @@ mod tests {
     #[test]
     fn a_cpu_source_surface_reports_the_frameworks_upload() {
         let size = PhysicalSize::new(4, 2);
-        let stats = frame_stats(&uploaded_surface_frame(size), 1, 0, size);
+        let stats = frame_stats(&uploaded_surface_frame(size), 1, 0, size, 4);
         assert_eq!(stats.present_mode, PresentMode::Upload);
         assert_eq!(stats.readback_bytes, 4 * 2 * 4);
     }

@@ -79,6 +79,24 @@ impl<S: WgpuScene> Runtime for WgpuRuntime<S> {
         self.domain.remove_frame_rate_listener(id);
     }
 
+    fn needs_tick(&self) -> bool {
+        self.domain.needs_tick()
+    }
+
+    fn add_wake_listener(&self, listener: Arc<dyn Fn() + Send + Sync>) -> u64 {
+        self.domain.add_wake_listener(listener)
+    }
+
+    fn remove_wake_listener(&self, id: u64) {
+        self.domain.remove_wake_listener(id);
+    }
+
+    fn reports_frame_stats(&self) -> bool {
+        // Every worker emits one authoritative snapshot per presented
+        // frame; the platform presenter must not add a second.
+        true
+    }
+
     fn force_device_lost(&self) -> bool {
         self.domain.force_device_lost()
     }
@@ -110,8 +128,24 @@ impl ViewHandle for WgpuHandle {
         WgpuHandle::set_scale_factor(self, scale);
     }
 
+    fn set_render_scale(&self, scale: f32) {
+        WgpuHandle::set_render_scale(self, scale);
+    }
+
     fn resize(&self, size: PhysicalSize) {
         WgpuHandle::resize(self, size);
+    }
+
+    fn reset(&self) {
+        WgpuHandle::reset(self);
+    }
+
+    fn recover(&self) {
+        WgpuHandle::recover(self);
+    }
+
+    fn request_frame(&self) {
+        WgpuHandle::request_frame(self);
     }
 
     fn shutdown(&self) {

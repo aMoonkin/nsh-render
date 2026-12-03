@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use nsh_render_core::RenderUpdate;
+use nsh_render_core::{RenderUpdate, protocol::CaptureCommand};
 
 /// A worker-bound message received before the worker existed.
 #[derive(Debug)]
@@ -14,6 +14,14 @@ pub enum PreSpawnMessage {
     Continuous(bool),
     /// The viewport's frame-rate cap.
     FrameRate(Option<u32>),
+    /// The viewport's render scale (`None`: native resolution).
+    RenderScale(Option<f32>),
+    /// Drop pending updates and ask the content to forget derived state.
+    Reset,
+    /// Ask the content to rebuild whatever it derives from its device.
+    Recover,
+    /// Capture the next presented frame.
+    Capture(CaptureCommand),
 }
 
 /// A bounded queue replayed in order when the worker spawns. The capacity
@@ -107,5 +115,28 @@ mod tests {
         assert!(queue.push(PreSpawnMessage::Continuous(true)));
         assert!(!queue.push(PreSpawnMessage::Continuous(false)));
         assert_eq!(queue.dropped(), 1);
+    }
+
+    #[test]
+    fn host_commands_replay_in_order_before_the_worker_exists() {
+        // A reset, a recover and a capture sent before the first attach are
+        // host messages, not view updates: they must survive the bounded
+        // queue and reach the host in the order the application sent them.
+        let capture = CaptureCommand {
+            request_id: 42,
+            path: Some("/tmp/frame.png".into()),
+        };
+        let mut queue = PreSpawnQueue::new(4);
+        assert!(queue.push(update("props")));
+        assert!(queue.push(PreSpawnMessage::Reset));
+        assert!(queue.push(PreSpawnMessage::Recover));
+        assert!(queue.push(PreSpawnMessage::Capture(capture.clone())));
+        let replayed = queue.drain();
+        assert!(matches!(replayed[1], PreSpawnMessage::Reset));
+        assert!(matches!(replayed[2], PreSpawnMessage::Recover));
+        assert!(
+            matches!(&replayed[3], PreSpawnMessage::Capture(command) if command == &capture),
+            "the capture request survives the queue unchanged"
+        );
     }
 }

@@ -5,7 +5,7 @@
 /// All positions and deltas are logical points from the view's top left.
 /// A receiver that needs physical texels (a picking readback, say)
 /// multiplies by `WgpuContext::scale_factor`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum RenderInput {
     /// One pointer transition: a move, a button press or release, an
@@ -35,8 +35,10 @@ pub enum RenderInput {
         /// The rotation in degrees, 0 until a host forwards it.
         rotation: f32,
     },
-    /// A key transition. This carries the portable keymap only; text
-    /// input and IME are deliberately not modelled.
+    /// A key transition. This carries the portable keymap only; the text a
+    /// key composes, and an input method's composition, arrive as [`Text`].
+    ///
+    /// [`Text`]: RenderInput::Text
     Key {
         /// The key's phase.
         phase: KeyPhase,
@@ -44,6 +46,19 @@ pub enum RenderInput {
         key: Key,
         /// The modifiers held at the time of the transition.
         modifiers: Modifiers,
+    },
+    /// Text or an input method's composition changed.
+    ///
+    /// A host emits a `Commit` once per accepted string, a `Preedit` for
+    /// every update of an unfinished composition, and a `Cancel` when the
+    /// composition is abandoned. The phases never coalesce: each is an
+    /// event in the order the user produced it.
+    Text {
+        /// The text of this phase: the committed string, the current
+        /// preedit, or the composition being cancelled.
+        text: String,
+        /// What the text is.
+        composition: TextPhase,
     },
     /// The viewport's keyboard focus changed.
     Focus {
@@ -174,6 +189,13 @@ impl ButtonMask {
         }
     }
 
+    /// Removes `button` from the set.
+    pub fn remove(&mut self, button: PointerButton) {
+        if let Some(bit) = Self::bit(button) {
+            self.0 &= !bit;
+        }
+    }
+
     /// Whether no button is in the set.
     pub fn is_empty(self) -> bool {
         self.0 == 0
@@ -240,6 +262,25 @@ pub enum KeyPhase {
     Repeat,
     /// The key was released.
     Up,
+}
+
+/// What an input method's text is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TextPhase {
+    /// The text was committed: the application accepts it once.
+    Commit,
+    /// An unfinished composition, replaced by the next `Preedit` or ended
+    /// by a `Commit` or a `Cancel`. `cursor` is the composition cursor as a
+    /// count of Unicode scalar values from the start of `text` when the
+    /// platform reports one.
+    Preedit {
+        /// The cursor position inside `text`, in scalar values.
+        cursor: Option<usize>,
+    },
+    /// The composition was abandoned; `text` is the discarded preedit, or
+    /// empty when the platform does not report it.
+    Cancel,
 }
 
 /// A key of the portable keymap, or a raw platform key code.

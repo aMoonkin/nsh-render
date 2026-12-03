@@ -4,9 +4,9 @@
 //! [`WgpuScene`]: it owns the application's scene, asks it for one draw list
 //! per frame and records that list through
 //! [`nsh_render_scene_wgpu::SceneRenderer`]. The renderer owns the
-//! pipelines, the depth buffer, the per-draw uniform slot, the on-demand id
-//! target and the mesh upload cache, and is rebuilt for every device
-//! generation.
+//! pipelines, the depth buffer, the per-draw storage records, the on-demand
+//! id target, the on-demand auxiliary depth/normal/UV targets and the
+//! id-keyed mesh upload cache, and is rebuilt for every device generation.
 //!
 //! The draw vocabulary describes what to draw, never what happened. A scene
 //! that also answers clicks or camera motion queues its business events for
@@ -17,29 +17,65 @@
 //!
 //! # Picking
 //!
-//! A frame may record picks ([`nsh_render_scene::Frame::pick`]). The
-//! renderer draws the id pass only for such a frame, and this adapter reads
-//! one texel per pick through the worker's existing texel-readback service
-//! ([`WgpuTarget::readback`]). The service is owned by the device
-//! generation, so an answer of a superseded generation is never delivered;
-//! a result is additionally checked against the current context generation
-//! before it is handed to [`nsh_render_scene::Scene::picked`].
+//! A frame may record point, hover or box picks
+//! ([`nsh_render_scene::Frame::pick`]). The renderer draws the id pass only
+//! for such a frame and an auxiliary pass only for a channel the picks ask
+//! for. This adapter reads the requested texels through the worker's
+//! existing texel-readback service ([`WgpuTarget::readback`]) — one 1×1
+//! copy per channel for a point pick, one rectangle for a box — and
+//! accumulates them into a single answer per pick. The service is owned by
+//! the device generation, so an answer of a superseded generation is never
+//! delivered; a result is additionally checked against the current context
+//! generation before it is handed to
+//! [`nsh_render_scene::Scene::picked`].
 
 use nsh_render_core::{PhysicalSize, RenderError};
 use nsh_render_runtime::{ReadbackRequest, ReadbackResult};
 use nsh_render_scene as scene;
-use nsh_render_scene::{DrawId, Frame as SceneFrame, PickId, PickResult};
+use nsh_render_scene::{
+    DrawId, Frame as SceneFrame, Pick, PickId, PickKind, PickResult, rect_for_pick_box,
+    texel_for_pick,
+};
 use nsh_render_scene_wgpu::SceneRenderer;
 
 use crate::{WgpuContext, WgpuDeviceDomain, WgpuRuntime, WgpuScene, WgpuTarget};
 
-/// One pick whose 1x1 id readback is in flight: the id the frame assigned
-/// (the readback service echoes it as its token), the logical position the
-/// scene asked about, and the generation of the frame that owed it.
-struct PendingPick {
-    id: PickId,
-    position: [f32; 2],
+/// One texel channel a pick is reading back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Channel {
+    /// A point pick's 1×1 id texel.
+    Id,
+    /// A box pick's id rectangle.
+    Box,
+    /// A point pick's clip-space depth.
+    Depth,
+    /// A point pick's world-space normal.
+    Normal,
+    /// A point pick's texture coordinates.
+    Uv,
+}
+
+/// One copy in flight: which pick and channel it answers.
+struct PendingReadback {
+    token: u64,
+    pick: PickId,
+    channel: Channel,
     generation: u64,
+}
+
+/// One pick whose copies have not all come back: the request (for the
+/// echoed fields), the values accumulated so far, and how many copies remain.
+struct PendingPick {
+    pick: Pick,
+    generation: u64,
+    outstanding: u32,
+    /// What the id channel found; also gates the auxiliary values.
+    surface: Option<DrawId>,
+    /// A box's selected draws.
+    draws: Vec<DrawId>,
+    depth: Option<f32>,
+    normal: Option<[f32; 3]>,
+    uv: Option<[f32; 2]>,
 }
 
 /// A [`nsh_render_scene::Scene`] rendered by the wgpu backend.
@@ -53,10 +89,18 @@ struct PendingPick {
 pub struct NeutralScene<S> {
     scene: S,
     renderer: Option<SceneRenderer>,
-    /// Picks recorded by a frame whose id texel has not come back yet.
+    /// The one draw list this view reuses, so describing a frame does not
+    /// allocate its lists anew every tick.
+    frame: SceneFrame,
+    /// Picks whose readbacks have not all come back yet.
     pending_picks: Vec<PendingPick>,
+    /// The individual copies in flight.
+    pending_readbacks: Vec<PendingReadback>,
     /// The per-view counter each frame's pick ids are seeded from.
     next_pick_id: u64,
+    /// The token the next readback request uses. It only has to be unique
+    /// among this view's in-flight copies.
+    next_readback_token: u64,
 }
 
 impl<S> NeutralScene<S> {
@@ -65,8 +109,11 @@ impl<S> NeutralScene<S> {
         Self {
             scene,
             renderer: None,
+            frame: SceneFrame::new(),
             pending_picks: Vec::new(),
+            pending_readbacks: Vec::new(),
             next_pick_id: 0,
+            next_readback_token: 1,
         }
     }
 
@@ -83,7 +130,11 @@ impl<S> NeutralScene<S> {
 
 impl<S: scene::Scene + Send> WgpuScene for NeutralScene<S> {
     fn setup(&mut self, cx: &WgpuContext) -> Result<(), RenderError> {
-        self.renderer = Some(SceneRenderer::new(&cx.device, cx.target_format()));
+        self.renderer = Some(SceneRenderer::new(
+            &cx.device,
+            cx.target_format(),
+            cx.sample_count(),
+        ));
         Ok(())
     }
 
@@ -99,70 +150,159 @@ impl<S: scene::Scene + Send> WgpuScene for NeutralScene<S> {
 
     fn render(&mut self, cx: &WgpuContext, target: &mut WgpuTarget<'_>) -> Result<(), RenderError> {
         let view = scene::View::new(target.size, cx.scale_factor());
-        let mut frame = SceneFrame::new();
+        // Reuse one draw list across frames; it arrives as empty as a
+        // freshly constructed frame.
+        let mut frame = std::mem::take(&mut self.frame);
+        frame.clear_for_reuse();
         // The frame assigns the pick ids, from this view's own counter.
         frame.seed_pick_ids(self.next_pick_id);
-        self.scene.frame(&view, &mut frame)?;
+        if let Err(error) = self.scene.frame(&view, &mut frame) {
+            self.frame = frame;
+            return Err(error);
+        }
         self.next_pick_id += frame.picks().len() as u64;
 
-        // Answered on this thread: positions outside the view, and a frame
-        // whose id pass the renderer could not produce, owe nothing but
-        // `None`.
-        let mut immediate = Vec::new();
-        // The picks whose 1x1 texel copy is recorded into this frame.
-        let mut issued = Vec::new();
+        // Answered on this thread: positions outside the view, picks with no
+        // channels, and a frame whose id pass the renderer could not
+        // produce, owe nothing but an empty answer.
+        let mut immediate: Vec<PickResult> = Vec::new();
+        let mut issued: Vec<PendingPick> = Vec::new();
+        let mut readbacks: Vec<PendingReadback> = Vec::new();
+        let mut next_token = self.next_readback_token;
+        if self.renderer.is_none() {
+            self.frame = frame;
+            return Err(RenderError::invalid(
+                "the neutral scene rendered before setup",
+            ));
+        }
         {
-            let renderer = self
-                .renderer
-                .as_mut()
-                .ok_or_else(|| RenderError::invalid("the neutral scene rendered before setup"))?;
+            let renderer = self.renderer.as_mut().expect("checked above");
             renderer.render(
                 &cx.device,
                 &cx.queue,
                 &mut *target.encoder,
                 target.view,
+                target.resolve_target,
                 target.size,
                 &frame,
             );
-            let pickable = frame.picks();
-            if !pickable.is_empty() {
-                match renderer.id_target() {
-                    Some(texture) => {
-                        for pick in pickable {
-                            let Some(origin) = pick_origin(target.size, view.scale, pick.position)
-                            else {
-                                immediate.push(PickResult {
-                                    id: pick.id,
-                                    position: pick.position,
-                                    draw: None,
-                                });
-                                continue;
-                            };
-                            target.readback(
-                                texture,
-                                ReadbackRequest {
-                                    request: pick.id.0,
-                                    origin,
-                                    size: PhysicalSize::new(1, 1),
-                                },
-                            );
-                            issued.push(PendingPick {
-                                id: pick.id,
-                                position: pick.position,
-                                generation: cx.generation,
-                            });
-                        }
+            let picks = frame.picks();
+            if !picks.is_empty() {
+                let id_target = renderer.id_target();
+                let depth_target = renderer.pick_depth_target();
+                let normal_target = renderer.normal_target();
+                let uv_target = renderer.uv_target();
+                for pick in picks {
+                    let mut token = || {
+                        let token = next_token;
+                        next_token += 1;
+                        token
+                    };
+                    if let PickKind::Box { min, max } = pick.kind {
+                        let Some(rect) = rect_for_pick_box(target.size, view.scale, min, max)
+                        else {
+                            immediate.push(PickResult::for_pick(pick));
+                            continue;
+                        };
+                        let Some(id_target) = id_target else {
+                            immediate.push(PickResult::for_pick(pick));
+                            continue;
+                        };
+                        let request = token();
+                        target.readback(
+                            id_target,
+                            ReadbackRequest {
+                                request,
+                                origin: rect.origin,
+                                size: rect.size,
+                            },
+                        );
+                        readbacks.push(PendingReadback {
+                            token: request,
+                            pick: pick.id,
+                            channel: Channel::Box,
+                            generation: cx.generation,
+                        });
+                        issued.push(PendingPick {
+                            pick: *pick,
+                            generation: cx.generation,
+                            outstanding: 1,
+                            surface: None,
+                            draws: Vec::new(),
+                            depth: None,
+                            normal: None,
+                            uv: None,
+                        });
+                        continue;
                     }
-                    // No id target means no id pass ran; the answer is
-                    // `None`, never a hang.
-                    None => immediate.extend(pickable.iter().map(|pick| PickResult {
-                        id: pick.id,
-                        position: pick.position,
-                        draw: None,
-                    })),
+
+                    let Some(origin) = texel_for_pick(target.size, view.scale, pick.position)
+                    else {
+                        immediate.push(PickResult::for_pick(pick));
+                        continue;
+                    };
+                    if !pick.channels.any() {
+                        immediate.push(PickResult::for_pick(pick));
+                        continue;
+                    }
+                    // The id texel is always read: it both answers the id
+                    // channel and tells the auxiliary channels whether a
+                    // surface is there at all.
+                    let Some(id_target) = id_target else {
+                        immediate.push(PickResult::for_pick(pick));
+                        continue;
+                    };
+                    let mut pending = PendingPick {
+                        pick: *pick,
+                        generation: cx.generation,
+                        outstanding: 0,
+                        surface: None,
+                        draws: Vec::new(),
+                        depth: None,
+                        normal: None,
+                        uv: None,
+                    };
+                    let mut issue = |channel: Channel, texture: &wgpu::Texture| {
+                        let request = token();
+                        target.readback(
+                            texture,
+                            ReadbackRequest {
+                                request,
+                                origin,
+                                size: PhysicalSize::new(1, 1),
+                            },
+                        );
+                        readbacks.push(PendingReadback {
+                            token: request,
+                            pick: pick.id,
+                            channel,
+                            generation: cx.generation,
+                        });
+                        pending.outstanding += 1;
+                    };
+                    issue(Channel::Id, id_target);
+                    if pick.channels.depth
+                        && let Some(texture) = depth_target
+                    {
+                        issue(Channel::Depth, texture);
+                    }
+                    if pick.channels.normal
+                        && let Some(texture) = normal_target
+                    {
+                        issue(Channel::Normal, texture);
+                    }
+                    if pick.channels.uv
+                        && let Some(texture) = uv_target
+                    {
+                        issue(Channel::Uv, texture);
+                    }
+                    issued.push(pending);
                 }
             }
         }
+        self.next_readback_token = next_token;
+        self.frame = frame;
+        self.pending_readbacks.extend(readbacks);
         self.pending_picks.extend(issued);
         for result in immediate {
             self.scene.picked(result);
@@ -173,25 +313,58 @@ impl<S: scene::Scene + Send> WgpuScene for NeutralScene<S> {
 
     fn readback(&mut self, cx: &WgpuContext, result: ReadbackResult) {
         let Some(index) = self
-            .pending_picks
+            .pending_readbacks
             .iter()
-            .position(|pending| pending.id.0 == result.request)
+            .position(|pending| pending.token == result.request)
         else {
             return;
         };
-        let pending = self.pending_picks.remove(index);
+        let readback = self.pending_readbacks.remove(index);
         // The service is dropped with its generation, so this is a second
         // guard rather than the rule: a result of a superseded generation
         // is dropped, not delivered.
-        if pending.generation != cx.generation || result.generation != cx.generation {
+        if readback.generation != cx.generation || result.generation != cx.generation {
             return;
         }
-        let draw = pick_draw(&result);
-        self.scene.picked(PickResult {
-            id: pending.id,
-            position: pending.position,
-            draw,
-        });
+        let Some(index) = self
+            .pending_picks
+            .iter()
+            .position(|pending| pending.pick.id == readback.pick)
+        else {
+            return;
+        };
+        if self.pending_picks[index].generation != cx.generation {
+            return;
+        }
+        {
+            let pending = &mut self.pending_picks[index];
+            match readback.channel {
+                Channel::Id => pending.surface = decode_draw(&result),
+                Channel::Box => pending.draws = decode_draws(&result),
+                Channel::Depth => pending.depth = decode_f32(&result),
+                Channel::Normal => pending.normal = decode_normal(&result),
+                Channel::Uv => pending.uv = decode_uv(&result),
+            }
+            pending.outstanding = pending.outstanding.saturating_sub(1);
+        }
+        if self.pending_picks[index].outstanding > 0 {
+            return;
+        }
+        let pending = self.pending_picks.remove(index);
+        let mut answer = PickResult::for_pick(&pending.pick);
+        if pending.pick.kind.is_box() {
+            answer.draws = pending.draws;
+        } else {
+            if pending.pick.channels.id {
+                answer.draw = pending.surface;
+            }
+            if pending.surface.is_some() {
+                answer.depth = pending.depth;
+                answer.normal = pending.normal;
+                answer.uv = pending.uv;
+            }
+        }
+        self.scene.picked(answer);
         self.drain_events(cx);
     }
 
@@ -199,6 +372,7 @@ impl<S: scene::Scene + Send> WgpuScene for NeutralScene<S> {
         self.renderer = None;
         // The generation changed: its answers are dropped, not delivered.
         self.pending_picks.clear();
+        self.pending_readbacks.clear();
     }
 }
 
@@ -218,36 +392,143 @@ impl<S: scene::Scene + Send> WgpuRuntime<NeutralScene<S>> {
     }
 }
 
-/// The texel a logical position asks about, or `None` when it falls outside
-/// the view. The scale factor is the one the view reported, so the same
-/// conversion covers the id target, which shares the target's extent.
-fn pick_origin(size: PhysicalSize, scale: f32, position: [f32; 2]) -> Option<[u32; 2]> {
-    if size.is_empty() {
-        return None;
-    }
-    let scale = if scale > 0.0 { scale } else { 1.0 };
-    let x = (position[0] * scale).floor();
-    let y = (position[1] * scale).floor();
-    if !(x >= 0.0 && y >= 0.0 && x < size.width as f32 && y < size.height as f32) {
-        return None;
-    }
-    Some([x as u32, y as u32])
-}
-
-/// The draw id encoded in a 1x1 R32Uint readback: 0 is "nothing here", and
+/// The draw id encoded in a 1×1 R32Uint readback: 0 is "nothing here", and
 /// a draw id of 0 is stored as 1.
-fn pick_draw(result: &ReadbackResult) -> Option<DrawId> {
-    if result.size != PhysicalSize::new(1, 1) || result.bytes.len() < 4 {
+fn decode_draw(result: &ReadbackResult) -> Option<DrawId> {
+    if result.size != PhysicalSize::new(1, 1) {
         return None;
     }
-    let raw = u32::from_le_bytes([
-        result.bytes[0],
-        result.bytes[1],
-        result.bytes[2],
-        result.bytes[3],
-    ]);
+    let raw = decode_u32(result, 0)?;
     match raw {
         0 => None,
         id => Some(DrawId(id - 1)),
+    }
+}
+
+/// A box's id rectangle: non-zero ids, deduplicated and sorted ascending.
+fn decode_draws(result: &ReadbackResult) -> Vec<DrawId> {
+    let width = result.size.width as usize;
+    let height = result.size.height as usize;
+    let texels = width.saturating_mul(height);
+    if texels == 0 || result.bytes.len() < texels * 4 {
+        return Vec::new();
+    }
+    let mut ids: Vec<u32> = result
+        .bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .take(texels)
+        .map(|bytes| u32::from_le_bytes(*bytes))
+        .filter(|id| *id != 0)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter().map(|id| DrawId(id - 1)).collect()
+}
+
+fn decode_u32(result: &ReadbackResult, texel: usize) -> Option<u32> {
+    let start = texel * 4;
+    let bytes = result.bytes.get(start..start + 4)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn decode_f32(result: &ReadbackResult) -> Option<f32> {
+    let bytes = result.bytes.get(0..4)?;
+    Some(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn decode_normal(result: &ReadbackResult) -> Option<[f32; 3]> {
+    let bytes = result.bytes.get(0..4)?;
+    // Rgba8Unorm: the shader encoded a unit vector as `n * 0.5 + 0.5`.
+    let normal = [
+        f32::from(bytes[0]) / 255.0 * 2.0 - 1.0,
+        f32::from(bytes[1]) / 255.0 * 2.0 - 1.0,
+        f32::from(bytes[2]) / 255.0 * 2.0 - 1.0,
+    ];
+    Some(normalize(normal))
+}
+
+fn decode_uv(result: &ReadbackResult) -> Option<[f32; 2]> {
+    let bytes = result.bytes.get(0..8)?;
+    Some([
+        f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+    ])
+}
+
+fn normalize(v: [f32; 3]) -> [f32; 3] {
+    let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if length > 0.0 {
+        [v[0] / length, v[1] / length, v[2] / length]
+    } else {
+        [0.0; 3]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn readback(origin: [u32; 2], size: PhysicalSize, bytes: Vec<u8>) -> ReadbackResult {
+        ReadbackResult {
+            request: 1,
+            generation: 1,
+            serial: 1,
+            origin,
+            size,
+            bytes_per_texel: 4,
+            bytes,
+        }
+    }
+
+    #[test]
+    fn a_point_id_decodes_zero_as_none_and_one_as_draw_zero() {
+        let none = readback(
+            [0, 0],
+            PhysicalSize::new(1, 1),
+            0_u32.to_le_bytes().to_vec(),
+        );
+        assert_eq!(decode_draw(&none), None);
+        let first = readback(
+            [0, 0],
+            PhysicalSize::new(1, 1),
+            1_u32.to_le_bytes().to_vec(),
+        );
+        assert_eq!(decode_draw(&first), Some(DrawId(0)));
+        let third = readback(
+            [0, 0],
+            PhysicalSize::new(1, 1),
+            3_u32.to_le_bytes().to_vec(),
+        );
+        assert_eq!(decode_draw(&third), Some(DrawId(2)));
+    }
+
+    #[test]
+    fn a_box_deduplicates_and_sorts_its_nonzero_ids() {
+        let mut bytes = Vec::new();
+        for id in [0_u32, 3, 1, 3, 2, 0] {
+            bytes.extend_from_slice(&id.to_le_bytes());
+        }
+        let result = readback([0, 0], PhysicalSize::new(3, 2), bytes);
+        assert_eq!(decode_draws(&result), [DrawId(0), DrawId(1), DrawId(2)]);
+    }
+
+    #[test]
+    fn auxiliary_texels_decode_to_their_values() {
+        let depth = readback(
+            [0, 0],
+            PhysicalSize::new(1, 1),
+            0.25_f32.to_le_bytes().to_vec(),
+        );
+        assert_eq!(decode_f32(&depth), Some(0.25));
+        let normal = readback([0, 0], PhysicalSize::new(1, 1), vec![128, 128, 255, 255]);
+        let normal = decode_normal(&normal).expect("a normal");
+        assert!((normal[0]).abs() < 0.01 && (normal[1]).abs() < 0.01);
+        assert!((normal[2] - 1.0).abs() < 0.01);
+        let mut uv = 0.5_f32.to_le_bytes().to_vec();
+        uv.extend_from_slice(&0.75_f32.to_le_bytes());
+        let uv = readback([0, 0], PhysicalSize::new(1, 1), uv);
+        assert_eq!(decode_uv(&uv), Some([0.5, 0.75]));
     }
 }

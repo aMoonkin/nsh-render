@@ -57,7 +57,7 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -75,13 +75,18 @@ mod clock;
 mod control;
 mod device;
 mod event;
+mod gpu_profiler;
 mod neutral;
 mod present;
 mod runtime;
 mod texel_readback;
 
 pub use capabilities::{AlphaMode, ColorSpace, TargetCapabilities, TargetPreference};
-pub use device::{AdapterLuid, RecoveryOptions, WgpuContext, WgpuDeviceDomain, WgpuOptions};
+pub use device::{
+    AdapterLuid, AsyncResource, CacheStats, RecoveryOptions, ResourceId, ResourceKey, WgpuContext,
+    WgpuDeviceDomain, WgpuOptions,
+};
+use gpu_profiler::GpuProfiler;
 pub use neutral::NeutralScene;
 pub use nsh_render_core::{
     EventSink, Frame, FrameOutlet, FrameSink, MAX_TARGET_SLOTS, MIN_TARGET_SLOTS, RenderEvent,
@@ -98,19 +103,33 @@ pub use wgpu;
 /// A host-owned final color target and its one submission encoder.
 pub struct WgpuTarget<'a> {
     /// The final color texture view. It must not be retained by the scene.
+    ///
+    /// When [`sample_count`](Self::sample_count) is greater than one this is
+    /// the multisampled colour attachment, and
+    /// [`resolve_target`](Self::resolve_target) is the presentable
+    /// single-sample view the pass resolves into.
     pub view: &'a wgpu::TextureView,
+    /// The presentable view a multisampled colour pass resolves into; `None`
+    /// at one sample.
+    pub resolve_target: Option<&'a wgpu::TextureView>,
     /// The encoder to which all passes for this frame are recorded.
     pub encoder: &'a mut wgpu::CommandEncoder,
     /// The target's physical size.
     pub size: PhysicalSize,
     /// The target format.
     pub format: wgpu::TextureFormat,
+    /// The colour target's sample count (1: no MSAA).
+    pub sample_count: u32,
     /// This frame's serial.
     pub serial: u64,
     /// The render clock's timestamp.
     pub now: Instant,
     /// The worker's readback service, injected by the worker.
     readback: &'a mut TexelReadbackService,
+    /// The generation's GPU profiler, injected by the worker.
+    profiler: &'a mut GpuProfiler,
+    /// The target-pool slot this frame renders into: the profiler's ring.
+    profile_slot: usize,
     /// The device generation recording this frame.
     generation: u64,
     /// Where rejected readback requests are reported.
@@ -134,6 +153,23 @@ impl WgpuTarget<'_> {
             self.serial,
             self.events,
         );
+    }
+
+    /// Records one named GPU timestamp scope around `f`, when the adapter
+    /// granted timestamp queries.
+    ///
+    /// `f` records the pass (or any other GPU work) into the encoder it is
+    /// handed; the profiler brackets it with a start/end timestamp and the
+    /// worker reports the span in its diagnostics. Profiling is
+    /// opportunistic: without the features `f` still runs, with no
+    /// timestamps and no cost beyond the call.
+    pub fn timestamp_writes<R>(
+        &mut self,
+        name: &str,
+        f: impl FnOnce(&mut wgpu::CommandEncoder) -> R,
+    ) -> R {
+        self.profiler
+            .named_scope(&mut *self.encoder, self.profile_slot, name, f)
     }
 }
 
@@ -189,10 +225,18 @@ pub trait WgpuScene: Send + 'static {
 /// at most one error and one recovery.
 #[derive(Default)]
 struct OverloadLatch {
-    overloaded: AtomicBool,
-    dropped: AtomicU64,
+    /// The episode's state. One mutex makes each transition atomic: two
+    /// threads crossing the recovery threshold cannot both report an
+    /// episode, and every accepted update is counted exactly once.
+    state: Mutex<OverloadState>,
+}
+
+#[derive(Default)]
+struct OverloadState {
+    overloaded: bool,
+    dropped: u64,
     /// Successful deliveries since the last drop: the recovery threshold.
-    deliveries: AtomicU64,
+    deliveries: u64,
 }
 
 /// How many consecutive deliveries end an overload episode. A channel that
@@ -205,39 +249,81 @@ impl OverloadLatch {
     /// current episode: 1 marks the episode's first drop — the moment to
     /// report the one error.
     fn note_drop(&self) -> u64 {
-        self.deliveries.store(0, Ordering::Relaxed);
-        let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-        self.overloaded.store(true, Ordering::Relaxed);
-        dropped
+        let mut state = lock_overload(&self.state);
+        state.deliveries = 0;
+        state.dropped += 1;
+        state.overloaded = true;
+        state.dropped
     }
 
     /// Records one successful delivery: after [`RECOVERY_DELIVERIES`] in a
     /// row it ends the episode and returns the drop total; otherwise
-    /// nothing happened. The common case is one relaxed load, not a write.
+    /// nothing happened. Only one caller can cross the threshold.
     fn note_delivery(&self) -> Option<u64> {
-        if !self.overloaded.load(Ordering::Relaxed) {
+        let mut state = lock_overload(&self.state);
+        if !state.overloaded {
             return None;
         }
-        if self.deliveries.fetch_add(1, Ordering::Relaxed) + 1 < RECOVERY_DELIVERIES {
+        state.deliveries += 1;
+        if state.deliveries < RECOVERY_DELIVERIES {
             return None;
         }
-        self.overloaded.store(false, Ordering::Relaxed);
-        self.deliveries.store(0, Ordering::Relaxed);
-        Some(self.dropped.swap(0, Ordering::Relaxed))
+        state.overloaded = false;
+        state.deliveries = 0;
+        let dropped = std::mem::take(&mut state.dropped);
+        // A recovery with no drops in the episode has nothing to report.
+        (dropped > 0).then_some(dropped)
     }
 
     /// Forgets the current episode without reporting it (a reset resends
     /// everything anyway).
     fn clear(&self) {
-        self.overloaded.store(false, Ordering::Relaxed);
-        self.deliveries.store(0, Ordering::Relaxed);
-        self.dropped.store(0, Ordering::Relaxed);
+        *lock_overload(&self.state) = OverloadState::default();
     }
 }
 
-/// A running scene. The control setters write shared state and return at
-/// once; `update` is a bounded, non-blocking channel send; only `reset`
-/// waits for room, so it can be neither lost nor reordered.
+fn lock_overload(state: &Mutex<OverloadState>) -> std::sync::MutexGuard<'_, OverloadState> {
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// One handle's subscription to its domain's clock.
+///
+/// Shared by the handle's clones; dropping the last one (or calling
+/// [`WgpuHandle::shutdown`]) unsubscribes, marks the viewport hidden and
+/// re-derives the domain's aggregate cap. Without this a closed viewport
+/// would keep a sender clone and a clock entry forever, and its last frame
+/// rate would keep voting on `max_frame_rate()`.
+struct ClockSubscription {
+    domain: WgpuDeviceDomain,
+    token: u64,
+    control: Arc<ViewportControl>,
+    unsubscribed: AtomicBool,
+}
+
+impl ClockSubscription {
+    fn unsubscribe(&self) {
+        if self.unsubscribed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // A closed viewport shows nothing and must not vote on visibility
+        // or the aggregate frame-rate cap.
+        self.control.set_visible(false);
+        self.domain.clock_unsubscribe(self.token);
+    }
+}
+
+impl Drop for ClockSubscription {
+    fn drop(&mut self) {
+        self.unsubscribe();
+    }
+}
+
+/// A running scene. Every setter writes shared state and returns at once;
+/// `update` is a bounded, non-blocking channel send; `reset` falls back to
+/// the shared control plane when the channel has no room, so no call from a
+/// UI thread can ever block on the worker.
 #[derive(Clone)]
 pub struct WgpuHandle {
     tx: Sender<WorkerMessage>,
@@ -247,8 +333,9 @@ pub struct WgpuHandle {
     /// Set before the wake: the worker's shutdown truth, never a message
     /// that a full channel could drop.
     shutdown: Arc<AtomicBool>,
-    /// The worker's subscription to the domain's clock.
-    clock: (WgpuDeviceDomain, u64),
+    /// The worker's subscription to the domain's clock. Shared by clones,
+    /// so only the last drop unsubscribes.
+    clock: Arc<ClockSubscription>,
     /// The overload episode shared with the worker.
     overload: Arc<OverloadLatch>,
     /// The worker's completed loop turns. Tests drive the clock with it
@@ -269,18 +356,53 @@ impl WgpuHandle {
     }
 
     /// Queues a business update.
+    ///
+    /// The view is marked dirty at once, so a platform clock paused because
+    /// the viewport was clean resumes even before the worker drains the
+    /// update; a full channel cannot lose the demand.
     pub fn update(&self, update: RenderUpdate) {
-        self.send(WorkerMessage::Update(update));
+        self.control.request_dirty();
+        self.clock.domain.notify_wake();
+        let epoch = self.control.reset_epoch();
+        self.send(WorkerMessage::Update { update, epoch });
     }
 
-    /// Changes the physical target size.
+    /// Queues a business update, reporting whether the bounded channel took
+    /// it. A test hook: production callers use [`Self::update`], whose
+    /// dropped updates are counted by the overload latch instead.
+    #[cfg(test)]
+    pub(crate) fn try_update(&self, update: RenderUpdate) -> bool {
+        self.control.request_dirty();
+        self.clock.domain.notify_wake();
+        let epoch = self.control.reset_epoch();
+        self.tx
+            .try_send(WorkerMessage::Update { update, epoch })
+            .is_ok()
+    }
+
+    /// Changes the physical target size. The view is marked dirty, so the
+    /// next tick rebuilds and draws even when the clock had paused.
     pub fn resize(&self, size: PhysicalSize) {
-        self.control.set_size(size);
+        if self.control.set_size(size) {
+            self.control.request_dirty();
+            self.clock.domain.notify_wake();
+            // A platform clock that stalled (or never existed) must still
+            // wake the worker: the state is written, the wake is what makes
+            // a blocked turn act on it.
+            self.wake_worker();
+        }
     }
 
-    /// Enables or disables continuous rendering.
+    /// Enables or disables continuous rendering. Switching it on asks for
+    /// one frame at once and keeps the clock ticking; switching it off lets
+    /// the clock pause once the worker is clean.
     pub fn set_continuous(&self, continuous: bool) {
         self.control.set_continuous(continuous);
+        if continuous {
+            self.control.request_dirty();
+            self.clock.domain.notify_wake();
+            self.wake_worker();
+        }
     }
 
     /// Reports whether the viewport is visible. While it is not, the
@@ -289,10 +411,18 @@ impl WgpuHandle {
     /// When it shows again the first tick renders.
     pub fn set_visible(&self, visible: bool) {
         self.control.set_visible(visible);
+        if visible {
+            // Showing a viewport owes a frame even when the source was
+            // clean while it was hidden: the clock paused with it, and this
+            // is what resumes the link.
+            self.control.request_dirty();
+            self.clock.domain.notify_wake();
+            self.wake_worker();
+        }
         // The clock gates its subscribers on the same shared state; tell it
         // to re-derive the aggregate cap (an invisible viewport no longer
         // votes).
-        self.clock.0.control_changed();
+        self.clock.domain.control_changed();
     }
 
     /// Sets the viewport's frame-rate cap in frames per second (`None`:
@@ -302,7 +432,7 @@ impl WgpuHandle {
     /// own cap.
     pub fn set_frame_rate(&self, frame_rate: Option<u32>) {
         self.control.set_frame_rate(frame_rate);
-        self.clock.0.control_changed();
+        self.clock.domain.control_changed();
     }
 
     /// Sets the viewport's scale factor: how many physical texels one
@@ -310,15 +440,38 @@ impl WgpuHandle {
     /// [`WgpuContext::scale_factor`] when it converts logical pointer
     /// positions to physical texel coordinates.
     pub fn set_scale_factor(&self, scale_factor: f32) {
-        self.control.set_scale_factor(scale_factor);
+        // A scale change moves every logical coordinate: draw once on the
+        // new factor, even if the clock had paused for a clean viewport.
+        // An unchanged factor (a layout pass that changed nothing) does not
+        // wake a clean viewport.
+        if self.control.set_scale_factor(scale_factor) {
+            self.control.request_dirty();
+            self.clock.domain.notify_wake();
+            self.wake_worker();
+        }
+    }
+
+    /// Sets the viewport's render scale alone, for statistics. The physical
+    /// size and the effective scale factor already fold it in, so this does
+    /// not request a frame by itself; the worker notices the change on its
+    /// next turn and draws one frame so the snapshot names the new scale.
+    pub fn set_render_scale(&self, render_scale: f32) {
+        if self.control.set_render_scale(render_scale) {
+            // The worker may be blocked with no platform clock: the wake is
+            // what lets it observe the change and draw the owed frame.
+            self.wake_worker();
+        }
     }
 
     /// Requests worker shutdown without joining it on the caller's thread.
     /// The flag is the truth; the wake only shortens the wait, so a full
-    /// update channel cannot lose the shutdown.
+    /// update channel cannot lose the shutdown. The handle also leaves the
+    /// domain's clock now, so a closed viewport stops voting on the
+    /// aggregate cap even while its worker finishes.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         let _ = self.tx.try_send(WorkerMessage::Wake);
+        self.clock.unsubscribe();
     }
 
     /// Resets the scene's CPU-side state: pending updates are dropped, any
@@ -327,20 +480,59 @@ impl WgpuHandle {
     /// props next. GPU resources are not rebuilt (rebuilding them is
     /// `teardown`/`setup`'s job, on device recovery); rendering continues.
     ///
-    /// The reset is sent with a blocking send, so it can neither be lost to
-    /// a full channel nor overtake the updates sent before it; the call
-    /// waits for the worker to make room.
+    /// The call never blocks the UI thread: when the update channel has
+    /// room, the reset enters it in order (so it can neither be lost nor
+    /// overtake the updates sent before it); when the channel is full, the
+    /// reset travels on the shared control plane and the worker applies it
+    /// before draining the channel. Either way, a full channel cannot
+    /// deadlock a caller.
     pub fn reset(&self) {
-        let _ = self.tx.send(WorkerMessage::Reset);
+        // The scene forgets its derived state and the application resends
+        // its props: a frame is owed as soon as the worker applies it. The
+        // episode's drops are forgotten too — the resend repairs them.
+        self.overload.clear();
+        self.control.request_dirty();
+        self.clock.domain.notify_wake();
+        match self.tx.try_send(WorkerMessage::Reset) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                // No room: the control plane carries the reset to the next
+                // worker turn, which applies it before draining the channel.
+                self.control.request_reset();
+                let _ = self.tx.try_send(WorkerMessage::Wake);
+            }
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+
+    /// Asks the worker to notice a lost or replaced device and run its
+    /// bounded recovery, and marks the viewport dirty so the recovered
+    /// device draws at once. A healthy worker simply draws the owed frame.
+    /// The call is a control signal: it never blocks or waits for the
+    /// worker.
+    pub fn recover(&self) {
+        self.control.request_dirty();
+        self.clock.domain.notify_wake();
+        let _ = self.tx.try_send(WorkerMessage::Wake);
+    }
+
+    /// Asks the worker for one frame (`capture`) without resetting the
+    /// scene or rebuilding the device: the viewport is marked dirty and the
+    /// worker woken, so an idle on-demand viewport presents the frame a
+    /// capture waits on. The call is a control signal: it never blocks or
+    /// waits for the worker.
+    pub fn request_frame(&self) {
+        self.control.request_dirty();
+        self.clock.domain.notify_wake();
+        self.wake_worker();
     }
 
     fn send(&self, message: WorkerMessage) {
         match self.tx.try_send(message) {
-            Ok(()) => {
-                if let Some(dropped) = self.overload.note_delivery() {
-                    emit_overload_recovered(&self.event_sink, dropped);
-                }
-            }
+            // An accepted update is counted once, where it is accepted into
+            // the worker's update queue — not again when it merely enters
+            // this channel.
+            Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 if self.overload.note_drop() == 1 {
                     (self.event_sink)(RenderEvent::Error(RenderError::new(
@@ -353,6 +545,13 @@ impl WgpuHandle {
             }
             Err(TrySendError::Disconnected(_)) => {}
         }
+    }
+
+    /// Wakes the worker after a control-plane write, so a turn blocked with
+    /// no platform clock still observes the change (and arms the stall
+    /// valve when a frame is owed).
+    fn wake_worker(&self) {
+        let _ = self.tx.try_send(WorkerMessage::Wake);
     }
 }
 
@@ -371,10 +570,12 @@ pub(crate) fn spawn<S: WgpuScene>(
     let (tx, rx) = crossbeam_channel::bounded(domain.options().update_capacity.max(1));
     let control = Arc::new(ViewportControl::new());
     let shutdown = Arc::new(AtomicBool::new(false));
-    let clock = (
-        domain.clone(),
-        domain.clock_subscribe(tx.clone(), control.clone()),
-    );
+    let clock = Arc::new(ClockSubscription {
+        domain: domain.clone(),
+        token: domain.clock_subscribe(tx.clone(), control.clone()),
+        control: control.clone(),
+        unsubscribed: AtomicBool::new(false),
+    });
     let worker_events = event_sink.clone();
     let overload = Arc::new(OverloadLatch::default());
     let worker_overload = overload.clone();
@@ -382,6 +583,10 @@ pub(crate) fn spawn<S: WgpuScene>(
     let worker_progress = progress.clone();
     let worker_control = control.clone();
     let worker_shutdown = shutdown.clone();
+    // A completed frame or readback map wakes the worker at once instead of
+    // waiting for the completion poll; a full channel only loses the wake,
+    // never the completion itself.
+    let worker_wake = tx.clone();
     let id = NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed);
     thread::Builder::new()
         .name(format!("nsh-render-wgpu-{}", domain.id()))
@@ -397,6 +602,7 @@ pub(crate) fn spawn<S: WgpuScene>(
                     overload: worker_overload,
                     control: worker_control,
                     shutdown: worker_shutdown,
+                    wake: worker_wake,
                 },
             );
             worker.progress = worker_progress;

@@ -1,0 +1,159 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 520" width="1120" height="520" role="img" aria-label="nsh-render architecture: two entry points (Bring Your Own Renderer and Built-in Scene) feeding one zero-copy bridge contract to macOS, Windows, and Web presenters">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1118"/>
+      <stop offset="100%" stop-color="#131924"/>
+    </linearGradient>
+    <linearGradient id="accentBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f39a54"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="coreCard" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1c2434"/>
+      <stop offset="100%" stop-color="#151c28"/>
+    </linearGradient>
+    <marker id="arrowOrange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f39a54"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <style>
+      .font { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { font-size: 18px; font-weight: 700; fill: #f1f5f9; }
+      .subtitle { font-size: 12px; fill: #94a3b8; }
+      .col-label { font-size: 11px; font-weight: 700; letter-spacing: 1.1px; fill: #64748b; }
+      .card-title { font-size: 14px; font-weight: 700; fill: #f8fafc; }
+      .card-sub { font-size: 11.5px; fill: #94a3b8; }
+      .pill-text { font-size: 10.5px; font-weight: 600; }
+      .item { font-size: 11.5px; fill: #cbd5e1; }
+      .edge-label { font-size: 10.5px; font-weight: 600; fill: #cbd5e1; }
+    </style>
+  </defs>
+
+  <!-- Outer card -->
+  <rect x="0" y="0" width="1120" height="520" rx="16" fill="url(#bg)" stroke="#232e42" stroke-width="1.5"/>
+  <rect x="0" y="0" width="1120" height="4" rx="2" fill="url(#accentBar)"/>
+
+  <!-- Header -->
+  <text x="32" y="38" class="font title">nsh-render Architecture — Two Entry Points, One Zero-Copy Bridge</text>
+  <text x="32" y="58" class="font subtitle">Bring your own GPU/CPU renderer or describe a Scene; native hosts composite directly as OS layers with zero CPU copies.</text>
+
+  <!-- Column headers -->
+  <text x="32" y="92" class="font col-label">1. APPLICATION SOURCES</text>
+  <text x="392" y="92" class="font col-label">2. ZERO-COPY BRIDGE CONTRACT</text>
+  <text x="768" y="92" class="font col-label">3. PLATFORM PRESENTERS (OS LAYERS)</text>
+
+  <!-- LEFT COLUMN: Entry point 1 (BYOR) -->
+  <g transform="translate(32, 108)">
+    <rect width="300" height="176" rx="12" fill="#161d2b" stroke="#f39a54" stroke-opacity="0.55" stroke-width="1.4"/>
+    <rect x="14" y="14" width="84" height="20" rx="10" fill="#f39a54" fill-opacity="0.16"/>
+    <text x="56" y="28" text-anchor="middle" class="font pill-text" fill="#f39a54">BYOR PATH</text>
+    <text x="108" y="29" class="mono card-title">Renderer</text>
+
+    <text x="16" y="56" class="font card-sub">Own device, own memory, own render loop</text>
+
+    <rect x="16" y="70" width="268" height="28" rx="6" fill="#1e2738" stroke="#2c3a52"/>
+    <text x="26" y="88" class="mono item" fill="#f8fafc">Vulkan / Metal / DX12</text>
+    <text x="272" y="88" text-anchor="end" class="font pill-text" fill="#34d399">0 B copy</text>
+
+    <rect x="16" y="106" width="268" height="28" rx="6" fill="#1e2738" stroke="#2c3a52"/>
+    <text x="26" y="124" class="mono item" fill="#f8fafc">vello_cpu / Custom CPU</text>
+    <text x="272" y="124" text-anchor="end" class="font pill-text" fill="#38bdf8">1x upload</text>
+
+    <text x="16" y="158" class="mono" font-size="10.2" fill="#94a3b8">register_renderer("app.viewport", Vulkan)</text>
+  </g>
+
+  <!-- LEFT COLUMN: Entry point 2 (Built-in Scene) -->
+  <g transform="translate(32, 306)">
+    <rect width="300" height="182" rx="12" fill="#161d2b" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.4"/>
+    <rect x="14" y="14" width="96" height="20" rx="10" fill="#38bdf8" fill-opacity="0.16"/>
+    <text x="62" y="28" text-anchor="middle" class="font pill-text" fill="#38bdf8">BUILT-IN DCC</text>
+    <text x="120" y="29" class="mono card-title">Scene / WgpuScene</text>
+
+    <text x="16" y="56" class="font card-sub">Declarative draw list on shared WgpuDeviceDomain</text>
+
+    <text x="16" y="80" class="font item">• Flat/Lambert meshes + 96B instanced batching</text>
+    <text x="16" y="100" class="font item">• 4× MSAA resolve, HDR (Rgba16Float), Alpha</text>
+    <text x="16" y="120" class="font item">• Point / Hover / Box + Depth / Normal / UV pick</text>
+    <text x="16" y="140" class="font item">• Revisioned resource cache + GPU profiler</text>
+
+    <text x="16" y="166" class="mono" font-size="10.2" fill="#94a3b8">register_scene("app.viewport", opts, New)</text>
+  </g>
+
+  <!-- CENTER COLUMN: Bridge Contract -->
+  <g transform="translate(392, 108)">
+    <rect width="316" height="380" rx="12" fill="url(#coreCard)" stroke="#334155" stroke-width="1.5"/>
+    <text x="18" y="30" class="mono card-title">nsh-render-core</text>
+    <text x="18" y="48" class="font card-sub">Contract-only · zero GPU/platform deps</text>
+
+    <!-- Frame Transport Box -->
+    <rect x="16" y="64" width="284" height="96" rx="8" fill="#121823" stroke="#2c3a52"/>
+    <text x="28" y="84" class="font pill-text" fill="#f39a54">ZERO-COPY FRAME TRANSPORT</text>
+    <text x="28" y="104" class="mono item">Frame::Surface  (Apple IOSurface)</text>
+    <text x="28" y="124" class="mono item">Frame::Shared   (Win D3D12 + Fences)</text>
+    <text x="28" y="144" class="mono item">Frame::Readback (Web / test-only)</text>
+
+    <!-- Control & Input Box -->
+    <rect x="16" y="174" width="284" height="104" rx="8" fill="#121823" stroke="#2c3a52"/>
+    <text x="28" y="194" class="font pill-text" fill="#38bdf8">CONTROL, INPUT &amp; BACKPRESSURE</text>
+    <text x="28" y="214" class="font item">• FrameOutlet lease credits &amp; FrameGate</text>
+    <text x="28" y="234" class="font item">• Lossless control: visible, rate, renderScale</text>
+    <text x="28" y="254" class="font item">• Coalesced input: pointer, chords, touch, IME</text>
+    <text x="28" y="272" class="font item">• Non-blocking reset, recover &amp; capture API</text>
+
+    <!-- Protocol & Diagnostics Box -->
+    <rect x="16" y="292" width="284" height="72" rx="8" fill="#121823" stroke="#2c3a52"/>
+    <text x="28" y="312" class="font pill-text" fill="#34d399">WIRE PROTOCOL &amp; TELEMETRY</text>
+    <text x="28" y="332" class="font item">• Rust ↔ TS generated declarations (tested)</text>
+    <text x="28" y="352" class="font item">• frameStats: presentMode, gpuMs, p95, bytes</text>
+  </g>
+
+  <!-- RIGHT COLUMN: macOS -->
+  <g transform="translate(768, 108)">
+    <rect width="320" height="114" rx="12" fill="#161d2b" stroke="#34d399" stroke-opacity="0.55" stroke-width="1.4"/>
+    <text x="16" y="28" class="font card-title">macOS · nsh-render-macos</text>
+    <rect x="234" y="12" width="70" height="20" rx="10" fill="#34d399" fill-opacity="0.16"/>
+    <text x="269" y="26" text-anchor="middle" class="font pill-text" fill="#34d399">0.06 ms</text>
+    <text x="16" y="52" class="font item">• IOSurface → CoalescingMailbox → CALayer</text>
+    <text x="16" y="72" class="font item">• Pause-when-clean CADisplayLink (0 occluded)</text>
+    <text x="16" y="92" class="font item">• Native NSTextInputClient, touch, rotation</text>
+  </g>
+
+  <!-- RIGHT COLUMN: Windows -->
+  <g transform="translate(768, 240)">
+    <rect width="320" height="114" rx="12" fill="#161d2b" stroke="#34d399" stroke-opacity="0.55" stroke-width="1.4"/>
+    <text x="16" y="28" class="font card-title">Windows · nsh-render-windows</text>
+    <rect x="234" y="12" width="70" height="20" rx="10" fill="#34d399" fill-opacity="0.16"/>
+    <text x="269" y="26" text-anchor="middle" class="font pill-text" fill="#34d399">0.25 ms</text>
+    <text x="16" y="52" class="font item">• D3D12 Shared Texture + Fences → D3D11/D2D</text>
+    <text x="16" y="72" class="font item">• DirectComposition visual + device-loss recovery</text>
+    <text x="16" y="92" class="font item">• HDR scRGB, premultiplied alpha, D3D11 capture</text>
+  </g>
+
+  <!-- RIGHT COLUMN: Web -->
+  <g transform="translate(768, 372)">
+    <rect width="320" height="116" rx="12" fill="#161d2b" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.4"/>
+    <text x="16" y="28" class="font card-title">Web · nsh-render-web</text>
+    <rect x="234" y="12" width="70" height="20" rx="10" fill="#38bdf8" fill-opacity="0.16"/>
+    <text x="269" y="26" text-anchor="middle" class="font pill-text" fill="#38bdf8">WebGPU</text>
+    <text x="16" y="52" class="font item">• Same Renderer + RenderHost &amp; &lt;Image&gt; Blob</text>
+    <text x="16" y="72" class="font item">• Lazy register_scene + device.lost recovery</text>
+    <text x="16" y="92" class="font item">• Real WebGPU ID/aux picking + rAF pacing</text>
+  </g>
+
+  <!-- Arrows Left -> Center -->
+  <path d="M 332 196 L 386 196" stroke="#f39a54" stroke-width="2.2" fill="none" marker-end="url(#arrowOrange)"/>
+  <path d="M 332 396 L 386 396" stroke="#38bdf8" stroke-width="2.2" fill="none" marker-end="url(#arrowBlue)"/>
+  <text x="361" y="186" text-anchor="middle" class="mono edge-label" fill="#f39a54">direct</text>
+  <text x="361" y="386" text-anchor="middle" class="mono edge-label" fill="#38bdf8">worker</text>
+
+  <!-- Arrows Center -> Right -->
+  <path d="M 708 165 L 762 165" stroke="#34d399" stroke-width="2.2" fill="none" marker-end="url(#arrowTeal)"/>
+  <path d="M 708 297 L 762 297" stroke="#34d399" stroke-width="2.2" fill="none" marker-end="url(#arrowTeal)"/>
+  <path d="M 708 430 L 762 430" stroke="#38bdf8" stroke-width="2.2" fill="none" marker-end="url(#arrowBlue)"/>
+</svg>

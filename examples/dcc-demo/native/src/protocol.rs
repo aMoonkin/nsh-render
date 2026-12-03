@@ -2,8 +2,9 @@
 //! the scene's props and commands, the events it emits, and the strings the
 //! web host's pointer method takes. Renaming a protocol name is one edit.
 
-/// The native component `App.tsx` declares with `nativeComponent`.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+/// The component `App.tsx` declares with `nativeComponent` on desktop and
+/// the source name the web registry carries on wasm.
+#[cfg(any(target_os = "macos", target_os = "windows", target_arch = "wasm32"))]
 pub(crate) const COMPONENT: &str = "dcc.viewport";
 
 /// The prop that runs or pauses the turntable.

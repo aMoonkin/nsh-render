@@ -19,6 +19,10 @@ use crate::device::{WgpuDeviceDomain, lock};
 /// Called after the highest frame-rate cap among visible viewports changes.
 pub(crate) type FrameRateListener = Arc<dyn Fn() + Send + Sync>;
 
+/// Called when the domain's demand changes from "nobody needs a tick" to
+/// "somebody does", so a platform clock can resume a paused display link.
+pub(crate) type WakeListener = Arc<dyn Fn() + Send + Sync>;
+
 /// A worker subscribed to the domain's clock. The visibility and the
 /// frame-rate cap are read from the subscriber's shared control state, not
 /// copied here.
@@ -46,6 +50,15 @@ pub(crate) struct DomainClock {
 }
 
 impl DomainClock {
+    /// Whether any visible subscriber would turn a tick into work. A clean
+    /// domain answers `false`: the platform clock may stop its display link
+    /// until a wake listener fires.
+    fn needs_tick(&self) -> bool {
+        self.subscribers
+            .iter()
+            .any(|subscriber| subscriber.control.needs_tick())
+    }
+
     /// The highest frame-rate cap among the visible viewports (`None`: at
     /// least one is uncapped, so the display link runs at the screen's
     /// rate). No visible viewport: no link runs, the value is moot.
@@ -74,8 +87,10 @@ impl WgpuDeviceDomain {
     /// last fanned-out timestamp belongs to an already-seen vsync (several
     /// display links fire per display refresh) and is dropped; every other
     /// is fanned out as one `Tick` — same timestamp, same interval — to
-    /// every visible worker subscribed to the domain. An invisible
-    /// viewport receives no ticks, so a hidden one costs no wakeups.
+    /// every visible worker subscribed to the domain that has demand. An
+    /// invisible or clean viewport receives no ticks, so one that has
+    /// nothing to draw costs no wakeups; a wake listener tells the platform
+    /// when it starts wanting them again.
     pub fn tick(&self, now: f64, interval: f64) {
         let mut dead = Vec::new();
         let queued_at = Instant::now();
@@ -88,7 +103,10 @@ impl WgpuDeviceDomain {
             clock.last_tick = Some(now);
             let mut dropped_ticks = 0;
             for subscriber in &clock.subscribers {
-                if !subscriber.control.visible() {
+                // A hidden or clean viewport has no work for this tick: it
+                // is not queued, so an idle viewport neither wakes nor pays
+                // for a render it would skip.
+                if !subscriber.control.needs_tick() {
                     continue;
                 }
                 match subscriber.sender.try_send(WorkerMessage::Tick {
@@ -151,6 +169,43 @@ impl WgpuDeviceDomain {
         }
     }
 
+    /// Whether some visible viewport of the domain would turn a tick into
+    /// work. A clean domain answers `false`; the platform's clock can then
+    /// pause its display link and resume on [`Self::add_wake_listener`].
+    pub fn needs_tick(&self) -> bool {
+        lock(&self.inner.clock).needs_tick()
+    }
+
+    /// Registers `listener` for demand changes; returns its id for
+    /// [`Self::remove_wake_listener`].
+    ///
+    /// A listener runs whenever a worker publishes demand after being
+    /// clean, whenever the handle marks a view dirty from another thread
+    /// (an update, a resize, a scale change, a reset, a switch to
+    /// continuous rendering) and when a subscribing worker turns an idle
+    /// domain busy. It runs on the thread that made the change and must not
+    /// call back into the domain synchronously.
+    pub fn add_wake_listener(&self, listener: Arc<dyn Fn() + Send + Sync>) -> u64 {
+        static NEXT_LISTENER: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_LISTENER.fetch_add(1, Ordering::Relaxed);
+        lock(&self.inner.wake_listeners).push((id, listener));
+        id
+    }
+
+    /// Removes the wake listener with `id`.
+    pub fn remove_wake_listener(&self, id: u64) {
+        lock(&self.inner.wake_listeners).retain(|(listener, _)| *listener != id);
+    }
+
+    /// Runs the registered wake listeners: the domain may have gone from
+    /// clean to owing work, so a paused platform clock should resume.
+    pub(crate) fn notify_wake(&self) {
+        let listeners = lock(&self.inner.wake_listeners).clone();
+        for (_, listener) in listeners {
+            listener();
+        }
+    }
+
     /// Subscribes a worker's channel to the clock; returns its token. The
     /// subscriber's visibility and cap are read from its shared control.
     pub(crate) fn clock_subscribe(
@@ -159,8 +214,9 @@ impl WgpuDeviceDomain {
         control: Arc<ViewportControl>,
     ) -> u64 {
         let fallback = self.inner.options.frame_rate;
-        let (token, changed) = {
+        let (token, rate_changed, woke) = {
             let mut clock = lock(&self.inner.clock);
+            let was_idle = !clock.needs_tick();
             clock.next_token += 1;
             let token = clock.next_token;
             clock.subscribers.push(ClockSubscriber {
@@ -168,10 +224,17 @@ impl WgpuDeviceDomain {
                 sender,
                 control,
             });
-            (token, clock.rate_changed(fallback))
+            (
+                token,
+                clock.rate_changed(fallback),
+                was_idle && clock.needs_tick(),
+            )
         };
-        if changed {
+        if rate_changed {
             self.notify_rate_changed();
+        }
+        if woke {
+            self.notify_wake();
         }
         token
     }
@@ -180,6 +243,24 @@ impl WgpuDeviceDomain {
     /// was full (a diagnostic: the queued work already owes the frame).
     pub(crate) fn dropped_ticks(&self) -> u64 {
         lock(&self.inner.clock).dropped_ticks
+    }
+
+    /// Removes one worker's subscription (a closed or shut-down viewport).
+    /// An invisible leftover would otherwise keep voting on the aggregate
+    /// cap and hold a sender clone forever. Re-derives the cap and notifies
+    /// the platform's listeners when it changed.
+    pub(crate) fn clock_unsubscribe(&self, token: u64) {
+        let fallback = self.inner.options.frame_rate;
+        let changed = {
+            let mut clock = lock(&self.inner.clock);
+            clock
+                .subscribers
+                .retain(|subscriber| subscriber.token != token);
+            clock.rate_changed(fallback)
+        };
+        if changed {
+            self.notify_rate_changed();
+        }
     }
 
     /// Re-derives the aggregate frame-rate cap after a viewport's shared

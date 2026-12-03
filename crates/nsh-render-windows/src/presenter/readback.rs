@@ -2,17 +2,20 @@
 
 use nsh_platform_windows::windows::Win32::Graphics::{
     Direct2D::{
-        Common::{D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT},
+        Common::{D2D_SIZE_U, D2D1_PIXEL_FORMAT},
         D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, ID2D1Bitmap1, ID2D1DeviceContext,
     },
     Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
 };
-use nsh_render_core::RenderFrame;
+use nsh_render_core::{AlphaMode, RenderFrame};
+
+use super::shared::alpha_mode;
 
 pub(crate) fn frame_bitmap(
     dc: &ID2D1DeviceContext,
     frame: &RenderFrame,
     scale: f32,
+    alpha: AlphaMode,
 ) -> Option<ID2D1Bitmap1> {
     let width = frame.size.width as usize;
     let height = frame.size.height as usize;
@@ -26,7 +29,7 @@ pub(crate) fn frame_bitmap(
     let properties = D2D1_BITMAP_PROPERTIES1 {
         pixelFormat: D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            alphaMode: alpha_mode(alpha),
         },
         dpiX: 96.0 * scale,
         dpiY: 96.0 * scale,

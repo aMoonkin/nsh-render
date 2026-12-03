@@ -3,7 +3,7 @@ use serde_json::Value as JsonValue;
 use super::*;
 use crate::input::{
     ButtonMask, Key, KeyPhase, Modifiers, PointerButton, PointerDevice, PointerId, PointerInput,
-    RenderInput,
+    RenderInput, TextPhase,
 };
 
 fn pointer(phase: PointerPhase, x: f32, dx: f32) -> RenderUpdate {
@@ -169,7 +169,93 @@ fn moves_of_different_pointers_or_devices_do_not_coalesce() {
             PointerDevice::Pen,
         ))
         .unwrap();
+    // Two touch contacts of one device are still two pointers.
+    queue
+        .push(pointer_with(
+            None,
+            ButtonMask::NONE,
+            Modifiers::default(),
+            PointerId(2),
+            PointerDevice::Touch,
+        ))
+        .unwrap();
+    assert_eq!(queue.len(), 4);
+}
+
+#[test]
+fn hover_moves_with_no_button_coalesce_per_pointer() {
+    let mut queue = UpdateQueue::default();
+    queue
+        .push(pointer_with(
+            None,
+            ButtonMask::NONE,
+            Modifiers::default(),
+            PointerId(0),
+            PointerDevice::Mouse,
+        ))
+        .unwrap();
+    queue
+        .push(pointer_with(
+            None,
+            ButtonMask::NONE,
+            Modifiers::default(),
+            PointerId(0),
+            PointerDevice::Mouse,
+        ))
+        .unwrap();
+    assert_eq!(queue.len(), 1, "two hover samples of one pointer fold");
+    let drained = queue.drain();
+    let [RenderUpdate::Input(RenderInput::Pointer(input))] = drained.as_slice() else {
+        panic!("one hover move remains");
+    };
+    assert_eq!(input.buttons, ButtonMask::NONE);
+    assert_eq!(input.position, [10.0, 20.0]);
+    assert_eq!(
+        input.delta,
+        [4.0, 2.0],
+        "the distance travelled accumulates"
+    );
+}
+
+#[test]
+fn an_adjacent_camera_generation_keeps_only_the_latest() {
+    let mut queue = UpdateQueue::default();
+    queue.push(RenderUpdate::CameraGeneration(4)).unwrap();
+    queue.push(RenderUpdate::CameraGeneration(9)).unwrap();
+    assert_eq!(queue.len(), 1);
+    let drained = queue.drain();
+    assert_eq!(drained[0].camera_generation(), Some(9));
+    assert_eq!(drained[0].prop("cameraGeneration"), None);
+    // A pointer move between two tags is a barrier, like any other event.
+    queue.push(RenderUpdate::CameraGeneration(1)).unwrap();
+    queue.push(pointer(PointerPhase::Move, 10.0, 2.0)).unwrap();
+    queue.push(RenderUpdate::CameraGeneration(2)).unwrap();
     assert_eq!(queue.len(), 3);
+    assert_eq!(drained[0].camera_generation(), Some(9));
+    assert_eq!(
+        RenderUpdate::CameraGeneration(7).animated_number("x"),
+        None,
+        "a generation is not an animated number"
+    );
+}
+
+#[test]
+fn text_phases_never_coalesce_even_when_identical() {
+    let mut queue = UpdateQueue::default();
+    for phase in [
+        TextPhase::Preedit { cursor: Some(1) },
+        TextPhase::Preedit { cursor: Some(2) },
+        TextPhase::Commit,
+        TextPhase::Cancel,
+    ] {
+        queue
+            .push(RenderUpdate::Input(RenderInput::Text {
+                text: "か".to_owned(),
+                composition: phase,
+            }))
+            .unwrap();
+    }
+    assert_eq!(queue.len(), 4, "every text phase is its own event");
 }
 
 #[test]
@@ -187,6 +273,18 @@ fn keys_focus_and_gestures_are_barriers_to_coalescing() {
             position: [0.0, 0.0],
             magnification: 0.1,
             rotation: 0.0,
+        }),
+        RenderUpdate::Input(RenderInput::Text {
+            text: "a".to_owned(),
+            composition: TextPhase::Commit,
+        }),
+        RenderUpdate::Input(RenderInput::Text {
+            text: "に".to_owned(),
+            composition: TextPhase::Preedit { cursor: Some(1) },
+        }),
+        RenderUpdate::Input(RenderInput::Text {
+            text: "に".to_owned(),
+            composition: TextPhase::Cancel,
         }),
     ] {
         let mut queue = UpdateQueue::default();

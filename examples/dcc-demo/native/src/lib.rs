@@ -6,7 +6,7 @@ mod protocol;
 mod scene;
 
 use nsh_core::prelude::*;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_arch = "wasm32"))]
 use nsh_render::RenderOptions;
 
 /// The crate's UI set, which `App.tsx` imports as `dcc-demo/native`. On
@@ -28,21 +28,21 @@ fn native(registry: &mut Registry) {
 // bitmaps; the backend's Windows policy pins the device to D3D12, which
 // is what the composition presenter can share textures with.
 //
-// The scene registration is native-only: the web renders the same scene
-// through the crate's `WebHost` class, which registers nothing here.
+// The same body registers the scene on every presenter target: on macOS and
+// Windows behind the platform hosts, and on wasm through the web runtime
+// (`register_scene` wraps the neutral scene in `PlainWebScene`). The crate's
+// `WebHost` class stays for the status readout and its CPU-side placeholder
+// selection; it renders the same scene through its own runtime.
 //
 // Requesting 4x MSAA exercises the negotiation path in a real app: MSAA
 // is not implemented yet, so the domain grants 1x and each viewport
 // reports the downgrade once as `targetChanged` (shown in STATUS).
 nsh_render::components!(
     fn register(components: &nsh_render::Components) {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let mut options = RenderOptions::default();
-            options.sample_count = 4;
-            nsh_render::register_scene(components, protocol::COMPONENT, options, || {
-                scene::Scene::new(scene::Picking::Runtime)
-            });
-        }
+        let mut options = RenderOptions::default();
+        options.sample_count = 4;
+        nsh_render::register_scene(components, protocol::COMPONENT, options, || {
+            scene::Scene::new(scene::Picking::Runtime)
+        });
     }
 );

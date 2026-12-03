@@ -181,11 +181,9 @@ fn a_runtime_click_is_recorded_as_a_pick_on_the_next_frame() {
     assert_eq!(picks[0].position, [160.0, 120.0]);
     let cube = scene.cube_draw.expect("the frame drew the cube");
 
-    scene.picked(PickResult {
-        id: picks[0].id,
-        position: picks[0].position,
-        draw: Some(cube),
-    });
+    let mut answer = PickResult::for_pick(&picks[0]);
+    answer.draw = Some(cube);
+    scene.picked(answer);
     assert!(scene.selected);
     assert_eq!(selection(&mut scene), Some(json!([CUBE])));
 }
@@ -198,11 +196,7 @@ fn a_runtime_answer_off_the_cube_clears_the_selection() {
     scene.frame(&view, &mut frame).expect("a frame applies");
     let pick = frame.picks()[0];
 
-    scene.picked(PickResult {
-        id: pick.id,
-        position: pick.position,
-        draw: None,
-    });
+    scene.picked(PickResult::for_pick(&pick));
     assert!(!scene.selected);
     assert_eq!(selection(&mut scene), Some(json!([])));
 }

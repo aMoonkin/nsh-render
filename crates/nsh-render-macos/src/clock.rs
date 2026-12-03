@@ -74,6 +74,7 @@ trait ClockWake {
     fn update_visibility(&self);
     fn retarget(&self);
     fn apply_rate(&self);
+    fn apply_demand(&self);
 }
 
 impl<S: Renderer> ClockWake for RefCell<ClockState<S>> {
@@ -91,6 +92,10 @@ impl<S: Renderer> ClockWake for RefCell<ClockState<S>> {
 
     fn apply_rate(&self) {
         self.borrow_mut().apply_rate();
+    }
+
+    fn apply_demand(&self) {
+        self.borrow_mut().apply_demand();
     }
 }
 
@@ -169,6 +174,11 @@ struct ClockState<S: Renderer> {
     tick_count: u64,
     /// The id of this clock's frame-rate listener on the source.
     rate_listener: u64,
+    /// The id of this clock's demand listener on the source.
+    wake_listener: u64,
+    /// Whether the link currently runs paused (the source is clean, so
+    /// there is nothing to draw until a wake listener fires).
+    paused: bool,
 }
 
 /// A view's frame clock. Lives on the main thread, in the view's ivars;
@@ -203,6 +213,8 @@ impl<S: Renderer> Clock<S> {
             force_hidden: ForceHidden::from_env(),
             tick_count: 0,
             rate_listener: 0,
+            wake_listener: 0,
+            paused: false,
         }));
         let wake: Rc<dyn ClockWake> = state.clone();
         CLOCKS.with(|clocks| clocks.borrow_mut().insert(id, Rc::downgrade(&wake)));
@@ -220,6 +232,18 @@ impl<S: Renderer> Clock<S> {
                 });
             });
             state.borrow_mut().rate_listener = source.add_frame_rate_listener(listener);
+            // The source went from clean to needing a tick (an update, a
+            // resize, a scale change, a reset, a readback result or a
+            // recovery): resume the link on the main queue, where it lives.
+            // The callback runs on whichever thread made the change.
+            let wake = Arc::new(move || {
+                DispatchQueue::main().exec_async(move || {
+                    if let Some(clock) = find(id) {
+                        clock.apply_demand();
+                    }
+                });
+            });
+            state.borrow_mut().wake_listener = source.add_wake_listener(wake);
         }
         // The app hiding or showing changes every window's visibility.
         {
@@ -272,6 +296,7 @@ impl<S: Renderer> Drop for Clock<S> {
         state.unobserve();
         if state.driven {
             state.source.remove_frame_rate_listener(state.rate_listener);
+            state.source.remove_wake_listener(state.wake_listener);
         }
         let _ = CLOCKS.try_with(|clocks| clocks.borrow_mut().remove(&state.id));
     }
@@ -289,6 +314,13 @@ impl<S: Renderer> ClockState<S> {
             .is_some_and(|armed| std::ptr::eq(&**armed, link));
         if !ours {
             link.invalidate();
+            return;
+        }
+        // A clean source has nothing to draw: pause until a wake listener
+        // says otherwise. This also covers a callback already in flight
+        // when the source went clean.
+        self.apply_demand();
+        if self.paused {
             return;
         }
         let now = link.timestamp();
@@ -343,6 +375,10 @@ impl<S: Renderer> ClockState<S> {
         }
         self.reported = visible;
         self.target.set_visible(visible);
+        // Showing a viewport marks it dirty (the source owes its first
+        // frame) and hides pause the link; re-read the demand now that the
+        // visibility change is published.
+        self.apply_demand();
     }
 
     /// Re-reads the platform's visibility of the view and applies it: arms
@@ -393,6 +429,39 @@ impl<S: Renderer> ClockState<S> {
         self.ensure_link(&view);
     }
 
+    /// Applies the source's demand to the running link: pause it while the
+    /// source is clean, resume it as soon as a wake listener says work is
+    /// owed again.
+    ///
+    /// Pausing re-reads the demand once more after `setPaused(true)`: a
+    /// wake that raced the pause has already been dispatched to the main
+    /// queue, but the double check keeps the window between the check and
+    /// the pause from losing it.
+    fn apply_demand(&mut self) {
+        let Some(link) = self.link.as_ref() else {
+            return;
+        };
+        // The forced-hidden diagnostic keeps its link firing: it flips the
+        // reported visibility on a tick schedule, so pausing would freeze
+        // the diagnostic itself.
+        let demand = self.force_hidden.is_some() || self.source.needs_tick();
+        if demand {
+            if self.paused {
+                link.setPaused(false);
+                self.paused = false;
+            }
+            return;
+        }
+        if !self.paused {
+            link.setPaused(true);
+            self.paused = true;
+        }
+        if self.force_hidden.is_none() && self.source.needs_tick() {
+            link.setPaused(false);
+            self.paused = false;
+        }
+    }
+
     /// Arms the view's display link at the aggregate rate the source asks
     /// for on the view's screen, unless one already runs with exactly
     /// that. macOS 14's per-view link: it fires only while the view's
@@ -421,7 +490,11 @@ impl<S: Renderer> ClockState<S> {
             self.source.id()
         );
         self.armed = Some((rate, screen));
+        self.paused = false;
         self.link = Some(link);
+        // A freshly armed link follows the source's demand at once: a
+        // viewport that shows while still clean stays quiet until woken.
+        self.apply_demand();
     }
 
     /// Stops the link: an invisible viewport's link never fires again.
@@ -430,6 +503,7 @@ impl<S: Renderer> ClockState<S> {
             link.invalidate();
         }
         self.armed = None;
+        self.paused = false;
     }
 
     /// Observes the lifecycle notifications of the view's current window,

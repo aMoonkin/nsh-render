@@ -172,8 +172,26 @@ impl<S: WgpuScene> Worker<S> {
             };
             match self.rx.recv_timeout(remaining) {
                 Ok(message) => self.apply_message(message),
-                Err(RecvTimeoutError::Timeout) => return true,
+                Err(RecvTimeoutError::Timeout) => {
+                    // No message arrived in this backoff step: apply a reset
+                    // still pending on the control plane before returning,
+                    // so the first post-reset update the next turn sees is
+                    // queued after it, never wiped by it.
+                    if let Some(epoch) = self.control.take_reset_request() {
+                        self.apply_reset();
+                        self.applied_reset_epoch = self.applied_reset_epoch.max(epoch);
+                    }
+                    return true;
+                }
                 Err(RecvTimeoutError::Disconnected) => self.running = false,
+            }
+            // A reset that could not enter a full channel travels on the
+            // control plane. Apply it here, before any later backoff turn,
+            // so an update sent after it (same or newer epoch) cannot be
+            // wiped by a deferred reset when recovery finishes.
+            if let Some(epoch) = self.control.take_reset_request() {
+                self.apply_reset();
+                self.applied_reset_epoch = self.applied_reset_epoch.max(epoch);
             }
             if !self.running {
                 return false;

@@ -1,7 +1,6 @@
 # Zero-copy presentation on the web
 
-Status: research, not implemented. WP4 (PNG bytes → Blob URL) is the
-short-term transport; this note records what a true zero-copy path on the web
+Status: research; PNG bytes → Blob URL (WP4) is landed, and Route C zero-copy presentation is **deferred (upstream)** to **Phase 3** ([roadmap](../roadmap.md)). This note records what a true zero-copy path on the web
 would need and which route is worth taking.
 
 ## 1. Where the web transport stands

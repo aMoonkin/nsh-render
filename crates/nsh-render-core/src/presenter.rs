@@ -205,6 +205,12 @@ pub trait TexturePool: Send + Sync + 'static {
     fn adapter_luid(&self) -> AdapterLuid;
     /// The pool's physical extent.
     fn size(&self) -> PhysicalSize;
+    /// The texel format of the pool's textures. A presenter uses it to open
+    /// the handles with the matching device format (SDR RGBA8 or HDR
+    /// RGBA16F) and to report the right `targetBytes`.
+    fn format(&self) -> crate::FrameFormat {
+        crate::FrameFormat::Rgba8
+    }
     /// The handles to open on the host's device, or `None` when they were
     /// taken already: a pool is opened once.
     fn take_handles(&self) -> Option<SharedHandles>;
@@ -391,6 +397,32 @@ impl Drop for FrameLease {
     }
 }
 
+/// A hook run when the host drops a delivery: the source's own release of
+/// whatever it lent the frame (a target slot held until the presentation
+/// side finished with it).
+pub type ReleaseHook = Box<dyn FnOnce() + Send + 'static>;
+
+/// A hook run when the host actually presented a delivery: the source's
+/// confirmation that the frame reached the display (a target slot committed
+/// as the one on screen). A delivery a newer frame supersedes, or one torn
+/// down with its host, is dropped without running it.
+pub type PresentHook = Box<dyn FnOnce() + Send + 'static>;
+
+/// The release hook as a field, so it runs when a delivery is dropped
+/// without making [`FrameDelivery`] itself carry a `Drop` impl (a host may
+/// still move the frame out of a delivery it consumed).
+struct ReleaseOnDrop(Option<ReleaseHook>);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        // Dropping a boxed `FnOnce` does not call it: run the source's own
+        // release explicitly.
+        if let Some(release) = self.0.take() {
+            release();
+        }
+    }
+}
+
 /// One frame on its way to a platform presenter.
 ///
 /// The delivery owns the [`FrameLease`] that reports the host's release:
@@ -415,15 +447,43 @@ pub struct FrameDelivery {
     /// Held for its drop, declared after the frame so the release follows
     /// the frame's own teardown; never read.
     _lease: FrameLease,
+    /// The source's own release hook, run as this delivery drops: its last
+    /// word on a frame the host will never present (a superseded delivery)
+    /// and its bookkeeping for one it just presented.
+    _release: ReleaseOnDrop,
+    /// The source's confirmation hook, run only by
+    /// [`Self::confirm_presented`] when the host actually put the frame on
+    /// screen. A superseded or torn-down delivery drops it unrun, so a slot
+    /// that was never shown is never mistaken for the one on screen.
+    presented: Option<PresentHook>,
 }
 
 impl FrameDelivery {
-    fn new(frame: Frame, lease: FrameLease, serial: u64, generation: u64) -> Self {
+    fn new(
+        frame: Frame,
+        lease: FrameLease,
+        serial: u64,
+        generation: u64,
+        release: Option<ReleaseHook>,
+        presented: Option<PresentHook>,
+    ) -> Self {
         Self {
             frame,
             serial,
             generation,
             _lease: lease,
+            _release: ReleaseOnDrop(release),
+            presented,
+        }
+    }
+
+    /// Confirms that the host presented this frame, running the source's
+    /// present hook once. A host that never calls it (a superseded delivery,
+    /// a torn-down host) leaves the hook unrun and the source's committed
+    /// state untouched.
+    pub fn confirm_presented(&mut self) {
+        if let Some(presented) = self.presented.take() {
+            presented();
         }
     }
 
@@ -547,11 +607,23 @@ impl FrameOutlet {
     /// Hands `frame` to the presenter under `lease`; the lease — and with
     /// it the credit — returns when the host drops the delivery.
     pub fn deliver(&self, lease: FrameLease, frame: Frame) {
+        self.deliver_with_release(lease, frame, None, None);
+    }
+
+    fn deliver_with_release(
+        &self,
+        lease: FrameLease,
+        frame: Frame,
+        release: Option<ReleaseHook>,
+        presented: Option<PresentHook>,
+    ) {
         (self.sink)(FrameDelivery::new(
             frame,
             lease,
             self.serial.fetch_add(1, Ordering::AcqRel) + 1,
             self.generation.load(Ordering::Acquire),
+            release,
+            presented,
         ));
     }
 
@@ -560,12 +632,42 @@ impl FrameOutlet {
     /// driven model) presents through here, and the lease still reports
     /// the host's hold in [`Self::in_flight`].
     pub fn present(&self, frame: Frame) {
+        self.present_with_release(frame, || {});
+    }
+
+    /// Hands `frame` to the presenter like [`Self::present`], and runs
+    /// `release` when the host drops the delivery.
+    ///
+    /// A source whose own target pool keeps a slot held past the hand-off
+    /// (an Apple IOSurface the display side has not presented yet) passes
+    /// the slot's hold here, so the slot is reclaimed exactly when the
+    /// host is done with the frame — never before.
+    pub fn present_with_release(&self, frame: Frame, release: impl FnOnce() + Send + 'static) {
+        self.present_with_hooks(frame, release, || {});
+    }
+
+    /// Hands `frame` to the presenter like [`Self::present`], running
+    /// `release` when the host drops the delivery and `presented` only when
+    /// the host actually shows the frame.
+    ///
+    /// The distinction is what lets a source keep the slot on screen
+    /// protected while a newer frame is still queued: a delivery a newer
+    /// one supersedes never confirms, so the newer slot does not become the
+    /// reused one before the layer took it.
+    pub fn present_with_hooks(
+        &self,
+        frame: Frame,
+        release: impl FnOnce() + Send + 'static,
+        presented: impl FnOnce() + Send + 'static,
+    ) {
         self.ledger.held.fetch_add(1, Ordering::AcqRel);
-        self.deliver(
+        self.deliver_with_release(
             FrameLease {
                 ledger: self.ledger.clone(),
             },
             frame,
+            Some(Box::new(release)),
+            Some(Box::new(presented)),
         );
     }
 }
@@ -740,5 +842,68 @@ mod tests {
         assert_eq!(outlet.in_flight(), 1);
         held.lock().unwrap_or_else(|e| e.into_inner()).clear();
         assert_eq!(outlet.in_flight(), 0);
+    }
+
+    #[test]
+    fn a_deliverys_release_hook_runs_when_the_host_drops_it() {
+        let (sink, held) = holding_sink();
+        let outlet = FrameOutlet::new(sink);
+        let released = Arc::new(AtomicUsize::new(0));
+        outlet.present_with_release(frame(), {
+            let released = released.clone();
+            move || {
+                released.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+        assert_eq!(released.load(Ordering::Acquire), 0, "not before the drop");
+        assert_eq!(outlet.in_flight(), 1);
+        // A superseded delivery (the host keeps only the newest) releases
+        // its slot, its credit and the release hook together.
+        held.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        assert_eq!(released.load(Ordering::Acquire), 1);
+        assert_eq!(outlet.in_flight(), 0);
+    }
+
+    #[test]
+    fn a_present_hook_runs_only_when_the_host_confirms() {
+        let (sink, held) = holding_sink();
+        let outlet = FrameOutlet::new(sink);
+        let presented = Arc::new(AtomicUsize::new(0));
+        let hook = {
+            let presented = presented.clone();
+            move || {
+                presented.fetch_add(1, Ordering::AcqRel);
+            }
+        };
+        outlet.present_with_hooks(frame(), || {}, hook);
+        assert_eq!(
+            presented.load(Ordering::Acquire),
+            0,
+            "a queued delivery has not been presented"
+        );
+        // A superseded delivery is dropped without confirming: the frame
+        // never reached the layer, so the source must not commit its slot.
+        held.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        assert_eq!(presented.load(Ordering::Acquire), 0);
+
+        let hook = {
+            let presented = presented.clone();
+            move || {
+                presented.fetch_add(1, Ordering::AcqRel);
+            }
+        };
+        outlet.present_with_hooks(frame(), || {}, hook);
+        let mut delivery = held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .expect("the delivery is held");
+        delivery.confirm_presented();
+        delivery.confirm_presented();
+        assert_eq!(
+            presented.load(Ordering::Acquire),
+            1,
+            "the confirmation runs exactly once"
+        );
     }
 }

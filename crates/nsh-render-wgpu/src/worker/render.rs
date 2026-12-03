@@ -2,6 +2,9 @@
 
 use std::time::Instant;
 
+#[cfg(target_vendor = "apple")]
+use std::sync::atomic::Ordering;
+
 #[cfg(any(
     target_vendor = "apple",
     target_os = "windows",
@@ -57,14 +60,20 @@ impl<S: WgpuScene> Worker<S> {
         let mut cause = None;
         while let Ok((index, callback_at, result)) = generation.completed.try_recv() {
             let collected_at = Instant::now();
-            // The stats facts for this completion: computed with its slot
-            // still counted in flight, corrected below once it is freed.
-            let mut facts = generation.pool.facts();
+            // The stats facts for this completion, computed with its slot
+            // still counted in flight: this one snapshot is the frame's
+            // authoritative report (the submit-time snapshot is gone, so a
+            // presented frame emits exactly once).
+            let live = generation.live_facts();
+            // The handle commits `index` only if the presenter confirms it
+            // actually took this frame; a delivery a newer one supersedes
+            // never advances the slot the layer shows.
+            #[cfg(target_vendor = "apple")]
+            let commit = generation.pool.commit_handle();
             let Some(slot) = generation.pool.slots.get_mut(index) else {
                 continue;
             };
             slot.in_flight = false;
-            facts.pool_in_flight = facts.pool_in_flight.saturating_sub(1);
             let submitted_at = slot.submitted_at;
             if let Some(submitted_at) = submitted_at {
                 self.pacing
@@ -76,6 +85,13 @@ impl<S: WgpuScene> Worker<S> {
             }
             match result {
                 Ok(()) => {
+                    // An Apple surface stays held until the host's delivery
+                    // drops: the presenter may hop the frame to the main
+                    // queue, and the worker must not render into the same
+                    // surface before the layer took it.
+                    #[cfg(target_vendor = "apple")]
+                    let hold = matches!(slot.backing, TargetBacking::IoSurface { .. })
+                        .then(|| slot.hold());
                     // Build this completion's frame from its backing, then
                     // deliver it on the one path all presenters share.
                     let frame = match &slot.backing {
@@ -97,19 +113,46 @@ impl<S: WgpuScene> Worker<S> {
                             }
                             #[cfg(any(feature = "readback-frames", test))]
                             {
-                                let mapped = buffer.slice(..).get_mapped_range();
+                                let format = generation.cx.target_format();
+                                let texel = format.block_copy_size(None).unwrap_or(4).max(1);
                                 let frame_size = slot.size;
-                                let mut pixels =
-                                    vec![0_u8; (frame_size.width * frame_size.height * 4) as usize];
-                                let tight = (frame_size.width * 4) as usize;
-                                for (row, target) in pixels.chunks_exact_mut(tight).enumerate() {
-                                    let start = row * *padded_bytes_per_row as usize;
-                                    target.copy_from_slice(&mapped[start..start + tight]);
-                                }
-                                drop(mapped);
-                                buffer.unmap();
-                                if generation.cx.target_format() == wgpu::TextureFormat::Bgra8Unorm
-                                {
+                                let tight = (frame_size.width * texel) as usize;
+                                let padded = *padded_bytes_per_row as usize;
+                                // A concurrent device loss can destroy the readback
+                                // buffer between its map callback and this read;
+                                // reading or unmapping a destroyed buffer panics
+                                // inside wgpu. Turn that into a restart instead of
+                                // crashing the worker thread.
+                                let read =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        let mut pixels = vec![
+                                            0_u8;
+                                            (frame_size.width * frame_size.height * texel)
+                                                as usize
+                                        ];
+                                        {
+                                            let mapped = buffer.slice(..).get_mapped_range();
+                                            for (row, target) in
+                                                pixels.chunks_exact_mut(tight).enumerate()
+                                            {
+                                                let start = row * padded;
+                                                target
+                                                    .copy_from_slice(&mapped[start..start + tight]);
+                                            }
+                                        }
+                                        buffer.unmap();
+                                        pixels
+                                    }));
+                                let Ok(mut pixels) = read else {
+                                    if cause.is_none() {
+                                        cause = Some(RenderError::new(
+                                            codes::DEVICE_LOST,
+                                            "frame readback buffer was destroyed before it was read",
+                                        ));
+                                    }
+                                    continue;
+                                };
+                                if format == wgpu::TextureFormat::Bgra8Unorm {
                                     for pixel in pixels.as_chunks_mut::<4>().0 {
                                         pixel.swap(0, 2);
                                     }
@@ -119,9 +162,11 @@ impl<S: WgpuScene> Worker<S> {
                         }
                         #[cfg(target_vendor = "apple")]
                         TargetBacking::IoSurface { surface } => {
-                            // SAFETY: the pool's slot owns the retained surface
-                            // and the frame is delivered synchronously, so it
-                            // stays alive across the present call.
+                            // SAFETY: the pool's slot owns a retained surface,
+                            // the `hold` above keeps that slot out of reuse
+                            // until the delivery drops, and the macOS host
+                            // retains the surface again before queuing the
+                            // delivery — so it outlives even a pool rebuild.
                             let ptr = std::ptr::NonNull::new(surface.as_ref()
                                 as *const objc2_io_surface::IOSurfaceRef
                                 as *mut std::ffi::c_void)
@@ -149,6 +194,23 @@ impl<S: WgpuScene> Worker<S> {
                     // lease still reports the host's hold. The outlet stamps
                     // the serial; the generation is the one the recovery
                     // path last reported.
+                    #[cfg(target_vendor = "apple")]
+                    if let Some(hold) = hold {
+                        // The slot is reclaimed exactly when the host drops
+                        // the delivery, never when `present` merely queued
+                        // it for the main thread. The commit runs only when
+                        // the layer actually took the frame.
+                        self.outlet.present_with_hooks(
+                            frame,
+                            move || drop(hold),
+                            move || {
+                                commit.fetch_max(index + 1, Ordering::AcqRel);
+                            },
+                        );
+                    } else {
+                        self.outlet.present(frame);
+                    }
+                    #[cfg(not(target_vendor = "apple"))]
                     self.outlet.present(frame);
                     let presented_at = Instant::now();
                     if let Some(submitted_at) = submitted_at {
@@ -162,15 +224,11 @@ impl<S: WgpuScene> Worker<S> {
                     if retains_slot {
                         slot.presented_at = Some(presented_at);
                     }
-                    #[cfg(target_vendor = "apple")]
-                    if matches!(slot.backing, TargetBacking::IoSurface { .. }) {
-                        generation.shown = Some(index);
-                    }
                     self.stats.displayed += 1;
                     (self.event_sink)(RenderEvent::Stats(stats_snapshot(
                         self.stats,
                         self.timings,
-                        Some((generation.cx.generation, facts)),
+                        Some(live),
                     )));
                 }
                 Err(error) => {
@@ -205,31 +263,47 @@ impl<S: WgpuScene> Worker<S> {
     /// draw (on-demand and clean) passes quietly.
     pub(crate) fn render_on_tick(&mut self, now: f64, queued_at: Instant) -> Option<RenderError> {
         let generation = self.generation.as_mut()?;
-        if !self.control.visible() || self.control.size().is_empty() {
+        // One extent for the whole frame. The host resizes from another
+        // thread at any time, and the pool, the scene's depth buffer and
+        // every copy recorded below must agree: reading the live size again
+        // mid-frame can attach a depth buffer of one extent to a colour
+        // target of another and fail validation.
+        let size = self.control.size();
+        if !self.control.visible() || size.is_empty() {
             self.stats.skipped_invisible += 1;
             return None;
         }
         let max_size = generation.cx.capabilities().max_size;
-        if self.control.size().width > max_size || self.control.size().height > max_size {
+        if size.width > max_size || size.height > max_size {
             (self.event_sink)(RenderEvent::Error(RenderError::new(
                 codes::QUOTA_EXCEEDED,
                 format!(
                     "render target {}x{} exceeds the configured quota",
-                    self.control.size().width,
-                    self.control.size().height
+                    size.width, size.height
                 ),
             )));
+            // Nothing renders at this extent, so no busy retry is owed: a
+            // deferred flag would keep the completion poll spinning.
+            self.schedule.busy_deferred = false;
             self.schedule.dirty = false;
             return None;
         }
-        if !self.control.size().is_empty()
-            && generation.pool.size() != self.control.size()
-            && !generation.pool.any_in_flight()
-        {
+        if !size.is_empty() && generation.pool.size() != size {
+            if generation.pool.any_in_flight() {
+                // The old extent's frames still hold their slots, so the
+                // pool cannot be rebuilt this turn — and drawing into the
+                // old slots at the new extent would attach a depth buffer
+                // of one size to a colour target of another. Keep the tick
+                // owed: the completion poll retries it once a slot frees.
+                self.stats.skipped_busy += 1;
+                self.schedule.busy_deferred = true;
+                self.schedule.dirty = true;
+                return None;
+            }
             let capabilities = generation.cx.capabilities();
             generation.pool = match TargetPool::build(
                 &generation.cx.device,
-                self.control.size(),
+                size,
                 &capabilities,
                 self.presenter.allow_shared(),
                 self.options.slots,
@@ -242,7 +316,6 @@ impl<S: WgpuScene> Worker<S> {
                     return Some(error);
                 }
             };
-            generation.shown = None;
             self.schedule.dirty = true;
         }
 
@@ -259,16 +332,21 @@ impl<S: WgpuScene> Worker<S> {
                 .is_none_or(|last| now + 0.0001 >= last + 1.0 / f64::from(cap));
             if !due {
                 self.stats.skipped_capped += 1;
+                // The cap, not a busy slot, held the frame back: the owed
+                // retry is settled and the next tick decides afresh. Keep
+                // `dirty` so that tick draws the frame.
+                self.schedule.busy_deferred = false;
                 return None;
             }
         }
         self.pacing.tick_to_render.record(queued_at.elapsed());
-        let Some(index) = generation.pool.free_slot(generation.shown) else {
+        let shown = generation.pool.committed_slot();
+        let Some(index) = generation.pool.free_slot(shown) else {
             self.stats.skipped_busy += 1;
             for (index, slot) in generation.pool.slots.iter().enumerate() {
                 if slot.in_flight {
                     self.pacing.busy_in_flight += 1;
-                } else if generation.shown == Some(index) {
+                } else if shown == Some(index) {
                     self.pacing.busy_shown += 1;
                 } else {
                     self.pacing.busy_in_use += 1;
@@ -316,21 +394,41 @@ impl<S: WgpuScene> Worker<S> {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("nsh-render frame"),
                 });
-        let mut target = WgpuTarget {
-            view: &slot.view,
-            encoder: &mut encoder,
-            size: self.control.size(),
-            format: generation.cx.target_format(),
-            serial,
-            now: Instant::now(),
-            readback: &mut generation.readback,
-            generation: generation.cx.generation,
-            events: &self.event_sink,
+        // GPU frame timing brackets the scene's work; a profiler without the
+        // adapter's timestamp features is inert.
+        generation.profiler.begin_frame(&mut encoder, index);
+        // A multisampled granted target renders into the slot's colour
+        // attachment and resolves into the presentable view; at one sample
+        // the presentable view is the attachment and nothing resolves.
+        let (view, resolve_target, sample_count) = match &slot.msaa {
+            Some(msaa) => (&msaa.view, Some(&slot.view), msaa.sample_count),
+            None => (&slot.view, None, 1),
         };
         let encode_at = Instant::now();
-        if let Err(error) = self.scene.render(&generation.cx, &mut target) {
-            return Some(error);
+        {
+            // The target borrows the encoder and the generation's readback
+            // service for exactly the scene's recording; the block ends the
+            // borrow before the frame's end timestamp is written.
+            let mut target = WgpuTarget {
+                view,
+                resolve_target,
+                encoder: &mut encoder,
+                size,
+                format: generation.cx.target_format(),
+                sample_count,
+                serial,
+                now: Instant::now(),
+                readback: &mut generation.readback,
+                profiler: &mut generation.profiler,
+                profile_slot: index,
+                generation: generation.cx.generation,
+                events: &self.event_sink,
+            };
+            if let Err(error) = self.scene.render(&generation.cx, &mut target) {
+                return Some(error);
+            }
         }
+        generation.profiler.end_frame(&mut encoder, index);
         // A target where readback is the only backing makes this pattern
         // irrefutable; the Apple and Windows targets add the others.
         #[allow(irrefutable_let_patterns)]
@@ -351,12 +449,12 @@ impl<S: WgpuScene> Worker<S> {
                     layout: wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(*padded_bytes_per_row),
-                        rows_per_image: Some(self.control.size().height),
+                        rows_per_image: Some(size.height),
                     },
                 },
                 wgpu::Extent3d {
-                    width: self.control.size().width,
-                    height: self.control.size().height,
+                    width: size.width,
+                    height: size.height,
                     depth_or_array_layers: 1,
                 },
             );
@@ -384,19 +482,32 @@ impl<S: WgpuScene> Worker<S> {
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::Extent3d {
-                    width: self.control.size().width,
-                    height: self.control.size().height,
+                    width: size.width,
+                    height: size.height,
                     depth_or_array_layers: 1,
                 },
             );
         }
         let finished = encoder.finish();
         self.pacing.encode.record(encode_at.elapsed());
+        // The device can be lost (or replaced) while the scene records. Do
+        // not submit into it or register maps on its buffers: the restart
+        // owns the next turn, and the pending readbacks die with the
+        // generation they belong to.
+        if self.domain.device_lost_since(generation.cx.generation)
+            || self.domain.current_generation() != generation.cx.generation
+        {
+            return Some(RenderError::new(
+                codes::DEVICE_LOST,
+                "the device was lost while a frame was recording",
+            ));
+        }
         generation.cx.queue.submit([finished]);
         // The frame is on the queue: the readback copies it carries can be
         // mapped now (wgpu refuses to submit a command buffer that uses a
-        // buffer with a pending map).
-        generation.readback.submit();
+        // buffer with a pending map). A completed map wakes this worker.
+        generation.readback.submit(self.wake.clone());
+        generation.profiler.submit(&self.wake);
         // The frame's fence value follows its submission on the same queue,
         // so a presenter that waits on it sees the frame's writes.
         #[cfg(target_os = "windows")]
@@ -433,32 +544,51 @@ impl<S: WgpuScene> Worker<S> {
             generation.cx.device.destroy();
         }
         let mapped = generation.completed_tx.clone();
+        let wake = self.wake.clone();
         match &slot.backing {
             TargetBacking::Readback { buffer, .. } => {
-                buffer
-                    .slice(..)
-                    .map_async(wgpu::MapMode::Read, move |result| {
-                        let _ = mapped.send((
-                            index,
-                            Instant::now(),
-                            result.map_err(|error| error.to_string()),
-                        ));
-                    });
+                // The same loss race as the texel maps: a destroyed buffer
+                // makes `map_async` panic. The restart drops the slot and
+                // the generation, so a failure here is only logged.
+                let registered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    buffer
+                        .slice(..)
+                        .map_async(wgpu::MapMode::Read, move |result| {
+                            let _ = mapped.send((
+                                index,
+                                Instant::now(),
+                                result.map_err(|error| error.to_string()),
+                            ));
+                            let _ = wake.try_send(super::WorkerMessage::Wake);
+                        });
+                }));
+                if registered.is_err() {
+                    log::warn!(
+                        "dropping frame {serial}'s completion map: its device was lost before \
+                         the map was registered"
+                    );
+                }
             }
             #[cfg(target_vendor = "apple")]
             TargetBacking::IoSurface { .. } => {
+                let wake = wake.clone();
                 generation.cx.queue.on_submitted_work_done(move || {
                     let _ = mapped.send((index, Instant::now(), Ok(())));
+                    let _ = wake.try_send(super::WorkerMessage::Wake);
                 });
             }
             #[cfg(target_os = "windows")]
             TargetBacking::SharedTexture { .. } => {
+                let wake = wake.clone();
                 generation.cx.queue.on_submitted_work_done(move || {
                     let _ = mapped.send((index, Instant::now(), Ok(())));
+                    let _ = wake.try_send(super::WorkerMessage::Wake);
                 });
             }
         }
-        self.emit_stats();
+        // No submit-time stats: the presented frame's completion emits the
+        // one authoritative snapshot, so a host serializes `frameStats`
+        // once per displayed frame instead of three times.
         None
     }
 }

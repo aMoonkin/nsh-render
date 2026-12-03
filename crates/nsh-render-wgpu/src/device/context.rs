@@ -2,7 +2,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use serde_json::Value as JsonValue;
@@ -30,6 +30,9 @@ pub struct WgpuContext {
     pub(super) event_sink: EventSink,
     /// The viewport's logical-to-physical scale, as `f32` bits.
     pub(super) scale_factor: Arc<AtomicU32>,
+    /// Set when the owning device generation is dropped: a background
+    /// creation started from this context is discarded instead of cached.
+    pub(super) cancelled: Arc<AtomicBool>,
 }
 
 impl WgpuContext {
@@ -54,6 +57,11 @@ impl WgpuContext {
     /// (`WgpuDeviceDomain::target_format`).
     pub fn target_format(&self) -> wgpu::TextureFormat {
         self.domain.target_format()
+    }
+
+    /// The final target's granted sample count (1: no MSAA).
+    pub fn sample_count(&self) -> u32 {
+        self.domain.capabilities().sample_count
     }
 
     /// Emits an application event to the platform adapter.

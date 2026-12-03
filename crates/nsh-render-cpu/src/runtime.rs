@@ -15,7 +15,10 @@ use nsh_render_core::{
     RenderUpdate, protocol::codes,
 };
 use nsh_render_runtime::{RenderOptions, Runtime, ViewHandle};
-use nsh_render_scene::{DrawId, Frame as DrawFrame, Pick, PickResult, Scene, View};
+use nsh_render_scene::{
+    DrawId, Frame as DrawFrame, Pick, PickChannels, PickKind, PickResult, Scene, View,
+    rect_for_pick_box, texel_for_pick,
+};
 
 use crate::raster;
 
@@ -147,6 +150,7 @@ impl<S: Scene + Send> Runtime for CpuRuntime<S> {
                     shutdown: worker_shutdown,
                     dirty: worker_dirty,
                     last_render_now: None,
+                    frame: DrawFrame::new(),
                     next_pick_id: 0,
                 }
                 .run()
@@ -405,6 +409,9 @@ struct Worker<S> {
     shutdown: Arc<AtomicBool>,
     dirty: Arc<AtomicBool>,
     last_render_now: Option<f64>,
+    /// The one draw list this view reuses, so describing a frame does not
+    /// allocate its lists anew every tick.
+    frame: DrawFrame,
     /// The per-view counter each frame's pick ids are seeded from.
     next_pick_id: u64,
 }
@@ -489,10 +496,14 @@ impl<S: Scene> Worker<S> {
         self.dirty.store(false, Ordering::Release);
         let size = self.control.size();
         let view = View::new(size, self.control.scale_factor());
-        let mut frame = DrawFrame::new();
+        // Reuse one draw list across frames; it arrives as empty as a
+        // freshly constructed frame.
+        let mut frame = std::mem::take(&mut self.frame);
+        frame.clear_for_reuse();
         // The frame assigns the pick ids, from this view's own counter.
         frame.seed_pick_ids(self.next_pick_id);
         if let Err(error) = self.scene.frame(&view, &mut frame) {
+            self.frame = frame;
             (self.events)(RenderEvent::Error(error));
             self.dirty.store(true, Ordering::Release);
             return;
@@ -500,11 +511,15 @@ impl<S: Scene> Worker<S> {
         self.next_pick_id += frame.picks().len() as u64;
         let pixels = raster::rasterize(&frame, size);
         if !frame.picks().is_empty() {
-            // The id buffer exists only for a frame that owes a pick, and
-            // the colour pass above is the only other rasterisation.
-            let ids = raster::rasterize_ids(&frame, size);
-            self.answer_picks(&frame, &view, Some(&ids));
+            // The pick buffers exist only for a frame that owes a pick, and
+            // the colour pass above is the only other rasterisation. Every
+            // channel a point pick requested is rasterised; ids are always
+            // produced because they gate the auxiliary answers.
+            let channels = requested_channels(&frame);
+            let buffers = raster::rasterize_picks(&frame, size, channels);
+            self.answer_picks(&frame, &view, Some(&buffers));
         }
+        self.frame = frame;
         // The backend rebuilds no device: the outlet stamps the serial and
         // the default generation stands.
         self.frames
@@ -518,50 +533,113 @@ impl<S: Scene> Worker<S> {
         self.dirty.store(false, Ordering::Release);
         let size = self.control.size();
         let view = View::new(size, self.control.scale_factor());
-        let mut frame = DrawFrame::new();
+        let mut frame = std::mem::take(&mut self.frame);
+        frame.clear_for_reuse();
         frame.seed_pick_ids(self.next_pick_id);
         if let Err(error) = self.scene.frame(&view, &mut frame) {
+            self.frame = frame;
             (self.events)(RenderEvent::Error(error));
             self.dirty.store(true, Ordering::Release);
             return;
         }
         self.next_pick_id += frame.picks().len() as u64;
         self.answer_picks(&frame, &view, None);
+        self.frame = frame;
     }
 
     /// Answers every pick the frame recorded, on the worker and before the
-    /// frame is delivered. `ids` is the frame's id buffer, or `None` when
-    /// the view could not draw one: every answer is then `None`.
-    fn answer_picks(&mut self, frame: &DrawFrame, view: &View, ids: Option<&[u32]>) {
+    /// frame is delivered. `buffers` is the frame's pick rasterisation, or
+    /// `None` when the view could not draw one: every answer is then empty.
+    fn answer_picks(
+        &mut self,
+        frame: &DrawFrame,
+        view: &View,
+        buffers: Option<&raster::PickBuffers>,
+    ) {
         for pick in frame.picks() {
-            let draw = ids.and_then(|ids| sample(ids, view.size, view.scale, pick));
-            self.scene.picked(PickResult {
-                id: pick.id,
-                position: pick.position,
-                draw,
-            });
+            self.scene.picked(answer_pick(pick, view, buffers));
         }
     }
 }
 
-/// The draw under a pick's logical position in an id buffer, or `None` when
-/// the position is outside the view or nothing was drawn there.
-fn sample(ids: &[u32], size: PhysicalSize, scale: f32, pick: &Pick) -> Option<DrawId> {
-    if size.is_empty() {
-        return None;
+/// The channels a frame's picks ask the rasteriser to produce.
+fn requested_channels(frame: &DrawFrame) -> PickChannels {
+    let mut channels = PickChannels::NONE;
+    for pick in frame.picks() {
+        if pick.kind.is_box() {
+            // A box reads ids only; the auxiliary channels do not apply.
+            channels.id = true;
+        } else {
+            channels = channels.union(pick.channels);
+        }
     }
-    let scale = if scale > 0.0 { scale } else { 1.0 };
-    let x = (pick.position[0] * scale).floor();
-    let y = (pick.position[1] * scale).floor();
-    if !(x >= 0.0 && y >= 0.0 && x < size.width as f32 && y < size.height as f32) {
-        return None;
+    channels
+}
+
+/// Builds one pick's answer from the pick buffers. The id is always sampled
+/// first: it both answers the id channel and tells the auxiliary channels
+/// whether a surface is there at all.
+fn answer_pick(pick: &Pick, view: &View, buffers: Option<&raster::PickBuffers>) -> PickResult {
+    let mut result = PickResult::for_pick(pick);
+    let Some(buffers) = buffers else {
+        return result;
+    };
+    match pick.kind {
+        PickKind::Box { min, max } => {
+            let Some(rect) = rect_for_pick_box(view.size, view.scale, min, max) else {
+                return result;
+            };
+            let width = view.size.width as usize;
+            let mut draws = Vec::new();
+            for y in rect.origin[1]..rect.origin[1] + rect.size.height {
+                for x in rect.origin[0]..rect.origin[0] + rect.size.width {
+                    let index = y as usize * width + x as usize;
+                    if let Some(raw) = buffers.ids.get(index).copied()
+                        && raw != 0
+                    {
+                        draws.push(raw - 1);
+                    }
+                }
+            }
+            draws.sort_unstable();
+            draws.dedup();
+            result.draws = draws.into_iter().map(DrawId).collect();
+        }
+        PickKind::Point | PickKind::Hover => {
+            let Some(origin) = texel_for_pick(view.size, view.scale, pick.position) else {
+                return result;
+            };
+            let index = origin[1] as usize * view.size.width as usize + origin[0] as usize;
+            match buffers.ids.get(index).copied() {
+                // 0 is "nothing here"; a draw id of 0 is stored as 1.
+                None | Some(0) => return result,
+                Some(id) => {
+                    if pick.channels.id {
+                        result.draw = Some(DrawId(id - 1));
+                    }
+                }
+            }
+            if pick.channels.depth {
+                result.depth = buffers
+                    .depth
+                    .as_ref()
+                    .and_then(|values| values.get(index).copied());
+            }
+            if pick.channels.normal {
+                result.normal = buffers
+                    .normal
+                    .as_ref()
+                    .and_then(|values| values.get(index).copied());
+            }
+            if pick.channels.uv {
+                result.uv = buffers
+                    .uv
+                    .as_ref()
+                    .and_then(|values| values.get(index).copied());
+            }
+        }
     }
-    let index = y as usize * size.width as usize + x as usize;
-    match ids.get(index).copied() {
-        // 0 is "nothing here"; a draw id of 0 is stored as 1.
-        Some(0) | None => None,
-        Some(id) => Some(DrawId(id - 1)),
-    }
+    result
 }
 
 #[cfg(test)]

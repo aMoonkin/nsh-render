@@ -11,8 +11,13 @@ use crate::{RenderError, RenderStats};
 pub type EventSink = Arc<dyn Fn(RenderEvent) + Send + Sync + 'static>;
 
 /// A message emitted by a renderer or the render host.
+///
+/// `Stats` carries the whole `RenderStats` by value: it is a plain `Copy`
+/// value emitted once per displayed frame, and boxing it would allocate on
+/// that path for no benefit.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
+#[allow(clippy::large_enum_variant)]
 pub enum RenderEvent {
     /// An application-defined event.
     Business {

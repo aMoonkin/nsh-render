@@ -8,9 +8,13 @@
 //! pool and readback service are declared before its context, so the
 //! adopted Windows textures die before the device they were adopted on.
 
-#[cfg(target_os = "windows")]
-use std::sync::Arc;
-use std::time::Instant;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Instant,
+};
 
 #[cfg(not(any(feature = "readback-frames", test)))]
 use nsh_render_core::protocol::codes;
@@ -95,9 +99,23 @@ impl TargetBacking {
     }
 }
 
+/// The multisampled colour attachment a slot renders through when the
+/// granted sample count is greater than one. The presentable
+/// `texture`/`view` beside it stay single-sampled, so an IOSurface, a
+/// shared texture and a readback copy all keep the layout their presenters
+/// and copies expect.
+pub(crate) struct MsaaTarget {
+    /// Kept alive for the view; nothing reads the texture itself.
+    pub(crate) _texture: wgpu::Texture,
+    pub(crate) view: wgpu::TextureView,
+    pub(crate) sample_count: u32,
+}
+
 pub(crate) struct TargetSlot {
     pub(crate) texture: wgpu::Texture,
     pub(crate) view: wgpu::TextureView,
+    /// The multisampled colour attachment; `None` at one sample.
+    pub(crate) msaa: Option<MsaaTarget>,
     pub(crate) size: PhysicalSize,
     pub(crate) in_flight: bool,
     pub(crate) backing: TargetBacking,
@@ -106,6 +124,46 @@ pub(crate) struct TargetSlot {
     /// When the occupying frame was handed to the presenter; read at the
     /// slot's next reuse for the retention phase timing.
     pub(crate) presented_at: Option<Instant>,
+    /// How many deliveries carrying this slot the presenter has not
+    /// dropped yet. A non-zero count means the display side may still be
+    /// about to present the slot, so it must not be rendered into again —
+    /// the count reaches zero only when `FrameDelivery` drops, which is
+    /// after the layer took the frame.
+    presenter_held: Arc<AtomicUsize>,
+}
+
+/// One held delivery's claim on a target slot: dropping it lets the slot be
+/// reused.
+///
+/// The worker moves one into the presenter's `FrameDelivery`, so the slot's
+/// lifetime follows the delivery, not the hand-off call: a presenter that
+/// coalesces frames on the main queue (macOS) keeps the slot held until it
+/// actually presented or dropped the frame.
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) struct SlotHold {
+    held: Arc<AtomicUsize>,
+}
+
+impl Drop for SlotHold {
+    fn drop(&mut self) {
+        self.held.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl TargetSlot {
+    /// Claims the slot until the returned hold drops.
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+    pub(crate) fn hold(&self) -> SlotHold {
+        self.presenter_held.fetch_add(1, Ordering::AcqRel);
+        SlotHold {
+            held: self.presenter_held.clone(),
+        }
+    }
+
+    /// Whether the presenter still holds a delivery of this slot.
+    fn presenter_holds(&self) -> bool {
+        self.presenter_held.load(Ordering::Acquire) > 0
+    }
 }
 
 /// The presenter and target-pool facts one stats snapshot reports: the
@@ -175,6 +233,11 @@ pub(crate) struct TargetPool {
     size: PhysicalSize,
     target_bytes: u64,
     plan: PoolPlan,
+    /// The slot confirmed as the one the layer currently shows, stored as
+    /// `index + 1` (0: none). It advances only when a presenter confirms it
+    /// actually took a newer frame, never when that frame is merely queued:
+    /// a slot still on screen must stay out of the pool's reuse.
+    committed: Arc<AtomicUsize>,
 }
 
 impl TargetPool {
@@ -200,13 +263,46 @@ impl TargetPool {
                  {MAX_TARGET_SLOTS} slots, not {slots}"
             )));
         }
-        let (slots, plan) = Self::build_slots(device, size, capabilities, allow_shared, slots)?;
+        let (mut slots, plan) = Self::build_slots(device, size, capabilities, allow_shared, slots)?;
+        // The presentable backing stays single-sampled; a multisampled pass
+        // resolves into it. The attachment matches the granted format and
+        // sample count.
+        if capabilities.sample_count > 1 {
+            for slot in &mut slots {
+                slot.msaa = Some(multisample_target(
+                    device,
+                    size,
+                    capabilities.format,
+                    capabilities.sample_count,
+                ));
+            }
+        }
         Ok(Self {
             slots,
             size,
             target_bytes: target_bytes(size, capabilities.format),
             plan,
+            committed: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    /// The slot the presenter confirmed it actually put on screen, if any.
+    /// This — not the slot whose delivery was merely handed over — is the
+    /// one `free_slot` must keep out of reuse.
+    pub(crate) fn committed_slot(&self) -> Option<usize> {
+        match self.committed.load(Ordering::Acquire) {
+            0 => None,
+            slot => Some(slot - 1),
+        }
+    }
+
+    /// A handle a presenter's present-confirm hook uses to commit its slot.
+    /// It is independent of the pool borrow, so a frame in flight can carry
+    /// it past the worker's turn; a pool rebuilt in the meantime has its own
+    /// counter, so a stale confirmation can never mark a new pool's slot.
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+    pub(crate) fn commit_handle(&self) -> Arc<AtomicUsize> {
+        self.committed.clone()
     }
 
     #[cfg_attr(
@@ -233,10 +329,15 @@ impl TargetPool {
         #[cfg(not(target_os = "windows"))]
         let _ = allow_shared;
         #[cfg(target_vendor = "apple")]
-        if capabilities.format == wgpu::TextureFormat::Bgra8Unorm
-            && let Some(slots) = iosurface::slots(device, size, capabilities.sample_count, slots)
+        if matches!(
+            capabilities.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba16Float
+        ) && let Some(slots) = iosurface::slots(device, size, capabilities.format, slots)
         {
-            log::info!("render target presentation: IOSurface (BGRA8Unorm)");
+            log::info!(
+                "render target presentation: IOSurface ({:?})",
+                capabilities.format
+            );
             return Ok((slots, PoolPlan::IoSurface));
         }
         // Tests and the capture diagnostic opt into the CPU-readback pool;
@@ -254,10 +355,12 @@ impl TargetPool {
         }
         #[cfg(not(any(feature = "readback-frames", test)))]
         {
-            let reason = if capabilities.format != wgpu::TextureFormat::Bgra8Unorm
-                && cfg!(target_vendor = "apple")
+            let reason = if !matches!(
+                capabilities.format,
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba16Float
+            ) && cfg!(target_vendor = "apple")
             {
-                "the granted target format is not BGRA8".to_owned()
+                "the granted target format is neither BGRA8 nor RGBA16Float".to_owned()
             } else {
                 format!(
                     "the device cannot build a {:?} zero-copy target",
@@ -309,16 +412,20 @@ impl TargetPool {
         self.slots.iter().any(|slot| slot.in_flight)
     }
 
-    /// Whether slot `index` can carry a new frame right now.
+    /// Whether slot `index` can carry a new frame right now: not in flight
+    /// and not held by an unpresented delivery.
     pub(crate) fn slot_available(&self, index: usize, shown: Option<usize>) -> bool {
-        self.slots
-            .get(index)
-            .is_some_and(|slot| !slot.in_flight && slot_available(&slot.backing, shown, index))
+        self.slots.get(index).is_some_and(|slot| {
+            !slot.in_flight
+                && !slot.presenter_holds()
+                && slot_available(&slot.backing, shown, index)
+        })
     }
 
     /// The first slot that can carry a new frame: not in flight and not
-    /// held by the presenter (the slot `shown` on screen or a surface the
-    /// display side still uses).
+    /// held by the presenter (a delivery the host has not dropped), nor the
+    /// slot `shown` — the one a presenter last confirmed on screen. A newer
+    /// slot's queued delivery does not release the confirmed one early.
     pub(crate) fn free_slot(&self, shown: Option<usize>) -> Option<usize> {
         (0..self.slots.len()).find(|&index| self.slot_available(index, shown))
     }
@@ -330,6 +437,35 @@ impl TargetPool {
             TargetBacking::SharedTexture { pool, .. } => Some(pool.clone()),
             _ => None,
         })
+    }
+}
+
+/// A multisampled colour attachment of `size` for `format`.
+fn multisample_target(
+    device: &wgpu::Device,
+    size: PhysicalSize,
+    format: wgpu::TextureFormat,
+    sample_count: u32,
+) -> MsaaTarget {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("nsh-render multisample target"),
+        size: wgpu::Extent3d {
+            width: size.width.max(1),
+            height: size.height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    MsaaTarget {
+        _texture: texture,
+        view,
+        sample_count,
     }
 }
 
@@ -386,6 +522,24 @@ mod tests {
         assert!(surface_slot_free(Some(1), 0, false));
         assert!(!surface_slot_free(None, 0, true));
         assert!(!surface_slot_free(Some(0), 0, true));
+    }
+
+    #[test]
+    fn target_bytes_follow_the_target_format() {
+        let size = PhysicalSize::new(4, 2);
+        assert_eq!(
+            target_bytes(size, wgpu::TextureFormat::Rgba8Unorm),
+            4 * 2 * 4
+        );
+        assert_eq!(
+            target_bytes(size, wgpu::TextureFormat::Bgra8Unorm),
+            4 * 2 * 4
+        );
+        // HDR half-float texels are twice as wide as RGBA8.
+        assert_eq!(
+            target_bytes(size, wgpu::TextureFormat::Rgba16Float),
+            4 * 2 * 8
+        );
     }
 
     #[test]

@@ -1,15 +1,112 @@
 # Roadmap
 
-Rendering a business scene with wgpu as an NSH native component is proven:
-on macOS through `crates/nsh-render-macos`, and on the web runtime through
-`crates/nsh-render-web`. What separates the current vertical slice from a
-component a DCC application can build on is not fancier rendering. It is
-device lifetime, cross-platform presentation, resource sharing, frame
-pacing, the input protocol, recovery and long-run stability. This document
-records that engineering plan.
+Rendering a business scene with wgpu as an NSH native component and hosting
+external renderers through a zero-copy bridge are both proven on macOS,
+Windows and the web. What separates the current foundation from a long-lived
+rendering host is two complementary tracks: closing the gaps in the built-in
+DCC foundation in the short term, and expanding the bring-your-own-renderer
+(BYOR) zero-copy host contract in the long term. This document records that
+engineering plan.
 
 Each item names its goal, what exists today and what remains, with a status
-verified against the code: **done**, **partial** or **not started**.
+verified against the code: **done**, **partial**, **not started** or
+**deferred (upstream)**.
+
+## Strategic direction
+
+1. **Long-term north star — BYOR zero-copy host.** The six-stack integration
+   benchmark (`docs/design/render-integration-benchmark-results.md`) clarified
+   where `nsh-render` actually differentiates: compositing frames from a
+   *foreign* device or process directly as a native OS layer with zero copies
+   (`0.06 ms` median handoff on macOS, zero frames rendered while occluded,
+   unified focus, system rounded-corner clipping and opacity). Long-term
+   investment prioritizes this bridge: Stage 2 host-owned render targets
+   (`docs/design/target-handoff.md`), Linux DMA-BUF presentation, mobile
+   presenters, foreign-engine integration patterns and a frozen `1.0` contract.
+2. **Short-term priority — close the built-in DCC foundation gaps.** The same
+   benchmark exposed the current weaknesses of the built-in stack: the starter
+   scene vocabulary costs `8–20 µs` per draw (cloning and content-hashing
+   meshes per draw vs `~150 ns` in direct wgpu stacks), driven pacing caps the
+   60 Hz load ceiling, and several P1/P2 capabilities were partial (target
+   capability implementations, picking, input, reliability holes on Windows
+   composed mode and web, DX and automated stress tests). Phase 1 closed
+   these gaps so the built-in path is fast, reliable and immediately usable.
+3. **Upstream `vendor/nsh` boundary.** No changes to upstream `vendor/nsh` are
+   planned until this repository is public and external feedback validates
+   upstream priorities. Items that require new upstream NSH APIs are explicitly
+   marked **deferred (upstream)** and kept off the short-term critical path:
+   - Web zero-copy presentation (Route C in `docs/design/web-canvas.md`,
+     requiring a wasm-addressable `<canvas>` and `GPUCanvasContext` handle).
+   - Windows per-view visibility callbacks (today a domain-wide paint gate).
+   - Windows per-window DPI in `Placement` (today read from the process's first
+     visible window via `EnumWindows`).
+
+## Phased plan
+
+- **Phase 1 — Short term (v0.2): Built-in DCC foundation & benchmark-driven
+  hardening (no upstream NSH changes) — landed.**
+  - Fix built-in `Scene` per-draw throughput and driven presenter pacing
+    (item 15).
+  - Make macOS main-queue presentation non-blocking/coalescing (item 2) and add
+    pause-when-clean clocking (item 4).
+  - Close reliability and parity holes: Windows composed-mode device-loss
+    recovery (item 6), web `register_scene` parity (item 11) and web
+    `device.lost` recovery (item 3).
+  - Land real P1 DCC capabilities inside `nsh-render`: MSAA, HDR, alpha
+    composition and `renderScale` (item 8); hover pick, box select, auxiliary
+    buffers and web picking (item 9); complete input model (item 10).
+  - Close P2 DX and verification gaps: public capture and reset/recovery APIs,
+    generated TypeScript declarations (item 11); revisioned resource cache,
+    async upload, eviction and memory budget (item 12); GPU timestamp queries
+    and percentile profiling (item 13); multi-viewport, resize/device-loss
+    storm, soak and performance regression CI (item 14).
+- **Phase 2 — Medium term (v0.3): BYOR Stage 2 architecture & desktop
+  completeness.**
+  - Implement Stage 2 host-owned render targets (`docs/design/target-handoff.md`,
+    item 16) additively via `ViewBinding::targets` on macOS and Windows first,
+    unifying pool lifecycle, removing the CPU upload copy and anchoring target
+    capability negotiation.
+  - Build the Linux presenter (`crates/nsh-render-linux`, item 7): portable
+    GTK/`GdkMemoryTexture` readback first, followed by `Frame::DmaBuf` with
+    Vulkan external memory and sync fds for full three-desktop zero-copy.
+- **Phase 3 — Post-public: Upstream-coupled improvements.**
+  - Once the repository is public and feedback confirms demand, coordinate
+    upstream `vendor/nsh` changes for web zero-copy Route C over Stage 2
+    targets (`docs/design/web-canvas.md`), Windows per-view visibility and
+    Windows per-window DPI.
+- **Phase 4 — Long term (v1.0): Mobile hosts, BYOR ecosystem & contract
+  freeze.**
+  - Mobile presenters (item 17): iOS first (reusing the Apple IOSurface /
+    Metal / `CALayer` architecture via `nsh-platform-ios`), then Android
+    (`AHardwareBuffer` / `SurfaceControl`).
+  - BYOR multi-engine integration ecosystem (C/C++ Vulkan/Metal/DX12 via FFI,
+    Vello GPU, Bevy/custom engines; item 16).
+  - Remove legacy source-owned pool compatibility paths once Stage 2 migration
+    completes, freeze the `nsh-render-core` contract and wire protocol, and
+    cut `1.0`.
+
+## Status at a glance
+
+| # | Area | Priority | Status | Phase |
+| --- | --- | --- | --- | --- |
+| 1 | Shared device domain per surface | P0 | **done** | P0 |
+| 2 | Zero-copy macOS presenter (IOSurface + coalescing mailbox) | P0 | **done** | P0 / Phase 1 |
+| 3 | Lifecycle recovery (native, Windows composed, web `device.lost`) | P0 | **done** | P0 / Phase 1 |
+| 4 | Native frame clock & pause-when-clean visibility scheduling | P0 | **done** (Win per-view **deferred (upstream)**) | P0 / Phase 1 / Phase 3 |
+| 5 | Backpressure and overload recovery | P0 | **done** | P0 |
+| 6 | Windows presenter (D3D12 shared texture + DirectComposition) | P1 | **done** (per-window DPI **deferred (upstream)**) | P1 / Phase 1 / Phase 3 |
+| 6b | Zero-copy frame contract (`Frame::Surface` / `Frame::Shared`) | P1 | **done** (web Route C **deferred (upstream)**) | P1 / Phase 2 / Phase 3 |
+| 7 | Linux presenter and capability negotiation (`Frame::DmaBuf`) | P1 | **not started** | Phase 2 |
+| 8 | Render target capability protocol (MSAA, HDR, alpha, `renderScale`) | P1 | **done** (Stage 2 convergence in Phase 2) | Phase 1 / Phase 2 |
+| 9 | Picking and asynchronous queries (point/hover/box/aux + web) | P1 | **done** | Phase 1 |
+| 10 | Complete input model (pointer/chords/touch/IME/keymap) | P1 | **done** | Phase 1 |
+| 11 | Registration, TS declaration sync, public capture & reset/recover | P2 | **done** | Phase 1 |
+| 12 | Revisioned resource cache, memory budget, async upload & hot reload | P2 | **done** | Phase 1 |
+| 13 | Statistics, GPU timestamps, percentiles & diagnostics | P2 | **done** | Phase 1 |
+| 14 | Automated verification (stress, soak, throughput regression) | P2 | **partial** (multi-config perf baselines open) | Phase 1+ |
+| 15 | Built-in scene throughput and driven pacing | P2 | **done** | Phase 1 |
+| 16 | Host-owned render targets (Stage 2) & BYOR ecosystem | P3 | **not started** | Phase 2 / Phase 4 |
+| 17 | Mobile presenters (iOS and Android) | P3 | **not started** | Phase 4 |
 
 ## Target structure
 
@@ -51,7 +148,8 @@ pauses and shuts down on its own worker.
 
 **Remaining.** Per-scene feature and limit negotiation — a domain takes one
 `WgpuOptions` today and has no way to refuse or group scenes whose
-requirements differ — and the memory budget the target structure calls for.
+requirements differ. The domain-wide revisioned resource cache and its
+optional memory budget have landed (item 12).
 The module boundaries, the wire protocol and the statistics semantics are
 now single-source (see `docs/architecture.md`); keep new protocol names in
 `nsh-render-core/src/protocol.rs` and new host rules in `nsh-render-component`.
@@ -64,20 +162,25 @@ never redrawn; old pools drain on resize; frames coalesce instead of
 waiting for the UI; consistent sRGB and color space; readback kept as the
 compatibility fallback.
 
-**Today.** `crates/nsh-render-wgpu/src/present/iosurface.rs` allocates three
+**Today.** `crates/nsh-render-wgpu/src/present/iosurface.rs` allocates a
+configurable pool (default 3, range 2..=8 via `WgpuOptions::with_slots`) of
 sRGB-tagged IOSurfaces and wraps each in a Metal texture. The worker in
 `crates/nsh-render-wgpu/src/worker/render.rs` reuses a slot only when it is not in
 flight, not on screen and `is_in_use` is false; on resize it recreates the
-pool only once the old one has drained; when the device is not Metal or a
-surface allocation fails it falls back to asynchronous RGBA8 readback.
-`crates/nsh-render-macos/src/presenter.rs` sets the surface as the layer's
-contents and drops stale frames by serial, so the IOSurface path performs
-no per-frame CPU readback or pixel copy.
+pool only once the old one has drained. Since item 6b, native builds never
+silently fall back to CPU readback — a device that cannot export an IOSurface
+reports `FEATURE_UNAVAILABLE` (readback exists only on web or under the
+test-only `readback-frames` feature). `crates/nsh-render-macos/src/presenter.rs`
+sets the surface as the layer's contents and drops stale frames by serial, so
+the IOSurface path performs no per-frame CPU readback or pixel copy (`0.06 ms`
+median handoff for an external Vulkan IOSurface in the benchmark).
 
-**Remaining.** The main-queue hand-off is a synchronous dispatch
-(`DispatchQueue::main().exec_sync`): with an idle UI it measures ~0.06 ms
-per frame, but a busy UI can still stall the render worker; delivery
-should become a coalescing, non-blocking hand-off.
+**Remaining.** None in the Phase 1 scope. The main-queue hand-off is now a
+coalescing mailbox (`crates/nsh-render-macos/src/mailbox.rs`): the worker
+posts the newest delivery and returns, a superseded delivery drops and
+releases its slot at once, the IOSurface is retained before the sink
+returns, and the component drains the mailbox on teardown. A visible but
+clean viewport pauses its display link (item 4).
 
 ### 3. Lifecycle recovery for device and presentation — done
 
@@ -103,7 +206,7 @@ a failed frame completion or a failing `setup`/`render` the same way:
 report the cause as an `error` event, `teardown`, exponential backoff
 (`WgpuOptions::recovery`), acquire the domain's device — creating the next
 generation when its own is still current — `setup`, rebuild the target pool
-(the IOSurface→readback fallback is re-evaluated each time), then redraw.
+(re-probing platform capabilities for the new device), then redraw.
 Attempts are bounded; a generation that dies before `stable_for` counts
 against the same budget, and exhaustion is one terminal
 `ERR_NSH_RENDER_RECOVERY_EXHAUSTED` error before the worker stops. Device
@@ -120,10 +223,16 @@ the last valid frame stays on screen because the layer retains it.
 real run. Window moves, DPI changes and reparenting still only rebuild the
 target pool at the new size — no restart.
 
-**Remaining.** The web runtime has no recovery: `WebRenderHost` renders
-one frame per call and the browser owns the WebGPU device-lost promise.
-Nothing re-uploads a restored frame into the new generation; presentation
-relies on the layer keeping the last one.
+Every presenter now rebuilds a lost device. The native wgpu workers restart
+under their bounded policy; the web runtime handles the `device.lost`
+promise the same way (re-request with an exponential backoff, bump the
+generation, mark every view dirty, emit `deviceRecovered`, or
+`ERR_NSH_RENDER_RECOVERY_EXHAUSTED` when the budget is spent); and the
+Windows composed presenter rebuilds its own D3D11/D2D device and swap chain
+after `DXGI_ERROR_DEVICE_REMOVED`, `DXGI_ERROR_DEVICE_RESET` or
+`D2DERR_RECREATE_TARGET`, within its own bounded retry budget. Nothing
+re-uploads a restored frame into the new generation; presentation relies on
+the layer keeping the last one.
 
 ### 4. A native frame clock and visibility scheduling — done
 
@@ -153,7 +262,8 @@ every tick, and a tick is skipped and counted while the viewport is
 invisible or zero-sized (`skipped_invisible`), ahead of its frame-rate cap
 (`skipped_capped`) or finding every frame slot still held by the display
 side (`skipped_busy`). A busy tick owes its frame: the render stays
-pending and is retried on the 4 ms completion poll, so a slot freed
+pending and is retried on the 1 ms fallback completion poll (with direct
+wakes from the GPU completion callback), so a slot freed
 mid-vsync is picked up within the same tick interval and only a newer
 tick supersedes it. (Measured: under a compositor that holds an
 IOSurface for two to three vsyncs after present, retrying only on the
@@ -177,16 +287,20 @@ fallback and the per-viewport `frameRate` prop overrides it; the domain
 asks the platform for the highest rate among its visible viewports and
 each worker also skips a tick sooner than its own cap. A lost or replaced
 device reaches even a hidden worker through `Wake`, so item 3 keeps
-working while hidden. `frameStats` carries the tick/frame counters, the
+working while hidden. A visible but clean viewport pauses its display link
+and resumes on any wake — an update, a resize, a scale change, a reset, a
+readback completion or a new generation — so an idle viewport costs no
+wakeups. `frameStats` carries the tick/frame counters, the
 tick interval and the measured rate; the demo's status line shows it.
 `NSH_RENDER_FORCE_HIDDEN=<ticks>[,destroy]` makes a viewport report itself
 hidden every `<ticks>` ticks (and destroys the device at the first hide)
 so a real run can show rendering stop, recovery while hidden and resume.
 
-**Remaining.** A visible but idle viewport's link still fires at the
-screen's rate — its clean ticks render nothing, but pause-when-clean
-clocking is follow-up work. The web runtime keeps its own
-`requestAnimationFrame` loop.
+**Remaining.** Windows per-view visibility (replacing the domain-wide paint
+gate) is **deferred (upstream)** until `vendor/nsh` exposes a per-view
+visibility callback. The web runtime keeps its own
+`requestAnimationFrame` loop. Pause-when-clean clocking has landed: a clean
+viewport's link pauses and a wake listener resumes it.
 
 ### 5. Backpressure and overload recovery — done
 
@@ -243,43 +357,47 @@ side has consumed a frame, placement/clip/opacity, device loss and a
 readback fallback.
 
 **Today.** `crates/nsh-render-windows` registers a scene through the same
-`register_scene` contract as macOS. Frames take one of two paths, and
-`frameStats.presentMode` names the one in use:
+`register_scene` contract as macOS, and any BYOR source through
+`register_renderer`. Native builds enforce the zero-copy contract (item 6b),
+and `frameStats.presentMode` names the live path:
 
 - **Shared texture (`sharedTexture`).** When the worker's D3D12 device sits
   on the window's adapter, `crates/nsh-render-wgpu/src/present/shared_texture.rs` builds
-  three targets the way the spike established: a `D3D12_HEAP_FLAG_SHARED`
-  committed resource created in the COMMON state, its NT handle exported,
-  and the resource adopted back into wgpu with `texture_from_raw` +
-  `create_texture_from_hal`. Two shared fences order a frame: the worker
-  signals `produced` once the frame's writes are submitted, the window's
-  D3D11 context waits on it, copies the frame into a window-owned texture it
-  wraps with `CreateBitmapFromDxgiSurface` (`D2D1_BITMAP_OPTIONS_NONE`) and
-  signals `consumed` in that same submission: nothing in the window reads
-  the shared texture after the copy, so the worker may render into the slot
-  again at its next tick, and a later paint redraws the window's copy. The
-  worker renders into a slot only after `consumed` passed the frame that last
-  filled it — the Windows counterpart of the Apple presenter's
-  `IOSurfaceIsInUse` check. (Releasing the slot only when a newer frame
-  replaced it cost about three vsyncs of turnaround: three slots then held
-  53 frames a second instead of 60, while the copy itself is a 2.8 MB GPU
-  blit.) A driver that refuses a shareable render target is retried with
-  simultaneous access, then with a private render texture copied into the
-  shared one, the ladder the spike validated.
-- **CPU readback (`readback`).** Everything else: the worker's RGBA8 pixels
-  become a cached `ID2D1Bitmap1`, one full-frame CPU copy per frame.
+  a configurable pool of targets (default 3, range 2..=8 via
+  `WgpuOptions::with_slots`) the way the spike established: a
+  `D3D12_HEAP_FLAG_SHARED` committed resource created in the COMMON state, its
+  NT handle exported, and the resource adopted back into wgpu with
+  `texture_from_raw` + `create_texture_from_hal`. Two shared fences order a
+  frame: the worker signals `produced` once the frame's writes are submitted,
+  the window's D3D11 context waits on it, copies the frame into a window-owned
+  texture it wraps with `CreateBitmapFromDxgiSurface`
+  (`D2D1_BITMAP_OPTIONS_NONE`) and signals `consumed` in that same submission:
+  nothing in the window reads the shared texture after the copy, so the worker
+  may render into the slot again at its next tick, and a later paint redraws
+  the window's copy. The worker renders into a slot only after `consumed`
+  passed the frame that last filled it — the Windows counterpart of the Apple
+  presenter's `IOSurfaceIsInUse` check. The presenter opens as many shared
+  textures as the pool provides, never blocks the frame path on a busy slot
+  (dropping and counting unready frames instead), and records per-stage
+  timings (`adopt`, `wait`, `draw`, `commit`, `consume`, whole presenter
+  `~0.25 ms` measured). A driver that refuses a shareable render target is
+  retried with simultaneous access, then with a private render texture copied
+  into the shared one, the ladder the spike validated.
+- **CPU upload (`upload`) / test readback (`readback`).** CPU sources use
+  `nsh_render::cpu::shared`, which performs the framework's single upload into
+  presentation memory (`PresentMode::Upload`). `Frame::Readback` (a cached
+  `ID2D1Bitmap1`) exists only under the test-only `readback-frames` feature;
+  a native GPU source whose device cannot export or lands on another adapter
+  reports `FEATURE_UNAVAILABLE` rather than silently falling back to readback.
 
 Adapter agreement is the precondition, so the domain is pinned to the host's
 DXGI LUID and the worker's device is created on the first `draw` — the first
-moment the LUID is knowable; a pin the host disagrees with keeps the device
-where it is and that viewport presents through readback. The presenter opens
-a pool on the first shared frame and answers through the pool's `Handshake`:
-a pool it cannot open (another adapter, a device replaced mid-flight) makes
-the worker rebuild, once more as a shared pool and then as readback, so a
-refused pool never leaves the viewport blank. `NSH_RENDER_CAPTURE` needs
-pixels and therefore asks for readback. Adopted textures are raw D3D12
-resources, so a generation clears its slots before dropping the device that
-adopted them — the drop order the spike crashed on.
+moment the LUID is knowable. The presenter opens a pool on the first shared
+frame and answers through the pool's `Handshake`: a pool it cannot open
+(another adapter, a device replaced mid-flight) makes the worker rebuild once
+before failing explicitly rather than leaving the viewport blank. Adopted
+textures are raw D3D12 resources, so a generation clears its slots before
+dropping the device that adopted them — the drop order the spike crashed on.
 
 Composed presentation is the default. `NativeComponent::composed` makes
 the window stack a DirectComposition visual for the viewport instead of
@@ -294,7 +412,15 @@ it with `SetContent`: nothing is copied into the window and no child `HWND`
 is involved. Page content drawn after the viewport is arranged in a
 composition layer above the visual, so menus, dialogs and overlays draw over
 the viewport instead of under a child window's airspace.
-`NSH_RENDER_NO_COMPOSE` keeps the drawn path. The window's DPI is read from
+`NSH_RENDER_NO_COMPOSE` keeps the drawn path. A composed device loss —
+`DXGI_ERROR_DEVICE_REMOVED`, `DXGI_ERROR_DEVICE_RESET`, `D2DERR_RECREATE_TARGET`
+or a non-`S_OK` `ID3D11Device::GetDeviceRemovedReason` — rejects the worker's
+shared pool, detaches the visual's content and drops the target, latency
+token, swap chain and devices, so the next placement rebuilds them and
+`track_host` sees the new device identity and re-handshakes the pool. The
+rebuild is bounded (backoff between attempts, then one
+`ERR_NSH_RENDER_RECOVERY_EXHAUSTED` error) rather than retrying every paint
+forever. The window's DPI is read from
 the process's first visible window, because the host's `Placement` is in
 window pixels and carries no scale: a process whose viewports live in
 windows on displays of different scales would read the wrong one.
@@ -319,13 +445,10 @@ the adapter and its LUID (`{domainId, backend, adapter, adapterLuid,
 generation, zeroCopy}`). `zeroCopy` describes the pool the generation built
 when it became ready; `presentMode` stays the live answer.
 
-**Remaining.** Two paths are verified by construction, not by a run: the
-mismatch fallback needs a machine whose window and worker land on different
-adapters (the test machine has one GPU), and the teardown path needs a long
-run. A composed viewport's own device is not rebuilt on device loss yet — the
-drawn path recovers through the window's device generation, while the
-composed path would stay blank until its window is recreated. Text and IME
-input wait for the input model.
+**Remaining.** Two paths remain verified by construction rather than a
+multi-GPU run: adapter mismatch handling and long-run teardown. Per-window
+DPI (`Placement` carrying scale) and per-view visibility callbacks are
+**deferred (upstream)** until `vendor/nsh` exposes them.
 
 ### 6b. A zero-copy frame contract — done
 
@@ -348,33 +471,34 @@ names only what the source produces. `examples/vulkan-source` demonstrates
 both GPU paths, and `examples/minimal-source` / `examples/vello-source` use
 the CPU helper.
 
-**What remains.** The web has no zero-copy transport (item 14's PNG path is
-still a readback); a target handed to the presenter by the host (stage 2)
-would remove the CPU helper's upload as well.
+**What remains.** Stage 2 host-owned targets (`docs/design/target-handoff.md`,
+item 16 — Phase 2) will remove the CPU helper's upload copy as well. On the
+web, zero-copy presentation over `GPUCanvasContext::getCurrentTexture()`
+(Route C in `docs/design/web-canvas.md`) is **deferred (upstream)** until
+`vendor/nsh` exposes a wasm-addressable canvas handle.
 
-### 7. Linux presenter and capability negotiation — not started
+### 7. Linux presenter and capability negotiation — not started (Phase 2)
 
 **Goal.** Start with the portable readback path (RGBA frame →
 `GdkMemoryTexture` → GTK snapshot), then Vulkan external memory, DMA-BUF,
 EGL images, sync file descriptors and GSK/GTK renderer capability
 detection. GTK and wgpu may not share a device or even a graphics API, so
-the readback path stays.
+the readback path stays as an explicit capability-negotiated path alongside
+`Frame::DmaBuf`.
 
-**Today.** No Linux presenter crate exists, but the contract it will
-consume does: the renderer interface (`Renderer`, `SourceCapabilities`,
-`FrameKinds` in `nsh-render-core/src/source.rs`; see *Frame sources* in
-`docs/architecture.md`) is what a Linux host crate registers against,
-`FrameKinds::DMA_BUF` is already declared, and `nsh-render-wgpu` attaches
-through `RuntimeSource` unchanged. The worker's asynchronous RGBA8
-readback (`crates/nsh-render-wgpu/src/present/readback.rs`) is the portable path the
-Linux presenter starts from, and the CPU-readback kind is the fallback
-every source declares.
+**Today.** Upstream `vendor/nsh` already ships `nsh-platform-linux`, and the
+bridge contract a Linux presenter will consume is in place (`Renderer`,
+`SourceCapabilities`, `FrameKinds::DMA_BUF` in `nsh-render-core/src/source.rs`;
+see *Frame sources* in `docs/architecture.md`), while `nsh-render-wgpu`
+attaches through `RuntimeSource` unchanged. No `crates/nsh-render-linux`
+crate exists yet.
 
-**Remaining.** Everything above, beginning with the readback presenter and
-its capability detection — and the `Frame` variant for external memory
-that the declared `DMA_BUF` kind waits on.
+**Remaining.** Everything above, beginning with `crates/nsh-render-linux`
+over the portable GTK snapshot path and capability detection, then the
+`Frame::DmaBuf` variant and Vulkan external memory + sync-fd zero-copy path
+to complete desktop BYOR coverage.
 
-### 8. Render target capability protocol — partial
+### 8. Render target capability protocol — implemented (Phase 1)
 
 **Goal.** Negotiate output format, alpha mode, color space, HDR, sample
 count, depth/stencil, render scale, maximum target size, transparent
@@ -383,52 +507,55 @@ HDR targets, depth, MSAA, picking, shadow maps and post-processing;
 `nsh-render-wgpu` owns the final single-sampled present target, its color space,
 its alpha mode and the composition.
 
-**Today.** The split exists in embryo. The host owns the final
-single-sampled target and picks its format per platform, tags IOSurfaces
-as sRGB (`crates/nsh-render-wgpu/src/present/iosurface.rs`) and enforces a maximum
-target side; a `WgpuScene` owns its depth buffer, and a neutral `Scene`
-gets one from `nsh-render-scene-wgpu`. The negotiation contract now
-exists (`crates/nsh-render-wgpu/src/capabilities.rs`): the application states
-`RenderOptions` (a sample count and, on Windows, an adapter LUID), the wgpu
-backend maps them onto a `TargetPreference` (color space, alpha mode, sample
-count) in `WgpuOptions::target`, and the domain resolves it once at creation into
-the `TargetCapabilities` it actually grants — queryable as
+**Today.** The split exists in full. The host owns the final
+single-sampled target and picks its format per platform — BGRA8 sRGB or
+RGBA16Float extended-linear-sRGB on Apple, RGBA8 or RGBA16Float on
+Windows — and enforces a maximum target side; a `WgpuScene` owns its
+depth buffer, and a neutral `Scene` gets one from
+`nsh-render-scene-wgpu`. The negotiation contract lives in
+`crates/nsh-render-wgpu/src/capabilities.rs`: the application states
+`RenderOptions` (sample count, color space, alpha mode and, on Windows, an
+adapter LUID), the wgpu backend maps them onto a `TargetPreference` in
+`WgpuOptions::target`, and the domain resolves it into the
+`TargetCapabilities` it actually grants — provisionally from the
+platform's declaration at creation, then re-resolved from the adapter's
+real format features when the device is created. It is queryable as
 `WgpuDeviceDomain::capabilities` and `WgpuContext::capabilities`, with
-`target_format()` reading the granted format as the single source of
-truth. The display half of the negotiation has its own declaration now:
-a renderer states `SourceCapabilities` — the frame kinds it can
-produce on this platform (`FrameKinds`), its preferred `PresentMode`,
-the preferred representation's `FrameFormat` and the frames' `ColorSpace`
-— the host asks before paying for a handoff, and CPU readback is always
-declared (`crates/nsh-render-core/src/source.rs`);
+`target_format()` and `sample_count()` reading the granted values as the
+single source of truth. The display half of the negotiation has its own
+declaration: a renderer states `SourceCapabilities` — the frame kinds it
+can produce on this platform (`FrameKinds`), its preferred `PresentMode`,
+the preferred representation's `FrameFormat`, the frames' `ColorSpace` and
+their `AlphaMode` — the host asks before paying for a handoff, and
 `WgpuDeviceDomain::frame_capabilities` derives the wgpu backend's
-declaration from the granted target capabilities. The granted format is
-always the platform's presentation format,
-and `copy_source` is always true as a capability; each pool requests
-`COPY_SRC` only when it actually copies — the CPU-readback presenter does
-every frame, the IOSurface and shared-texture presenters do not (they hand
-the surface or the shared texture to the display side), and picking reads
-the scene renderer's own on-demand id target, not this one. Capture
-snapshots the window. The target pool, its resize rebuild and the
-maximum-side quota read the granted capabilities. A preference the
-platform cannot grant is downgraded with a spelled-out reason in a
-stable order and reported once per worker as a `targetChanged` event
-carrying the requested values, the granted capabilities and the
-reasons — never silently substituted; an application that cannot render
-under the granted capabilities fails its own `setup`, so no new fatal
-error path exists for downgrades. The demo requests 4× MSAA, is granted
-1× with the `msaa-not-implemented` reason and shows both in its status
-line.
+declaration from the granted target capabilities. `copy_source` is a
+capability; each pool requests `COPY_SRC` only when it actually copies —
+the CPU-readback presenter does every frame, the IOSurface and
+shared-texture presenters do not, and picking reads the scene renderer's
+own on-demand id target. A preference the platform cannot grant is
+downgraded with a spelled-out reason in a stable order and reported once
+per worker as a `targetChanged` event, never silently substituted.
 
-**Remaining.** The implementations behind the negotiation: HDR, MSAA,
-transparent windows and alpha composition, and render scale are reported
-as downgrades today rather than probed or granted. So is per-platform
-capability detection (the D3D shared-texture format set, DMA-BUF
-modifiers). The final target's `COPY_SRC` is now requested only by a
-presenter that copies; the on-demand id target of item 9 is a separate
-texture with its own usage.
+HDR is a granted `Rgba16Float` target: an IOSurface in
+`kCVPixelFormatType_64RGBAHalf` tagged extended linear sRGB, or a D3D12
+`R16G16B16A16_FLOAT` shared texture and composition swap chain with
+`DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709`. MSAA keeps the presentable
+surface at one sample and renders through a multisampled attachment that
+resolves into it; the on-demand id pass uses its own single-sample depth,
+so picking stays exact. Premultiplied alpha is granted on every presenter:
+macOS makes the layer non-opaque, Windows clears the composition target
+to transparent and draws premultiplied, and the web host un-premultiplies
+before PNG encoding. `renderScale` (clamped to `0.25..=2.0`) folds into
+the physical extent and the effective scale the scene sees, so a pick
+stays pixel-exact at any scale.
 
-### 9. Picking and asynchronous queries — partial
+**Remaining.** Per-platform capability detection beyond the wgpu format
+features (the D3D shared-texture format set and DMA-BUF modifiers), and
+wide-gamut color spaces beyond extended linear sRGB. In Phase 2, target
+capability negotiation converges onto `TargetDescription` in Stage 2
+host-owned targets (`docs/design/target-handoff.md`, item 16).
+
+### 9. Picking and asynchronous queries — done
 
 **Goal.** An object id buffer plus normal/depth/UV buffers, asynchronous
 readback, request ids matched to results with the camera and viewport
@@ -464,15 +591,23 @@ fallback (`Picking::Local`) because its pointer protocol carries deltas
 rather than positions, and `NSH_RENDER_PICK_AT=x,y` still runs that ray
 test on the first frame and logs the id for unattended verification.
 
-**Remaining.** Hover pick, box select, the normal/depth/UV buffers and
-their asynchronous queries, and selection arbitration across several
-viewports. The web runtime has no picking service (its pointer protocol
-carries deltas, not positions). A delivered readback result and an applied
-business update each mark the worker dirty, so both already draw a frame on
-their own; if a scene ever needs to repaint without one — a persistent
-hover highlight, say — an explicit repaint request can be introduced then.
+`Frame::pick_hover` coalesces the frame's one hover pick, `Frame::pick_box`
+answers every covered draw in sorted order, and `Frame::pick_query` requests
+the auxiliary `depth`, `normal` and `uv` channels with an optional
+application camera-generation tag that the answer echoes. `Mesh::with_uvs`
+supplies texture coordinates without changing `Mesh::new`, and
+`SelectionCoordinator` arbitrates competing picks across viewports by
+superseding older tokens. `nsh-render-cpu` rasterises the requested channels
+into buffers allocated only for that frame, `nsh-render-scene-wgpu` allocates
+its normal/UV/depth pick targets strictly on demand, and the web runtime now
+performs the same GPU id-pass and auxiliary copies into pooled staging
+buffers instead of answering every pick empty.
 
-### 10. A complete input model — partial
+**Remaining.** Nothing in the Phase 1 scope. Custom shaders, textures and
+several passes per frame remain deliberately outside the vocabulary (item 8
+and the `WgpuScene` escape hatch).
+
+### 10. A complete input model — done
 
 **Goal.** Pointer capture, left/middle/right buttons and their state,
 modifiers, keyboard focus and keymap, trackpad pinch, touch, pen pressure
@@ -483,53 +618,80 @@ select and gizmo dragging all depend on these.
 **Today.** `RenderInput` (`crates/nsh-render-core/src/input.rs`) carries full
 pointer transitions (phase, logical position and delta, the button a
 transition belongs to and the held-button mask, modifiers, pointer id and
-device, pressure and tilt), scroll with modifiers, a pinch gesture, key
-transitions on a portable keymap, and focus and capture notifications;
-positions are logical points and convert to physical pixels through
-`WgpuContext::scale_factor`. `UpdateQueue` coalesces only adjacent moves
-of one pointer with identical buttons, modifiers and device. The macOS
-host (`crates/nsh-render-macos/src/view.rs`) forwards AppKit left, right,
-middle and numbered button events with capture on down and release on up,
-tracking-area enter/leave and moves, `flagsChanged` modifier transitions,
-`keyDown`/`keyUp` mapped from the ANSI virtual key codes (text input and
-IME deliberately excluded), the magnify gesture as pinch with its phases,
-and pressure and tilt. It cancels every held button and the capture when
+device, pressure and tilt), hover and enter/leave, scroll with modifiers, a
+pinch gesture with rotation, key transitions on a portable keymap, text and
+input-method composition (`TextPhase::{Commit, Preedit, Cancel}`), and focus
+and capture notifications; positions are logical points and convert to
+physical pixels through `WgpuContext::scale_factor`, and a camera generation
+travels as `RenderUpdate::CameraGeneration`. `UpdateQueue` coalesces only
+adjacent moves of one pointer with identical buttons, modifiers and device,
+collapses adjacent camera generations, and treats text and IME updates as
+barriers. The macOS host (`crates/nsh-render-macos/src/view.rs`) forwards
+AppKit left, right, middle and numbered button events with capture on down
+and release on up, tracking-area hover and enter/leave, `flagsChanged`
+modifier transitions, `keyDown`/`keyUp` through the portable keymap, the
+magnify and rotate gestures as pinch phases, pressure and tilt, and — through
+`NSTextInputClient` — an input method's committed, marked and cancelled text.
+AppKit's indirect trackpad touches arrive as touch pointers with one
+`PointerId` per contact. It cancels every held button and the capture when
 the window resigns key, the view is hidden or leaves its window, and
 reports focus on the window's key-status changes. The demo orbits on
 Alt+left drag (a plain left drag past the click threshold orbits too),
 pans on middle drag, zooms on wheel and pinch, and selects on click. The
-web viewport maps two-finger gestures and Ctrl+wheel pinch onto the same
-scroll input (`examples/dcc-demo/App.tsx`).
+Windows and web hosts share `nsh-render-component`'s `PointerAdapter` (hover,
+chords, capture, pen pressure/tilt, device and pointer identifiers) and its
+portable `keymap.rs` (DOM, Win32 and portable key names plus `text`, `focus`
+and `pinch` commands); the web viewport maps two-finger gestures and
+Ctrl+wheel pinch onto the same scroll input (`examples/dcc-demo/App.tsx`).
 
-**Remaining.** Text input and IME; touch and pen pointers and multi-finger
-gestures (the pinch is forwarded, the rotation gesture is not); a portable
-keymap beyond the ANSI codes and the other platforms' key mappings;
-camera-generation tagging; and the interactions this model enables — box
-select, hover pick and gizmo dragging.
+**Remaining.** Nothing in the Phase 1 scope. The interactions this model
+enables — box select, hover pick and gizmo dragging — have their inputs; a
+gizmo itself belongs to the application.
 
 ## P2 — Developer experience and scale
 
-### 11. Registration and declaration layer — partial
+### 11. Registration and declaration layer — done
 
-**Goal.** An app writes only a `Scene` (a `WgpuScene` for the escape
-hatch) and its business props/events. This covers a registration macro, a TSX wrapper for
-the viewport, shared `paused`/`renderScale`/`frameRate` props, shared
-`onError`/`onFrameStats` events, generated TypeScript declarations, a
-capture API and a reset/recovery API.
+**Goal.** An app writes only a `Scene` (or `WgpuScene` / `Renderer`) and its
+business props/events. This covers a single cross-platform registration macro,
+a shared TSX wrapper for the viewport, shared `paused`/`renderScale`/`frameRate`
+props, shared `onError`/`onFrameStats` events, generated TypeScript
+declarations, a capture API and a reset/recovery API.
 
-**Today.** `register_scene` plus `#[native_components(macos)]` registers a
-scene factory as a native component (`crates/nsh-render-macos/src/host.rs`,
-`examples/dcc-demo/native/src/lib.rs`). The `paused` prop is already
-handled by the host rather than the scene, the host emits `error` and
-`frameStats` for every scene, and `NSH_RENDER_CAPTURE` provides an
+**Today.** `components!` in `crates/nsh-render` lets an application declare
+one registration body at the crate root and expands to the macOS and Windows
+`#[native_components(...)]` entries plus `__nsh_render_components_web` for
+wasm, without naming any `nsh-platform-*` crate. `register_scene`,
+`register_wgpu_scene` and `register_renderer` are all wired through it
+(`register_renderer` works on macOS, Windows and web). `ts/render-component.ts`
+provides the shared `renderComponent` TSX helper — merging the host's
+`paused`/`frameRate`/`renderScale` props and all seven host events
+(`deviceReady`, `deviceRecovered`, `overloadRecovered`, `targetChanged`,
+`frameStats`, `captureReady`, `error`), and mounting BYOR sources on the web
+through `RenderHost` and `<Image>`. Both `examples/dcc-demo` and
+`examples/minimal-source` use it. `NSH_RENDER_CAPTURE` provides
 environment-variable capture.
 
-**Remaining.** The shared TSX viewport wrapper (the demo declares
-`nativeComponent` inline in `examples/dcc-demo/App.tsx`), the
-`renderScale` prop, generated TypeScript declarations, a real capture API
-and a reset/recovery API.
+`register_scene` now works on the web too: the facade wraps the neutral
+scene in `PlainWebScene` over a lazily constructed `WebSceneRuntime`, so one
+registration body compiles on macOS, Windows and wasm. (`dcc-demo` still
+keeps a separate `WebHost` on wasm only for its camera-status readout and
+placeholder selection, not for registration.)
 
-### 12. Resource loading and hot update — partial
+The declaration layer is generated and checked:
+`nsh_render_core::protocol::typescript_declarations` emits the host props,
+events, commands and stats block that `ts/render-component.ts` embeds
+verbatim, and a workspace test fails when the file drifts. The public
+capture and reset/recovery APIs have landed too: `commands::CAPTURE` returns
+PNG bytes or writes a path through `captureReady` on macOS, Windows and the
+web without `readback-frames`; `SourceView::reset`/`recover` and the shared
+`reset`/`recover` host commands are public, with the wgpu worker's reset
+non-blocking even on a full update channel.
+
+**Remaining.** None in the Phase 1 scope. All three host props
+(`paused`/`frameRate`/`renderScale`) have landed on every host.
+
+### 12. Resource loading and hot update — done
 
 **Goal.** Asynchronous mesh and texture upload, incremental document
 revisions, shader hot reload, asynchronous pipeline compilation, caches
@@ -537,16 +699,25 @@ shared between viewports, GPU resource eviction, a memory budget, large
 loads that never block the UI, and cancellation when a scene is destroyed.
 Cache keys should name device generation, resource id and content revision.
 
-**Today.** The domain-wide typed cache shared between viewports exists
-(`WgpuContext::shared_resource` in `crates/nsh-render-wgpu/src/device/domain.rs`),
-and resource creation already happens off the UI thread on scene workers.
+**Today.** The domain-wide typed cache (`crates/nsh-render-wgpu/src/device/cache.rs`)
+is keyed by `(device generation, resource id, revision)`. Creation runs
+outside the cache mutex with a per-key in-flight claim, so concurrent
+viewports share one build without serialising unrelated resources. An
+optional `WgpuOptions::memory_budget` evicts the least recently used
+unreferenced entries and never pulls a resource out from under a live
+frame. `shared_resource_async` runs a creation on a bounded background
+loader, stamps it with its generation and discards it when that generation
+is superseded or the owning context is cancelled. `reload_resource` and
+`create_shader_checked` capture device validation: invalid WGSL becomes one
+`RenderEvent::Error` while the previous valid revision stays cached, so a
+bad hot reload never loses the device. `next_resource_revision`,
+`evict_resource` and `clear_unused_resources` complete the API.
 
-**Remaining.** Everything else: asynchronous upload and pipeline
-compilation, hot reload, eviction, the memory budget, cancellation, and
-cache keys that carry generation and revision (today they are plain
-strings).
+**Remaining.** Incremental document revisions are the application's own
+model; cancellation is per-context and per-generation rather than a token
+an application holds.
 
-### 13. Statistics, diagnostics and profiling — partial
+### 13. Statistics, diagnostics and profiling — done
 
 **Goal.** CPU update time, encode time, GPU time, readback time, present
 latency, frame-pool occupancy, target bytes, readback bytes, device
@@ -558,21 +729,34 @@ zero-copy.
 **Today.** `RenderStats` reports the frame counters (submitted, displayed,
 coalesced, rendered and tick-skipped frames), the tick interval and the
 measured frame rate, plus the facts that decide what those numbers mean:
-the presenter mode (`presentMode`: IOSurface, shared texture, DMA-BUF or
-CPU readback), the device generation, the target's physical size and
-bytes, the target pool's slot count and in-flight slots, the bytes copied
-to the CPU per frame (`readbackBytes`, 0 on the zero-copy path), and the
-per-second update/encode/present/slot-cycle timings with their maxima. It
-reaches the app as `frameStats` (`crates/nsh-render-core/src/stats.rs`,
-`crates/nsh-render-core/src/protocol.rs`,
-`crates/nsh-render-wgpu/src/worker/pacing.rs`), and the same window is logged by the
-worker's pacing line. `deviceReady` reports the domain id, backend, adapter
-name and generation.
+the presenter mode (`presentMode`: IOSurface, shared texture, DMA-BUF,
+upload or CPU readback), the device generation, the target's physical size
+and bytes, the configurable target pool's slot count (`poolSlots`, 2..=8) and
+in-flight slots, the bytes copied to the CPU per frame (`readbackBytes`, 0 on
+the zero-copy path), and the per-second update/encode/present/slot-cycle
+timings with their maxima. On Windows, the presenter also tracks per-stage
+timings (`adopt`, `wait`, `draw`, `commit`, `consume`) and non-blocking skip
+counters. Stats reach the app as `frameStats`
+(`crates/nsh-render-core/src/stats.rs`, `crates/nsh-render-core/src/protocol.rs`,
+`crates/nsh-render-wgpu/src/worker/pacing.rs`), and the same window is logged
+by the worker's pacing line. `deviceReady` reports the domain id, backend,
+adapter name, LUID (Windows), zero-copy status and generation.
 
-**Remaining.** GPU time (timestamp queries), percentile and histogram
-distributions, render scale (not implemented yet), per-pass or per-scene
-breakdowns, and readback bytes for scene-side queries — only the
-presenter's copy is counted today.
+GPU time comes from opportunistic timestamp queries (`gpuMs`, `gpuMsMax`,
+`gpuMsP95`; zero without the adapter feature, and device creation never
+fails for it). A `WgpuScene` can bracket named passes with
+`WgpuTarget::timestamp_writes`; the profiler collects one ring per target
+slot in submission order and the pacing line reports the last frame's
+per-pass times. Each timing phase keeps a bounded allocation-free sample ring
+for `encodeMsP95`/`presentMsP95` (and `p50`/`p99` in the pacing line), and
+the snapshot carries `renderScale`, `sceneReadbackBytes` (the scene's own
+pick and auxiliary copies, kept separate from the presenter's
+`readbackBytes`) and `cacheBytes` (the shared revisioned cache's tracked
+size across the domain).
+
+**Remaining.** Per-scene breakdowns. Per-pass GPU timings are collected (and
+logged from the pacing line); histograms are not kept, and the percentiles
+come from the bounded rings.
 
 ### 14. Automated verification — partial
 
@@ -586,25 +770,133 @@ performance baselines (one versus four viewports, 1080p and 4K, on-demand
 versus continuous, zero-copy versus readback, UI responsiveness with a busy
 GPU, CPU/GPU/memory and frame-pool high-water marks).
 
-**Today.** Unit tests cover queue coalescing, overflow and ordering
-(`crates/nsh-render-core/src/update.rs`), concurrent device and resource sharing
-(`crates/nsh-render-wgpu/src/device/domain.rs`), IOSurface target allocation and
-device-loss recovery, and — with an injected clock
-(`crates/nsh-render-wgpu/src/clock.rs` and `worker/mod.rs`) — the frame clock: same-vsync
-de-duplication, one-timestamp fan-out to two viewports, on-demand and
-continuous rendering, the domain and per-viewport frame-rate caps,
-invisible and zero-sized viewports, the stall valve, and `Wake` reaching
-a hidden worker. `nsh-render-cpu` renders the neutral vocabulary into a
-committed golden image (a 320x200 cube on a grid, per-pixel tolerance, with
-a coverage check that a blank frame cannot pass), and
-`crates/nsh-render-wgpu/tests/neutral_parity.rs` renders the same scene
-through the real wgpu runtime and compares it with the software one within a
-tolerance. The `NSH_RENDER_CAPTURE` path exercises the real wgpu/Metal
-pipeline and AppKit composition for manual verification (see the README).
+**Today.** `scripts/verify.sh` runs a 22-step local matrix (format, clippy
+with `-D warnings`, 319 workspace tests, docs, demo host check, facade feature
+matrix, Windows and wasm cross-checks, dependency-direction and
+vocabulary-free guards, no-`readback-frames`-in-apps guard, and app packaging
+checks for all four examples). Unit and integration tests cover queue coalescing, overflow and
+ordering (`crates/nsh-render-core/src/update.rs`), concurrent device and
+resource sharing (`crates/nsh-render-wgpu/src/device/domain.rs`), IOSurface
+target allocation, credit backpressure (`tests/credits.rs`), device-loss
+recovery, and — with an injected clock (`crates/nsh-render-wgpu/src/clock.rs`
+and `worker/mod.rs`) — the frame clock: same-vsync de-duplication,
+one-timestamp fan-out to two viewports, on-demand and continuous rendering,
+the domain and per-viewport frame-rate caps, invisible and zero-sized
+viewports, the stall valve, and `Wake` reaching a hidden worker.
+`nsh-render-cpu` renders the neutral vocabulary into a committed golden image,
+and `crates/nsh-render-wgpu/tests/{neutral_parity,pick_parity}.rs` verify both
+rendered pixels and picking parity against the real wgpu runtime.
+`scripts/smoke-macos.sh` and `scripts/smoke-web.sh` exercise the real macOS
+and headless Chrome CDP paths end-to-end, and the six-stack integration
+benchmark (`docs/design/render-integration-benchmark-results.md`) establishes
+the first cross-stack performance baseline on macOS and Windows.
 
-**Remaining.** The multi-viewport, DPI,
-resize-storm, device-loss and long-run scenarios; and all performance
-baselines.
+The Phase 1 stress suites now run with the workspace tests:
+`worker/tests/multi_viewport.rs` drives four viewports on one device domain
+(shared revisioned cache, independent `frameRate`/`renderScale`/visibility/
+reset, destroying one while three continue, and a domain-wide loss recovering
+every survivor); `worker/tests/resize_storm.rs` interleaves rapid resize,
+scale-factor and render-scale changes with ticks and pick readbacks;
+`worker/tests/loss_storm.rs` forces rapid losses to prove per-generation
+cache invalidation, `RECOVERY_EXHAUSTED`, and the `stable_for` budget reset.
+`tests/bench_regression.rs` keeps 1,000 and 10,000 built-in draws batched,
+cached and under a per-draw CPU budget, and `tests/soak.rs` (ignored during a
+normal run, and available as an optional `workflow_dispatch` CI job)
+sustains multi-viewport render, resize, pick and cache churn across periodic
+device losses with slot and memory bounds. `worker/tests.rs` also proves a
+resize arriving while slots are in flight is deferred rather than attached at
+a mismatched extent, and that a device lost mid-readback is dropped without
+taking the worker down.
+
+**Remaining.** Automated performance tracking across configurations (one
+versus four viewports, 1080p and 4K, on-demand versus continuous, zero-copy
+versus readback, UI responsiveness under a busy GPU) and memory high-water
+reporting; the soak is an opt-in job rather than a scheduled one.
+
+### 15. Built-in scene throughput and driven pacing — done
+
+**Goal.** Bring the built-in neutral `Scene` renderer and driven presenter
+path out of the microsecond-per-draw regime surfaced by the six-stack
+benchmark (`docs/design/render-integration-benchmark-results.md`): eliminate
+per-draw mesh cloning and content hashing, support handle-based geometry and
+batched/instanced submission, and remove driven-mode pacing overhead so a
+60 Hz driven viewport scales cleanly beyond tens of draws.
+
+**Today.** Geometry has a stable identity: `Mesh::id` is assigned once at
+construction and `nsh-render-scene-wgpu` keys its per-generation mesh cache
+by it, so a draw never clones or content-hashes a mesh (`Mesh::id` /
+`MeshData`, `crates/nsh-render-scene/src/lib.rs`). Per-draw records live in
+one reusable storage buffer (96-byte entries, indexed by instance) instead of
+per-draw uniform allocations, lines stream through one reused vertex buffer,
+and consecutive draws of the same mesh and shading become one instanced draw
+call in the colour pass and the reverse-order id pass. `Frame::draw_instanced`
+and `Frame::clear_for_reuse` keep the frame allocation flat. The driven path
+no longer pays the synchronous main-queue hand-off or the fixed completion
+poll: a coalescing mailbox presents a superseded frame at once, the
+completion callback wakes the worker, and a clean viewport pauses its display
+link (items 2 and 4). The regression guard
+(`crates/nsh-render-wgpu/tests/bench_regression.rs`) prepares and records
+1,000 and 10,000 same-mesh draws in a single instanced call at roughly
+`0.1–0.2 µs` per draw on the development Mac — three orders of magnitude
+inside the old `8–20 µs` — and `tests/wp1_throughput.rs` proves the id pass
+keeps one draw per instance with the mesh uploaded once.
+
+**Remaining.** The eight-draw cuboid scene's fragment cost, rather than CPU
+submission, is now the practical limit; deeper per-draw geometry variety
+(different meshes per draw) batches as runs, not globally, and a future
+sorting/binning pass could merge runs at the cost of submission order.
+
+## P3 — BYOR architecture evolution and platform reach
+
+### 16. Host-owned render targets (Stage 2) and BYOR ecosystem — not started (Phase 2 / Phase 4)
+
+**Goal.** Invert presentation memory ownership from source-owned pools to
+host-owned render targets (`docs/design/target-handoff.md`), and establish
+`nsh-render` as the standard zero-copy host for external engines. A source
+acquires a `Target` from `ViewBinding::targets`, draws into the host's
+native handle (`IOSurfaceRef`, `ID3D12Resource`, `wgpu::Texture`, or — once
+upstream lands — web `GPUCanvasContext` texture), and submits completion
+with its fence and generation.
+
+**Today.** The Stage 2 design is documented in
+`docs/design/target-handoff.md`, and the web half (Route C) is analyzed in
+`docs/design/web-canvas.md`. Today, every source owns its presentation pool:
+`examples/vulkan-source` demonstrates zero-copy `Frame::Surface` (macOS) and
+`Frame::Shared` + `TexturePool` (Windows), while `examples/minimal-source`
+and `examples/vello-source` pay one framework upload via `cpu::surface` /
+`cpu::shared`.
+
+**Remaining.**
+- **Phase 2 (additive contract + native hosts):** Add `Targets`, `Target`,
+  `TargetDescription`, `TargetHandle`, `Completion` and `ViewBinding::targets`
+  in `nsh-render-core`; implement host-owned pools on macOS and Windows; wire
+  `nsh-render-wgpu` and CPU sources (direct write into host-mapped memory,
+  removing the extra upload copy); converge target capability negotiation
+  (item 8) onto `TargetDescription`.
+- **Phase 3 (deferred — upstream):** Wire WebGPU Route C
+  (`context.getCurrentTexture()`) once `vendor/nsh` exposes a wasm-addressable
+  canvas handle.
+- **Phase 4 (ecosystem & 1.0):** Provide reference BYOR adapters/templates
+  for external engines (C/C++ Vulkan/Metal/DX12 via FFI, GPU Vello,
+  Bevy/custom engines), retire legacy source-owned compatibility paths after
+  migration, and freeze the `1.0` bridge contract.
+
+### 17. Mobile presenters (iOS and Android) — not started (Phase 4)
+
+**Goal.** Extend the zero-copy `Renderer` bridge to mobile Native Shell
+hosts once the desktop Stage 2 contract is settled.
+
+**Today.** Upstream `vendor/nsh` already contains `nsh-platform-apple`,
+`nsh-platform-ios` and `nsh-platform-android`, and macOS already proves the
+Apple `IOSurface` + Metal + `CALayer` presentation model. No mobile presenter
+crate exists in `nsh-render` yet.
+
+**Remaining.**
+- **iOS (`crates/nsh-render-ios`):** Reuse the Apple IOSurface / Metal /
+  `CALayer` path and `CADisplayLink` clock, plus touch/gesture input mapping.
+- **Android (`crates/nsh-render-android`):** Native presenter over
+  `AHardwareBuffer` / `SurfaceControl` (with explicit fence handoff),
+  Choreographer pacing and touch input mapping.
 
 ## Out of scope
 
@@ -617,24 +909,35 @@ diagnostics.
 
 ## Recommended order
 
-1. Shared device domain (the multi-viewport resource model).
-2. macOS IOSurface presenter (no per-frame CPU readback).
-3. Display link, visibility and full lifecycle recovery.
-4. Windows D3D12/D3D11 with DirectComposition (the second platform).
-5. Picking, the full input model and target capability negotiation.
-6. Linux readback and DMA-BUF.
-7. The TSX/registration layer, diagnostics and long-run stability tests.
-8. iOS and Android once the desktop model is settled.
+1. **Phase 1 (Short term — Built-in DCC foundation, no upstream NSH changes):**
+   **landed.** Built-in `Scene` throughput and driven pacing (item 15); non-blocking macOS
+   handoff and pause-when-clean clocking (items 2, 4); Windows composed
+   device-loss recovery and web `register_scene` / `device.lost` recovery
+   (items 3, 6, 11); real target capability implementations (MSAA, HDR, alpha,
+   `renderScale`, item 8), full picking and input (items 9, 10); public
+   capture/reset APIs, revisioned resource cache/budget, GPU timestamps and
+   storm/soak/regression CI (items 11–14).
+2. **Phase 2 (Medium term — BYOR architecture & Linux):** Stage 2 host-owned
+   render targets on macOS and Windows (item 16); Linux presenter starting
+   with GTK readback and advancing to `Frame::DmaBuf` zero-copy (item 7).
+3. **Phase 3 (Post-public — Upstream `vendor/nsh` coordination):** Revisit
+   once public feedback lands: WebGPU zero-copy Route C (`nsh-platform-web`),
+   Windows per-view visibility and per-window DPI (`nsh-platform-windows`).
+4. **Phase 4 (Long term — Mobile, BYOR ecosystem & 1.0):** iOS then Android
+   presenters (item 17); reference external-engine BYOR adapters (item 16);
+   Stage 2 cleanup and `1.0` contract freeze.
 
 ## Where this leads
 
-The platform half of P0 is in place: one device domain per surface, an
-IOSurface presenter on macOS, a shared-texture presenter behind a
-DirectComposition visual on Windows, a native frame clock and lifecycle
-recovery. The backend-neutral scene vocabulary and its two implementations —
-wgpu and a software rasteriser — are in place, and the demo draws through
-them. The next step is not more rendering features but the P1 capability
-layer — what a target can be asked for, picking, and the complete input
-model — then the Linux presenter, with the automated verification of item 14
-(resize and device-loss storms, long runs) growing alongside them. With those, `nsh-render` moves from a convincing technical demo to
-infrastructure a real DCC viewport can be built on.
+The P0 foundation, zero-copy native frame contract (`6b`), Windows
+DirectComposition presenter, shared `components!` / `ts/render-component.ts`
+declaration layer and six-stack integration benchmark are all in place, and
+Phase 1 has closed the built-in foundation gaps (items 8–15): instanced scene
+submission with stable geometry identity, coalescing presentation and
+pause-when-clean clocking, real picking, input and target capabilities,
+public capture/reset APIs, a revisioned resource cache, GPU profiling, and
+multi-viewport storm/soak/regression coverage. The path forward is now the
+**medium-term** Stage 2 host-owned render targets and the Linux presenter,
+then the **long-term** double-down on `nsh-render`'s real moat — a
+host-owned, zero-copy BYOR presentation bridge spanning macOS, Windows,
+Linux, web (post-public upstream) and mobile.

@@ -10,9 +10,24 @@
 - **跨平台统一接口**：同一份 `Renderer` 实现、同一个 `components!` 宏声明以及同一段 TSX 代码，即可在 macOS、Windows 和 web 上挂载视口。所有平台相关实现均封装在宿主 crate 中，应用层无需显式引入任何 `nsh-platform-*` 依赖，也无需为这三个目标编写 `#[cfg]` 条件编译。
 - **开箱即用**：运行 `nsh run examples/dcc-demo` 即可启动完整可用的 3D 视口，相机、灯光、网格、拾取与帧循环均由场景词汇开箱提供，无需手动创建图形设备、交换链或呈现管线。`examples/minimal-source` 则展示了一个完整的跨平台最小应用（仅包含一个 Rust 文件和一个 TSX 文件）。
 
-![macOS 上的 dcc-demo：上下两个视口显示同一个场景，橙色立方体放在网格上，右侧面板可以重置相机、暂停转台和切换着色，下面还有实时的呈现统计。](docs/images/macos.png)
+![多后端实时渲染效果展示：外部 Vulkan 引擎（0 拷贝 IOSurface）、vello_cpu 2D 矢量源（单次上传）、内置 4x MSAA 实例化 3D 场景，以及按需生成的 R32Uint Object ID 与 Rgba8Unorm 表面法线 GPU 拾取缓冲。](docs/images/showcase.png)
 
-![同一个 demo 在浏览器里：同样的两个视口和面板，经 WebGPU 画布呈现，状态面板显示 60 fps。](docs/images/web.png)
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/images/macos.png" alt="macOS 上的 dcc-demo：上下两个视口共享一个设备域，经 IOSurface 呈现并显示实时统计。" />
+      <br /><sub><b>macOS（dcc-demo）</b>— 双视口共享 <code>WgpuDeviceDomain</code>，经 <code>IOSurface</code> 零拷贝呈现</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/images/web.png" alt="浏览器里的同一个 dcc-demo：经 WebGPU 呈现。" />
+      <br /><sub><b>Web（dcc-demo）</b>— 同一场景与控制面板在浏览器中经 WebGPU 运行</sub>
+    </td>
+  </tr>
+</table>
+
+## 架构总览
+
+![nsh-render 架构图：BYOR Renderer 与内置 Scene 两条入口共用 nsh-render-core 零拷贝桥接契约，接入 macOS CALayer、Windows DirectComposition 与 Web 宿主。](docs/images/architecture.svg)
 
 ## 接入方式一：自带渲染器（`Renderer`）
 
@@ -159,6 +174,8 @@ const Viewport = renderComponent("app.viewport", {
 ```
 
 ## 与其他方案的对比
+
+![实测集成与渲染性能对比：外部 Vulkan 跨进程交帧 0.06 ms / 0 拷贝对比 egui/Qt/Slint、遮挡零渲染对比 Electron/Slint，以及 Phase 1 内置场景单绘制耗时从 8–20 µs 降至 0.1–0.2 µs。](docs/images/benchmark.svg)
 
 我们在相同协议下使用六个技术栈绘制同一场景：本 crate、egui、Qt Quick、Slint、Tauri 与 Electron（测试装置、各栈适配器与原始运行记录见 [nsh-bench](https://github.com/aMoonkin/nsh-bench)）。真正拉开架构差距的并非单纯的帧率，而是以下两个核心问题：
 

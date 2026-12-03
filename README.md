@@ -27,9 +27,24 @@ promise:
   to write. `examples/minimal-source` is the smallest complete application, one
   Rust file and one TSX file, and it is the same code on all three platforms.
 
-![The dcc-demo on macOS: two stacked viewports show the same scene, an orange Lambert cube over a grid, with a side panel to reset the camera, pause the turntable and switch shading, plus live present statistics below.](docs/images/macos.png)
+![Live multi-backend render showcase: external Vulkan engine (0 B copy IOSurface), vello_cpu 2D vector source (1x upload), built-in 4x MSAA instanced 3D scene, and on-demand R32Uint Object ID + Rgba8Unorm Surface Normal GPU picking buffers.](docs/images/showcase.png)
 
-![The same demo in the browser: the same two viewports and panel, presented on a WebGPU canvas, with the status panel reading Present WebGPU canvas at 60 fps.](docs/images/web.png)
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/images/macos.png" alt="dcc-demo on macOS: two stacked viewports sharing one device domain over IOSurface, with live present statistics." />
+      <br /><sub><b>macOS (dcc-demo)</b> — two viewports on one shared <code>WgpuDeviceDomain</code> over <code>IOSurface</code></sub>
+    </td>
+    <td width="50%">
+      <img src="docs/images/web.png" alt="The same dcc-demo running in Chrome over WebGPU." />
+      <br /><sub><b>Web (dcc-demo)</b> — same scene and controls in the browser via WebGPU</sub>
+    </td>
+  </tr>
+</table>
+
+## Architecture at a glance
+
+![nsh-render architecture diagram showing BYOR Renderer and Built-in Scene entry points feeding nsh-render-core zero-copy bridge contract into macOS CALayer, Windows DirectComposition, and Web presenters.](docs/images/architecture.svg)
 
 ## Bring your own renderer (`Renderer`)
 
@@ -242,6 +257,8 @@ const Viewport = renderComponent("app.viewport", {
 ```
 
 ## How it compares
+
+![Measured integration and rendering performance: 0.06 ms external Vulkan handoff with 0 B copied vs egui/Qt/Slint, 0 occluded frames vs Electron/Slint, and Phase 1 built-in Scene speedup from 8-20 us/draw to 0.1-0.2 us/draw.](docs/images/benchmark.svg)
 
 Six stacks drew the same scene under one contract: this crate, egui, Qt Quick,
 Slint, Tauri and Electron ([nsh-bench](https://github.com/aMoonkin/nsh-bench)

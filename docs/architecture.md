@@ -28,6 +28,8 @@ clock.
 
 ## Crates and dependency direction
 
+![nsh-render architecture overview](images/architecture.svg)
+
 ```text
 applications
   └─> nsh-render (facade) ──┬─> nsh-render-core

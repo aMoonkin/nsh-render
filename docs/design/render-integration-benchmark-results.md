@@ -1,5 +1,7 @@
 # Renderer-integration benchmark: results
 
+![Measured integration and rendering performance summary](../images/benchmark.svg)
+
 Six stacks drew the same scene on two platforms, one at a time, in three modes,
 and recorded what their integration cost. The plan is in
 [`render-integration-benchmark.md`](render-integration-benchmark.md), the rules

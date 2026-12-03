@@ -68,6 +68,13 @@ where
             // binding carries one, and keeps its own pool otherwise.
             targets,
         } = view;
+        // A Windows host pins the source before it attaches; a binding that
+        // somehow carries a pool without that pin still names the adapter a
+        // shared texture can cross, so pin defensively here.
+        #[cfg(target_os = "windows")]
+        if let Some(luid) = targets.as_ref().and_then(|targets| targets.adapter_luid()) {
+            let _ = self.runtime.pin_adapter(luid);
+        }
         let handle =
             self.runtime
                 .spawn_with_targets((self.make_content)(), outlet, events, targets);

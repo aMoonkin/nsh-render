@@ -71,6 +71,8 @@ pub(crate) fn slot_reusable(delivered: u64, consumed: u64) -> bool {
 #[cfg(target_os = "windows")]
 pub use platform::SharedTexturePool;
 #[cfg(target_os = "windows")]
+pub(crate) use platform::adopt_shared_texture;
+#[cfg(target_os = "windows")]
 pub(crate) use platform::slots;
 
 #[cfg(test)]
@@ -459,7 +461,7 @@ mod platform {
             let (target, view, copy_target) = if direct {
                 // The host shows the shared texture itself; the worker
                 // renders into it directly and copies nothing out of it.
-                let texture = adopt(
+                let texture = adopt_shared_texture(
                     device,
                     shared,
                     size,
@@ -482,7 +484,13 @@ mod platform {
                 let view = private.create_view(&wgpu::TextureViewDescriptor::default());
                 // The shared target is only ever a copy destination; the
                 // private render texture above is the copy source.
-                let shared = adopt(device, shared, size, format, wgpu::TextureUsages::COPY_DST)?;
+                let shared = adopt_shared_texture(
+                    device,
+                    shared,
+                    size,
+                    format,
+                    wgpu::TextureUsages::COPY_DST,
+                )?;
                 (private, view, Some(shared))
             };
             textures.push((target, view, copy_target));
@@ -616,7 +624,12 @@ mod platform {
 
     /// Adopts one raw shared resource as a wgpu texture whose descriptor
     /// matches it exactly.
-    fn adopt(
+    ///
+    /// Shared by both stage 1 (`slots`, whose resources it creates itself)
+    /// and stage 2 (`present::host`, whose resources the Windows host
+    /// exports): the D3D11 → D3D12 NT-handle handshake and the
+    /// `texture_from_raw` adoption are one sequence, never two copies of it.
+    pub(crate) fn adopt_shared_texture(
         device: &wgpu::Device,
         shared: ID3D12Resource,
         size: PhysicalSize,

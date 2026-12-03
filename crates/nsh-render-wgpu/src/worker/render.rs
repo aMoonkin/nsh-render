@@ -839,6 +839,31 @@ impl<S: WgpuScene> Worker<S> {
         generation
             .profiler
             .end_frame(&mut encoder, frame.slot_index);
+        // Windows: a driver that did not expose the host's resource as a
+        // render target was rendered privately. Copy the frame into the
+        // host's shared texture in the same submission.
+        #[cfg(target_os = "windows")]
+        if let Some(copy_target) = &frame.copy_target {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &frame.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: copy_target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: size.width,
+                    height: size.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         let finished = encoder.finish();
         self.pacing.encode.record(encode_at.elapsed());
         // The device can be lost (or replaced) while the scene records. Do
@@ -857,30 +882,97 @@ impl<S: WgpuScene> Worker<S> {
         // mapped now. A completed map wakes this worker.
         generation.readback.submit(self.wake.clone());
         generation.profiler.submit(&self.wake);
-        // Stash the lease under a fresh flight id and wake the worker when
-        // the GPU finishes; nothing here blocks on the host.
-        let PresentationPool::Host(host) = &mut generation.pool else {
-            return None;
-        };
-        host.submit(&generation.cx.queue, frame, &self.wake);
-        self.stats.submitted += 1;
-        self.stats.rendered += 1;
-        self.schedule.busy_deferred = false;
-        self.schedule.last_render_now = Some(now);
-        self.schedule.rate_frames += 1;
-        if self.schedule.rate_start.is_none() {
-            self.schedule.rate_start = Some(now);
-        }
-        self.schedule.dirty = false;
-        if !self.diagnostics.forced_loss_fired
-            && self.diagnostics.force_device_lost_at == Some(serial)
+        // Windows: the host waits on the shared `produced` fence itself, on
+        // the GPU, so signalling it on this queue is the whole hand-off —
+        // the lease goes back at once and no completion round-trip (and no
+        // CPU wait) is needed.
+        #[cfg(target_os = "windows")]
         {
-            self.diagnostics.forced_loss_fired = true;
-            log::warn!("NSH_RENDER_FORCE_DEVICE_LOST: destroying the device at frame {serial}");
-            generation.cx.device.destroy();
+            let source_generation = generation.cx.generation;
+            let value = frame.fence_value;
+            let signaled = {
+                let produced = &frame.produced;
+                // SAFETY: the queue is this generation's live D3D12 queue and
+                // the fence was opened on the same device from the host's
+                // shared NT handle. A queue signal is GPU-side work: it never
+                // blocks the worker thread.
+                unsafe { generation.cx.queue.as_hal::<wgpu::hal::api::Dx12>() }
+                    .ok_or_else(|| {
+                        RenderError::new(
+                            codes::DEVICE_LOST,
+                            "the queue is not a D3D12 queue; the host's fence cannot be signalled",
+                        )
+                    })
+                    .and_then(|hal| {
+                        // SAFETY: a signal on the live queue with the shared
+                        // fence opened on this device; GPU-side work.
+                        unsafe { hal.as_raw().Signal(produced, value) }.map_err(|error| {
+                            RenderError::new(
+                                codes::DEVICE_LOST,
+                                format!("cannot signal the host frame's fence: {error}"),
+                            )
+                        })
+                    })
+            };
+            if let Err(error) = signaled {
+                return Some(error);
+            }
+            if let Err(error) = frame
+                .target
+                .submit(TargetCompletion::fence(source_generation, value))
+            {
+                return Some(error);
+            }
+            self.stats.submitted += 1;
+            self.stats.rendered += 1;
+            // The host shows the frame when its GPU reaches `value`; returning
+            // the lease is the worker's ground truth that it was handed over.
+            self.stats.displayed += 1;
+            self.schedule.busy_deferred = false;
+            self.schedule.last_render_now = Some(now);
+            self.schedule.rate_frames += 1;
+            if self.schedule.rate_start.is_none() {
+                self.schedule.rate_start = Some(now);
+            }
+            self.schedule.dirty = false;
+            if !self.diagnostics.forced_loss_fired
+                && self.diagnostics.force_device_lost_at == Some(serial)
+            {
+                self.diagnostics.forced_loss_fired = true;
+                log::warn!("NSH_RENDER_FORCE_DEVICE_LOST: destroying the device at frame {serial}");
+                generation.cx.device.destroy();
+            }
+            // The submitted frame's one authoritative snapshot.
+            self.emit_stats();
+            None
         }
-        // No submit-time stats: the host frame's completion emits the one
-        // authoritative snapshot.
-        None
+        #[cfg(not(target_os = "windows"))]
+        {
+            // Stash the lease under a fresh flight id and wake the worker when
+            // the GPU finishes; nothing here blocks on the host.
+            let PresentationPool::Host(host) = &mut generation.pool else {
+                return None;
+            };
+            host.submit(&generation.cx.queue, frame, &self.wake);
+            self.stats.submitted += 1;
+            self.stats.rendered += 1;
+            self.schedule.busy_deferred = false;
+            self.schedule.last_render_now = Some(now);
+            self.schedule.rate_frames += 1;
+            if self.schedule.rate_start.is_none() {
+                self.schedule.rate_start = Some(now);
+            }
+            self.schedule.dirty = false;
+            if !self.diagnostics.forced_loss_fired
+                && self.diagnostics.force_device_lost_at == Some(serial)
+            {
+                self.diagnostics.forced_loss_fired = true;
+                log::warn!("NSH_RENDER_FORCE_DEVICE_LOST: destroying the device at frame {serial}");
+                generation.cx.device.destroy();
+            }
+            // No submit-time stats: the host frame's completion emits the one
+            // authoritative snapshot.
+            None
+        }
     }
 }

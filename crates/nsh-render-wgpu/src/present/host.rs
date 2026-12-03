@@ -47,13 +47,22 @@ use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use nsh_render_core::{AcquiredTarget, PhysicalSize, PresentMode, TargetDescription, Targets};
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", target_os = "windows"))]
 use nsh_render_core::{FrameFormat, TargetHandle};
 
+#[cfg(not(target_os = "windows"))]
 use crate::WorkerMessage;
 use crate::present::PresenterFacts;
-#[cfg(target_vendor = "apple")]
+#[cfg(target_os = "windows")]
+use crate::present::shared_texture::adopt_shared_texture;
+#[cfg(any(target_vendor = "apple", target_os = "windows"))]
 use crate::present::{MsaaTarget, multisample_target};
+#[cfg(target_os = "windows")]
+use windows::Win32::Foundation::HANDLE;
+#[cfg(target_os = "windows")]
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ID3D12Device, ID3D12Fence, ID3D12Resource,
+};
 
 /// What one acquire attempt found.
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
@@ -90,6 +99,17 @@ pub(crate) struct HostFrame {
     pub(crate) sample_count: u32,
     /// Which of the host's slots this frame occupies (the profiler's ring).
     pub(crate) slot_index: usize,
+    /// The shared texture a copy-mode Windows frame is copied into; `None`
+    /// when the frame renders into the host's shared texture directly.
+    #[cfg(target_os = "windows")]
+    pub(crate) copy_target: Option<wgpu::Texture>,
+    /// The host's `produced` fence, opened on the worker's device: the frame
+    /// signals it so the host's GPU waits for the frame's writes.
+    #[cfg(target_os = "windows")]
+    pub(crate) produced: ID3D12Fence,
+    /// The value to signal on [`Self::produced`] for this frame.
+    #[cfg(target_os = "windows")]
+    pub(crate) fence_value: u64,
 }
 
 /// One slot's imported texture and the cached attachments beside it.
@@ -97,6 +117,24 @@ pub(crate) struct HostFrame {
 struct ImportedTarget {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    /// The multisampled attachment; `None` at one sample.
+    msaa: Option<MsaaTarget>,
+    size: PhysicalSize,
+    format: wgpu::TextureFormat,
+    sample_count: u32,
+}
+
+/// One Windows slot's adopted shared texture and the cached attachments
+/// beside it.
+#[cfg(target_os = "windows")]
+struct ImportedTarget {
+    /// The presentable texture: the host's shared resource when it allows
+    /// render-target use, else the worker's private render target.
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    /// The host's shared texture a copy-mode frame is copied into; `None`
+    /// when the host's resource is the render target itself.
+    copy_target: Option<wgpu::Texture>,
     /// The multisampled attachment; `None` at one sample.
     msaa: Option<MsaaTarget>,
     size: PhysicalSize,
@@ -130,16 +168,26 @@ pub(crate) struct HostTargets {
     /// extent, format and sample count this generation renders at.
     description: TargetDescription,
     /// The host pool generation the import cache belongs to.
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     pool_generation: u64,
     /// One imported texture per host slot, indexed by `slot_index`.
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     imports: Vec<Option<ImportedTarget>>,
+    /// The host's `produced` fence, opened on the worker's device once per
+    /// host pool generation.
+    #[cfg(target_os = "windows")]
+    produced_fence: Option<ID3D12Fence>,
+    /// The host's `consumed` fence, opened on the worker's device once per
+    /// host pool generation.
+    #[cfg(target_os = "windows")]
+    consumed_fence: Option<ID3D12Fence>,
     /// Submitted frames awaiting their GPU completion, keyed by flight id.
     in_flight: HashMap<u64, InFlightTarget>,
     /// The next flight id; monotonic for the lifetime of the generation.
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     next_flight_id: u64,
     /// Where a completion callback reports its flight.
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     completed_tx: Sender<HostCompletion>,
     /// The completions the worker drains each turn.
     completed: Receiver<HostCompletion>,
@@ -153,10 +201,14 @@ impl HostTargets {
         Self {
             targets,
             description,
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(target_vendor = "apple", target_os = "windows"))]
             pool_generation: description.pool_generation,
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(target_vendor = "apple", target_os = "windows"))]
             imports: Vec::new(),
+            #[cfg(target_os = "windows")]
+            produced_fence: None,
+            #[cfg(target_os = "windows")]
+            consumed_fence: None,
             in_flight: HashMap::new(),
             next_flight_id: 1,
             completed_tx,
@@ -226,10 +278,14 @@ impl HostTargets {
         {
             self.acquire_apple(device, sample_count, description)
         }
-        #[cfg(not(target_vendor = "apple"))]
+        #[cfg(target_os = "windows")]
         {
-            // A shared Windows target lands in work package 4; until then
-            // this backend has no way to render into a host handle.
+            self.acquire_windows(device, sample_count, description)
+        }
+        #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
+        {
+            // No backend can render into a host handle off Apple and
+            // Windows; a portable presenter keeps stage 1's own pool.
             let _ = (device, sample_count);
             AcquireOutcome::Unsupported
         }
@@ -324,11 +380,223 @@ impl HostTargets {
         }
     }
 
+    /// The Windows acquire path: a D3D11 shared-texture lease opened on the
+    /// worker's D3D12 device, cached per slot and host pool generation.
+    ///
+    /// The host grants single-sampled R8G8B8A8/R16G16B16A16_FLOAT textures.
+    /// A resource that allows render-target use is adopted directly; one
+    /// that does not is rendered privately and copied into, reusing stage
+    /// 1's copy-target fallback. The first acquire of a pool generation also
+    /// opens the host's two shared fences.
+    #[cfg(target_os = "windows")]
+    fn acquire_windows(
+        &mut self,
+        device: &wgpu::Device,
+        sample_count: u32,
+        description: TargetDescription,
+    ) -> AcquireOutcome {
+        // SAFETY: the HAL guard lives only until the raw device is cloned.
+        let Some(raw) = (unsafe { device.as_hal::<wgpu::hal::api::Dx12>() })
+            .map(|hal| hal.raw_device().clone())
+        else {
+            return AcquireOutcome::Unsupported;
+        };
+        let Some(mut target) = self.targets.acquire() else {
+            return AcquireOutcome::Busy;
+        };
+        // A rebuilt host pool hands out new textures and fences: every
+        // cached import and opened fence of the old generation is stale.
+        if target.pool_generation() != self.pool_generation {
+            self.pool_generation = target.pool_generation();
+            self.imports.clear();
+            self.produced_fence = None;
+            self.consumed_fence = None;
+        }
+        let size = target.size();
+        let Some(format) = texture_format(description.format) else {
+            // The host granted a format the shared import has no layout for.
+            drop(target);
+            return AcquireOutcome::Unsupported;
+        };
+        let sample_count = sample_count.max(1);
+        let index = target.slot_index();
+        let (texture_handle, produced_handle, consumed_handle, fence_value) = match target.handle()
+        {
+            TargetHandle::SharedD3d12 {
+                texture_handle,
+                produced_fence,
+                consumed_fence,
+                next_fence_value,
+            } => (
+                texture_handle,
+                produced_fence,
+                consumed_fence,
+                next_fence_value,
+            ),
+            // A CPU-pixel lease has no shared texture to adopt.
+            _ => {
+                drop(target);
+                return AcquireOutcome::Unsupported;
+            }
+        };
+        if self.produced_fence.is_none() {
+            match open_shared_fence(&raw, produced_handle) {
+                Some(fence) => self.produced_fence = Some(fence),
+                None => {
+                    drop(target);
+                    return AcquireOutcome::Unsupported;
+                }
+            }
+        }
+        if self.consumed_fence.is_none() {
+            match open_shared_fence(&raw, consumed_handle) {
+                Some(fence) => self.consumed_fence = Some(fence),
+                None => {
+                    drop(target);
+                    return AcquireOutcome::Unsupported;
+                }
+            }
+        }
+        let Some(produced) = self.produced_fence.clone() else {
+            drop(target);
+            return AcquireOutcome::Unsupported;
+        };
+        if let Some(imported) = self.imports.get(index).and_then(Option::as_ref)
+            && imported.size == size
+            && imported.format == format
+            && imported.sample_count == sample_count
+        {
+            return AcquireOutcome::Ready(Box::new(Self::frame_windows(
+                target,
+                index,
+                imported,
+                produced,
+                fence_value,
+            )));
+        }
+        let Some(resource) = open_shared_texture(&raw, texture_handle) else {
+            drop(target);
+            return AcquireOutcome::Unsupported;
+        };
+        // SAFETY: a getter on the live resource this acquire just opened.
+        let resource_desc = unsafe { resource.GetDesc() };
+        if resource_desc.Width != u64::from(size.width.max(1))
+            || resource_desc.Height != size.height.max(1)
+            || resource_desc.SampleDesc.Count != 1
+        {
+            // A resource that does not describe the granted target cannot be
+            // rendered into with this descriptor.
+            drop(target);
+            return AcquireOutcome::Unsupported;
+        }
+        let direct = resource_desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 != 0;
+        let (texture, copy_target) = if direct {
+            match adopt_shared_texture(
+                device,
+                resource,
+                size,
+                format,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ) {
+                Ok(texture) => (texture, None),
+                Err(error) => {
+                    log::warn!("the worker cannot adopt the host's shared texture: {error}");
+                    drop(target);
+                    return AcquireOutcome::Unsupported;
+                }
+            }
+        } else {
+            // The driver does not expose the host's resource as a render
+            // target: render privately and copy into it, the exact fallback
+            // stage 1's shared pool uses.
+            let private = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("nsh-render host frame"),
+                size: extent(size),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            match adopt_shared_texture(
+                device,
+                resource,
+                size,
+                format,
+                wgpu::TextureUsages::COPY_DST,
+            ) {
+                Ok(shared) => (private, Some(shared)),
+                Err(error) => {
+                    log::warn!("the worker cannot adopt the host's shared texture: {error}");
+                    drop(target);
+                    return AcquireOutcome::Unsupported;
+                }
+            }
+        };
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let msaa =
+            (sample_count > 1).then(|| multisample_target(device, size, format, sample_count));
+        let imported = ImportedTarget {
+            texture,
+            view,
+            copy_target,
+            msaa,
+            size,
+            format,
+            sample_count,
+        };
+        let frame = Self::frame_windows(target, index, &imported, produced, fence_value);
+        if self.imports.len() <= index {
+            self.imports.resize_with(index + 1, || None);
+        }
+        self.imports[index] = Some(imported);
+        AcquireOutcome::Ready(Box::new(frame))
+    }
+
+    /// Builds one Windows frame's attachment handles from a cached import.
+    #[cfg(target_os = "windows")]
+    fn frame_windows(
+        target: AcquiredTarget,
+        index: usize,
+        imported: &ImportedTarget,
+        produced: ID3D12Fence,
+        fence_value: u64,
+    ) -> HostFrame {
+        let (attachment, resolve_target, msaa_texture) = match &imported.msaa {
+            Some(msaa) => (
+                msaa.view.clone(),
+                Some(imported.view.clone()),
+                Some(msaa._texture.clone()),
+            ),
+            None => (imported.view.clone(), None, None),
+        };
+        HostFrame {
+            target,
+            texture: imported.texture.clone(),
+            attachment,
+            resolve_target,
+            _msaa_texture: msaa_texture,
+            size: imported.size,
+            format: imported.format,
+            sample_count: imported.sample_count,
+            slot_index: index,
+            copy_target: imported.copy_target.clone(),
+            produced,
+            fence_value,
+        }
+    }
+
     /// Stashes a submitted frame and registers its completion wakeup.
     ///
     /// The call is non-blocking: the GPU completion sends the flight id to
     /// the worker's completion channel and nudges it, exactly as the
     /// worker-owned pool's completion does.
+    ///
+    /// Windows never takes this path: the host waits on the shared
+    /// `produced` fence itself, so the worker returns the lease right after
+    /// signalling that fence and no completion round-trip is needed.
+    #[cfg(not(target_os = "windows"))]
     pub(crate) fn submit(
         &mut self,
         queue: &wgpu::Queue,
@@ -375,4 +643,51 @@ fn texture_format(format: FrameFormat) -> Option<wgpu::TextureFormat> {
         // RGBA surface is not one of them.
         _ => None,
     }
+}
+
+/// The `wgpu` texture format a Windows host target names.
+#[cfg(target_os = "windows")]
+fn texture_format(format: FrameFormat) -> Option<wgpu::TextureFormat> {
+    match format {
+        FrameFormat::Rgba8 => Some(wgpu::TextureFormat::Rgba8Unorm),
+        FrameFormat::Rgba16Float => Some(wgpu::TextureFormat::Rgba16Float),
+        // The Windows host grants RGBA8/RGBA16F only.
+        _ => None,
+    }
+}
+
+/// The physical extent of `size`, at least one texel.
+#[cfg(target_os = "windows")]
+fn extent(size: PhysicalSize) -> wgpu::Extent3d {
+    wgpu::Extent3d {
+        width: size.width.max(1),
+        height: size.height.max(1),
+        depth_or_array_layers: 1,
+    }
+}
+
+/// Opens one NT texture handle the host's lease borrows.
+///
+/// `OpenSharedHandle` adds a COM reference to the shared resource; it does
+/// not take ownership of the NT handle, which the host's pool owns and
+/// closes once in its own `Drop`.
+#[cfg(target_os = "windows")]
+fn open_shared_texture(
+    device: &ID3D12Device,
+    handle: *mut std::ffi::c_void,
+) -> Option<ID3D12Resource> {
+    let mut resource: Option<ID3D12Resource> = None;
+    // SAFETY: `handle` is live for the acquired target's lifetime on the
+    // adapter both devices share; a failed open consumes nothing.
+    unsafe { device.OpenSharedHandle(HANDLE(handle), &mut resource) }.ok()?;
+    resource
+}
+
+/// Opens one NT fence handle the host's lease borrows, once per generation.
+#[cfg(target_os = "windows")]
+fn open_shared_fence(device: &ID3D12Device, handle: *mut std::ffi::c_void) -> Option<ID3D12Fence> {
+    let mut fence: Option<ID3D12Fence> = None;
+    // SAFETY: as `open_shared_texture`; the host's pool owns the handle.
+    unsafe { device.OpenSharedHandle(HANDLE(handle), &mut fence) }.ok()?;
+    fence
 }

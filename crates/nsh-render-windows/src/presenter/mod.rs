@@ -4,9 +4,9 @@ use nsh_platform_windows::windows::Win32::Graphics::Direct2D::{
     Common::D2D_RECT_F, D2D1_INTERPOLATION_MODE_LINEAR, ID2D1Bitmap1, ID2D1DeviceContext,
 };
 use nsh_render_component::CaptureRequest;
-use nsh_render_core::{PhysicalSize, RenderError};
+use nsh_render_core::{FrameFormat, PhysicalSize, RenderError};
 
-pub(crate) use shared::{HostDevices, HostPool};
+pub(crate) use shared::{HostDevices, HostPool, Snapshot};
 
 #[cfg_attr(not(feature = "readback-frames"), allow(dead_code))]
 pub(crate) mod readback;
@@ -27,6 +27,9 @@ pub(crate) struct PresenterState {
     pub(crate) host: Option<HostDevices>,
     /// The shared pool currently open on the host, if shared frames flow.
     pub(crate) shared: Option<HostPool>,
+    /// The window's snapshot of the newest stage 2 host-owned frame, which
+    /// later paints redraw and captures read.
+    pub(crate) host_target: Option<HostTargetSnapshot>,
     /// A device-loss cause one stage of this turn saw. The composed
     /// presenter takes it after `consume` and rebuilds its device; the drawn
     /// path (NSH owns that device) ignores it.
@@ -69,6 +72,13 @@ pub(crate) struct CachedBitmap {
     /// The device generation that produced the frame the bitmap holds.
     #[cfg_attr(not(feature = "readback-frames"), allow(dead_code))]
     pub(crate) generation: u64,
+}
+
+/// The window's own copy of one stage 2 host-owned frame and its format.
+pub(crate) struct HostTargetSnapshot {
+    pub(crate) snapshot: Snapshot,
+    /// The texel format the snapshot (and the capture) carries.
+    pub(crate) format: FrameFormat,
 }
 
 /// Draws `bitmap` across `size` points, stretching it to the viewport.

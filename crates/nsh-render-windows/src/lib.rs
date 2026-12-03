@@ -29,6 +29,7 @@ mod composed;
 pub mod cpu;
 mod host;
 mod presenter;
+mod targets;
 
 pub use presenter::stages::{
     PresentStageStats, StageTiming, present_stage_note, present_stage_stats,

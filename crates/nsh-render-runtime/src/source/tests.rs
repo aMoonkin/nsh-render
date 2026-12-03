@@ -28,6 +28,8 @@ struct Recorded {
     rates: Vec<Option<u32>>,
     scales: Vec<f32>,
     sizes: Vec<PhysicalSize>,
+    resets: usize,
+    recovers: usize,
     shutdown: bool,
     listeners: Vec<u64>,
     removed_listeners: Vec<u64>,
@@ -120,6 +122,14 @@ impl ViewHandle for RecordingHandle {
         Recorded::lock(&self.state).sizes.push(size);
     }
 
+    fn reset(&self) {
+        Recorded::lock(&self.state).resets += 1;
+    }
+
+    fn recover(&self) {
+        Recorded::lock(&self.state).recovers += 1;
+    }
+
     fn shutdown(&self) {
         Recorded::lock(&self.state).shutdown = true;
     }
@@ -177,6 +187,8 @@ fn attach_spawns_the_view_and_applies_the_binding() {
     attached.view.set_frame_rate(Some(60));
     attached.view.resize(PhysicalSize::new(800, 600));
     attached.view.set_scale_factor(1.0);
+    attached.view.reset();
+    attached.view.recover();
     // The view's ordered updates reach the worker's update queue.
     let updates = attached.updates.expect("a runtime source has one");
     updates(RenderUpdate::Prop {
@@ -192,6 +204,8 @@ fn attach_spawns_the_view_and_applies_the_binding() {
     assert_eq!(state.sizes[1], PhysicalSize::new(800, 600));
     assert_eq!(state.scales, [2.0, 1.0]);
     assert_eq!(state.updates, ["shading"]);
+    assert_eq!(state.resets, 1);
+    assert_eq!(state.recovers, 1);
     assert!(state.shutdown);
 }
 
@@ -203,6 +217,12 @@ fn the_clock_caps_and_diagnostics_delegate_to_the_runtime() {
     assert_eq!(source.max_frame_rate(), Some(30));
     let listener = source.add_frame_rate_listener(Arc::new(|| {}));
     source.remove_frame_rate_listener(listener);
+    // A runtime without demand tracking keeps ticking, its wake hooks are
+    // inert, and the platform presenter reports its statistics.
+    assert!(source.needs_tick());
+    assert_eq!(source.add_wake_listener(Arc::new(|| {})), 0);
+    source.remove_wake_listener(0);
+    assert!(!source.reports_frame_stats());
     assert_eq!(source.update_capacity(), 17);
     assert!(source.force_device_lost());
     let state = Recorded::lock(&source.runtime().state);

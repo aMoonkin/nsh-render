@@ -2,6 +2,7 @@
 
 use nsh_render_core::RenderError;
 
+use crate::capabilities::TargetSupport;
 use crate::device::SharedDevice;
 use crate::device::options::WgpuOptions;
 
@@ -22,24 +23,51 @@ pub(super) fn create_device(
             "only a software wgpu adapter is available",
         ));
     }
+    // The formats the target can render are a property of the adapter, so
+    // they are probed before any device is created.
+    let support = TargetSupport::probe(&adapter);
     let required_limits = options
         .required_limits
         .clone()
         .using_resolution(adapter.limits());
+    // GPU profiling is opportunistic: ask for the timestamp features the
+    // adapter really has, and create the device without them when it has
+    // none. A missing feature must never fail device creation.
+    let timestamp_features = wgpu::Features::TIMESTAMP_QUERY
+        | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+        | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+    let timestamps = timestamp_features & adapter.features();
+    let required_features = options.required_features | timestamps;
+    if !timestamps.contains(wgpu::Features::TIMESTAMP_QUERY)
+        || !timestamps.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+    {
+        log::debug!("the adapter does not grant GPU frame timestamps");
+    }
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("nsh-render shared device"),
-        required_features: options.required_features,
+        required_features,
         required_limits,
         memory_hints: wgpu::MemoryHints::MemoryUsage,
         ..Default::default()
     }))
     .map_err(|error| RenderError::unavailable(format!("cannot create a wgpu device: {error}")))?;
+    // A worker can be in the middle of recording a frame when the device is
+    // destroyed (a loss, or the domain's diagnostic). Creating a resource on
+    // that dead device then reports an uncaptured validation error — which
+    // wgpu's default handler turns into a panic of the worker thread, so the
+    // bounded recovery never runs. Log it instead: the frame is abandoned,
+    // the loss check after recording restarts the generation, and every
+    // unexpected error still reaches the log.
+    device.on_uncaptured_error(std::sync::Arc::new(|error| {
+        log::error!("wgpu reported an uncaptured error: {error}");
+    }));
     let adapter_luid = verify_device_adapter(&device, pin)?;
     Ok(SharedDevice {
         device: std::sync::Arc::new(device),
         queue: std::sync::Arc::new(queue),
         adapter: adapter.get_info(),
         adapter_luid,
+        support,
         // Assigned by `acquire`, which owns generation accounting.
         generation: 0,
     })

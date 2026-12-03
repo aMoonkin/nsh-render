@@ -3,7 +3,7 @@
 use super::support::wait_for;
 
 use std::{
-    sync::{Condvar, Mutex, atomic::AtomicUsize},
+    sync::{Arc, Condvar, Mutex, atomic::AtomicUsize},
     time::Duration,
 };
 
@@ -113,6 +113,12 @@ impl Rig {
 /// order once the worker moves on. `fail_setups` setup calls fail after
 /// the gate opens, driving a real recovery backoff.
 fn spawn_rig(fail_setups: usize) -> Rig {
+    spawn_rig_with_capacity(fail_setups, 4096)
+}
+
+/// [`spawn_rig`] with an explicit bounded update channel, so a test can fill
+/// it and prove a caller never blocks on the worker.
+fn spawn_rig_with_capacity(fail_setups: usize, update_capacity: usize) -> Rig {
     let updates = Arc::new(Mutex::new(Vec::new()));
     let resets = Arc::new(AtomicUsize::new(0));
     let dropped = Arc::new(AtomicBool::new(false));
@@ -120,6 +126,7 @@ fn spawn_rig(fail_setups: usize) -> Rig {
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let domain = WgpuDeviceDomain::new(WgpuOptions {
         allow_software_adapter: true,
+        update_capacity,
         recovery: RecoveryOptions {
             max_attempts: 3,
             initial_backoff: Duration::from_millis(20),
@@ -153,6 +160,57 @@ fn spawn_rig(fail_setups: usize) -> Rig {
         gate,
         handle,
     }
+}
+
+#[test]
+fn a_concurrent_overload_episode_reports_exactly_one_recovery() {
+    // Drops and deliveries from several threads contend on one latch. Only
+    // one of them may observe the episode's recovery, and the total it
+    // reports must be exactly the drops recorded — never double-counted.
+    let latch = Arc::new(OverloadLatch::default());
+    let drops = 64_u64;
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            let latch = latch.clone();
+            std::thread::spawn(move || {
+                for _ in 0..drops / 4 {
+                    latch.note_drop();
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().expect("the drop thread");
+    }
+    let recovered = Arc::new(Mutex::new(Vec::new()));
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            let latch = latch.clone();
+            let recovered = recovered.clone();
+            std::thread::spawn(move || {
+                for _ in 0..RECOVERY_DELIVERIES {
+                    if let Some(dropped) = latch.note_delivery() {
+                        recovered
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .push(dropped);
+                    }
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().expect("the delivery thread");
+    }
+    let recovered = recovered
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    assert_eq!(
+        recovered,
+        [drops],
+        "exactly one recovery reports the episode's total"
+    );
 }
 
 #[test]
@@ -212,5 +270,74 @@ fn reset_before_a_generation_still_clears_the_queue() {
     assert_eq!(rig.resets.load(Ordering::SeqCst), 0);
     // Recovery then establishes a generation and rendering continues.
     wait_for("frames after the recovery", || rig.frames() > 0);
+    rig.shutdown();
+}
+
+#[test]
+fn a_control_plane_reset_during_recovery_keeps_post_reset_updates() {
+    // Two rapid setup failures put the worker in its recovery backoff, the
+    // full channel sends the reset to the control plane, and the worker
+    // drains the channel while it waits. A reset applied *after* that drain
+    // (or before a newer update is queued) would silently wipe the update
+    // the application sent after it.
+    let rig = spawn_rig_with_capacity(2, 8);
+    let update = |sequence: u64| RenderUpdate::Command {
+        name: "seq".into(),
+        args: sequence.into(),
+    };
+    // Fill the bounded channel: the spawn's control writes already queued
+    // wakes, so keep sending until an update no longer fits.
+    let mut post = 1_u64;
+    while rig.handle.try_update(update(post)) {
+        post += 1;
+        assert!(post < 64, "the update channel never filled");
+    }
+    // The channel is full: the reset travels on the control plane.
+    rig.handle.reset();
+    rig.open_setup_gate();
+    // The first send that fits proves the worker drained the channel during
+    // its backoff — the reset is now pending on the control plane.
+    wait_for("the channel to free during recovery", || {
+        rig.handle.try_update(update(post))
+    });
+    wait_for("the post-reset update applied", || {
+        rig.updates().contains(&post)
+    });
+    assert_eq!(
+        rig.updates(),
+        [post],
+        "the reset dropped the pre-reset updates, not the post-reset one"
+    );
+    assert_eq!(
+        rig.resets.load(Ordering::SeqCst),
+        0,
+        "the reset ran while no generation existed: the queue cleared, the scene had nothing to reset"
+    );
+    rig.shutdown();
+}
+
+#[test]
+fn reset_never_blocks_when_the_update_channel_is_full() {
+    // One message fills the channel; the worker is still in `setup`, so it
+    // cannot drain it. A blocking reset would wait here forever.
+    let rig = spawn_rig_with_capacity(0, 1);
+    rig.update(1);
+    let handle = rig.handle.clone();
+    let (returned, was_returned) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        handle.reset();
+        let _ = returned.send(());
+    });
+    was_returned
+        .recv_timeout(Duration::from_secs(1))
+        .expect("reset must return without waiting for channel room");
+    // The reset reaches the worker on the control plane, before it drains
+    // the channel: the queued update predates it and is dropped.
+    rig.open_setup_gate();
+    wait_for("the control-plane reset", || {
+        rig.resets.load(Ordering::SeqCst) == 1
+    });
+    rig.update(2);
+    wait_for("the post-reset update", || rig.updates() == [2]);
     rig.shutdown();
 }

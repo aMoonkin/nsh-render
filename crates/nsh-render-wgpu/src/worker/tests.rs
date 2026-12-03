@@ -6,10 +6,14 @@ mod backpressure;
 #[cfg(all(test, target_vendor = "apple"))]
 mod characterization;
 mod clock;
+mod demand;
 #[cfg(all(test, target_os = "windows"))]
 mod destruction;
+mod loss_storm;
+mod multi_viewport;
 #[cfg(all(test, target_vendor = "apple"))]
 mod presenter;
 mod readback;
 mod recovery;
+mod resize_storm;
 mod target;

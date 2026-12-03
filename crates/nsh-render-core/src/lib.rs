@@ -48,7 +48,7 @@ pub use event::{EventSink, RenderEvent};
 pub use frame::{FrameGate, PhysicalSize, RenderFrame};
 pub use input::{
     ButtonMask, GesturePhase, Key, KeyPhase, Modifiers, PointerButton, PointerDevice, PointerId,
-    PointerInput, PointerPhase, RenderInput,
+    PointerInput, PointerPhase, RenderInput, TextPhase,
 };
 pub use presentation::{AlphaMode, ColorSpace, FrameFormat, PresentMode};
 #[cfg(target_vendor = "apple")]

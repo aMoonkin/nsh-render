@@ -5,7 +5,10 @@ use std::sync::Arc;
 use nsh_platform_windows::windows::Win32::Foundation::{CloseHandle, HANDLE};
 use nsh_platform_windows::windows::Win32::Graphics::{
     Direct2D::{
-        Common::{D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT},
+        Common::{
+            D2D1_ALPHA_MODE, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED,
+            D2D1_PIXEL_FORMAT,
+        },
         D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, ID2D1Bitmap1, ID2D1Device2,
         ID2D1DeviceContext,
     },
@@ -14,11 +17,16 @@ use nsh_platform_windows::windows::Win32::Graphics::{
         ID3D11Device1, ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence,
         ID3D11Texture2D,
     },
-    Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC},
+    Dxgi::Common::{
+        DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+    },
     Dxgi::{IDXGIDevice, IDXGISurface},
 };
 use nsh_platform_windows::windows::core::{IUnknown, Interface};
-use nsh_render_core::{AdapterLuid, PhysicalSize, SharedHandles, TexturePool};
+use nsh_render_core::{
+    AdapterLuid, AlphaMode, FrameFormat, PhysicalSize, SharedHandles, TexturePool,
+};
 
 pub(crate) struct HostDevices {
     /// The D3D11 device's `IUnknown` pointer: COM identity compares equal only
@@ -268,6 +276,31 @@ pub(crate) unsafe fn close_handle(handle: HANDLE) {
     }
 }
 
+/// The DXGI format a frame of `format` is stored in.
+///
+/// The byte order matters: a `Bgra8` pool's snapshot and Direct2D wrapper
+/// must both be BGRA, or the window shows red and blue swapped.
+pub(crate) fn dxgi_format(format: FrameFormat) -> DXGI_FORMAT {
+    match format {
+        FrameFormat::Rgba16Float => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        FrameFormat::Bgra8 => DXGI_FORMAT_B8G8R8A8_UNORM,
+        FrameFormat::Rgba8 => DXGI_FORMAT_R8G8B8A8_UNORM,
+        // A format this backend cannot produce falls back to the portable
+        // RGBA8 layout rather than silently reinterpreting it.
+        _ => DXGI_FORMAT_R8G8B8A8_UNORM,
+    }
+}
+
+/// The Direct2D alpha mode a frame of `alpha` is drawn with: premultiplied
+/// pixels composite over the window (or the composition behind it), while
+/// an opaque target ignores alpha.
+pub(crate) fn alpha_mode(alpha: AlphaMode) -> D2D1_ALPHA_MODE {
+    match alpha {
+        AlphaMode::Premultiplied => D2D1_ALPHA_MODE_PREMULTIPLIED,
+        _ => D2D1_ALPHA_MODE_IGNORE,
+    }
+}
+
 /// Creates the window's own copy of a shared frame and its Direct2D wrapper.
 ///
 /// The copy is what lets the worker reuse a slot at its next tick: nothing in
@@ -278,13 +311,15 @@ pub(crate) fn make_snapshot(
     dc: &ID2D1DeviceContext,
     size: PhysicalSize,
     scale: f32,
+    format: FrameFormat,
+    alpha: AlphaMode,
 ) -> Option<Snapshot> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: size.width.max(1),
         Height: size.height.max(1),
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        Format: dxgi_format(format),
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,
@@ -302,7 +337,7 @@ pub(crate) fn make_snapshot(
         return None;
     }
     let texture = texture?;
-    let bitmap = bitmap_from_texture(dc, &texture, scale)?;
+    let bitmap = bitmap_from_texture(dc, &texture, scale, format, alpha)?;
     Some(Snapshot {
         texture,
         bitmap,
@@ -320,12 +355,14 @@ pub(crate) fn bitmap_from_texture(
     dc: &ID2D1DeviceContext,
     texture: &ID3D11Texture2D,
     scale: f32,
+    format: FrameFormat,
+    alpha: AlphaMode,
 ) -> Option<ID2D1Bitmap1> {
     let surface: IDXGISurface = texture.cast().ok()?;
     let properties = D2D1_BITMAP_PROPERTIES1 {
         pixelFormat: D2D1_PIXEL_FORMAT {
-            format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            format: dxgi_format(format),
+            alphaMode: alpha_mode(alpha),
         },
         dpiX: 96.0 * scale,
         dpiY: 96.0 * scale,
@@ -417,5 +454,17 @@ mod tests {
                 "handle {index} after the failure is still the record's to close"
             );
         }
+    }
+
+    /// A BGRA pool's snapshot and Direct2D wrapper are BGRA too: reading it
+    /// as RGBA would swap red and blue.
+    #[test]
+    fn the_bgra_format_is_preserved() {
+        assert_eq!(dxgi_format(FrameFormat::Bgra8), DXGI_FORMAT_B8G8R8A8_UNORM);
+        assert_eq!(dxgi_format(FrameFormat::Rgba8), DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(
+            dxgi_format(FrameFormat::Rgba16Float),
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+        );
     }
 }

@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      soak:
+        description: Run the ignored multi-viewport soak test
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -132,3 +137,34 @@ jobs:
 
       - name: Verify
         run: scripts/verify.sh --quick
+
+  # The soak is too long for every push, but a maintainer can request it:
+  # the same self-hosted Mac that runs the workspace tests renders three
+  # viewports through resizes, picks, cache churn and two device losses.
+  soak:
+    name: Soak (macOS)
+    runs-on: [self-hosted, nsh-mac]
+    timeout-minutes: 20
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.event.inputs.soak == 'true' &&
+      github.actor == github.repository_owner
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/../target
+    steps:
+      - name: Check out the workspace and the NSH submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Read the pinned toolchain
+        id: rust
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust.outputs.channel }}
+
+      - name: Run the soak
+        run: cargo test -p nsh-render-wgpu --test soak -- --ignored --nocapture

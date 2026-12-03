@@ -18,6 +18,7 @@ pub mod capture;
 pub mod control;
 pub mod events;
 pub mod frame;
+pub mod keymap;
 pub mod pending;
 pub mod pointer;
 

@@ -2,12 +2,12 @@
 //! Direct2D/DirectComposition presenter wiring.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use nsh_platform_windows::{
@@ -16,20 +16,20 @@ use nsh_platform_windows::{
 };
 use nsh_render_component::{
     CaptureRequest, HostProp, PointerAdapter, PreSpawnMessage, PreSpawnQueue, forward_event,
-    gated_frame_sink,
+    gated_frame_sink, keymap,
 };
 use nsh_render_core::{
-    AdapterLuid, AttachedView, EventSink, Frame, FrameClock, FrameDelivery, FrameOutlet, Modifiers,
-    PhysicalSize, PresentMode, RenderError, RenderEvent, RenderInput, RenderStats, RenderUpdate,
-    Renderer, TexturePool, ViewBinding,
-    protocol::{codes, events},
+    AdapterLuid, AlphaMode, AttachedView, ColorSpace, EventSink, Frame, FrameClock, FrameDelivery,
+    FrameOutlet, Modifiers, PhysicalSize, PresentMode, RenderError, RenderEvent, RenderInput,
+    RenderStats, RenderUpdate, Renderer, TexturePool, ViewBinding,
+    protocol::{CaptureCommand, capture_ready_json, codes, commands, events},
 };
 use serde_json::{Value as JsonValue, json};
 
 #[cfg(feature = "readback-frames")]
 use crate::capture::capture_frame;
 use crate::clock::{DomainClockDriver, clock_for, release_clock};
-use crate::composed::ComposedPresenter;
+use crate::composed::{ComposedPresenter, device_loss, device_removed};
 #[cfg(feature = "readback-frames")]
 use crate::presenter::CachedBitmap;
 #[cfg(feature = "readback-frames")]
@@ -73,6 +73,15 @@ pub(crate) struct WindowsHost<S: Renderer> {
     /// The renderer this viewport belongs to, kept so the first
     /// `draw` can pin it to the host's adapter before any device exists.
     source: Arc<S>,
+    /// The viewport's render scale: the physical extent is
+    /// `logical × display_scale × render_scale` and the scene sees the
+    /// effective product.
+    render_scale: Cell<f32>,
+    /// The granted alpha mode, for the Direct2D bitmaps the presenter makes.
+    alpha: AlphaMode,
+    /// Whether the granted target is HDR (an extended-linear-sRGB
+    /// half-float swap chain and shared texture).
+    hdr: bool,
     /// Everything needed to attach the source's view, taken by the first
     /// `draw`: the host adapter's LUID is only knowable from a live device
     /// context, so the view — and with it the source's device — starts on
@@ -80,6 +89,9 @@ pub(crate) struct WindowsHost<S: Renderer> {
     attach: RefCell<Option<Box<dyn FnOnce() -> AttachedView>>>,
     /// The attached view, once the first `draw` made it.
     attached: RefCell<Option<AttachedView>>,
+    /// Capture requests waiting for the next frame the window takes. The
+    /// answer is one `captureReady` (or `error`) per request.
+    captures: RefCell<Vec<CaptureCommand>>,
     /// Source-bound messages received before the view existed, replayed
     /// in order right after the attach.
     pending: RefCell<PreSpawnQueue>,
@@ -93,8 +105,29 @@ pub(crate) struct WindowsHost<S: Renderer> {
     context: ComponentContext,
 }
 
+/// What one `consume` turn saw of the window's device.
+pub(crate) enum ConsumeOutcome {
+    /// The device is usable (or no device-loss signal was seen).
+    Healthy,
+    /// A stage saw a device-loss HRESULT: the caller rebuilds its device.
+    DeviceLost(RenderError),
+}
+
+/// What one shared frame reached the window's own snapshot as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Prepared {
+    /// Copied into the snapshot: it may be drawn and captured.
+    Shown,
+    /// The producer's fence had not been reached: the frame was released
+    /// unread and nothing may be captured from it.
+    FencePending,
+    /// No device, pool, snapshot or slot could take the frame.
+    Unavailable,
+}
+
 impl<S: Renderer> WindowsHost<S> {
     pub(crate) fn new(context: ComponentContext, source: Arc<S>) -> Self {
+        let capabilities = source.capabilities();
         let alive = Arc::new(AtomicBool::new(true));
         let latest: Arc<Mutex<Option<FrameDelivery>>> = Arc::new(Mutex::new(None));
         let superseded = Arc::new(AtomicU64::new(0));
@@ -170,13 +203,53 @@ impl<S: Renderer> WindowsHost<S> {
                 ..PresenterState::default()
             }),
             source,
+            render_scale: Cell::new(nsh_render_component::control::DEFAULT_RENDER_SCALE),
+            alpha: capabilities.alpha,
+            hdr: capabilities.color_space == ColorSpace::Hdr,
             attach: RefCell::new(Some(Box::new(attach))),
             attached: RefCell::new(None),
+            captures: RefCell::new(Vec::new()),
             pending: RefCell::new(PreSpawnQueue::new(pending_capacity)),
             pending_overflow_warned: false,
             events,
             context,
         }
+    }
+
+    /// Reports one event through the host's sink: the composed presenter's
+    /// device-loss recovery reports its errors here, with the same protocol
+    /// events a source's worker uses.
+    pub(crate) fn report(&self, event: RenderEvent) {
+        (self.events)(event);
+    }
+
+    /// Asks the window for one paint. The composed presenter's recovery uses
+    /// it so a pushing or paused source (which may never paint on its own)
+    /// still gets its next rebuild attempt.
+    pub(crate) fn request_redraw(&self) {
+        self.context.redraw();
+    }
+
+    /// Asks the window for one paint after `delay`. The wait runs on its own
+    /// short-lived thread: the window thread is never blocked, and the
+    /// recovery backoff still expires.
+    pub(crate) fn redraw_after(&self, delay: Duration) {
+        let context = self.context.clone();
+        let _ = std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            context.redraw();
+        });
+    }
+
+    /// The viewport's render scale: the multiplier the composed presenter
+    /// applies to its placement size.
+    pub(crate) fn render_scale(&self) -> f32 {
+        self.render_scale.get()
+    }
+
+    /// Whether the granted target is HDR.
+    pub(crate) fn hdr(&self) -> bool {
+        self.hdr
     }
 
     /// Attaches the source's view on the first `draw`: the host adapter's
@@ -230,6 +303,12 @@ impl<S: Renderer> WindowsHost<S> {
     /// Delivers a source-bound message, or queues it for the attach replay
     /// when the first `draw` has not attached the view yet.
     fn deliver(&mut self, message: PreSpawnMessage) {
+        // A capture is the host's to answer, not the view's: hold it until
+        // the next frame arrives, independently of the attach.
+        if let PreSpawnMessage::Capture(command) = message {
+            self.captures.borrow_mut().push(command);
+            return;
+        }
         match self.attached.get_mut() {
             Some(attached) => deliver_message(attached, message),
             None => {
@@ -271,6 +350,12 @@ impl<S: Renderer> WindowsHost<S> {
             state.host = None;
             return;
         };
+        // The adapter can remove a device while operations against it still
+        // succeed. The remove reason is the ground truth, and the composed
+        // presenter takes it after this turn to rebuild its own device.
+        if let Some(cause) = device_removed(&fresh) {
+            state.device_lost = Some(cause);
+        }
         let replaced = state
             .host
             .as_ref()
@@ -299,10 +384,12 @@ impl<S: Renderer> WindowsHost<S> {
     /// the viewport rendered 53 frames a second instead of 60. Opening every
     /// slot the pool carries is what lets a deeper pool actually help here.
     ///
-    /// Returns whether the frame was dropped because its producer fence had
-    /// not been reached; the caller counts that as a skip. Every other return
-    /// is a frame the presenter never had a device for, which the existing
-    /// handshake already reports and retries.
+    /// Returns whether the frame reached the window's snapshot: only
+    /// [`Prepared::Shown`] may be drawn or captured. A frame whose producer
+    /// fence was not reached is released unread and counted as a skip; every
+    /// other outcome is a frame the presenter never had a device for, which
+    /// the existing handshake already reports and retries.
+    #[allow(clippy::too_many_arguments)]
     fn prepare_shared(
         &self,
         dc: &ID2D1DeviceContext,
@@ -312,12 +399,12 @@ impl<S: Renderer> WindowsHost<S> {
         value: u64,
         size: PhysicalSize,
         scale: f32,
-    ) -> bool {
+    ) -> Prepared {
         let Some(host) = state.host.as_ref() else {
             // No device to open, copy or draw on: the pool cannot be consumed
             // here, so the worker should rebuild one once the device is back.
             pool.reject(true);
-            return false;
+            return Prepared::Unavailable;
         };
         if state
             .shared
@@ -332,31 +419,31 @@ impl<S: Renderer> WindowsHost<S> {
             state.stages.adopt.record(adopt_at.elapsed());
         }
         let Some(open) = state.shared.as_mut() else {
-            return false;
+            return Prepared::Unavailable;
         };
         if !Arc::ptr_eq(&open.pool, pool) {
             // A pool the window already refused: its late frames are dropped.
-            return false;
+            return Prepared::Unavailable;
         }
         let current = open
             .snapshot
             .as_ref()
             .is_some_and(|snapshot| snapshot.size == size && snapshot.scale == scale);
         if !current {
-            open.snapshot = make_snapshot(host, dc, size, scale);
+            open.snapshot = make_snapshot(host, dc, size, scale, pool.format(), self.alpha);
             if open.snapshot.is_none() {
                 // Without a snapshot the frame cannot be shown at all: a fresh
                 // pool ends in CPU readback if the window still cannot make
                 // one.
                 pool.reject(true);
-                return false;
+                return Prepared::Unavailable;
             }
         }
         let Some(snapshot) = &open.snapshot else {
-            return false;
+            return Prepared::Unavailable;
         };
         let Some(source) = open.textures.get(slot) else {
-            return false;
+            return Prepared::Unavailable;
         };
         // The copy must see the worker's writes. The producer signals the
         // frame's fence after submitting them, so a delivered frame is
@@ -368,17 +455,23 @@ impl<S: Renderer> WindowsHost<S> {
         // SAFETY: a query on the live shared fence.
         if unsafe { open.produced.GetCompletedValue() } < value {
             if let Err(error) = unsafe { host.ctx4.Signal(&open.consumed, value) } {
+                if let Some(cause) = device_loss(&error) {
+                    state.device_lost = Some(cause);
+                }
                 log::warn!("nsh-render-windows: cannot release a skipped frame: {error}");
             }
             state.stages.wait.record(wait_at.elapsed());
-            return true;
+            return Prepared::FencePending;
         }
         // A satisfied wait is a GPU-side no-op; keeping it states the same
         // ordering the copy relies on without ever blocking.
         if let Err(error) = unsafe { host.ctx4.Wait(&open.produced, value) } {
+            if let Some(cause) = device_loss(&error) {
+                state.device_lost = Some(cause);
+            }
             log::warn!("nsh-render-windows: cannot wait for a shared frame: {error}");
             pool.reject(true);
-            return false;
+            return Prepared::Unavailable;
         }
         // SAFETY: two live RGBA8 textures of the frame's size on the window's
         // device; the shared one is only read here. The copy reports failures
@@ -387,10 +480,13 @@ impl<S: Renderer> WindowsHost<S> {
         // The signal follows the copy in the same submission, so the worker
         // cannot render into the slot before this window stopped reading it.
         if let Err(error) = unsafe { host.ctx4.Signal(&open.consumed, value) } {
+            if let Some(cause) = device_loss(&error) {
+                state.device_lost = Some(cause);
+            }
             log::warn!("nsh-render-windows: cannot release a shared frame: {error}");
         }
         state.stages.wait.record(wait_at.elapsed());
-        false
+        Prepared::Shown
     }
 
     /// Takes the newest delivered frame as `state`'s content at `physical`
@@ -408,7 +504,7 @@ impl<S: Renderer> WindowsHost<S> {
         physical: PhysicalSize,
         scale: f32,
         compositor_blocked: bool,
-    ) {
+    ) -> ConsumeOutcome {
         let resized = (physical, scale.to_bits());
         if state.resized != Some(resized) {
             if let Some(attached) = self.attached.borrow().as_ref() {
@@ -425,11 +521,13 @@ impl<S: Renderer> WindowsHost<S> {
         // release a renderer's backpressure waits on.
         let delivery = self.latest.lock().unwrap_or_else(|e| e.into_inner()).take();
         let Some(delivery) = delivery else {
-            return;
+            return consume_outcome(state);
         };
-        // Whether the frame's own fence had not been reached: it is released
-        // unread and counted below, whatever the compositor was doing.
+        // Whether the frame is ready to be drawn and captured. Only a shared
+        // frame that reached the window's snapshot may be captured: the
+        // previous frame's snapshot is not this frame's pixels.
         let mut not_ready = false;
+        let mut prepared = false;
         match &delivery.frame {
             #[cfg(feature = "readback-frames")]
             Frame::Readback(frame) => {
@@ -444,12 +542,15 @@ impl<S: Renderer> WindowsHost<S> {
                 // pool opened earlier is dead (the worker rebuilt it) and must
                 // not be redrawn.
                 state.shared = None;
-                if let Some(bitmap) = frame_bitmap(dc, frame, scale) {
+                if let Some(bitmap) = frame_bitmap(dc, frame, scale, self.alpha) {
                     state.bitmap = Some(CachedBitmap {
                         bitmap,
                         generation: delivery.generation(),
                     });
                 }
+                // The pixels are in the frame itself, so a capture can
+                // encode them even when the cached bitmap could not be made.
+                prepared = true;
                 let capture = state
                     .capture
                     .take_if(|capture| capture.wants(delivery.serial()));
@@ -458,33 +559,26 @@ impl<S: Renderer> WindowsHost<S> {
                 }
             }
             Frame::Shared(shared) => {
-                // A capture needs pixels and a shared frame has none. A
-                // `readback-frames` build asks the worker for a readback pool;
-                // a production build has no such pool, so a capture run cannot
-                // dump this viewport.
-                if state.capture.is_some() {
-                    if !state.capture_shared_warned {
-                        state.capture_shared_warned = true;
-                        log::warn!(
-                            "nsh-render-windows: a capture needs pixels, but a shared frame \
-                             has none; this build presents zero-copy only"
-                        );
-                    }
-                    #[cfg(feature = "readback-frames")]
-                    shared.pool.reject(false);
-                } else {
-                    // The previous generation's readback bitmap is stale once a
-                    // shared frame arrives.
-                    state.bitmap = None;
-                    not_ready = self.prepare_shared(
-                        dc,
-                        state,
-                        &shared.pool,
-                        shared.slot,
-                        shared.value,
-                        shared.size,
-                        scale,
-                    );
+                // The previous generation's readback bitmap is stale once a
+                // shared frame arrives.
+                state.bitmap = None;
+                // A capture reads the window's own snapshot through a
+                // one-shot staging copy, so a shared frame is captured like
+                // any other: nothing needs a readback pool.
+                match self.prepare_shared(
+                    dc,
+                    state,
+                    &shared.pool,
+                    shared.slot,
+                    shared.value,
+                    shared.size,
+                    scale,
+                ) {
+                    Prepared::Shown => prepared = true,
+                    // The producer had not finished: the slot was released
+                    // unread, which is this turn's skip.
+                    Prepared::FencePending => not_ready = true,
+                    Prepared::Unavailable => {}
                 }
             }
             _ => {}
@@ -500,15 +594,68 @@ impl<S: Renderer> WindowsHost<S> {
             state.present_skipped += 1;
             state.present_skipped_compositor += 1;
         }
+        // A capture is one-shot: it takes the newest frame's pixels while
+        // the window holds them (the snapshot copy for a shared frame, the
+        // readback pixels in a test build) and answers with `captureReady`.
+        // A frame that did not reach the snapshot leaves the request queued:
+        // the next frame answers it, never a stale mismatched one.
+        if prepared && !not_ready {
+            // The `NSH_RENDER_CAPTURE` dump of a shared frame reads the
+            // window's own snapshot through a one-shot staging copy: it is
+            // the exact pixels the window shows and needs no readback pool.
+            if let Frame::Shared(shared) = &delivery.frame
+                && let Some(capture) = state
+                    .capture
+                    .take_if(|capture| capture.wants(delivery.serial()))
+            {
+                let captured = match state.host.as_ref().zip(
+                    state
+                        .shared
+                        .as_ref()
+                        .and_then(|open| open.snapshot.as_ref()),
+                ) {
+                    Some((host, snapshot)) => crate::capture::capture_texture(
+                        host,
+                        &snapshot.texture,
+                        snapshot.size,
+                        shared.pool.format(),
+                        self.alpha,
+                    ),
+                    None => Err(RenderError::invalid(
+                        "capture: the window has no frame snapshot yet",
+                    )),
+                };
+                match captured {
+                    Ok(png) => match std::fs::write(capture.path(), &png) {
+                        Ok(()) => log::info!(
+                            "nsh-render-windows: wrote the frame capture to {}",
+                            capture.path().display()
+                        ),
+                        Err(error) => {
+                            log::warn!("cannot write {}: {error}", capture.path().display())
+                        }
+                    },
+                    Err(error) => log::warn!("{error}"),
+                }
+            }
+            self.take_captures(state, &delivery.frame);
+        }
         // The presenter is the ground truth of how this frame reached the
         // screen: a CPU source's shared frame is the framework's upload, a
         // GPU source's is the shared texture, and a readback build's is the
         // CPU copy.
+        // A shared HDR texture is two bytes per channel; a readback frame is
+        // always RGBA8.
+        let bytes_per_texel = match &delivery.frame {
+            Frame::Shared(shared) => shared.pool.format().bytes_per_texel(),
+            _ => 4,
+        };
         let mut stats = frame_stats(
             &delivery.frame,
             delivery.serial(),
             delivery.generation(),
             delivery.frame.size(),
+            bytes_per_texel,
         );
         // What this window dropped rather than waited for: the present-side
         // policies below, plus the deliveries a newer frame replaced before
@@ -517,7 +664,81 @@ impl<S: Renderer> WindowsHost<S> {
         stats.present_skipped = state.present_skipped + superseded;
         stats.present_skipped_not_ready = state.present_skipped_not_ready;
         stats.present_skipped_compositor = state.present_skipped_compositor;
+        stats.render_scale = self.render_scale.get();
         (self.events)(RenderEvent::Stats(stats));
+        consume_outcome(state)
+    }
+
+    /// Answers every pending capture from the frame the window just took.
+    ///
+    /// A shared frame is captured from the window's own snapshot texture
+    /// through a one-shot staging copy; a test build's readback frame is
+    /// encoded straight from its pixels. Each request gets exactly one
+    /// `captureReady` (written to `path`, or carried as base64 PNG bytes) or
+    /// one `error`.
+    fn take_captures(&self, state: &PresenterState, frame: &Frame) {
+        let commands: Vec<CaptureCommand> = self.captures.borrow_mut().drain(..).collect();
+        for command in commands {
+            let captured = match frame {
+                Frame::Shared(shared) => {
+                    let Some((host, snapshot)) = state.host.as_ref().zip(
+                        state
+                            .shared
+                            .as_ref()
+                            .and_then(|open| open.snapshot.as_ref()),
+                    ) else {
+                        self.report(RenderEvent::Error(RenderError::invalid(
+                            "capture: the window has no frame snapshot yet",
+                        )));
+                        continue;
+                    };
+                    crate::capture::capture_texture(
+                        host,
+                        &snapshot.texture,
+                        snapshot.size,
+                        shared.pool.format(),
+                        self.alpha,
+                    )
+                }
+                #[cfg(feature = "readback-frames")]
+                Frame::Readback(readback) => crate::capture::encode_png(
+                    readback.size.width,
+                    readback.size.height,
+                    &readback.pixels,
+                ),
+                _ => Err(RenderError::unavailable(
+                    "capture: this frame has no pixels to capture",
+                )),
+            };
+            match captured {
+                Ok(png) => {
+                    let size = frame.size();
+                    self.emit_capture(command, size.width, size.height, &png);
+                }
+                Err(error) => self.report(RenderEvent::Error(error)),
+            }
+        }
+    }
+
+    /// Writes a capture to `path` when one was asked for, else carries its
+    /// PNG bytes, and emits the one `captureReady` answer.
+    fn emit_capture(&self, command: CaptureCommand, width: u32, height: u32, png: &[u8]) {
+        let (path, payload) = match &command.path {
+            Some(path) => match std::fs::write(path, png) {
+                Ok(()) => (Some(path.as_str()), None),
+                Err(error) => {
+                    self.report(RenderEvent::Error(RenderError::invalid(format!(
+                        "capture: cannot write {path}: {error}"
+                    ))));
+                    return;
+                }
+            },
+            None => (None, Some(png)),
+        };
+        (self.events)(RenderEvent::Business {
+            name: events::CAPTURE_READY.into(),
+            data: capture_ready_json(command.request_id, width, height, path, payload),
+        });
     }
 
     /// Draws the content `state` holds across `size` points: the readback
@@ -559,6 +780,14 @@ fn deliver_message(attached: &AttachedView, message: PreSpawnMessage) {
         }
         PreSpawnMessage::Continuous(continuous) => attached.view.set_continuous(continuous),
         PreSpawnMessage::FrameRate(rate) => attached.view.set_frame_rate(rate),
+        PreSpawnMessage::RenderScale(scale) => attached
+            .view
+            .set_render_scale(nsh_render_component::control::render_scale(scale)),
+        PreSpawnMessage::Reset => attached.view.reset(),
+        PreSpawnMessage::Recover => attached.view.recover(),
+        // A pre-attach capture is taken by the first presented frame; the
+        // host's queue holds it, not the view.
+        PreSpawnMessage::Capture(_) => {}
     }
 }
 
@@ -584,7 +813,7 @@ impl<S: Renderer> NativeComponent for WindowsHost<S> {
 
     fn visual(&mut self, device: &IDCompositionDesktopDevice) -> Option<IDCompositionVisual2> {
         let capture = self.state.borrow().capture.clone();
-        let composed = ComposedPresenter::new(device, capture)?;
+        let composed = ComposedPresenter::new(device, capture, self.hdr())?;
         let visual = composed.outer.clone();
         *self.composed.borrow_mut() = Some(composed);
         Some(visual)
@@ -627,14 +856,19 @@ impl<S: Renderer> NativeComponent for WindowsHost<S> {
         let mut dpi_y = 0.0;
         // SAFETY: a COM call on the live context through valid out pointers.
         unsafe { dc.GetDpi(&mut dpi_x, &mut dpi_y) };
-        let scale = match dpi_x / 96.0 {
+        let display_scale = match dpi_x / 96.0 {
             scale if scale.is_finite() && scale > 0.0 => scale,
             _ => 1.0,
         };
-        let physical = PhysicalSize::new(
-            (size.0 * scale).round().max(0.0) as u32,
-            (size.1 * scale).round().max(0.0) as u32,
+        let render_scale = self.render_scale.get();
+        let physical = nsh_render_component::control::physical_size(
+            f64::from(size.0),
+            f64::from(size.1),
+            f64::from(display_scale),
+            render_scale,
         );
+        let scale =
+            nsh_render_component::control::effective_scale(f64::from(display_scale), render_scale);
         // The drawn path paints into the window's own surface, whose swap
         // chain is already latency-gated by the platform: this frame is only
         // skipped when the source's own frame was not ready.
@@ -646,6 +880,14 @@ impl<S: Renderer> NativeComponent for WindowsHost<S> {
         match HostProp::parse(name, value) {
             HostProp::Paused(paused) => self.deliver(PreSpawnMessage::Continuous(!paused)),
             HostProp::FrameRate(rate) => self.deliver(PreSpawnMessage::FrameRate(rate)),
+            HostProp::RenderScale(scale) => {
+                self.render_scale
+                    .set(nsh_render_component::control::render_scale(scale));
+                self.deliver(PreSpawnMessage::RenderScale(scale));
+                // The next paint derives the new physical extent; ask the
+                // window for one even if it is otherwise idle.
+                self.context.redraw();
+            }
             HostProp::Unknown => {}
         }
         self.deliver(PreSpawnMessage::Update(RenderUpdate::Prop {
@@ -655,16 +897,60 @@ impl<S: Renderer> NativeComponent for WindowsHost<S> {
     }
 
     fn command(&mut self, name: &str, args: &JsonValue) {
+        // The protocol's own commands are the host's to interpret; a
+        // capture waits for the next frame, a reset/recover reaches the
+        // view's control channel.
+        match name {
+            commands::RESET => {
+                self.deliver(PreSpawnMessage::Reset);
+                return;
+            }
+            commands::RECOVER => {
+                // An explicit recovery grants a fresh rebuild budget, so a
+                // viewport whose previous episode exhausted it can try
+                // again, and the window paints so the retry runs.
+                if let Some(composed) = self.composed.borrow_mut().as_mut() {
+                    composed.recover();
+                }
+                self.deliver(PreSpawnMessage::Recover);
+                self.context.redraw();
+                return;
+            }
+            commands::CAPTURE => {
+                match CaptureCommand::parse(args) {
+                    Ok(command) => {
+                        self.captures.borrow_mut().push(command);
+                        // A ready or paused viewport may not paint on its
+                        // own: ask for the frame the capture waits on. The
+                        // redraw wakes the window; requesting a frame marks
+                        // an on-demand source dirty so it produces one.
+                        if let Some(attached) = self.attached.borrow().as_ref() {
+                            attached.view.request_frame();
+                        }
+                        self.context.redraw();
+                    }
+                    Err(error) => self.report(RenderEvent::Error(error)),
+                }
+                return;
+            }
+            _ => {}
+        }
         // The host's mouse events reach the view tree, not a native
         // component (`ComponentItem::hit` leaves them to the view), so the
         // TSX side forwards them back as one `pointer` command per event
         // and this converts them into the update channel's input protocol.
         if name == "pointer" {
-            let updates = self.pointer.borrow_mut().updates(args);
-            for input in updates {
-                self.deliver(PreSpawnMessage::Update(RenderUpdate::Input(
-                    RenderInput::Pointer(input),
-                )));
+            let inputs = self.pointer.borrow_mut().updates(args);
+            for input in inputs {
+                self.deliver(PreSpawnMessage::Update(RenderUpdate::Input(input)));
+            }
+            return;
+        }
+        // Keyboard, text, focus and pinch travel as commands from the TSX
+        // side too; the shared keymap turns them into the contract's input.
+        if keymap::handles(name) {
+            if let Some(input) = keymap::update(name, args) {
+                self.deliver(PreSpawnMessage::Update(RenderUpdate::Input(input)));
             }
             return;
         }
@@ -707,6 +993,15 @@ impl<S: Renderer> NativeComponent for WindowsHost<S> {
     }
 }
 
+/// Takes the device-loss cause one consume turn saw, leaving the state
+/// healthy for the next turn.
+fn consume_outcome(state: &mut PresenterState) -> ConsumeOutcome {
+    match state.device_lost.take() {
+        Some(cause) => ConsumeOutcome::DeviceLost(cause),
+        None => ConsumeOutcome::Healthy,
+    }
+}
+
 /// The statistics one presented frame reports: the ground truth of the
 /// presentation path, which a capability cannot express.
 pub(crate) fn frame_stats(
@@ -714,12 +1009,15 @@ pub(crate) fn frame_stats(
     serial: u64,
     generation: u64,
     size: PhysicalSize,
+    bytes_per_texel: u32,
 ) -> RenderStats {
     let mut stats = RenderStats {
         displayed: serial,
         generation,
         target: size,
-        target_bytes: u64::from(size.width) * u64::from(size.height) * 4,
+        target_bytes: u64::from(size.width)
+            * u64::from(size.height)
+            * u64::from(bytes_per_texel.max(1)),
         ..RenderStats::default()
     };
     match frame {
@@ -775,7 +1073,7 @@ mod tests {
     #[test]
     fn a_gpu_shared_frame_reports_shared_texture_and_no_readback() {
         let size = PhysicalSize::new(4, 2);
-        let stats = frame_stats(&shared_frame(size, false), 5, 2, size);
+        let stats = frame_stats(&shared_frame(size, false), 5, 2, size, 4);
         assert_eq!(stats.present_mode, PresentMode::SharedTexture);
         assert_eq!(stats.readback_bytes, 0);
         assert_eq!(stats.target_bytes, 4 * 2 * 4);
@@ -784,7 +1082,7 @@ mod tests {
     #[test]
     fn a_cpu_source_shared_frame_reports_the_frameworks_upload() {
         let size = PhysicalSize::new(4, 2);
-        let stats = frame_stats(&shared_frame(size, true), 1, 0, size);
+        let stats = frame_stats(&shared_frame(size, true), 1, 0, size, 4);
         assert_eq!(stats.present_mode, PresentMode::Upload);
         assert_eq!(stats.readback_bytes, 4 * 2 * 4);
     }

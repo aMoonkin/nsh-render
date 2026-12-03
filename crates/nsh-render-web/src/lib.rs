@@ -30,21 +30,27 @@
 //!
 //! The runtime, the presenter and the component registry exist only on
 //! WebAssembly, like NSH's other platform crates off their targets. The
-//! shared [`WebOptions`] compiles everywhere, so construction options and
-//! their validation are tested on the host.
+//! shared [`WebOptions`] and the PNG encoder ([`png_bytes`],
+//! [`png_bytes_with_alpha`]) compile everywhere, so construction options and
+//! the alpha and extent rules are tested on the host.
 
+mod borrow;
 #[cfg(target_arch = "wasm32")]
 mod components;
 mod options;
+mod png;
 #[cfg(target_arch = "wasm32")]
 mod presenter;
+mod recovery;
 #[cfg(all(target_arch = "wasm32", feature = "renderer"))]
 mod runtime;
 
 #[cfg(target_arch = "wasm32")]
 pub use components::{Components, HostFrame, RenderHost};
 pub use options::WebOptions;
+pub use png::{png_bytes, png_bytes_with_alpha};
 #[cfg(target_arch = "wasm32")]
-pub use presenter::{PresentedFrame, WebPresenter, WebSurface, png_bytes};
+pub use presenter::{PresentedFrame, WebPresenter, WebSurface};
+pub use recovery::RecoveryOptions;
 #[cfg(all(target_arch = "wasm32", feature = "renderer"))]
-pub use runtime::{TARGET_FORMAT, WebHandle, WebScene, WebSceneRuntime};
+pub use runtime::{PlainWebScene, TARGET_FORMAT, WebHandle, WebScene, WebSceneRuntime};

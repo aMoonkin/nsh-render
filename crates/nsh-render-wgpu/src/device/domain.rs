@@ -1,19 +1,16 @@
 //! The shared device domain: identity, state and lifecycle.
 
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc, Condvar, Mutex, OnceLock,
+    atomic::{AtomicU64, Ordering},
 };
 
 use nsh_render_core::{FrameFormat, RenderError, SourceCapabilities};
 
 use crate::capabilities::{self, TargetCapabilities};
-use crate::clock::{DomainClock, FrameRateListener};
+use crate::clock::{DomainClock, FrameRateListener, WakeListener};
 use crate::device::adapter::{self, AdapterLuid};
-use crate::device::cache::ResourceCache;
+use crate::device::cache::{ResourceCache, ResourceLoader};
 use crate::device::context::WgpuContext;
 use crate::device::lock;
 use crate::device::loss::LostNotice;
@@ -39,15 +36,16 @@ pub(crate) struct DomainInner {
     /// domain registered before any window exists still lands its device on
     /// the host's GPU. `WgpuOptions::adapter`, when set, wins over this.
     pub(crate) adapter_pin: Mutex<Option<AdapterLuid>>,
-    /// The final-target capabilities granted for `options.target`, resolved
-    /// once at creation.
-    pub(crate) capabilities: TargetCapabilities,
-    /// Why each requested target capability was downgraded, in the stable
-    /// order `capabilities::resolve` reports them.
-    pub(crate) downgrades: Vec<&'static str>,
+    /// The final-target capabilities granted for `options.target`: resolved
+    /// provisionally at creation and re-resolved from the adapter's real
+    /// formats before the first device is handed out.
+    pub(crate) grant: Mutex<CapabilityGrant>,
     pub(crate) state: Mutex<DomainState>,
     pub(crate) ready: Condvar,
     pub(crate) resources: Mutex<ResourceCache>,
+    /// The bounded pool that builds async resources. Started lazily on the
+    /// first `shared_resource_async` request.
+    pub(crate) loader: OnceLock<ResourceLoader>,
     /// Bumped on every successful device creation; the first device is 1.
     pub(crate) generation: AtomicU64,
     /// The highest generation whose device reported itself lost (0: none).
@@ -59,6 +57,10 @@ pub(crate) struct DomainInner {
     /// Called after the highest frame-rate cap among visible viewports
     /// changes, so the platform's clocks can re-arm their display links.
     pub(crate) rate_listeners: Mutex<Vec<(u64, FrameRateListener)>>,
+    /// Called when the domain goes from having no viewport that needs a
+    /// tick to having one, so a platform clock that paused its display link
+    /// for an idle domain resumes it without waiting for the next vsync.
+    pub(crate) wake_listeners: Mutex<Vec<(u64, WakeListener)>>,
 }
 
 pub(crate) enum DomainState {
@@ -76,7 +78,16 @@ pub(crate) struct SharedDevice {
     /// The LUID of the adapter this device runs on (Windows only; `None`
     /// elsewhere and for a non-D3D12 device).
     pub(crate) adapter_luid: Option<AdapterLuid>,
+    /// The target formats and sample counts the adapter can render.
+    pub(crate) support: capabilities::TargetSupport,
     pub(crate) generation: u64,
+}
+
+/// The capabilities a domain grants, and why each requested one was
+/// downgraded.
+pub(crate) struct CapabilityGrant {
+    pub(crate) capabilities: TargetCapabilities,
+    pub(crate) downgrades: Vec<&'static str>,
 }
 
 impl WgpuDeviceDomain {
@@ -86,26 +97,33 @@ impl WgpuDeviceDomain {
         let id = NEXT_ID
             .get_or_init(|| std::sync::atomic::AtomicU64::new(1))
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Before an adapter exists, resolve against what the platform's
+        // presenters declare; `acquire` re-resolves from the real adapter.
         let (capabilities, downgrades) = capabilities::resolve(
             options.target,
             options.max_side,
-            capabilities::platform_format(),
+            capabilities::TargetSupport::platform(),
         );
+        let memory_budget = options.memory_budget;
         Self {
             inner: Arc::new(DomainInner {
                 id,
                 options,
                 adapter_pin: Mutex::new(None),
-                capabilities,
-                downgrades,
+                grant: Mutex::new(CapabilityGrant {
+                    capabilities,
+                    downgrades,
+                }),
                 state: Mutex::new(DomainState::Empty),
                 ready: Condvar::new(),
-                resources: Mutex::new(HashMap::new()),
+                resources: Mutex::new(ResourceCache::new(memory_budget)),
+                loader: OnceLock::new(),
                 generation: AtomicU64::new(0),
                 lost_generation: AtomicU64::new(0),
                 lost_details: Mutex::new(None),
                 clock: Mutex::new(DomainClock::default()),
                 rate_listeners: Mutex::new(Vec::new()),
+                wake_listeners: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -153,9 +171,11 @@ impl WgpuDeviceDomain {
         platform_capabilities()
             .with_format(match granted.format {
                 wgpu::TextureFormat::Bgra8Unorm => FrameFormat::Bgra8,
+                wgpu::TextureFormat::Rgba16Float => FrameFormat::Rgba16Float,
                 _ => FrameFormat::Rgba8,
             })
             .with_color_space(granted.color_space)
+            .with_alpha(granted.alpha)
     }
 
     /// Pins the domain's device to the host window's adapter; returns the
@@ -197,23 +217,25 @@ impl WgpuDeviceDomain {
         self.inner.generation.load(Ordering::Acquire)
     }
 
-    /// The final-target capabilities this domain grants, resolved once from
-    /// `WgpuOptions::target` at creation.
+    /// The final-target capabilities this domain grants for
+    /// `WgpuOptions::target`. Before the first device the answer is the
+    /// platform's declaration; once an adapter exists it is the adapter's
+    /// real answer.
     pub fn capabilities(&self) -> TargetCapabilities {
-        self.inner.capabilities
+        lock(&self.inner.grant).capabilities
     }
 
     /// Why each requested target capability was downgraded (empty: the
     /// preference was granted in full), in the stable order
     /// `capabilities::resolve` reports them.
-    pub fn target_downgrades(&self) -> &[&'static str] {
-        &self.inner.downgrades
+    pub fn target_downgrades(&self) -> Vec<&'static str> {
+        lock(&self.inner.grant).downgrades.clone()
     }
 
-    /// The final target format: the granted capabilities' format, which is
-    /// the platform's presentation format.
+    /// The final target format: the granted capabilities' format, the
+    /// platform's SDR presentation format or its HDR half-float target.
     pub fn target_format(&self) -> wgpu::TextureFormat {
-        self.inner.capabilities.format
+        lock(&self.inner.grant).capabilities.format
     }
 
     /// Returns a context for the domain's current device, replacing the
@@ -275,6 +297,18 @@ impl WgpuDeviceDomain {
         let mut state = lock(&self.inner.state);
         match created {
             Ok(mut shared) => {
+                // The adapter exists now: resolve the preference against
+                // what it can really render. The worker reports any gap as
+                // one `targetChanged` after this first establish.
+                let (capabilities, downgrades) = capabilities::resolve(
+                    self.inner.options.target,
+                    self.inner.options.max_side,
+                    shared.support,
+                );
+                *lock(&self.inner.grant) = CapabilityGrant {
+                    capabilities,
+                    downgrades,
+                };
                 let generation = self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
                 shared.generation = generation;
                 // wgpu fires this callback from `Device::poll` once the
@@ -302,7 +336,7 @@ impl WgpuDeviceDomain {
                         }
                     });
                 // Entries from older generations belong to dead devices.
-                lock(&self.inner.resources).retain(|_, (cached, _)| *cached == generation);
+                lock(&self.inner.resources).retain_generation(generation);
                 *state = DomainState::Ready(shared.clone());
                 self.inner.ready.notify_all();
                 // A new generation exists: hidden workers holding an older
@@ -335,6 +369,7 @@ impl WgpuDeviceDomain {
             domain: self.clone(),
             event_sink,
             scale_factor: Arc::new(std::sync::atomic::AtomicU32::new(1.0_f32.to_bits())),
+            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 }

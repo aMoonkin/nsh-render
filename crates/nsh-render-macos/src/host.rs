@@ -9,24 +9,75 @@ use nsh_platform_macos::{
         DefinedClass, MainThreadMarker, MainThreadOnly, msg_send,
         rc::{Retained, Weak},
     },
-    objc2_app_kit::NSView,
+    objc2_app_kit::{NSTouchTypeMask, NSView},
 };
 use nsh_render_component::{CaptureRequest, HostProp, forward_event, gated_frame_sink};
 use nsh_render_core::{
-    AttachedView, FrameDelivery, FrameOutlet, RenderUpdate, Renderer, ViewBinding,
+    AlphaMode, AttachedView, ColorSpace, Frame, FrameDelivery, FrameOutlet, RenderEvent,
+    RenderUpdate, Renderer, ViewBinding,
+    protocol::{CaptureCommand, commands},
 };
-use objc2_core_foundation::CGRect;
-use objc2_quartz_core::kCAGravityResize;
+use objc2_core_foundation::{CFRetained, CGRect};
+use objc2_io_surface::IOSurfaceRef;
+use objc2_quartz_core::{CADynamicRangeHigh, CADynamicRangeStandard, kCAGravityResize};
 use serde_json::Value as JsonValue;
 
 use crate::clock;
+use crate::mailbox::CoalescingMailbox;
 use crate::presenter::MainThreadPresenter;
-use crate::view::{NativeRenderView, NativeRenderViewIvars, extent};
+use crate::view::{NativeRenderView, NativeRenderViewIvars, extent, resize};
+
+/// One delivery queued for the main queue, with the surface it shows kept
+/// alive for as long as the delivery exists.
+struct QueuedDelivery {
+    delivery: FrameDelivery,
+    /// Dropped after the delivery, so the surface outlives the presentation.
+    _retained: Option<RetainedSurface>,
+}
+
+/// An IOSurface retained by the host before a delivery is queued.
+///
+/// The producer keeps its surface alive across `frame_sink`, but a resize
+/// or a device recovery may drop the target pool while this delivery is
+/// still on the main queue. Retaining the surface here — before
+/// `frame_sink` returns — makes that drop harmless: the queued frame's
+/// surface stays valid until the delivery is presented or discarded.
+struct RetainedSurface {
+    /// Held only for its release on drop: the surface must outlive the
+    /// queued delivery, nothing reads it in between.
+    _surface: CFRetained<IOSurfaceRef>,
+}
+
+// SAFETY: an IOSurface is reference counted and `CFRetain`/`CFRelease` are
+// thread-safe. The raw pointer is only handed to the layer on the main
+// queue; moving the retained reference between threads changes nothing
+// about the surface's lifetime.
+unsafe impl Send for RetainedSurface {}
+// SAFETY: the same reasoning: shared access only reads the retained pointer.
+unsafe impl Sync for RetainedSurface {}
+
+impl RetainedSurface {
+    /// Retains the frame's surface, when it carries one.
+    fn of(frame: &Frame) -> Option<Self> {
+        let Frame::Surface(surface) = frame else {
+            return None;
+        };
+        // SAFETY: the producer kept the surface alive for the present call
+        // that is in progress; retaining it now keeps it alive past the
+        // producer's own release, however long the delivery is queued.
+        Some(Self {
+            _surface: unsafe { CFRetained::retain(surface.as_ptr().cast::<IOSurfaceRef>()) },
+        })
+    }
+}
 
 pub(crate) struct MacHost {
     view: Retained<NativeRenderView>,
     attached: AttachedView,
     presenter: MainThreadPresenter,
+    /// Queued frames waiting for the main queue; drained on drop, so a
+    /// torn-down component releases every delivery (and its slot) at once.
+    mailbox: Arc<CoalescingMailbox<QueuedDelivery>>,
 }
 
 impl MacHost {
@@ -37,29 +88,70 @@ impl MacHost {
             msg_send![super(NativeRenderView::alloc(mtm).set_ivars(NativeRenderViewIvars::default())), initWithFrame: CGRect::ZERO]
         };
         view.setWantsLayer(true);
+        // A trackpad reports its indirect touches to the view; each contact
+        // becomes a touch pointer through `touches*WithEvent:`.
+        view.setAllowedTouchTypes(NSTouchTypeMask::Indirect);
+        // The source's granted presentation decides how the layer
+        // composites: an opaque viewport lets the window server skip what
+        // is behind it, a premultiplied one composites over it, and an HDR
+        // target asks the layer for extended-range content so its values
+        // reach the display unmapped.
+        let capabilities = source.capabilities();
         if let Some(layer) = view.layer() {
             // SAFETY: an immutable Core Animation constant.
             layer.setContentsGravity(unsafe { kCAGravityResize });
+            layer.setOpaque(capabilities.alpha == AlphaMode::Opaque);
+            // SAFETY: the dynamic-range constants are immutable Core
+            // Animation values.
+            let dynamic_range = unsafe {
+                if capabilities.color_space == ColorSpace::Hdr {
+                    CADynamicRangeHigh
+                } else {
+                    CADynamicRangeStandard
+                }
+            };
+            layer.setPreferredDynamicRange(dynamic_range);
         }
 
         let event_sink = forward_event({
             let context = context.clone();
             move |name, data| context.emit(name, data)
         });
-        let presenter = MainThreadPresenter::new(&view, event_sink.clone());
-        let frame_sink = gated_frame_sink(presenter.alive.clone(), {
-            let presenter = presenter.clone();
-            move |delivery: FrameDelivery| {
-                // A driven source renders inside the display link's tick, on
-                // the main thread already: hopping through the main queue
-                // from there aborts the process (`dispatch_sync` onto a
-                // queue the caller owns). Present in place instead.
-                if presenter.on_main_thread() {
-                    presenter.clone().present(delivery);
-                    return;
-                }
+        // A worker-backed source reports its own statistics once per
+        // presented frame; only a source that says it does not depends on
+        // the presenter for them. Emitting from both paths is the
+        // duplicate the worker used to pay three times per frame.
+        let reports_stats = !source.reports_frame_stats();
+        let presenter = MainThreadPresenter::new(
+            &view,
+            event_sink.clone(),
+            reports_stats,
+            capabilities.format.bytes_per_texel(),
+        );
+        // The worker posts the newest frame and returns at once; the main
+        // queue drains it. A synchronous hop would block the worker (and
+        // abort when the caller already owns the main queue).
+        let mailbox = CoalescingMailbox::new(
+            {
                 let presenter = presenter.clone();
-                DispatchQueue::main().exec_sync(move || presenter.present(delivery));
+                move |queued: QueuedDelivery| presenter.clone().present(queued.delivery)
+            },
+            |mailbox| {
+                let mailbox = mailbox.clone();
+                DispatchQueue::main().exec_async(move || mailbox.flush());
+            },
+        );
+        let frame_sink = gated_frame_sink(presenter.alive.clone(), {
+            let mailbox = mailbox.clone();
+            move |delivery: FrameDelivery| {
+                // Retain the surface before returning, so a pool rebuild
+                // on resize or device loss can never free a surface whose
+                // delivery is still queued.
+                let retained = RetainedSurface::of(&delivery.frame);
+                mailbox.post(QueuedDelivery {
+                    delivery,
+                    _retained: retained,
+                });
             }
         });
         let (size, scale) = extent(&view);
@@ -88,6 +180,7 @@ impl MacHost {
             view,
             attached,
             presenter,
+            mailbox,
         }
     }
 }
@@ -95,6 +188,10 @@ impl MacHost {
 impl Drop for MacHost {
     fn drop(&mut self) {
         self.presenter.alive.store(false, Ordering::Release);
+        // A frame still queued for the main queue is dropped, not
+        // presented: its surface retention and its target slot are
+        // released with it.
+        self.mailbox.shutdown();
         // The clock goes first: no link fires and no notification reaches
         // the view after this.
         self.view.ivars().clock.replace(None);
@@ -114,6 +211,13 @@ impl NativeComponent for MacHost {
         match HostProp::parse(name, value) {
             HostProp::Paused(paused) => self.attached.view.set_continuous(!paused),
             HostProp::FrameRate(rate) => self.attached.view.set_frame_rate(rate),
+            HostProp::RenderScale(scale) => {
+                self.view
+                    .ivars()
+                    .render_scale
+                    .set(nsh_render_component::control::render_scale(scale));
+                resize(&self.view);
+            }
             HostProp::Unknown => {}
         }
         self.update(RenderUpdate::Prop {
@@ -123,6 +227,35 @@ impl NativeComponent for MacHost {
     }
 
     fn command(&mut self, name: &str, args: &JsonValue) {
+        // The protocol's own commands are the host's: a reset/recover
+        // reaches the view's control channel, a capture waits for the next
+        // presented frame.
+        match name {
+            commands::RESET => {
+                self.attached.view.reset();
+                return;
+            }
+            commands::RECOVER => {
+                self.attached.view.recover();
+                return;
+            }
+            commands::CAPTURE => {
+                match CaptureCommand::parse(args) {
+                    Ok(command) => {
+                        self.presenter.request_capture(command);
+                        // A clean or paused viewport would never present the
+                        // frame the request waits for. Asking the source for
+                        // a frame marks it dirty (a control signal, never a
+                        // blocking wait), so the capture answers on the next
+                        // presented frame however idle the viewport was.
+                        self.attached.view.request_frame();
+                    }
+                    Err(error) => self.presenter.report(RenderEvent::Error(error)),
+                }
+                return;
+            }
+            _ => {}
+        }
         self.update(RenderUpdate::Command {
             name: name.into(),
             args: args.clone(),

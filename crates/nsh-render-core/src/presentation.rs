@@ -37,6 +37,27 @@ pub enum FrameFormat {
     Rgba8,
     /// One byte per channel, blue first: the Apple presentation layout.
     Bgra8,
+    /// Half-float per channel, red first: the HDR presentation layout.
+    Rgba16Float,
+}
+
+impl FrameFormat {
+    /// The label the wire protocol carries.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rgba8 => "rgba8",
+            Self::Bgra8 => "bgra8",
+            Self::Rgba16Float => "rgba16f",
+        }
+    }
+
+    /// The bytes one texel of this format occupies.
+    pub fn bytes_per_texel(self) -> u32 {
+        match self {
+            Self::Rgba8 | Self::Bgra8 => 4,
+            Self::Rgba16Float => 8,
+        }
+    }
 }
 
 /// The color space of the final target's texels.
@@ -48,6 +69,8 @@ pub enum ColorSpace {
     Srgb,
     /// Linear values shown without conversion.
     Linear,
+    /// Extended linear sRGB: HDR values reach the display unchanged.
+    Hdr,
 }
 
 impl ColorSpace {
@@ -56,6 +79,7 @@ impl ColorSpace {
         match self {
             Self::Srgb => "srgb",
             Self::Linear => "linear",
+            Self::Hdr => "hdr",
         }
     }
 }

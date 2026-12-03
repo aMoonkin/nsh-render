@@ -12,7 +12,7 @@ use nsh_render_core::{
 };
 use nsh_render_runtime::{RenderOptions, Runtime as _, RuntimeSource, ViewHandle};
 use nsh_render_scene::{
-    DrawId, Frame as DrawFrame, Material, Mesh, PickId, PickResult, Scene, Shading, View,
+    DrawId, Frame as DrawFrame, Material, Mesh, PickId, PickKind, PickResult, Scene, Shading, View,
 };
 
 use super::{CpuHandle, CpuRuntime};
@@ -179,7 +179,13 @@ fn a_pick_on_a_draw_answers_the_id_the_draw_got() {
         [PickResult {
             id: PickId(0),
             position: [160.0, 120.0],
+            kind: PickKind::Point,
             draw: Some(draws[0]),
+            draws: Vec::new(),
+            depth: None,
+            normal: None,
+            uv: None,
+            camera_generation: None,
         }],
         "the first frame's first pick is id 0"
     );

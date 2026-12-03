@@ -105,16 +105,23 @@ impl Rig {
             .collect()
     }
 
-    /// Sends one clock tick and waits until the worker took it: the
-    /// next tick reaches a worker that already applied this one, so the
-    /// per-tick assertions below never depend on how fast the machine
-    /// is, and no tick is folded into an unprocessed one.
+    /// Sends one clock tick and — when the worker has demand — waits until
+    /// it took it: the next tick reaches a worker that already applied
+    /// this one, so the per-tick assertions below never depend on how fast
+    /// the machine is, and no tick is folded into an unprocessed one.
+    ///
+    /// A clean viewport is filtered out by [`WgpuDeviceDomain::tick`], so
+    /// there is no turn to wait for: that is the pause-when-clean behavior,
+    /// and the injected clock observes it exactly as the display link does.
     fn tick(&self, now: f64) {
         let before = self.handle.progress();
+        let needed = self.domain.needs_tick();
         self.domain.tick(now, 1.0 / 120.0);
-        wait_for("the worker to take the tick", || {
-            self.handle.progress() > before
-        });
+        if needed {
+            wait_for("the worker to take the tick", || {
+                self.handle.progress() > before
+            });
+        }
     }
 
     fn shutdown(&self) {
@@ -202,8 +209,9 @@ fn settled(rig: &Rig) -> RenderStats {
 fn stats_report_the_presenter_and_the_pool() {
     let rig = spawn_rig(WgpuOptions::default());
     settled(&rig);
-    // The first frame's submit-time snapshot counts its own slot in
-    // flight; the later display-time one already freed it.
+    // The presented frame's snapshot is taken at its completion, with its
+    // own slot still counted in flight: one authoritative report per
+    // frame.
     let stats = rig
         .observed
         .stats
@@ -212,7 +220,7 @@ fn stats_report_the_presenter_and_the_pool() {
         .iter()
         .copied()
         .find(|stats| stats.pool_in_flight > 0)
-        .expect("the submit-time snapshot reports its slot in flight");
+        .expect("the display snapshot reports its slot in flight");
     // On Apple the Metal device presents IOSurfaces; anything else is
     // the CPU readback — never mistaken for zero-copy either way.
     #[cfg(target_vendor = "apple")]
@@ -284,7 +292,9 @@ fn stats_measure_update_encode_and_present() {
 fn on_demand_renders_only_dirty_ticks_and_once_per_tick() {
     let rig = spawn_rig(WgpuOptions::default());
     let settled = settled(&rig);
-    // Ticks alone render nothing once the worker is clean.
+    // Ticks alone render nothing once the worker is clean — and the clean
+    // worker is not even sent them.
+    wait_for("the viewport to settle clean", || !rig.domain.needs_tick());
     rig.tick(10.0);
     rig.tick(11.0);
     assert_eq!(
@@ -314,8 +324,10 @@ fn on_demand_renders_only_dirty_ticks_and_once_per_tick() {
     rig.tick(14.0);
     thread::sleep(Duration::from_millis(30));
     assert_eq!(rig.frames().len(), 3, "at most one frame per dirty tick");
-    let stats = wait_stats(&rig, settled.ticks + 5);
-    assert_eq!(stats.ticks, settled.ticks + 5);
+    // Only the two dirty ticks reached the worker: the clean ticks at 10,
+    // 11 and 14 were filtered out before the worker's channel.
+    let stats = wait_stats(&rig, settled.ticks + 2);
+    assert_eq!(stats.ticks, settled.ticks + 2);
     assert!(stats.rendered >= 3);
     rig.shutdown();
 }
@@ -469,7 +481,9 @@ fn several_links_callbacks_in_one_vsync_fan_out_once_with_one_timestamp() {
     let settled_first = settled(&first);
     let settled_second = settled(&second);
     // Two display links reporting the same vsync (one timestamp) are
-    // one tick; a stale callback (an older timestamp) is dropped too.
+    // one tick; a stale callback (an older timestamp) is dropped too. Both
+    // viewports are clean, so none of these reach a worker at all.
+    wait_for("both viewports clean", || !domain.needs_tick());
     domain.tick(42.0, 1.0 / 60.0);
     domain.tick(42.0, 1.0 / 60.0);
     domain.tick(41.0, 1.0 / 60.0);
@@ -487,16 +501,18 @@ fn several_links_callbacks_in_one_vsync_fan_out_once_with_one_timestamp() {
     wait_for("both viewports' frames", || {
         first.frames().len() >= 2 && second.frames().len() >= 2
     });
-    let first_stats = wait_stats(&first, settled_first.ticks + 2);
-    let second_stats = wait_stats(&second, settled_second.ticks + 2);
+    // Only the 43.0 vsync reached them (the clean 42.0 callbacks were
+    // filtered): one tick each, fanned out once.
+    let first_stats = wait_stats(&first, settled_first.ticks + 1);
+    let second_stats = wait_stats(&second, settled_second.ticks + 1);
     assert_eq!(
         first_stats.ticks,
-        settled_first.ticks + 2,
+        settled_first.ticks + 1,
         "{first_stats:?}"
     );
     assert_eq!(
         second_stats.ticks,
-        settled_second.ticks + 2,
+        settled_second.ticks + 1,
         "{second_stats:?}"
     );
     assert_eq!(first_stats.tick_timestamp, 43.0);
@@ -555,6 +571,31 @@ fn spawn_rig_on(domain: &WgpuDeviceDomain) -> Rig {
         dropped,
         handle,
     }
+}
+
+#[test]
+fn a_shut_down_viewport_leaves_the_clock_and_the_rate_aggregate() {
+    let rig = spawn_rig(WgpuOptions::default());
+    rig.handle.set_frame_rate(Some(90));
+    assert_eq!(rig.domain.max_frame_rate(), Some(90));
+    let changes = Arc::new(AtomicUsize::new(0));
+    let listener = {
+        let changes = changes.clone();
+        Arc::new(move || {
+            changes.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    let listener_id = rig.domain.add_frame_rate_listener(listener);
+    let before = changes.load(Ordering::SeqCst);
+    rig.shutdown();
+    // The closed viewport no longer votes on the aggregate cap, and the
+    // platform's listener learns about the recomputation.
+    assert_eq!(rig.domain.max_frame_rate(), None);
+    assert!(!rig.domain.needs_tick());
+    wait_for("the rate listener", || {
+        changes.load(Ordering::SeqCst) > before
+    });
+    rig.domain.remove_frame_rate_listener(listener_id);
 }
 
 #[test]

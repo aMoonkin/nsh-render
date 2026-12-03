@@ -7,22 +7,27 @@
 
 use nsh_render_core::{MAX_TARGET_SLOTS, MIN_TARGET_SLOTS, RenderError, TARGET_SLOTS};
 
+use crate::recovery::RecoveryOptions;
+
 /// Construction options for the web scene runtime.
 ///
 /// Not linked: `WebSceneRuntime` only exists for wasm32 with the `renderer`
 /// feature, so a link to it would break the host documentation build.
 ///
-/// One value so far: the frame pool's depth. The default, [`TARGET_SLOTS`],
-/// keeps every existing caller at the contract's depth.
+/// The frame pool's depth and the device-recovery bounds. The defaults,
+/// [`TARGET_SLOTS`] and [`RecoveryOptions::default`], keep every existing
+/// caller at the contract's depth and the native backend's recovery policy.
 #[derive(Debug, Clone, Copy)]
 pub struct WebOptions {
     slots: usize,
+    recovery: RecoveryOptions,
 }
 
 impl Default for WebOptions {
     fn default() -> Self {
         Self {
             slots: TARGET_SLOTS,
+            recovery: RecoveryOptions::default(),
         }
     }
 }
@@ -54,6 +59,17 @@ impl WebOptions {
     /// The frame-pool depth the runtime builds, in target slots.
     pub fn slots(&self) -> usize {
         self.slots
+    }
+
+    /// Sets the device-recovery bounds a lost WebGPU device retries under.
+    pub fn with_recovery(mut self, recovery: RecoveryOptions) -> Self {
+        self.recovery = recovery;
+        self
+    }
+
+    /// The device-recovery bounds the runtime uses.
+    pub fn recovery(&self) -> RecoveryOptions {
+        self.recovery
     }
 
     /// Builds one worker's slot vector at the configured depth: every view
@@ -103,6 +119,19 @@ mod tests {
     #[test]
     fn the_depth_defaults_to_the_contract_constant() {
         assert_eq!(WebOptions::default().slots(), TARGET_SLOTS);
+    }
+
+    #[test]
+    fn the_recovery_bounds_default_and_can_be_replaced() {
+        assert_eq!(WebOptions::default().recovery(), RecoveryOptions::default());
+        let recovery = RecoveryOptions {
+            max_attempts: 9,
+            ..RecoveryOptions::default()
+        };
+        assert_eq!(
+            WebOptions::default().with_recovery(recovery).recovery(),
+            recovery
+        );
     }
 
     #[test]

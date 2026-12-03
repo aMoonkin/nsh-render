@@ -421,8 +421,8 @@ impl Scene {
             self.camera.reset();
             self.emit(EVENT_CAMERA_CHANGE, self.camera.event());
         }
-        match update.input().copied() {
-            Some(RenderInput::Pointer(pointer)) => self.on_pointer(&pointer),
+        match update.input() {
+            Some(RenderInput::Pointer(pointer)) => self.on_pointer(pointer),
             Some(RenderInput::Scroll { delta, .. }) => {
                 self.camera.distance *= (-delta[1] * 0.012).exp();
                 self.camera.update();

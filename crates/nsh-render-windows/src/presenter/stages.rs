@@ -26,12 +26,32 @@ use std::{
 /// How long one diagnostic window lasts.
 const WINDOW: Duration = Duration::from_secs(1);
 
-/// One stage's running average and worst case within a diagnostic window.
-#[derive(Default)]
+/// How many samples one stage keeps: more than a second of frames at any
+/// refresh rate, and bounded so the ring never allocates.
+const SAMPLE_CAPACITY: usize = 512;
+
+/// One stage's running average, worst case and bounded sample ring within a
+/// diagnostic window.
 pub(crate) struct Phase {
     count: u64,
     total: Duration,
     max: Duration,
+    samples: [u32; SAMPLE_CAPACITY],
+    next: usize,
+    stored: usize,
+}
+
+impl Default for Phase {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            total: Duration::ZERO,
+            max: Duration::ZERO,
+            samples: [0; SAMPLE_CAPACITY],
+            next: 0,
+            stored: 0,
+        }
+    }
 }
 
 impl Phase {
@@ -39,29 +59,56 @@ impl Phase {
         self.count += 1;
         self.total += elapsed;
         self.max = self.max.max(elapsed);
+        self.samples[self.next] = elapsed.as_nanos().min(u128::from(u32::MAX)) as u32;
+        self.next = (self.next + 1) % SAMPLE_CAPACITY;
+        self.stored = (self.stored + 1).min(SAMPLE_CAPACITY);
     }
 
-    /// The average and worst case, in milliseconds.
+    /// The average, worst case and percentiles, in milliseconds.
     fn read(&self) -> StageTiming {
         let average = if self.count == 0 {
             0.0
         } else {
             self.total.as_secs_f64() * 1000.0 / self.count as f64
         };
+        let mut sorted = self.samples;
+        let samples = &mut sorted[..self.stored];
+        samples.sort_unstable();
         StageTiming {
             average_ms: average,
             max_ms: self.max.as_secs_f64() * 1000.0,
+            p50_ms: percentile_ms(samples, 0.50),
+            p95_ms: percentile_ms(samples, 0.95),
+            p99_ms: percentile_ms(samples, 0.99),
         }
     }
 }
 
-/// One stage's average and worst-case duration over a diagnostic second.
+/// The nearest-rank percentile of an ascending sample slice, in
+/// milliseconds.
+fn percentile_ms(samples: &[u32], percentile: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let rank = (percentile * samples.len() as f64).ceil() as usize;
+    let index = rank.clamp(1, samples.len()) - 1;
+    f64::from(samples[index]) / 1_000_000.0
+}
+
+/// One stage's average, worst-case and percentile duration over a
+/// diagnostic second.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct StageTiming {
     /// The stage's mean duration in milliseconds.
     pub average_ms: f64,
     /// The stage's worst duration in milliseconds.
     pub max_ms: f64,
+    /// The stage's median duration in milliseconds.
+    pub p50_ms: f64,
+    /// The stage's 95th percentile duration in milliseconds.
+    pub p95_ms: f64,
+    /// The stage's 99th percentile duration in milliseconds.
+    pub p99_ms: f64,
 }
 
 /// The last completed diagnostic second's per-stage timings, plus the
@@ -256,13 +303,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_phase_reports_the_average_and_the_worst_case() {
+    fn a_phase_reports_the_average_the_worst_case_and_percentiles() {
         let mut phase = Phase::default();
-        phase.record(Duration::from_millis(1));
-        phase.record(Duration::from_millis(3));
+        for ms in 1..=100 {
+            phase.record(Duration::from_millis(ms));
+        }
         let timing = phase.read();
-        assert!((timing.average_ms - 2.0).abs() < 1e-9);
-        assert!((timing.max_ms - 3.0).abs() < 1e-9);
+        assert!((timing.average_ms - 50.5).abs() < 1e-9);
+        assert!((timing.max_ms - 100.0).abs() < 1e-9);
+        assert!((timing.p50_ms - 50.0).abs() < 1e-9);
+        assert!((timing.p95_ms - 95.0).abs() < 1e-9);
+        assert!((timing.p99_ms - 99.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_stage_sample_ring_stays_bounded() {
+        let mut phase = Phase::default();
+        for _ in 0..(SAMPLE_CAPACITY * 2) {
+            phase.record(Duration::from_millis(2));
+        }
+        assert_eq!(phase.stored, SAMPLE_CAPACITY);
+        assert!((phase.read().p95_ms - 2.0).abs() < 1e-9);
     }
 
     #[test]

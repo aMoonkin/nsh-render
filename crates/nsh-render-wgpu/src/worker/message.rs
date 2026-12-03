@@ -10,7 +10,12 @@ use std::time::Instant;
 /// worker and the clock read directly.
 #[derive(Debug)]
 pub(crate) enum WorkerMessage {
-    Update(RenderUpdate),
+    /// One business update, stamped with the control plane's reset epoch at
+    /// the moment it was sent. The worker drops an update stamped before the
+    /// reset it just applied, so a reset that could not enter a full channel
+    /// still discards everything queued before it while keeping what the
+    /// application sent after.
+    Update { update: RenderUpdate, epoch: u64 },
     /// One vsync of the domain's logical clock: the platform clock's
     /// timestamp and the vsync's period, both in seconds, and when the
     /// domain queued the tick (the pacing log's latency base).
@@ -23,7 +28,8 @@ pub(crate) enum WorkerMessage {
     /// a shutdown flag that was just set).
     Wake,
     /// The application dropped its state or asked to start over: pending
-    /// updates are stale by definition. Sent with a blocking send so it can
-    /// never be dropped, and therefore ordered with the updates around it.
+    /// updates are stale by definition. Sent through the ordered update
+    /// channel when it has room; a full channel routes it through the
+    /// control plane's reset epoch instead.
     Reset,
 }

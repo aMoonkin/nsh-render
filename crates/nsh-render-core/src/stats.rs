@@ -24,7 +24,7 @@ use crate::presentation::PresentMode;
 /// `effective_rate` and the pacing log line describe — not per-frame
 /// values: a snapshot emitted mid-window carries the previous full window's
 /// numbers, and a window without renders reads as zero.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderStats {
     /// Frames submitted to wgpu. Every frame rendered today is also
     /// submitted, so this advances with `rendered`; a future non-tick
@@ -89,8 +89,16 @@ pub struct RenderStats {
     pub present_skipped_compositor: u64,
     /// Bytes this frame's presentation copies from the GPU to the CPU, in
     /// bytes. Always 0 on the IOSurface path; the whole padded target on
-    /// the readback path.
+    /// the readback path. A zero-copy frame may still report scene-side
+    /// copies in [`Self::scene_readback_bytes`].
     pub readback_bytes: u64,
+    /// Bytes delivered to the scene's readback callback (picks and their
+    /// auxiliary channels) since the device generation started. Kept
+    /// separate from [`Self::readback_bytes`], which is the presentation
+    /// copy: a zero-copy viewport selects without reading its frame back.
+    pub scene_readback_bytes: u64,
+    /// Bytes the domain's shared resource cache holds across all viewports.
+    pub cache_bytes: u64,
     /// Average time to drain the update queue through `scene.update`, in
     /// milliseconds, over the last completed diagnostic second.
     pub update_ms: f64,
@@ -101,17 +109,80 @@ pub struct RenderStats {
     pub encode_ms: f64,
     /// The worst `encode_ms` sample of that window, in milliseconds.
     pub encode_ms_max: f64,
+    /// The 95th percentile `encode_ms` sample of that window, in
+    /// milliseconds.
+    pub encode_ms_p95: f64,
+    /// Average GPU time per frame from the adapter's timestamp queries, in
+    /// milliseconds, over the last completed diagnostic second. `0` when the
+    /// adapter does not grant GPU timestamps.
+    pub gpu_ms: f64,
+    /// The worst collected GPU frame time of that window, in milliseconds.
+    pub gpu_ms_max: f64,
+    /// The 95th percentile GPU frame time of that window, in milliseconds.
+    pub gpu_ms_p95: f64,
     /// Average time from submit until the presenter returned, in
     /// milliseconds, over the last completed diagnostic second.
     pub present_ms: f64,
     /// The worst `present_ms` sample of that window, in milliseconds.
     pub present_ms_max: f64,
+    /// The 95th percentile `present_ms` sample of that window, in
+    /// milliseconds.
+    pub present_ms_p95: f64,
     /// Average time from submit until the slot was picked again for a new
     /// frame (the whole slot cycle), in milliseconds, over the last
     /// completed diagnostic second.
     pub slot_cycle_ms: f64,
     /// The worst `slot_cycle_ms` sample of that window, in milliseconds.
     pub slot_cycle_ms_max: f64,
+    /// The viewport's render scale: the multiplier the host applies to the
+    /// physical target extent beyond the display's own scale (`1.0` is
+    /// native resolution). The *effective* scale a scene sees through
+    /// `View::scale` is `display_scale × render_scale`.
+    pub render_scale: f32,
+}
+
+impl Default for RenderStats {
+    fn default() -> Self {
+        Self {
+            submitted: 0,
+            displayed: 0,
+            coalesced: 0,
+            ticks: 0,
+            rendered: 0,
+            skipped_invisible: 0,
+            skipped_capped: 0,
+            skipped_busy: 0,
+            tick_timestamp: 0.0,
+            tick_interval: 0.0,
+            effective_rate: 0.0,
+            present_mode: PresentMode::default(),
+            generation: 0,
+            target: PhysicalSize::default(),
+            target_bytes: 0,
+            pool_slots: 0,
+            pool_in_flight: 0,
+            present_skipped: 0,
+            present_skipped_not_ready: 0,
+            present_skipped_compositor: 0,
+            readback_bytes: 0,
+            scene_readback_bytes: 0,
+            cache_bytes: 0,
+            update_ms: 0.0,
+            update_ms_max: 0.0,
+            encode_ms: 0.0,
+            encode_ms_max: 0.0,
+            encode_ms_p95: 0.0,
+            gpu_ms: 0.0,
+            gpu_ms_max: 0.0,
+            gpu_ms_p95: 0.0,
+            present_ms: 0.0,
+            present_ms_max: 0.0,
+            present_ms_p95: 0.0,
+            slot_cycle_ms: 0.0,
+            slot_cycle_ms_max: 0.0,
+            render_scale: 1.0,
+        }
+    }
 }
 
 #[cfg(test)]

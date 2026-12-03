@@ -12,6 +12,7 @@ mod options;
 use std::sync::{Mutex, MutexGuard};
 
 pub use adapter::AdapterLuid;
+pub use cache::{AsyncResource, CacheStats, ResourceId, ResourceKey};
 pub use context::WgpuContext;
 pub use domain::WgpuDeviceDomain;
 pub use options::{RecoveryOptions, WgpuOptions};

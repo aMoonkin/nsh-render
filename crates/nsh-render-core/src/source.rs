@@ -107,8 +107,11 @@
 //!
 //! Deliberately not in this version: a `Frame` variant for Linux external
 //! memory (declared in [`FrameKinds`] already, produced when the Linux
-//! presenter lands), HDR/wide-gamut formats, and per-view capability
-//! renegotiation after attach.
+//! presenter lands), wide-gamut color spaces beyond extended linear sRGB,
+//! and per-view capability renegotiation after attach. HDR
+//! ([`FrameFormat::Rgba16Float`] with [`ColorSpace::Hdr`]) and
+//! premultiplied alpha are expressible capabilities where a presenter
+//! carries them.
 
 use std::sync::{
     Arc,
@@ -116,8 +119,8 @@ use std::sync::{
 };
 
 use crate::{
-    ColorSpace, DEFAULT_UPDATE_CAPACITY, EventSink, FrameFormat, PhysicalSize, PresentMode,
-    UpdateSink,
+    AlphaMode, ColorSpace, DEFAULT_UPDATE_CAPACITY, EventSink, FrameFormat, PhysicalSize,
+    PresentMode, UpdateSink,
 };
 
 #[cfg(target_os = "windows")]
@@ -220,6 +223,8 @@ pub struct SourceCapabilities {
     pub format: FrameFormat,
     /// The color space the frames are authored in.
     pub color_space: ColorSpace,
+    /// How the target's alpha composes with what is behind the viewport.
+    pub alpha: AlphaMode,
 }
 
 impl SourceCapabilities {
@@ -240,6 +245,7 @@ impl SourceCapabilities {
             preferred,
             format,
             color_space,
+            alpha: AlphaMode::Opaque,
         }
     }
 
@@ -282,6 +288,12 @@ impl SourceCapabilities {
     /// Deviates from the constructor's color space.
     pub fn with_color_space(mut self, color_space: ColorSpace) -> Self {
         self.color_space = color_space;
+        self
+    }
+
+    /// Deviates from the constructor's alpha mode.
+    pub fn with_alpha(mut self, alpha: AlphaMode) -> Self {
+        self.alpha = alpha;
         self
     }
 }
@@ -341,9 +353,44 @@ pub trait SourceView: Send + Sync + 'static {
     /// Sets the viewport's scale factor: how many physical texels one
     /// logical point covers. The default is a no-op; [`ViewBinding::scale`]
     /// carries the factor at attach.
+    ///
+    /// The host reports the *effective* factor — `display_scale ×
+    /// render_scale` — so a scene that converts logical pointer positions to
+    /// texels stays exact under a reduced or supersampled render scale.
     fn set_scale_factor(&self, scale: f32) {
         let _ = scale;
     }
+
+    /// Sets the viewport's render scale alone (`1.0`: native resolution).
+    ///
+    /// The effective factor above already folds it in; this reports the raw
+    /// value so statistics can name the scale the application asked for.
+    /// The default is a no-op.
+    fn set_render_scale(&self, scale: f32) {
+        let _ = scale;
+    }
+
+    /// The application dropped its state or asked to start over (`reset`).
+    ///
+    /// The source forgets the state it derived from the updates the host
+    /// dropped; the application resends its props next. This is a control
+    /// signal, not an update: the default is a no-op, and a source with
+    /// derived CPU state overrides it.
+    fn reset(&self) {}
+
+    /// Rebuilds whatever the source derives from its device (`recover`).
+    ///
+    /// A source that can recreate its device answers here; one that cannot
+    /// keeps running. The default is a no-op.
+    fn recover(&self) {}
+
+    /// Asks for one frame (`capture`).
+    ///
+    /// An on-demand or paused source produces the frame a capture waits
+    /// on: a driven source marks itself dirty for the next tick, a pushing
+    /// source presents. Unlike [`Self::recover`] it resets no state and
+    /// rebuilds no device. The default is a no-op.
+    fn request_frame(&self) {}
 }
 
 /// What a host hands a source when one view attaches.
@@ -459,6 +506,45 @@ pub trait Renderer: Send + Sync + 'static {
     /// Removes the frame-rate listener with `id`.
     fn remove_frame_rate_listener(&self, id: u64) {
         let _ = id;
+    }
+
+    /// Whether a clock tick would produce work for this source.
+    ///
+    /// A driven source that is clean (no pending update, not continuous, no
+    /// deferred frame and no pending readback) answers `false`; the
+    /// platform's clock may then stop its display link until a wake
+    /// listener fires. The default is `true`: a source of unknown demand
+    /// keeps the clock running, so a bring-your-own renderer never loses a
+    /// tick it meant to consume.
+    fn needs_tick(&self) -> bool {
+        true
+    }
+
+    /// Registers `listener` for demand changes — the source went from
+    /// clean to needing ticks, or the application marked a view dirty from
+    /// another thread. The platform's clock resumes its display link from
+    /// it; returns the id for [`Self::remove_wake_listener`]. The default
+    /// never registers.
+    fn add_wake_listener(&self, listener: Arc<dyn Fn() + Send + Sync>) -> u64 {
+        let _ = listener;
+        0
+    }
+
+    /// Removes the wake listener with `id`.
+    fn remove_wake_listener(&self, id: u64) {
+        let _ = id;
+    }
+
+    /// Whether this source emits the authoritative per-frame
+    /// [`crate::RenderEvent::Stats`] itself.
+    ///
+    /// A driven backend whose workers report once per presented frame
+    /// answers `true`, so the platform presenter does not serialize a
+    /// second, counters-free snapshot for the same frame. The default is
+    /// `false`: a source that reports nothing else keeps the presenter's
+    /// report.
+    fn reports_frame_stats(&self) -> bool {
+        false
     }
 
     /// The bound a host applies to messages it must queue before the view

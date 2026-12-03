@@ -28,6 +28,23 @@ pub(crate) fn pointer_button(button_number: isize) -> PointerButton {
     }
 }
 
+/// Converts an AppKit selection location — UTF-16 code units from the
+/// start of `text` — to the scalar-value count the input contract's
+/// preedit cursor uses. A location past the end clamps to the text's
+/// length.
+pub(crate) fn char_index(text: &str, utf16: usize) -> usize {
+    let mut units = 0;
+    let mut characters = 0;
+    for character in text.chars() {
+        if units >= utf16 {
+            break;
+        }
+        units += character.len_utf16();
+        characters += 1;
+    }
+    characters
+}
+
 /// An AppKit event phase → the gesture phase, or `None` for the phases
 /// that produce no input (`None`, `Stationary`, `MayBegin`).
 pub(crate) fn gesture_phase(phase: NSEventPhase) -> Option<GesturePhase> {
@@ -189,6 +206,17 @@ mod tests {
         assert_eq!(gesture_phase(NSEventPhase::None), None);
         assert_eq!(gesture_phase(NSEventPhase::Stationary), None);
         assert_eq!(gesture_phase(NSEventPhase::MayBegin), None);
+    }
+
+    #[test]
+    fn a_utf16_location_becomes_a_scalar_value_index() {
+        assert_eq!(char_index("abc", 0), 0);
+        assert_eq!(char_index("abc", 2), 2);
+        assert_eq!(char_index("abc", 99), 3, "past the end clamps");
+        // An emoji is two UTF-16 units, one scalar value.
+        assert_eq!(char_index("a😀b", 1), 1);
+        assert_eq!(char_index("a😀b", 3), 2);
+        assert_eq!(char_index("", 4), 0);
     }
 
     #[test]

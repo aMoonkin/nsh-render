@@ -19,17 +19,20 @@ use std::{
     cell::RefCell,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
 
 use nsh_render_component::gated_frame_sink;
 use nsh_render_core::{
-    AttachedView, EventSink, Frame, FrameClock, FrameOutlet, PhysicalSize, RenderError,
-    RenderEvent, RenderUpdate, ViewBinding,
+    AttachedView, EventSink, Frame, FrameClock, FrameOutlet, PhysicalSize, RenderEvent,
+    RenderUpdate, ViewBinding,
+    protocol::{CaptureCommand, capture_ready_json, events},
 };
 use wasm_bindgen::{JsCast, closure::Closure};
+
+use crate::png::png_bytes_with_alpha;
 
 /// One frame the presenter encoded for the component's surface.
 pub struct PresentedFrame {
@@ -43,6 +46,30 @@ pub struct PresentedFrame {
 
 /// Where the presenter hands frames: the component's surface.
 pub type WebSurface = Arc<dyn Fn(PresentedFrame) + Send + Sync + 'static>;
+
+/// The newest presented frame, kept so a `capture` command can answer with
+/// its PNG bytes. The browser has no filesystem, so the bytes are the only
+/// answer the web can give.
+#[derive(Clone)]
+struct LatestPng {
+    png: Vec<u8>,
+    size: PhysicalSize,
+}
+
+/// Emits the one `captureReady` answer for `command` from `png`.
+fn answer_capture(sink: &EventSink, command: CaptureCommand, size: PhysicalSize, png: &[u8]) {
+    (sink)(RenderEvent::Business {
+        name: events::CAPTURE_READY.into(),
+        data: capture_ready_json(
+            command.request_id,
+            size.width,
+            size.height,
+            // The browser has no filesystem: the bytes are the answer.
+            None,
+            Some(png),
+        ),
+    });
+}
 
 /// The window the presenter arms its clock on and reads the page's
 /// visibility from.
@@ -91,7 +118,9 @@ struct PresenterState {
     css_height: f64,
     /// Logical-to-physical scale; defaults to `window.devicePixelRatio`.
     scale: f64,
-    /// The physical target extent derived from the CSS size and scale.
+    /// The viewport's render scale (`1.0`: native resolution).
+    render_scale: f64,
+    /// The physical target extent derived from the CSS size and both scales.
     physical: PhysicalSize,
 }
 
@@ -142,12 +171,14 @@ impl PresenterState {
         self.last_tick_ms = None;
     }
 
-    /// The rAF callback fired: tick the source with the animation frame's
-    /// timestamp (seconds) and the observed interval, then re-arm. A
-    /// frame-rate cap skips too-early ticks instead of re-arming at a lower
-    /// rate: rAF has no rate control, so the cap is enforced by skipping —
-    /// the web counterpart of macOS re-arming its display link.
-    fn tick(&mut self, time_ms: f64) {
+    /// Plans one rAF tick: clears the pending request, applies the
+    /// frame-rate cap, and returns the source with its timing when it should
+    /// tick. The caller runs the source after this borrow is released, so a
+    /// synchronous callback back into the presenter cannot panic.
+    fn begin_tick(
+        &mut self,
+        time_ms: f64,
+    ) -> Option<(Arc<dyn nsh_render_core::Renderer>, f64, f64)> {
         self.raf_handle = None;
         let now = time_ms / 1000.0;
         let capped_early = match self.attach.as_ref() {
@@ -158,16 +189,16 @@ impl PresenterState {
                 .is_some_and(|(rate, last)| time_ms + 0.01 < last + 1000.0 / f64::from(rate)),
             None => false,
         };
-        if !capped_early {
-            let interval = self
-                .last_tick_ms
-                .map_or(1.0 / 60.0, |last| (now - last / 1000.0).max(0.0));
-            self.last_tick_ms = Some(time_ms);
-            if let Some(attach) = &self.attach {
-                attach.source.tick(now, interval);
-            }
+        if capped_early {
+            return None;
         }
-        self.update_clock();
+        let interval = self
+            .last_tick_ms
+            .map_or(1.0 / 60.0, |last| (now - last / 1000.0).max(0.0));
+        self.last_tick_ms = Some(time_ms);
+        self.attach
+            .as_ref()
+            .map(|attach| (Arc::clone(&attach.source), now, interval))
     }
 
     /// The page visibility or the reported intersection changed: report the
@@ -185,13 +216,20 @@ impl PresenterState {
         self.update_clock();
     }
 
-    /// Derives the physical extent from the CSS size and scale, reports a
-    /// change to the source and re-evaluates the clock (a zero-sized view
-    /// disarms it).
+    /// The effective logical-to-physical factor: display × render scale.
+    fn effective_scale(&self) -> f32 {
+        nsh_render_component::control::effective_scale(self.scale, self.render_scale as f32)
+    }
+
+    /// Derives the physical extent from the CSS size and both scales,
+    /// reports a change to the source and re-evaluates the clock (a
+    /// zero-sized view disarms it).
     fn apply_size(&mut self) {
-        let physical = PhysicalSize::new(
-            (self.css_width * self.scale).round() as u32,
-            (self.css_height * self.scale).round() as u32,
+        let physical = nsh_render_component::control::physical_size(
+            self.css_width,
+            self.css_height,
+            self.scale,
+            self.render_scale as f32,
         );
         if physical == self.physical {
             self.update_clock();
@@ -216,6 +254,12 @@ pub struct WebPresenter {
     state: Rc<RefCell<PresenterState>>,
     surface: WebSurface,
     events: EventSink,
+    /// The newest presented frame's PNG bytes, for a capture.
+    latest: Arc<Mutex<Option<LatestPng>>>,
+    /// Captures asked for before the first frame was presented (a pre-start
+    /// capture replayed during `start()`, say): the next presented frame
+    /// answers them, as the native hosts' queued captures are.
+    pending_captures: Arc<Mutex<Vec<CaptureCommand>>>,
 }
 
 impl WebPresenter {
@@ -236,14 +280,28 @@ impl WebPresenter {
             css_width: 0.0,
             css_height: 0.0,
             scale: window().device_pixel_ratio(),
+            render_scale: 1.0,
             physical: PhysicalSize::default(),
         }));
         let tick = Closure::new({
             let weak = Rc::downgrade(&state);
             move |time_ms: f64| {
-                if let Some(state) = weak.upgrade() {
-                    state.borrow_mut().tick(time_ms);
-                }
+                let Some(state) = weak.upgrade() else {
+                    return;
+                };
+                // Prepare under the borrow, then release it before the
+                // source runs: its tick can present a frame synchronously and
+                // call back into the presenter.
+                crate::borrow::outside(
+                    &state,
+                    |state| state.begin_tick(time_ms),
+                    |plan| {
+                        if let Some((source, now, interval)) = plan {
+                            source.tick(now, interval);
+                        }
+                    },
+                );
+                state.borrow_mut().update_clock();
             }
         });
         let visibility = Closure::new({
@@ -274,6 +332,8 @@ impl WebPresenter {
             state,
             surface,
             events,
+            latest: Arc::new(Mutex::new(None)),
+            pending_captures: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -294,19 +354,49 @@ impl WebPresenter {
         // a frame from a superseded generation before it can reach the
         // surface.
         let alive = Arc::new(AtomicBool::new(true));
+        // The granted alpha mode decides how the pixels reach the PNG: a
+        // premultiplied source's pixels are un-premultiplied so the browser
+        // composites the transparent viewport over the page instead of
+        // darkening it, and an opaque source's alpha is forced opaque.
+        let alpha = source.capabilities().alpha;
         let sink = gated_frame_sink(Arc::clone(&alive), {
             let surface = Arc::clone(&self.surface);
             let events = Arc::clone(&self.events);
+            let latest = Arc::clone(&self.latest);
+            let pending_captures = Arc::clone(&self.pending_captures);
             move |delivery| {
                 let serial = delivery.serial();
                 #[allow(irrefutable_let_patterns)]
                 if let Frame::Readback(frame) = &delivery.frame {
-                    match png_bytes(frame.size.width, frame.size.height, &frame.pixels) {
-                        Ok(png) => surface(PresentedFrame {
-                            png,
-                            size: frame.size,
-                            serial,
-                        }),
+                    match png_bytes_with_alpha(
+                        frame.size.width,
+                        frame.size.height,
+                        &frame.pixels,
+                        alpha,
+                    ) {
+                        Ok(png) => {
+                            // A capture answers with the PNG of the frame
+                            // that is on screen now.
+                            *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(LatestPng {
+                                png: png.clone(),
+                                size: frame.size,
+                            });
+                            surface(PresentedFrame {
+                                png: png.clone(),
+                                size: frame.size,
+                                serial,
+                            });
+                            // Captures queued before the first frame are
+                            // answered by this one, in request order.
+                            let waiting: Vec<CaptureCommand> = pending_captures
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .drain(..)
+                                .collect();
+                            for command in waiting {
+                                answer_capture(&events, command, frame.size, &png);
+                            }
+                        }
                         Err(error) => events(RenderEvent::Error(error)),
                     }
                 }
@@ -323,9 +413,12 @@ impl WebPresenter {
             outlet: FrameOutlet::with_credits(sink, source.outlet_credits()),
             events: Arc::clone(&self.events),
             size: state.physical,
-            scale: state.scale as f32,
+            scale: state.effective_scale(),
         };
         let attached = source.attach(binding);
+        // The binding carries the effective factor; the raw render scale is
+        // reported separately for statistics.
+        attached.view.set_render_scale(state.render_scale as f32);
         // Sources start visible; only a hide is ever reported.
         if !state.visible() {
             state.reported_visible = false;
@@ -366,8 +459,27 @@ impl WebPresenter {
         let mut state = self.state.borrow_mut();
         state.scale = scale;
         state.apply_size();
+        let effective = state.effective_scale();
         if let Some(attach) = &state.attach {
-            attach.attached.view.set_scale_factor(scale as f32);
+            attach.attached.view.set_scale_factor(effective);
+        }
+    }
+
+    /// Reports the viewport's render scale (`None`: native resolution). The
+    /// physical extent and the effective factor both fold it in, so a
+    /// logical pick still lands on the texel that was drawn there.
+    pub fn set_render_scale(&self, scale: Option<f32>) {
+        let mut state = self.state.borrow_mut();
+        let render_scale = f64::from(nsh_render_component::control::render_scale(scale));
+        if state.render_scale == render_scale {
+            return;
+        }
+        state.render_scale = render_scale;
+        state.apply_size();
+        let effective = state.effective_scale();
+        if let Some(attach) = &state.attach {
+            attach.attached.view.set_scale_factor(effective);
+            attach.attached.view.set_render_scale(render_scale as f32);
         }
     }
 
@@ -390,6 +502,24 @@ impl WebPresenter {
         }
     }
 
+    /// Forwards a reset to the source's control channel (the presenter has
+    /// no queue of its own: the source's `ViewHandle` is the one place the
+    /// reset lands).
+    pub fn reset(&self) {
+        let state = self.state.borrow();
+        if let Some(attach) = &state.attach {
+            attach.attached.view.reset();
+        }
+    }
+
+    /// Forwards a recovery request to the source's control channel.
+    pub fn recover(&self) {
+        let state = self.state.borrow();
+        if let Some(attach) = &state.attach {
+            attach.attached.view.recover();
+        }
+    }
+
     /// Forwards the frame-rate cap to the source; the driven clock skips
     /// too-early ticks against the source's aggregate cap.
     pub fn set_frame_rate(&self, rate: Option<u32>) {
@@ -397,6 +527,41 @@ impl WebPresenter {
         if let Some(attach) = &state.attach {
             attach.attached.view.set_frame_rate(rate);
         }
+    }
+
+    /// Answers one capture from the newest presented frame.
+    ///
+    /// The browser has no filesystem, so `path` is ignored and the PNG
+    /// travels as base64 bytes in `captureReady`. A viewport that has not
+    /// presented a frame yet queues the request: the next presented frame
+    /// answers it, so a capture replayed during `start()` is not lost.
+    pub fn capture(&self, command: CaptureCommand) {
+        let latest = self
+            .latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match latest {
+            Some(latest) => answer_capture(&self.events, command, latest.size, &latest.png),
+            None => {
+                // A queued capture waits on the next presented frame: ask
+                // the source for one when a view is attached, so a clean or
+                // paused on-demand viewport still produces it.
+                if let Some(attach) = &self.state.borrow().attach {
+                    attach.attached.view.request_frame();
+                }
+                self.pending_captures
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(command);
+            }
+        }
+    }
+
+    /// Reports one event through the host's sink (a malformed capture
+    /// command, say).
+    pub fn report(&self, event: RenderEvent) {
+        (self.events)(event);
     }
 
     /// Detaches the view: stops the clock, removes the page-visibility
@@ -423,32 +588,4 @@ impl Drop for WebPresenter {
     fn drop(&mut self) {
         self.shutdown();
     }
-}
-
-/// Encodes tightly packed RGBA8 pixels as PNG bytes.
-///
-/// The component wraps the bytes in a `Blob` and shows it through an object
-/// URL: no base64, and no string copy across the wasm→JS boundary.
-pub fn png_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, RenderError> {
-    let expected = (width * height * 4) as usize;
-    if rgba.len() != expected {
-        return Err(RenderError::invalid(format!(
-            "expected {expected} RGBA8 bytes for {width}x{height}, got {}",
-            rgba.len()
-        )));
-    }
-    let mut encoded = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut encoded, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|error| RenderError::invalid(format!("cannot encode the frame: {error}")))?;
-        writer
-            .write_image_data(rgba)
-            .map_err(|error| RenderError::invalid(format!("cannot encode the frame: {error}")))?;
-    }
-    Ok(encoded)
 }

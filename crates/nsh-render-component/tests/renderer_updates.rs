@@ -139,6 +139,10 @@ impl Host {
         match HostProp::parse(name, value) {
             HostProp::Paused(paused) => self.attached.view.set_continuous(!paused),
             HostProp::FrameRate(rate) => self.attached.view.set_frame_rate(rate),
+            HostProp::RenderScale(scale) => self
+                .attached
+                .view
+                .set_render_scale(nsh_render_component::control::render_scale(scale)),
             HostProp::Unknown => {}
         }
         self.forward(RenderUpdate::Prop {
@@ -156,7 +160,7 @@ impl Host {
 
     fn pointer(&mut self, args: &JsonValue) {
         for input in self.pointer.updates(args) {
-            self.forward(RenderUpdate::Input(RenderInput::Pointer(input)));
+            self.forward(RenderUpdate::Input(input));
         }
     }
 

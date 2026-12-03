@@ -31,7 +31,8 @@ pub use nsh_render_scene as scene;
 /// the presenter's frame and the draw list is [`scene::Frame`].
 #[cfg(feature = "wgpu")]
 pub use nsh_render_scene::{
-    Draw, DrawId, Light, Lines, Material, Mesh, Pick, PickId, PickResult, Scene, Shading, View,
+    Draw, DrawId, Light, Lines, Material, Mesh, Pick, PickChannels, PickId, PickKind, PickQuery,
+    PickRect, PickResult, Scene, SelectionCoordinator, SelectionToken, Shading, View,
 };
 
 /// The hosting contract a clock-driven backend implements.
@@ -180,8 +181,13 @@ macro_rules! components {
 /// [`register_renderer`] is the bring-your-own-renderer entry point below the
 /// scene layer.
 ///
-/// On a target without a native presenter (WebAssembly) this entry point
-/// does not exist.
+/// The same entry exists on the web (under `feature = "wgpu"`), where it
+/// registers the scene with the web host's `nsh_render_web::Components`
+/// table: the scene is wrapped in `nsh_render_web::PlainWebScene` and
+/// driven by a `nsh_render_web::WebSceneRuntime::lazy`, which requests the
+/// browser's WebGPU device on the first attach and recovers it after a loss.
+/// An application therefore registers one scene on macOS, Windows and the
+/// web without an `#[cfg]`.
 #[cfg(all(feature = "wgpu", any(target_os = "macos", target_os = "windows")))]
 pub fn register_scene<S, F>(
     components: &native::Components,
@@ -204,6 +210,38 @@ pub fn register_scene<S, F>(
             move || nsh_render_wgpu::NeutralScene::new(make_scene()),
         ),
     );
+}
+
+/// Registers `name` as a web component that draws a neutral scene.
+///
+/// The web's `register_scene`: the scene is wrapped in
+/// `nsh_render_web::PlainWebScene` — the web has no scene clock, so its
+/// `advance` does nothing — and driven by a
+/// `nsh_render_web::WebSceneRuntime::lazy` behind the same `RuntimeSource`
+/// the native platforms use. The device is requested on the first attach and
+/// recovered, with the native backend's bounded policy, after `device.lost`.
+/// The app's `components!` body names this entry on every presenter target.
+#[cfg(all(feature = "wgpu", target_arch = "wasm32"))]
+pub fn register_scene<S, F>(
+    components: &web::Components,
+    name: &'static str,
+    options: RenderOptions,
+    make_scene: F,
+) where
+    S: nsh_render_scene::Scene + Send,
+    F: Fn() -> S + Send + Sync + 'static,
+{
+    // The web runtime has no MSAA, HDR or adapter pin yet; the alpha mode
+    // carries through so a premultiplied viewport is un-premultiplied for
+    // the PNG the component shows.
+    let capabilities = SourceCapabilities::readback().with_alpha(options.alpha);
+    let runtime = nsh_render_web::WebSceneRuntime::<nsh_render_web::PlainWebScene<S>>::lazy(
+        nsh_render_web::WebOptions::default(),
+    );
+    let source = RuntimeSource::new(runtime, capabilities, move || {
+        nsh_render_web::PlainWebScene::new(make_scene())
+    });
+    components.register_renderer(name, source);
 }
 
 /// Registers `name` on the wgpu backend.
@@ -280,7 +318,9 @@ pub mod prelude {
     /// `nsh_render::scene::Frame`.
     #[cfg(feature = "wgpu")]
     pub use nsh_render_scene::{
-        Draw, DrawId, Light, Lines, Material, Mesh, Pick, PickId, PickResult, Scene, Shading, View,
+        Draw, DrawId, Light, Lines, Material, Mesh, Pick, PickChannels, PickId, PickKind,
+        PickQuery, PickRect, PickResult, Scene, SelectionCoordinator, SelectionToken, Shading,
+        View,
     };
 
     #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
@@ -307,5 +347,36 @@ mod tests {
     fn the_prelude_covers_the_bridge_contract_without_a_renderer() {
         let _clock: FrameClock = FrameClock::Pushing;
         let _capacity: usize = DEFAULT_UPDATE_CAPACITY;
+    }
+
+    /// The same `register_scene` body compiles on the web: the facade wraps
+    /// the application scene in `PlainWebScene` over a lazy web runtime. The
+    /// test is a compile-time proof (it is checked with `--target
+    /// wasm32-unknown-unknown --tests`), since the browser test runner is
+    /// not part of the local matrix.
+    #[cfg(all(target_arch = "wasm32", feature = "wgpu"))]
+    #[test]
+    fn register_scene_expands_on_the_web() {
+        use nsh_render_scene::{Frame, Scene, View};
+
+        struct Demo;
+
+        impl Scene for Demo {
+            fn frame(
+                &mut self,
+                _view: &View,
+                _frame: &mut Frame,
+            ) -> Result<(), nsh_render_core::RenderError> {
+                Ok(())
+            }
+        }
+
+        let components = crate::web::Components::new();
+        crate::register_scene(
+            &components,
+            "demo.viewport",
+            crate::RenderOptions::default(),
+            || Demo,
+        );
     }
 }

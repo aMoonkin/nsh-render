@@ -2,10 +2,11 @@
 //! software backend.
 //!
 //! Both runtimes drive the same `nsh_render_scene` draw list (the
-//! cube-on-a-grid fixture the golden and neutral-parity tests share) and
-//! the same three picks: the cube's centre, a background corner and a
-//! position outside the view. The answer is the draw id the frame handed
-//! the cube (`DrawId(0)`), or `None`.
+//! cube-on-a-grid fixture the golden and neutral-parity tests share) and the
+//! same requests: a point pick asking for every channel, a coalesced hover,
+//! a box over the cube, a box over the background and a point outside the
+//! view. Ids, box selections, depth, normal, UV and the camera-generation
+//! tag must all agree.
 //!
 //! macOS only: the test needs a real wgpu adapter, and macOS is the
 //! platform the full matrix runs here. The software half runs everywhere.
@@ -20,7 +21,9 @@ use std::{
 use nsh_render_core::{EventSink, FrameOutlet, FrameSink, RenderError, RenderEvent};
 use nsh_render_cpu::CpuRuntime;
 use nsh_render_runtime::{RenderOptions, Runtime as _, ViewHandle};
-use nsh_render_scene::{DrawId, Frame as SceneFrame, PickId, PickResult, Scene, View};
+use nsh_render_scene::{
+    DrawId, Frame as SceneFrame, PickChannels, PickId, PickKind, PickQuery, PickResult, Scene, View,
+};
 use nsh_render_wgpu::{NeutralScene, WgpuDeviceDomain, WgpuOptions, WgpuRuntime};
 
 #[path = "../../nsh-render-cpu/tests/support/scene.rs"]
@@ -28,12 +31,17 @@ mod fixture;
 
 use fixture::{CubeOnGrid, SIZE};
 
-/// The picks every backend answers: the cube's centre, a background
-/// corner, and a position outside the view. The frame assigns their ids
-/// (0, 1, 2 on the first frame), and both workers seed from 0.
-const POSITIONS: [[f32; 2]; 3] = [[160.0, 100.0], [8.0, 8.0], [400.0, 300.0]];
+/// The cube's centre on screen.
+const CENTRE: [f32; 2] = [160.0, 100.0];
+/// A background corner.
+const CORNER: [f32; 2] = [8.0, 8.0];
+/// Outside the view.
+const OUTSIDE: [f32; 2] = [-10.0, 300.0];
+/// A camera tag the scene attaches to two of its queries.
+const CAMERA_GENERATION: u64 = 42;
+const OUTSIDE_CAMERA_GENERATION: u64 = 7;
 
-/// The fixture scene plus the same three picks on its first frame.
+/// The fixture scene plus the picks its first frame records.
 struct PickProbe {
     inner: CubeOnGrid,
     recorded: bool,
@@ -55,9 +63,23 @@ impl Scene for PickProbe {
         self.inner.frame(view, frame)?;
         if !self.recorded {
             self.recorded = true;
-            for position in POSITIONS {
-                frame.pick(position);
-            }
+            // 0: every channel, with a camera tag.
+            frame.pick_query(
+                PickQuery::point(CENTRE, PickChannels::ALL)
+                    .with_camera_generation(CAMERA_GENERATION),
+            );
+            // 1: a hover coalesces to the latest position.
+            frame.pick_hover(CORNER);
+            frame.pick_hover(CENTRE);
+            // 2: a box over the cube.
+            frame.pick_box([140.0, 80.0], [180.0, 120.0]);
+            // 3: a box over the background.
+            frame.pick_box([0.0, 0.0], [16.0, 16.0]);
+            // 4: outside the view, with its own camera tag.
+            frame.pick_query(
+                PickQuery::point(OUTSIDE, PickChannels::ALL)
+                    .with_camera_generation(OUTSIDE_CAMERA_GENERATION),
+            );
         }
         Ok(())
     }
@@ -70,34 +92,121 @@ impl Scene for PickProbe {
     }
 }
 
+/// The number of picks the probe records.
+const PICK_COUNT: usize = 5;
+
 #[test]
-fn picking_answers_the_same_draw_on_both_backends() {
-    let software = pick_on_cpu();
-    let wgpu = pick_on_wgpu();
-    assert_eq!(
-        answers(&wgpu),
-        answers(&software),
-        "the backends disagree about the picked draws"
+fn picking_answers_the_same_values_on_both_backends() {
+    let software = sorted(pick_on_cpu());
+    let wgpu = sorted(pick_on_wgpu());
+    assert_eq!(wgpu.len(), PICK_COUNT, "{wgpu:?}");
+    assert_eq!(software.len(), PICK_COUNT, "{software:?}");
+    for (wgpu, software) in wgpu.iter().zip(&software) {
+        assert_eq!(wgpu.id, software.id, "pick ids differ");
+        assert_eq!(wgpu.position, software.position, "positions differ");
+        assert_eq!(wgpu.kind, software.kind, "kinds differ");
+        assert_eq!(wgpu.draw, software.draw, "the picked draws differ");
+        assert_eq!(wgpu.draws, software.draws, "the box selections differ");
+        assert_eq!(
+            wgpu.camera_generation, software.camera_generation,
+            "the camera tags differ"
+        );
+        assert_eq!(
+            wgpu.depth.is_some(),
+            software.depth.is_some(),
+            "one backend answered a depth and the other did not"
+        );
+        if let (Some(wgpu), Some(software)) = (wgpu.depth, software.depth) {
+            assert!(
+                (wgpu - software).abs() <= 1.0e-3,
+                "depths differ: {wgpu} vs {software}"
+            );
+        }
+        assert_eq!(
+            wgpu.normal.is_some(),
+            software.normal.is_some(),
+            "one backend answered a normal and the other did not"
+        );
+        if let (Some(wgpu), Some(software)) = (wgpu.normal, software.normal) {
+            for axis in 0..3 {
+                assert!(
+                    (wgpu[axis] - software[axis]).abs() <= 0.02,
+                    "normals differ: {wgpu:?} vs {software:?}"
+                );
+            }
+        }
+        assert_eq!(
+            wgpu.uv.is_some(),
+            software.uv.is_some(),
+            "one backend answered a UV and the other did not"
+        );
+        if let (Some(wgpu), Some(software)) = (wgpu.uv, software.uv) {
+            for axis in 0..2 {
+                assert!(
+                    (wgpu[axis] - software[axis]).abs() <= 1.0e-4,
+                    "UVs differ: {wgpu:?} vs {software:?}"
+                );
+            }
+        }
+    }
+
+    let point = &wgpu[0];
+    assert_eq!(point.id, PickId(0));
+    assert_eq!(point.kind, PickKind::Point);
+    assert_eq!(point.draw, Some(DrawId(0)), "the centre is the cube");
+    assert_eq!(point.camera_generation, Some(CAMERA_GENERATION));
+    let depth = point.depth.expect("the point requested a depth");
+    assert!(
+        (0.0..=1.0).contains(&depth),
+        "depth {depth} is outside 0..=1"
     );
+    let normal = point.normal.expect("the point requested a normal");
+    let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+    assert!(
+        (length - 1.0).abs() <= 0.02,
+        "normal is not unit: {normal:?}"
+    );
+    assert!(point.uv.is_some(), "the point requested a UV");
+
+    let hover = &wgpu[1];
+    assert_eq!(hover.kind, PickKind::Hover);
     assert_eq!(
-        answers(&wgpu),
-        [
-            (PickId(0), Some(DrawId(0))),
-            (PickId(1), None),
-            (PickId(2), None)
-        ],
-        "the centre is the cube; the corner and the outside are not"
+        hover.position, CENTRE,
+        "the hover coalesced to its latest position"
+    );
+    assert_eq!(hover.draw, Some(DrawId(0)));
+    assert!(hover.depth.is_none(), "a hover asks for ids only");
+
+    let boxed = &wgpu[2];
+    assert_eq!(
+        boxed.kind,
+        PickKind::Box {
+            min: [140.0, 80.0],
+            max: [180.0, 120.0]
+        }
+    );
+    assert_eq!(boxed.draws, [DrawId(0)], "the box covers the cube");
+    assert!(boxed.draw.is_none(), "a box fills `draws`, not `draw`");
+
+    let empty = &wgpu[3];
+    assert!(empty.draws.is_empty(), "the corner box covers no draw");
+
+    let outside = &wgpu[4];
+    assert_eq!(outside.position, OUTSIDE);
+    assert_eq!(outside.draw, None);
+    assert!(outside.depth.is_none() && outside.normal.is_none() && outside.uv.is_none());
+    assert_eq!(
+        outside.camera_generation,
+        Some(OUTSIDE_CAMERA_GENERATION),
+        "a stale answer still echoes the camera tag the frame asked with"
     );
 }
 
-/// Pick id and answer per pick, sorted by id.
-fn answers(results: &[PickResult]) -> Vec<(PickId, Option<DrawId>)> {
-    let mut answers: Vec<(PickId, Option<DrawId>)> = results
-        .iter()
-        .map(|result| (result.id, result.draw))
-        .collect();
-    answers.sort_by_key(|(id, _)| id.0);
-    answers
+/// The answers sorted by pick id.
+fn sorted(results: Vec<PickResult>) -> Vec<PickResult> {
+    let mut results = results;
+    results.sort_by_key(|result| result.id.0);
+    results
 }
 
 fn pick_on_wgpu() -> Vec<PickResult> {
@@ -130,7 +239,7 @@ fn pick_on_wgpu() -> Vec<PickResult> {
     handle.set_continuous(true);
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut now = 0.0_f64;
-    while Instant::now() < deadline && answer_count(&results) < POSITIONS.len() {
+    while Instant::now() < deadline && answer_count(&results) < PICK_COUNT {
         now += 1.0 / 60.0;
         domain.tick(now, 1.0 / 60.0);
         std::thread::sleep(Duration::from_millis(5));
@@ -142,7 +251,7 @@ fn pick_on_wgpu() -> Vec<PickResult> {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .clone();
-    assert_eq!(results.len(), POSITIONS.len(), "{results:?}");
+    assert_eq!(results.len(), PICK_COUNT, "{results:?}");
     results
 }
 
@@ -160,7 +269,7 @@ fn pick_on_cpu() -> Vec<PickResult> {
     handle.set_scale_factor(1.0);
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut now = 0.0_f64;
-    while Instant::now() < deadline && answer_count(&results) < POSITIONS.len() {
+    while Instant::now() < deadline && answer_count(&results) < PICK_COUNT {
         now += 1.0 / 60.0;
         runtime.tick(now, 1.0 / 60.0);
         std::thread::sleep(Duration::from_millis(5));
@@ -170,7 +279,7 @@ fn pick_on_cpu() -> Vec<PickResult> {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .clone();
-    assert_eq!(results.len(), POSITIONS.len(), "{results:?}");
+    assert_eq!(results.len(), PICK_COUNT, "{results:?}");
     results
 }
 

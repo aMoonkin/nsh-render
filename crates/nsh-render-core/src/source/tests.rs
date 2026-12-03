@@ -48,6 +48,7 @@ fn capabilities_declare_exactly_what_the_source_produces() {
     assert_eq!(portable.preferred, PresentMode::Readback);
     assert_eq!(portable.format, FrameFormat::Rgba8);
     assert_eq!(portable.color_space, ColorSpace::Srgb);
+    assert_eq!(portable.alpha, crate::AlphaMode::Opaque);
 }
 
 #[test]
@@ -72,12 +73,14 @@ fn the_standard_platforms_have_capability_constructors() {
 #[test]
 fn the_with_modifiers_carry_deviations_from_a_standard() {
     let capabilities = SourceCapabilities::readback()
-        .with_format(FrameFormat::Bgra8)
-        .with_color_space(ColorSpace::Linear);
+        .with_format(FrameFormat::Rgba16Float)
+        .with_color_space(ColorSpace::Hdr)
+        .with_alpha(crate::AlphaMode::Premultiplied);
     assert_eq!(capabilities.kinds, FrameKinds::READBACK);
     assert_eq!(capabilities.preferred, PresentMode::Readback);
-    assert_eq!(capabilities.format, FrameFormat::Bgra8);
-    assert_eq!(capabilities.color_space, ColorSpace::Linear);
+    assert_eq!(capabilities.format, FrameFormat::Rgba16Float);
+    assert_eq!(capabilities.color_space, ColorSpace::Hdr);
+    assert_eq!(capabilities.alpha, crate::AlphaMode::Premultiplied);
 }
 
 /// A bare pushing source needs none of the scene layer: the defaults
@@ -103,6 +106,12 @@ fn a_bare_source_gets_the_contracts_defaults() {
     assert_eq!(source.max_frame_rate(), None);
     assert_eq!(source.add_frame_rate_listener(Arc::new(|| {})), 0);
     source.remove_frame_rate_listener(0);
+    // A source of unknown demand keeps ticking; the wake hooks are inert.
+    assert!(source.needs_tick());
+    assert_eq!(source.add_wake_listener(Arc::new(|| {})), 0);
+    source.remove_wake_listener(0);
+    // Nothing else reports for a bare source, so the host does.
+    assert!(!source.reports_frame_stats());
     assert_eq!(source.update_capacity(), DEFAULT_UPDATE_CAPACITY);
     assert!(!source.force_device_lost());
     // The diagnostics label is a process-wide counter, unique per call.

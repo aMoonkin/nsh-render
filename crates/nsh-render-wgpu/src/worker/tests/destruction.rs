@@ -1,5 +1,6 @@
 //! The destruction worker tests.
 
+use crate::gpu_profiler::GpuProfiler;
 use crate::present::{PoolPlan, TargetPool};
 use crate::texel_readback::TexelReadbackService;
 use crate::worker::generation::DeviceGeneration;
@@ -30,12 +31,13 @@ fn dropping_a_generation_releases_adopted_textures_before_the_device() {
     };
     assert_eq!(pool.plan(), PoolPlan::SharedTexture);
     let readback = TexelReadbackService::new(cx.device.clone());
+    let profiler = GpuProfiler::new(&cx.device, &cx.queue, TARGET_SLOTS);
     let (completed_tx, completed) = crossbeam_channel::unbounded();
     let generation = DeviceGeneration {
         pool,
         readback,
+        profiler,
         cx,
-        shown: None,
         established: Instant::now(),
         completed_tx,
         completed,

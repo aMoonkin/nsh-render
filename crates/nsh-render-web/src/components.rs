@@ -10,9 +10,10 @@
 //!
 //! The class is the web counterpart of the macOS and Windows hosts: it
 //! interprets the same props, forwards the rest as ordered updates, turns
-//! the JS `pointer` command into input through the same
-//! [`PointerAdapter`], replays a bounded pre-start queue, and reports
-//! events through the same [`forward_event`] sink.
+//! the JS `pointer` command into input through the same [`PointerAdapter`]
+//! and the `key`/`text`/`focus`/`pinch` commands through the shared
+//! keymap, replays a bounded pre-start queue, and reports events
+//! through the same [`forward_event`] sink.
 
 use std::{
     cell::RefCell,
@@ -22,11 +23,11 @@ use std::{
 use nsh_core::element::CallbackArgs;
 use nsh_core::prelude::*;
 use nsh_render_component::{
-    HostProp, PointerAdapter, PreSpawnMessage, PreSpawnQueue, forward_event,
+    HostProp, PointerAdapter, PreSpawnMessage, PreSpawnQueue, forward_event, keymap,
 };
 use nsh_render_core::{
-    EventSink, JsonValue, Modifiers, RenderError, RenderEvent, RenderInput, RenderUpdate, Renderer,
-    protocol::codes,
+    EventSink, JsonValue, RenderError, RenderEvent, RenderInput, RenderUpdate, Renderer,
+    protocol::{CaptureCommand, codes, commands},
 };
 
 use crate::presenter::{PresentedFrame, WebPresenter, WebSurface};
@@ -156,6 +157,8 @@ pub struct RenderHost {
     /// The logical-to-physical scale reported so far; `None` keeps the
     /// presenter's `window.devicePixelRatio` priming.
     scale: Option<f64>,
+    /// The render scale reported so far; `None` keeps native resolution.
+    render_scale: Option<f32>,
     /// Whether the element intersects the page, as the helper last
     /// reported it.
     intersecting: bool,
@@ -184,6 +187,7 @@ impl RenderHost {
             css_width: 0.0,
             css_height: 0.0,
             scale: None,
+            render_scale: None,
             intersecting: true,
             started: false,
         })
@@ -236,6 +240,7 @@ impl RenderHost {
         if let Some(scale) = self.scale {
             presenter.set_scale_factor(scale);
         }
+        presenter.set_render_scale(self.render_scale);
         presenter.resize(self.css_width, self.css_height);
         presenter.set_intersecting(self.intersecting);
         presenter.attach_erased(Arc::clone(&self.source));
@@ -252,6 +257,10 @@ impl RenderHost {
         match HostProp::parse(&name, value.as_ref()) {
             HostProp::Paused(paused) => self.send(PreSpawnMessage::Continuous(!paused)),
             HostProp::FrameRate(rate) => self.send(PreSpawnMessage::FrameRate(rate)),
+            HostProp::RenderScale(scale) => {
+                self.render_scale = scale;
+                self.send(PreSpawnMessage::RenderScale(scale));
+            }
             HostProp::Unknown => {}
         }
         self.send(PreSpawnMessage::Update(RenderUpdate::Prop {
@@ -264,11 +273,42 @@ impl RenderHost {
     /// into the update channel's pointer input here; every other command is
     /// forwarded unchanged.
     pub fn command(&mut self, name: String, args: JsonValue) {
+        // The protocol's own commands are the host's to interpret.
+        match name.as_str() {
+            commands::RESET => {
+                self.send(PreSpawnMessage::Reset);
+                return;
+            }
+            commands::RECOVER => {
+                self.send(PreSpawnMessage::Recover);
+                return;
+            }
+            commands::CAPTURE => {
+                match CaptureCommand::parse(&args) {
+                    Ok(command) => self.send(PreSpawnMessage::Capture(command)),
+                    // Before `start` there is no event sink yet; a malformed
+                    // command is dropped rather than panicking the class.
+                    Err(error) => {
+                        if let Some(presenter) = &self.presenter {
+                            presenter.report(RenderEvent::Error(error));
+                        }
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
         if name == "pointer" {
             for input in self.pointer.updates(&args) {
-                self.send(PreSpawnMessage::Update(RenderUpdate::Input(
-                    RenderInput::Pointer(input),
-                )));
+                self.send(PreSpawnMessage::Update(RenderUpdate::Input(input)));
+            }
+            return;
+        }
+        // Keyboard, text, focus and pinch travel through the same command
+        // channel; the shared keymap turns them into the contract's input.
+        if keymap::handles(&name) {
+            if let Some(input) = keymap::update(&name, &args) {
+                self.send(PreSpawnMessage::Update(RenderUpdate::Input(input)));
             }
             return;
         }
@@ -278,14 +318,23 @@ impl RenderHost {
         }));
     }
 
-    /// Reports the wheel or a pinch at `(x, y)`, by `(dx, dy)` points.
-    pub fn scroll(&mut self, x: f64, y: f64, dx: f64, dy: f64) {
+    /// Reports the wheel at `(x, y)`, by `(dx, dy)` in `precise` points or
+    /// line notches, with the modifiers held.
+    pub fn scroll(
+        &mut self,
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+        precise: bool,
+        modifiers: Option<JsonValue>,
+    ) {
         self.send(PreSpawnMessage::Update(RenderUpdate::Input(
             RenderInput::Scroll {
                 position: [x as f32, y as f32],
                 delta: [dx as f32, dy as f32],
-                precise: true,
-                modifiers: Modifiers::default(),
+                precise,
+                modifiers: keymap::modifiers(modifiers.as_ref()),
             },
         )));
     }
@@ -357,6 +406,10 @@ fn deliver(presenter: &WebPresenter, message: PreSpawnMessage) {
         PreSpawnMessage::Update(update) => presenter.update(update),
         PreSpawnMessage::Continuous(continuous) => presenter.set_continuous(continuous),
         PreSpawnMessage::FrameRate(rate) => presenter.set_frame_rate(rate),
+        PreSpawnMessage::RenderScale(scale) => presenter.set_render_scale(scale),
+        PreSpawnMessage::Reset => presenter.reset(),
+        PreSpawnMessage::Recover => presenter.recover(),
+        PreSpawnMessage::Capture(command) => presenter.capture(command),
     }
 }
 

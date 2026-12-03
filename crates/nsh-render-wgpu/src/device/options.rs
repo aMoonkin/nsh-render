@@ -56,6 +56,12 @@ pub struct WgpuOptions {
     /// among its visible viewports, and each worker also skips a tick that
     /// arrives sooner than its own cap.
     pub frame_rate: Option<u32>,
+    /// The shared resource cache's memory budget, in bytes (`None`: no
+    /// bound). The cache tracks the bytes each entry declares and evicts the
+    /// least recently used entries no caller holds to stay inside it; an
+    /// entry a live frame still references is never pulled out from under
+    /// it.
+    pub memory_budget: Option<u64>,
     /// The depth of every worker's frame pool, in target slots.
     ///
     /// The pool is the throughput ceiling of a source that runs ahead of the
@@ -86,6 +92,7 @@ impl Default for WgpuOptions {
             recovery: RecoveryOptions::default(),
             target: TargetPreference::default(),
             frame_rate: None,
+            memory_budget: None,
             slots: TARGET_SLOTS,
         }
     }
@@ -109,6 +116,12 @@ impl WgpuOptions {
         self.slots = slots;
         Ok(self)
     }
+
+    /// Sets the shared resource cache's memory budget in bytes.
+    pub fn with_memory_budget(mut self, bytes: u64) -> Self {
+        self.memory_budget = Some(bytes);
+        self
+    }
 }
 
 impl From<RenderOptions> for WgpuOptions {
@@ -120,6 +133,8 @@ impl From<RenderOptions> for WgpuOptions {
     fn from(options: RenderOptions) -> Self {
         let mut wgpu = Self::default();
         wgpu.target.sample_count = options.sample_count;
+        wgpu.target.color_space = options.color_space;
+        wgpu.target.alpha = options.alpha;
         #[cfg(target_os = "windows")]
         if let AdapterPreference::Luid(luid) = options.adapter {
             wgpu.adapter = Some(luid);

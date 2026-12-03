@@ -9,10 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::{Receiver, RecvTimeoutError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use nsh_render_core::{PhysicalSize, RenderError, RenderStats, UpdateQueue, protocol::codes};
 
 use crate::control::ViewportControl;
+use crate::gpu_profiler::GpuProfiler;
 #[cfg(target_os = "windows")]
 use crate::present::PoolDecision;
 use crate::present::TargetPool;
@@ -45,6 +46,9 @@ pub(crate) struct WorkerShared {
     pub(crate) overload: Arc<OverloadLatch>,
     pub(crate) control: Arc<ViewportControl>,
     pub(crate) shutdown: Arc<AtomicBool>,
+    /// The worker's own sender: a completion callback nudges the worker
+    /// through it, so a delivered frame does not wait out the poll.
+    pub(crate) wake: Sender<WorkerMessage>,
 }
 
 pub(crate) struct Worker<S> {
@@ -71,10 +75,16 @@ pub(crate) struct Worker<S> {
     pub(crate) control: Arc<ViewportControl>,
     /// Set by the handle before its wake; the worker's shutdown truth.
     pub(crate) shutdown: Arc<AtomicBool>,
+    /// The worker's own channel sender: completion callbacks wake it here.
+    pub(crate) wake: Sender<WorkerMessage>,
     /// The visibility the worker last acted on.
     pub(crate) was_visible: bool,
     /// The scale factor last applied to the generation's context.
     pub(crate) last_scale_factor: f32,
+    /// The control plane's reset epoch when the worker last applied a
+    /// reset: an update stamped with an older epoch was queued before it
+    /// and is dropped when drained.
+    pub(crate) applied_reset_epoch: u64,
     /// Restarts since the last generation that reached `stable_for`.
     pub(crate) restart_streak: u32,
     pub(crate) updates: UpdateQueue,
@@ -124,8 +134,11 @@ impl Wake {
 const STALL_AFTER: Duration = Duration::from_millis(50);
 
 /// While a frame's completion is outstanding the worker wakes this often
-/// to collect it, so a delivered frame does not wait for the next tick.
-const COMPLETION_POLL: Duration = Duration::from_millis(4);
+/// to collect it, so a delivered frame does not wait for the next tick. The
+/// completion callback also sends a `Wake`, so this is the fallback for a
+/// full channel, not the latency path: a delivered frame is collected on
+/// the callback's own turn.
+const COMPLETION_POLL: Duration = Duration::from_millis(1);
 
 impl<S: WgpuScene> Worker<S> {
     pub(crate) fn new(
@@ -141,6 +154,7 @@ impl<S: WgpuScene> Worker<S> {
             overload,
             control,
             shutdown,
+            wake,
         } = shared;
         let options = domain.options().clone();
         let updates = UpdateQueue::new(options.update_capacity.max(1));
@@ -159,8 +173,10 @@ impl<S: WgpuScene> Worker<S> {
             target_reported: false,
             control: control.clone(),
             shutdown,
+            wake,
             was_visible: control.visible(),
             last_scale_factor: control.scale_factor(),
+            applied_reset_epoch: 0,
             restart_streak: 0,
             updates,
             overload,
@@ -262,17 +278,18 @@ impl<S: WgpuScene> Worker<S> {
                     &event::TargetChanged {
                         requested: &self.options.target,
                         granted: &capabilities,
-                        reasons: downgrades,
+                        reasons: &downgrades,
                     },
                 );
             }
         }
         let readback = TexelReadbackService::new(cx.device.clone());
+        let profiler = GpuProfiler::new(&cx.device, &cx.queue, self.options.slots);
         self.generation = Some(DeviceGeneration {
             pool,
             readback,
+            profiler,
             cx,
-            shown: None,
             established: Instant::now(),
             completed_tx,
             completed,
@@ -283,6 +300,11 @@ impl<S: WgpuScene> Worker<S> {
         // The fresh generation's first render is due at once, whatever the
         // cap bookkeeping said for the old one.
         self.schedule.last_render_now = None;
+        // A recovered worker has work again: publish the demand and wake a
+        // platform clock that paused while the viewport was idle (or whose
+        // link went with the hidden window during recovery).
+        self.control.set_worker_needs_tick(true);
+        self.domain.notify_wake();
         Ok(())
     }
 
@@ -401,6 +423,11 @@ impl<S: WgpuScene> Worker<S> {
                 return;
             }
         }
+        // A control change that landed while this turn was blocked (a
+        // resize, scale change, render scale or a control-plane reset) is
+        // state, not a message: act on it before rendering, so the frame is
+        // drawn at the extent and scale the handle last published.
+        self.sync_control();
         if let Some(generation) = self.generation.as_ref() {
             let updates = self.updates.drain();
             if !updates.is_empty() {
@@ -430,15 +457,34 @@ impl<S: WgpuScene> Worker<S> {
         // completes readback maps: their results go to the scene and may
         // make it dirty (a selection or highlight to draw).
         if let Some(generation) = self.generation.as_mut() {
-            let results = generation.readback.poll(&generation.cx.device);
+            // Poll before reading any mapped buffer: a driver loss is
+            // reported from this call, and a lost generation's pending
+            // copies and timestamp samples must be dropped rather than read
+            // from buffers that went with the device (wgpu panics on the
+            // validation error). Each service re-checks the loss after its
+            // own poll, not only from the value read here.
+            let _ = generation.cx.device.poll(wgpu::PollType::Poll);
+            let number = generation.cx.generation;
+            let lost = || {
+                self.domain.device_lost_since(number) || self.domain.current_generation() != number
+            };
+            let results = generation.readback.poll(&generation.cx.device, lost);
             if !results.is_empty() {
                 for result in results {
                     self.scene.readback(&generation.cx, result);
                 }
                 self.schedule.dirty = true;
             }
+            // GPU timestamps use the same per-turn poll; a collected sample
+            // joins the diagnostic second's ring.
+            for gpu_ms in generation.profiler.poll(&generation.cx.device, lost) {
+                if let Ok(duration) = Duration::try_from_secs_f64(gpu_ms / 1000.0) {
+                    self.pacing.gpu.record(duration);
+                }
+            }
         }
         self.log_pacing();
+        self.update_demand();
         // One completed turn: a test's injected tick is now taken, so the
         // next tick cannot be folded into this one.
         self.progress.fetch_add(1, Ordering::Release);
@@ -487,18 +533,90 @@ impl<S: WgpuScene> Worker<S> {
                 self.schedule.busy_deferred = false;
             }
         }
+        // A control change the handle made from any thread (an update, a
+        // resize, a scale change, a reset, a switch to continuous) is
+        // state, not a message: consume it here, so it is neither lost to a
+        // full channel nor able to leave a paused clock asleep.
+        if self.control.take_dirty_request() {
+            self.schedule.dirty = true;
+            // Publish the demand now, and wake again, rather than only at
+            // the end of the turn: a wake listener that ran between the
+            // request and this turn may already have seen a clean viewport
+            // and paused the link. The turn is about to wait for the tick
+            // that renders this frame; this is what resumes it.
+            self.control.set_worker_needs_tick(true);
+            self.domain.notify_wake();
+        }
+        // A reset that could not enter a full update channel travels here.
+        // Applying it before the channel is drained keeps the reset's
+        // place in the stream: everything already queued predates it and
+        // is stale by definition.
+        if let Some(epoch) = self.control.take_reset_request() {
+            self.apply_reset();
+            // The control plane's reset supersedes every update stamped
+            // before it, wherever in the channel those are still waiting.
+            self.applied_reset_epoch = self.applied_reset_epoch.max(epoch);
+        }
         let scale = self.control.scale_factor();
         if scale.to_bits() != self.last_scale_factor.to_bits() {
             self.last_scale_factor = scale;
             if let Some(generation) = self.generation.as_ref() {
                 generation.cx.set_scale_factor(scale);
             }
+            // A scale change moves every logical coordinate: the frame the
+            // worker owes must be drawn at the new scale, even if the
+            // source was clean.
+            self.schedule.dirty = true;
+        }
+        // The raw render scale is statistics only; the effective factor the
+        // scene reads already carries it. A change still owes one frame so
+        // the snapshot describing the new scale is emitted.
+        let render_scale = self.control.render_scale();
+        if render_scale.to_bits() != self.stats.render_scale.to_bits() {
+            self.schedule.dirty = true;
+        }
+        self.stats.render_scale = render_scale;
+    }
+
+    /// Publishes the worker's own demand to the shared control state: dirty,
+    /// continuous, a busy-deferred retry or a pending readback. A transition
+    /// from "nothing to do" to "work owed" wakes the platform's clock, so a
+    /// paused display link resumes without waiting for an update that may
+    /// have already been drained.
+    fn update_demand(&self) {
+        let demand = self.schedule.dirty
+            || self.control.continuous()
+            || self.schedule.busy_deferred
+            || self
+                .generation
+                .as_ref()
+                .is_some_and(|generation| generation.readback.has_pending());
+        if self.control.set_worker_needs_tick(demand) {
+            self.domain.notify_wake();
         }
     }
 
     pub(crate) fn apply_message(&mut self, message: WorkerMessage) {
         match message {
-            WorkerMessage::Update(update) => {
+            WorkerMessage::Update { update, epoch } => {
+                // A control-plane reset supersedes the updates the full
+                // channel was still holding when it was requested: their
+                // epoch is older, and applying them would resurrect state
+                // the reset just dropped.
+                if epoch < self.applied_reset_epoch {
+                    return;
+                }
+                // An update stamped with a newer epoch was sent after a
+                // reset that travelled on the control plane (the channel
+                // was full). Apply that reset first: queueing the update
+                // and clearing it afterwards would lose a post-reset write.
+                if epoch > self.applied_reset_epoch {
+                    if let Some(reset_epoch) = self.control.take_reset_request() {
+                        self.apply_reset();
+                        self.applied_reset_epoch = self.applied_reset_epoch.max(reset_epoch);
+                    }
+                    self.applied_reset_epoch = self.applied_reset_epoch.max(epoch);
+                }
                 let queued = self.updates.len();
                 match self.updates.push(update) {
                     Ok(()) => {
@@ -566,14 +684,21 @@ impl<S: WgpuScene> Worker<S> {
             // is forgotten. The scene forgets its derived CPU state and the
             // application resends its props; GPU resources are not rebuilt —
             // that is teardown/setup's job, on device recovery.
-            WorkerMessage::Reset => {
-                self.updates.clear();
-                self.overload.clear();
-                if let Some(generation) = self.generation.as_ref() {
-                    self.scene.reset(&generation.cx);
-                }
-                self.schedule.dirty = true;
-            }
+            WorkerMessage::Reset => self.apply_reset(),
         }
+    }
+
+    /// Applies one reset: the pending updates and the overload episode go,
+    /// the scene forgets derived CPU state when a device exists, and the
+    /// next turn owes a frame. Called from the ordered message and, when
+    /// the channel was full, from the control plane.
+    fn apply_reset(&mut self) {
+        self.updates.clear();
+        self.overload.clear();
+        if let Some(generation) = self.generation.as_ref() {
+            self.scene.reset(&generation.cx);
+        }
+        self.schedule.dirty = true;
+        self.control.take_dirty_request();
     }
 }

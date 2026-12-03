@@ -102,6 +102,22 @@ where
         self.runtime.remove_frame_rate_listener(id)
     }
 
+    fn needs_tick(&self) -> bool {
+        self.runtime.needs_tick()
+    }
+
+    fn add_wake_listener(&self, listener: Arc<dyn Fn() + Send + Sync>) -> u64 {
+        self.runtime.add_wake_listener(listener)
+    }
+
+    fn remove_wake_listener(&self, id: u64) {
+        self.runtime.remove_wake_listener(id)
+    }
+
+    fn reports_frame_stats(&self) -> bool {
+        self.runtime.reports_frame_stats()
+    }
+
     fn update_capacity(&self) -> usize {
         self.runtime.update_capacity()
     }
@@ -136,8 +152,24 @@ impl<H: ViewHandle> SourceView for RuntimeView<H> {
         self.0.set_scale_factor(scale);
     }
 
+    fn set_render_scale(&self, scale: f32) {
+        self.0.set_render_scale(scale);
+    }
+
     fn resize(&self, size: PhysicalSize) {
         self.0.resize(size);
+    }
+
+    fn reset(&self) {
+        self.0.reset();
+    }
+
+    fn recover(&self) {
+        self.0.recover();
+    }
+
+    fn request_frame(&self) {
+        self.0.request_frame();
     }
 
     fn shutdown(&self) {

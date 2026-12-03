@@ -23,10 +23,11 @@ pub const DEFAULT_UPDATE_CAPACITY: usize = 4096;
 
 /// An ordered update delivered to a view's update channel.
 ///
-/// Props and animated values are *state*: a later write to the same name
-/// supersedes an earlier one, so adjacent writes of one name may coalesce
-/// into the latest (a `None` prop value, a removal, is the latest write
-/// too). Commands and input are *events*: each carries its own moment and
+/// Props, animated values and the camera generation are *state*: a later
+/// write to the same name supersedes an earlier one, so adjacent writes of
+/// one name may coalesce into the latest (a `None` prop value, a removal,
+/// is the latest write too). Commands and input are *events*: each carries
+/// its own moment and
 /// they must arrive in order, so they never coalesce and act as barriers
 /// between the updates around them — the one exception is adjacent pointer
 /// moves of one pointer with an identical button, modifier and device
@@ -56,6 +57,13 @@ pub enum RenderUpdate {
         /// The color as `0xAARRGGBB`.
         value: u32,
     },
+    /// The application's camera generation changed.
+    ///
+    /// This is a tag, not an event: it travels with the ordered update
+    /// stream so a pick issued while handling the updates around it can
+    /// carry the generation it was computed against. It is state, so
+    /// adjacent generations coalesce into the latest, like a prop.
+    CameraGeneration(u64),
     /// An imperative application command.
     Command {
         /// The application-defined command name.
@@ -120,6 +128,15 @@ impl RenderUpdate {
             _ => None,
         }
     }
+
+    /// The camera generation this update carries, or `None` when it is not
+    /// a camera-generation tag.
+    pub fn camera_generation(&self) -> Option<u64> {
+        match self {
+            Self::CameraGeneration(generation) => Some(*generation),
+            _ => None,
+        }
+    }
 }
 
 /// A bounded queue that preserves business-update order.
@@ -128,7 +145,8 @@ impl RenderUpdate {
 /// each new update with the last queued one only:
 ///
 /// - Two adjacent `Prop` updates of one name coalesce into the latest
-///   value; `AnimatedNumber` and `AnimatedColor` do the same per name.
+///   value; `AnimatedNumber` and `AnimatedColor` do the same per name, and
+///   two adjacent `CameraGeneration` tags keep only the latest.
 /// - Two adjacent moves of one pointer coalesce while the held buttons,
 ///   modifiers and device match, accumulating the distance travelled.
 /// - Everything else — commands, input, different names, different kinds —
@@ -194,6 +212,14 @@ impl UpdateQueue {
                     },
                 ) if **name == **next_name => {
                     *value = *next_value;
+                    return Ok(());
+                }
+                // The camera generation is state: the latest tag wins.
+                (
+                    RenderUpdate::CameraGeneration(previous),
+                    RenderUpdate::CameraGeneration(next),
+                ) => {
+                    *previous = *next;
                     return Ok(());
                 }
                 (

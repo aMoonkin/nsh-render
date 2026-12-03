@@ -7,9 +7,20 @@ use crossbeam_channel::{Receiver, Sender};
 use nsh_render_core::RenderStats;
 
 use super::pacing::Timings;
-use crate::WgpuContext;
 use crate::present::{PoolDecision, PoolPlan, PresenterFacts, TargetPool};
 use crate::texel_readback::TexelReadbackService;
+use crate::{GpuProfiler, WgpuContext};
+
+/// The live generation facts a stats snapshot reports: the generation, its
+/// presenter path and pool, and the two byte counters (scene-side readback
+/// and shared-cache occupancy).
+#[derive(Clone, Copy)]
+pub(crate) struct LiveFacts {
+    pub(crate) generation: u64,
+    pub(crate) presenter: PresenterFacts,
+    pub(crate) scene_readback_bytes: u64,
+    pub(crate) cache_bytes: u64,
+}
 
 /// Builds the stats snapshot to emit: the counters, the last completed
 /// diagnostic second's timings and the live pool's presenter facts. The
@@ -17,21 +28,28 @@ use crate::texel_readback::TexelReadbackService;
 pub(crate) fn stats_snapshot(
     base: RenderStats,
     timings: Timings,
-    live: Option<(u64, PresenterFacts)>,
+    live: Option<LiveFacts>,
 ) -> RenderStats {
     let mut stats = base;
     (stats.update_ms, stats.update_ms_max) = timings.update;
     (stats.encode_ms, stats.encode_ms_max) = timings.encode;
+    stats.encode_ms_p95 = timings.encode_p95;
+    (stats.gpu_ms, stats.gpu_ms_max) = timings.gpu;
+    stats.gpu_ms_p95 = timings.gpu_p95;
     (stats.present_ms, stats.present_ms_max) = timings.present;
+    stats.present_ms_p95 = timings.present_p95;
     (stats.slot_cycle_ms, stats.slot_cycle_ms_max) = timings.cycle;
-    if let Some((generation, facts)) = live {
-        stats.generation = generation;
+    if let Some(live) = live {
+        let facts = live.presenter;
+        stats.generation = live.generation;
         stats.present_mode = facts.present_mode;
         stats.target = facts.target;
         stats.target_bytes = facts.target_bytes;
         stats.pool_slots = facts.pool_slots;
         stats.pool_in_flight = facts.pool_in_flight;
         stats.readback_bytes = facts.readback_bytes;
+        stats.scene_readback_bytes = live.scene_readback_bytes;
+        stats.cache_bytes = live.cache_bytes;
     }
     stats
 }
@@ -55,17 +73,35 @@ pub(crate) type Completion = (usize, Instant, Result<(), String>);
 pub(crate) struct DeviceGeneration {
     pub(crate) pool: TargetPool,
     pub(crate) readback: TexelReadbackService,
+    /// The generation's timestamp query ring. Declared before `cx` for the
+    /// same reason as the pool and the readback service: its query sets and
+    /// buffers belong to the device and must die before it.
+    pub(crate) profiler: GpuProfiler,
     pub(crate) cx: WgpuContext,
-    pub(crate) shown: Option<usize>,
     pub(crate) established: Instant,
     pub(crate) completed_tx: Sender<Completion>,
     pub(crate) completed: Receiver<Completion>,
 }
 
 impl DeviceGeneration {
-    /// The generation and the presenter facts a stats snapshot reports.
-    pub(crate) fn live_facts(&self) -> (u64, PresenterFacts) {
-        (self.cx.generation, self.pool.facts())
+    /// The generation, presenter facts and byte counters a stats snapshot
+    /// reports.
+    pub(crate) fn live_facts(&self) -> LiveFacts {
+        LiveFacts {
+            generation: self.cx.generation,
+            presenter: self.pool.facts(),
+            scene_readback_bytes: self.readback.bytes_read(),
+            cache_bytes: self.cx.cache_bytes(),
+        }
+    }
+}
+
+impl Drop for DeviceGeneration {
+    fn drop(&mut self) {
+        // A background resource creation that lands after its generation is
+        // gone has no scene to serve: mark it cancelled so the completion is
+        // discarded instead of cached for a dead worker.
+        self.cx.cancel_async();
     }
 }
 

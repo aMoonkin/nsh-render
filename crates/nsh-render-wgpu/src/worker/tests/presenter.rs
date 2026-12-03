@@ -3,9 +3,79 @@
 use nsh_render_core::{PresentMode, RenderStats};
 
 use crate::present::{PoolPlan, PresenterFacts, TargetBacking, TargetPool};
-use crate::worker::generation::stats_snapshot;
+use crate::worker::generation::{LiveFacts, stats_snapshot};
 use crate::worker::pacing::Timings;
 use crate::*;
+
+/// A slot whose delivery has not been presented yet must not be rendered
+/// into again: the hold the worker attaches to `FrameDelivery` is what
+/// keeps `free_slot` from overwriting a surface the display side is about
+/// to show.
+#[cfg(target_vendor = "apple")]
+#[test]
+fn a_slot_with_an_unpresented_delivery_is_not_reused() {
+    let domain = WgpuDeviceDomain::new(WgpuOptions::default());
+    let events: EventSink = Arc::new(|_| {});
+    let cx = domain.acquire(0, events).expect("Metal test device");
+    let pool = TargetPool::build(
+        &cx.device,
+        PhysicalSize::new(64, 64),
+        &cx.capabilities(),
+        false,
+        TARGET_SLOTS,
+    )
+    .expect("an IOSurface pool");
+    assert!(pool.slot_available(0, None));
+    let hold = pool.slots[0].hold();
+    assert!(
+        !pool.slot_available(0, None),
+        "an unpresented delivery holds its slot"
+    );
+    assert_ne!(pool.free_slot(None), Some(0), "the held slot is skipped");
+    // Dropping the delivery (the hold) lets the worker reuse the slot.
+    drop(hold);
+    assert!(pool.slot_available(0, None));
+    assert_eq!(pool.free_slot(None), Some(0));
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn only_a_confirmed_slot_retires_the_one_on_screen() {
+    use std::sync::atomic::Ordering;
+
+    let domain = WgpuDeviceDomain::new(WgpuOptions::default());
+    let events: EventSink = Arc::new(|_| {});
+    let cx = domain.acquire(0, events).expect("Metal test device");
+    let pool = TargetPool::build(
+        &cx.device,
+        PhysicalSize::new(64, 64),
+        &cx.capabilities(),
+        false,
+        TARGET_SLOTS,
+    )
+    .expect("an IOSurface pool");
+    assert_eq!(pool.committed_slot(), None);
+    // The presenter confirmed slot 0: it must stay out of reuse.
+    pool.commit_handle().store(1, Ordering::SeqCst);
+    assert_eq!(pool.committed_slot(), Some(0));
+    assert_ne!(pool.free_slot(pool.committed_slot()), Some(0));
+    // A newer frame's delivery is queued (held) but not yet presented: it
+    // holds slot 1, and slot 0 remains the one on screen.
+    let hold = pool.slots[1].hold();
+    assert!(!pool.slot_available(1, pool.committed_slot()));
+    assert_ne!(pool.free_slot(pool.committed_slot()), Some(0));
+    // The presenter confirms slot 1: now slot 0 is the reusable one and
+    // slot 1 is the one on screen.
+    pool.commit_handle().store(2, Ordering::SeqCst);
+    assert_eq!(pool.committed_slot(), Some(1));
+    assert!(pool.slot_available(0, pool.committed_slot()));
+    assert!(!pool.slot_available(1, pool.committed_slot()));
+    drop(hold);
+    assert!(
+        !pool.slot_available(1, pool.committed_slot()),
+        "the confirmed slot stays protected after its delivery drops"
+    );
+}
 
 #[test]
 fn metal_targets_use_iosurfaces_without_readback_buffers() {
@@ -99,7 +169,11 @@ fn stats_snapshot_combines_counters_timings_and_facts() {
     let timings = Timings {
         update: (1.0, 2.0),
         encode: (3.0, 4.0),
+        encode_p95: 3.5,
+        gpu: (0.5, 0.7),
+        gpu_p95: 0.6,
         present: (5.0, 6.0),
+        present_p95: 5.5,
         cycle: (7.0, 8.0),
     };
     let facts = PresenterFacts {
@@ -111,11 +185,21 @@ fn stats_snapshot_combines_counters_timings_and_facts() {
         pool_in_flight: 1,
         readback_bytes: 32 * 16 * 4,
     };
-    let stats = stats_snapshot(base, timings, Some((2, facts)));
+    let live = LiveFacts {
+        generation: 2,
+        presenter: facts,
+        scene_readback_bytes: 4,
+        cache_bytes: 128,
+    };
+    let stats = stats_snapshot(base, timings, Some(live));
     assert_eq!(stats.submitted, 7);
     assert_eq!((stats.update_ms, stats.update_ms_max), (1.0, 2.0));
     assert_eq!((stats.encode_ms, stats.encode_ms_max), (3.0, 4.0));
+    assert_eq!(stats.encode_ms_p95, 3.5);
+    assert_eq!((stats.gpu_ms, stats.gpu_ms_max), (0.5, 0.7));
+    assert_eq!(stats.gpu_ms_p95, 0.6);
     assert_eq!((stats.present_ms, stats.present_ms_max), (5.0, 6.0));
+    assert_eq!(stats.present_ms_p95, 5.5);
     assert_eq!((stats.slot_cycle_ms, stats.slot_cycle_ms_max), (7.0, 8.0));
     assert_eq!(stats.present_mode, PresentMode::Readback);
     assert_eq!(stats.generation, 2);
@@ -124,6 +208,8 @@ fn stats_snapshot_combines_counters_timings_and_facts() {
     assert_eq!(stats.pool_slots, 3);
     assert_eq!(stats.pool_in_flight, 1);
     assert_eq!(stats.readback_bytes, 32 * 16 * 4);
+    assert_eq!(stats.scene_readback_bytes, 4);
+    assert_eq!(stats.cache_bytes, 128);
     // Without a generation the counters and timings still apply.
     let stats = stats_snapshot(base, timings, None);
     assert_eq!(stats.generation, 0);

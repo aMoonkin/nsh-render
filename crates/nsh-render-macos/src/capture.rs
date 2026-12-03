@@ -16,6 +16,7 @@ use nsh_platform_macos::{
 use nsh_render_core::{FrameFormat, RenderError, SharedSurface};
 use objc2_io_surface::{IOSurfaceLockOptions, IOSurfaceRef};
 
+use crate::iosurface::frame_format_for_pixel_format;
 use crate::view::NativeRenderView;
 
 /// One captured frame: its extent and PNG bytes.
@@ -143,22 +144,6 @@ fn surface_format(surface: &SharedSurface) -> FrameFormat {
     frame_format_for_pixel_format(surface.pixel_format())
 }
 
-/// The frame format an IOSurface pixel format (a FourCC) carries.
-///
-/// `'RGhA'` is the half-float RGBA HDR layout: recognizing it makes the
-/// capture answer "unavailable" instead of reading it as 8-bit BGRA.
-fn frame_format_for_pixel_format(pixel_format: u32) -> FrameFormat {
-    match pixel_format {
-        // 'RGBA'
-        0x5247_4241 => FrameFormat::Rgba8,
-        // 'BGRA'
-        0x4247_5241 => FrameFormat::Bgra8,
-        // 'RGhA': 16-bit float RGBA, the HDR target.
-        0x5247_6841 => FrameFormat::Rgba16Float,
-        _ => FrameFormat::Bgra8,
-    }
-}
-
 /// Encodes tightly packed RGBA8 pixels as PNG.
 pub(crate) fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, RenderError> {
     let expected = (width as usize) * (height as usize) * 4;
@@ -181,26 +166,4 @@ pub(crate) fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>
         RenderError::invalid(format!("cannot encode the capture as PNG: {error}"))
     })?;
     Ok(encoded)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_hdr_pixel_format_is_recognized() {
-        assert_eq!(
-            frame_format_for_pixel_format(0x5247_6841),
-            FrameFormat::Rgba16Float,
-            "'RGhA' is the half-float target"
-        );
-        assert_eq!(
-            frame_format_for_pixel_format(0x5247_4241),
-            FrameFormat::Rgba8
-        );
-        assert_eq!(
-            frame_format_for_pixel_format(0x4247_5241),
-            FrameFormat::Bgra8
-        );
-    }
 }

@@ -21,6 +21,7 @@ mod clock;
 pub mod cpu;
 mod host;
 mod input;
+mod iosurface;
 mod mailbox;
 mod presenter;
 mod targets;

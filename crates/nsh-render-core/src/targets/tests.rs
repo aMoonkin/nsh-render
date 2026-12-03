@@ -315,6 +315,20 @@ fn an_acquired_target_is_send() {
     assert_send::<TargetCompletion>();
 }
 
+#[test]
+fn an_acquired_target_debug_names_its_slot() {
+    let pool = TestPool::new(1);
+    let target = pool.acquire().expect("the slot is free");
+    let text = format!("{target:?}");
+    assert!(text.contains("AcquiredTarget"), "{text}");
+    assert!(text.contains("pool_generation: 1"), "{text}");
+    assert!(text.contains("slot_index: 0"), "{text}");
+    assert!(
+        text.contains("size: PhysicalSize"),
+        "the extent is reported: {text}"
+    );
+}
+
 /// A source that overrides every hint input: the default `target_hint`
 /// derives the shape from `capabilities` and the depth from `outlet_credits`.
 struct Hinted;

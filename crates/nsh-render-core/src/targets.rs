@@ -387,5 +387,16 @@ impl Drop for AcquiredTarget {
     }
 }
 
+impl fmt::Debug for AcquiredTarget {
+    /// Prints the target's identity, never its lease or pixels.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcquiredTarget")
+            .field("pool_generation", &self.pool_generation)
+            .field("slot_index", &self.slot_index)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(test)]
 mod tests;

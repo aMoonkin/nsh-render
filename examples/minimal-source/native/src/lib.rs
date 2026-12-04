@@ -56,15 +56,18 @@ impl Renderer for Gradient {
             size: Mutex::new(binding.size),
             live: AtomicBool::new(true),
         });
-        self.views.lock().unwrap().push(view.clone());
+        self.views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(view.clone());
         AttachedView::new(view)
     }
 
     fn tick(&self, _now: f64, _interval: f64) {
-        let mut views = self.views.lock().unwrap();
+        let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
         views.retain(|view| view.live.load(Ordering::Relaxed));
         for view in views.iter() {
-            let size = *view.size.lock().unwrap();
+            let size = *view.size.lock().unwrap_or_else(|e| e.into_inner());
             if size.is_empty() {
                 continue;
             }
@@ -163,7 +166,7 @@ impl SourceView for GradientView {
     fn set_visible(&self, _visible: bool) {} // a driven source is ticked only while visible
 
     fn resize(&self, size: PhysicalSize) {
-        *self.size.lock().unwrap() = size;
+        *self.size.lock().unwrap_or_else(|e| e.into_inner()) = size;
     }
 
     fn shutdown(&self) {

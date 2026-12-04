@@ -659,3 +659,25 @@ fn a_host_pool_resize_and_device_loss_storm_leaks_no_slots() {
         "the storm acquired host slots"
     );
 }
+
+#[test]
+fn host_targets_record_present_pacing_in_the_diagnostic_window() {
+    let size = PhysicalSize::new(32, 32);
+    let rig = spawn_rig(size, 2, 1);
+    rig.handle.set_continuous(true);
+    // Stage 2 returns each lease through the host's completion callback;
+    // the presented frame must record the same presentation pacing stage 1
+    // does. Drive frames until a full diagnostic second rolls over: the
+    // snapshot then carries that window's timing. Matching
+    // `stats_measure_update_encode_and_present`, the wall clock (not the
+    // injected tick timestamp) decides the window.
+    let now = std::cell::Cell::new(0.0);
+    wait_for("a diagnostic window with presentation timing", || {
+        rig.tick(now.get());
+        now.set(now.get() + 1.0 / 120.0);
+        rig.stats()
+            .is_some_and(|stats| stats.present_ms_max > 0.0 && stats.displayed > 0)
+    });
+    assert!(rig.errors().is_empty(), "{:?}", rig.errors());
+    rig.shutdown();
+}

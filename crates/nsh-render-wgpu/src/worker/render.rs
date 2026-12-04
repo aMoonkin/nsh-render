@@ -318,6 +318,16 @@ impl<S: WgpuScene> Worker<S> {
                         }
                         continue;
                     }
+                    // The host took the frame: report the whole submission
+                    // span and the main-thread hop, exactly as the worker-pool
+                    // path does.
+                    let presented_at = Instant::now();
+                    self.pacing
+                        .present
+                        .record(presented_at.saturating_duration_since(frame.submitted_at));
+                    self.pacing
+                        .collect_to_present
+                        .record(presented_at.saturating_duration_since(collected_at));
                     self.stats.displayed += 1;
                     (self.event_sink)(RenderEvent::Stats(stats_snapshot(
                         self.stats,
@@ -877,6 +887,11 @@ impl<S: WgpuScene> Worker<S> {
                 "the device was lost while a host-owned frame was recording",
             ));
         }
+        // Windows hands the lease back on this turn (there is no completion
+        // round-trip), so presentation is timed here: submit → fence signal
+        // → lease returned.
+        #[cfg(target_os = "windows")]
+        let submitted_at = Instant::now();
         generation.cx.queue.submit([finished]);
         // The frame is on the queue: the readback copies it carries can be
         // mapped now. A completed map wakes this worker.
@@ -925,6 +940,7 @@ impl<S: WgpuScene> Worker<S> {
             }
             // The host shows the frame when its GPU reaches `value`; returning
             // the lease is the worker's ground truth that it was handed over.
+            self.pacing.present.record(submitted_at.elapsed());
             self.stats.displayed += 1;
         }
         #[cfg(not(target_os = "windows"))]

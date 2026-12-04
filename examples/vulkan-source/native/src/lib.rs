@@ -82,7 +82,7 @@ impl SourceView for VulkanView {
     }
 
     fn resize(&self, size: PhysicalSize) {
-        *self.size.lock().unwrap() = size;
+        *self.size.lock().unwrap_or_else(|e| e.into_inner()) = size;
     }
 
     fn shutdown(&self) {
@@ -97,7 +97,7 @@ fn run(binding: ViewBinding, view: Arc<VulkanView>) {
     let mut renderer: Option<VulkanRenderer> = None;
 
     while !view.shutdown.load(Ordering::Relaxed) {
-        let size = *view.size.lock().unwrap();
+        let size = *view.size.lock().unwrap_or_else(|e| e.into_inner());
         if !view.visible.load(Ordering::Relaxed) || size.is_empty() {
             thread::sleep(Duration::from_millis(16));
             continue;

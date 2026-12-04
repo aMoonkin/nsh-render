@@ -65,9 +65,9 @@ impl Renderer for Vello {
                 // Stage 1 keeps the view's own size.
                 let size = match &binding.targets {
                     Some(targets) => targets.description().size,
-                    None => *loop_view.size.lock().unwrap(),
+                    None => *loop_view.size.lock().unwrap_or_else(|e| e.into_inner()),
                 };
-                let scale = *loop_view.scale.lock().unwrap();
+                let scale = *loop_view.scale.lock().unwrap_or_else(|e| e.into_inner());
                 if loop_view.visible.load(Ordering::Relaxed) && !size.is_empty() {
                     let pixels = render(size, scale, start.elapsed().as_secs_f32(), &mut resources);
                     let presented = match &binding.targets {
@@ -261,11 +261,11 @@ impl SourceView for VelloView {
     }
 
     fn resize(&self, size: PhysicalSize) {
-        *self.size.lock().unwrap() = size;
+        *self.size.lock().unwrap_or_else(|e| e.into_inner()) = size;
     }
 
     fn set_scale_factor(&self, scale: f32) {
-        *self.scale.lock().unwrap() = scale;
+        *self.scale.lock().unwrap_or_else(|e| e.into_inner()) = scale;
     }
 
     fn shutdown(&self) {

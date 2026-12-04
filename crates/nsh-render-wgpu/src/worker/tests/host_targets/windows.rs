@@ -347,8 +347,36 @@ fn build_textures(
     Some((textures, handles))
 }
 
-/// A live D3D11 device, hardware first and WARP as the fallback.
+/// A live D3D11 device whose adapter also has a matching D3D12 wgpu adapter,
+/// hardware first and WARP as the fallback.
+///
+/// On headless CI VMs, `D3D_DRIVER_TYPE_HARDWARE` may attach to a basic
+/// display adapter that D3D12 cannot use, while both D3D11 and D3D12 can run
+/// on WARP with matching LUIDs. Probing wgpu's DX12 adapters first guarantees
+/// the mock host and the worker land on the same shareable adapter.
 fn d3d11_device() -> Option<ID3D11Device> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::DX12,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let mut d3d12_luids = Vec::new();
+    for adapter in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12)) {
+        if let Some(luid) = wgpu_adapter_luid(&adapter) {
+            d3d12_luids.push(luid);
+        }
+    }
+    if let Ok(fallback) =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::default(),
+            force_fallback_adapter: true,
+            compatible_surface: None,
+        }))
+        && let Some(luid) = wgpu_adapter_luid(&fallback)
+        && !d3d12_luids.contains(&luid)
+    {
+        d3d12_luids.push(luid);
+    }
+
     for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
         let mut device: Option<ID3D11Device> = None;
         // SAFETY: a plain device creation with a valid out pointer.
@@ -365,14 +393,40 @@ fn d3d11_device() -> Option<ID3D11Device> {
                 None,
             )
         };
-        if created.is_ok() && device.is_some() {
-            return device;
+        if created.is_ok()
+            && let Some(device) = device
+            && d3d11_adapter_luid(&device).is_some_and(|luid| d3d12_luids.contains(&luid))
+        {
+            return Some(device);
         }
     }
     None
 }
 
-/// The `GENERIC_ALL` access the shared fences are exported with.
+/// Reads the DXGI adapter LUID of a live D3D11 device.
+fn d3d11_adapter_luid(device: &ID3D11Device) -> Option<AdapterLuid> {
+    let dxgi: IDXGIDevice = device.cast().ok()?;
+    // SAFETY: COM calls on the live DXGI device and adapter.
+    let adapter = unsafe { dxgi.GetAdapter() }.ok()?;
+    let desc = unsafe { adapter.GetDesc() }.ok()?;
+    Some(AdapterLuid::new(
+        desc.AdapterLuid.HighPart as u32,
+        desc.AdapterLuid.LowPart,
+    ))
+}
+
+/// Reads the DXGI adapter LUID of a D3D12 wgpu adapter.
+fn wgpu_adapter_luid(adapter: &wgpu::Adapter) -> Option<AdapterLuid> {
+    // SAFETY: read-only HAL query on the live adapter.
+    let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Dx12>() }?;
+    // SAFETY: COM call on the live DXGI adapter.
+    let desc = unsafe { hal.raw_adapter().GetDesc1() }.ok()?;
+    Some(AdapterLuid::new(
+        desc.AdapterLuid.HighPart as u32,
+        desc.AdapterLuid.LowPart,
+    ))
+}
+
 /// Spawns one stage 2 viewport over a D3D11 shared-texture pool, pinned
 /// to the mock's adapter so the worker's D3D12 device can open the
 /// handles.

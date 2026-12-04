@@ -77,8 +77,16 @@ jobs:
         with:
           toolchain: ${{ steps.rust.outputs.channel }}
 
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "${{ github.workspace }}"
+          Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo"
+
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: windows-ci-v1
+          cache-all-crates: true
           cache-on-failure: true
 
       # Everything that runs on Windows runs its tests here: the cross
@@ -87,19 +95,20 @@ jobs:
       # a Windows-only regression would otherwise reach a real machine.
       - name: Test the crates that run on Windows
         run: >-
-          cargo test -p nsh-render-core -p nsh-render-runtime -p nsh-render-scene
-          -p nsh-render-cpu -p nsh-render-component -p nsh-render-windows
+          cargo test --profile ci -p nsh-render-core -p nsh-render-runtime
+          -p nsh-render-scene -p nsh-render-cpu -p nsh-render-component
+          -p nsh-render-windows
 
       # The worker tests assert on the pixels a frame carries, and a shared
       # texture has none: the feature asks for the CPU-readback pool, the
       # same build the parity test needs.
       - name: Test the wgpu worker against a readback pool
-        run: cargo test -p nsh-render-wgpu --features readback-frames
+        run: cargo test --profile ci -p nsh-render-wgpu --features readback-frames
 
       - name: Check every target of the Windows-facing crates
         run: >-
-          cargo check -p nsh-render -p nsh-render-wgpu -p nsh-render-windows
-          -p nsh-render-component --all-targets
+          cargo check --profile ci -p nsh-render -p nsh-render-wgpu
+          -p nsh-render-windows -p nsh-render-component --all-targets
 
   # The development Mac is registered as a self-hosted runner: it is the only
   # machine with a Metal device, so the workspace tests and the macOS

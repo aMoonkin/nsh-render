@@ -1,6 +1,8 @@
 //! Picking tests for the software runtime: the answers come from the id
 //! buffer the worker rasterises for a frame that owes a pick.
 
+mod host_targets;
+
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -326,6 +328,7 @@ fn a_scene_driven_runtime_reaches_the_frame_source_interface() {
         events,
         size: SIZE,
         scale: 1.0,
+        targets: None,
     });
     let updates = attached
         .updates

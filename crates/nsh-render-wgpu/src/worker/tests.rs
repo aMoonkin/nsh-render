@@ -9,6 +9,8 @@ mod clock;
 mod demand;
 #[cfg(all(test, target_os = "windows"))]
 mod destruction;
+#[cfg(all(test, any(target_vendor = "apple", target_os = "windows")))]
+mod host_targets;
 mod loss_storm;
 mod multi_viewport;
 #[cfg(all(test, target_vendor = "apple"))]

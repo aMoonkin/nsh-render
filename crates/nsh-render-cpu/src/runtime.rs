@@ -12,7 +12,7 @@ use std::{
 
 use nsh_render_core::{
     EventSink, Frame, FrameOutlet, PhysicalSize, RenderError, RenderEvent, RenderFrame,
-    RenderUpdate, protocol::codes,
+    RenderUpdate, TargetCompletion, Targets, protocol::codes,
 };
 use nsh_render_runtime::{RenderOptions, Runtime, ViewHandle};
 use nsh_render_scene::{
@@ -21,6 +21,9 @@ use nsh_render_scene::{
 };
 
 use crate::raster;
+use targets::write_pixels_into_target;
+
+mod targets;
 
 /// The bound on one view's pending updates, the same default the wgpu
 /// backend's `WgpuOptions` uses.
@@ -123,11 +126,16 @@ impl DomainInner {
     }
 }
 
-impl<S: Scene + Send> Runtime for CpuRuntime<S> {
-    type Content = S;
-    type Handle = CpuHandle;
-
-    fn spawn(&self, scene: S, frames: FrameOutlet, events: EventSink) -> CpuHandle {
+impl<S: Scene + Send> CpuRuntime<S> {
+    /// Starts one view's worker, rendering into the host's pool when
+    /// `targets` is `Some` and presenting through `frames` otherwise.
+    fn spawn_worker(
+        &self,
+        scene: S,
+        frames: FrameOutlet,
+        events: EventSink,
+        targets: Option<Arc<dyn Targets>>,
+    ) -> CpuHandle {
         let (tx, rx) = mpsc::sync_channel(UPDATE_CAPACITY);
         let control = Arc::new(ViewControl::new());
         control.set_channel(tx);
@@ -149,6 +157,7 @@ impl<S: Scene + Send> Runtime for CpuRuntime<S> {
                     control: worker_control,
                     shutdown: worker_shutdown,
                     dirty: worker_dirty,
+                    targets,
                     last_render_now: None,
                     frame: DrawFrame::new(),
                     next_pick_id: 0,
@@ -169,6 +178,25 @@ impl<S: Scene + Send> Runtime for CpuRuntime<S> {
             events,
             inner: self.inner.clone(),
         }
+    }
+}
+
+impl<S: Scene + Send> Runtime for CpuRuntime<S> {
+    type Content = S;
+    type Handle = CpuHandle;
+
+    fn spawn(&self, scene: S, frames: FrameOutlet, events: EventSink) -> CpuHandle {
+        self.spawn_worker(scene, frames, events, None)
+    }
+
+    fn spawn_with_targets(
+        &self,
+        scene: S,
+        frames: FrameOutlet,
+        events: EventSink,
+        targets: Option<Arc<dyn Targets>>,
+    ) -> CpuHandle {
+        self.spawn_worker(scene, frames, events, targets)
     }
 
     fn id(&self) -> u64 {
@@ -408,6 +436,8 @@ struct Worker<S> {
     control: Arc<ViewControl>,
     shutdown: Arc<AtomicBool>,
     dirty: Arc<AtomicBool>,
+    /// The host's target pool in stage 2; `None` keeps stage 1's outlet.
+    targets: Option<Arc<dyn Targets>>,
     last_render_now: Option<f64>,
     /// The one draw list this view reuses, so describing a frame does not
     /// allocate its lists anew every tick.
@@ -472,6 +502,12 @@ impl<S: Scene> Worker<S> {
     /// A zero-sized view still asks the scene for one frame when dirty so
     /// every pick it records is answered `None`, then delivers no pixels.
     fn render(&mut self, now: f64) {
+        // Stage 2: a host-owned pool replaces the worker's own outlet, so
+        // the frame is written into the host's slot instead.
+        if let Some(targets) = self.targets.clone() {
+            self.render_host(now, &targets);
+            return;
+        }
         if !self.drawable() {
             if self.dirty.load(Ordering::Acquire) {
                 self.service_picks();
@@ -524,6 +560,82 @@ impl<S: Scene> Worker<S> {
         // the default generation stands.
         self.frames
             .present(Frame::Readback(RenderFrame::new(pixels, size)));
+        self.last_render_now = Some(now);
+    }
+
+    /// Renders one frame into the host's stage 2 pool, writing the
+    /// rasterised pixels straight into the acquired slot's CPU mapping.
+    ///
+    /// The host's description — not the viewport's requested size — is the
+    /// authority for the target's extent, and its granted format decides the
+    /// channel order. An exhausted pool leaves the view dirty so the next
+    /// tick retries. A target that is not mapped CPU pixels (or whose
+    /// mapping is too small) is returned unused and the frame falls back to
+    /// the stage 1 outlet, so a non-CPU host pool never fails.
+    fn render_host(&mut self, now: f64, targets: &Arc<dyn Targets>) {
+        let description = targets.description();
+        if description.size.is_empty() {
+            // A zero-sized host viewport shows nothing; no frame is owed.
+            return;
+        }
+        if !(self.dirty.load(Ordering::Acquire) || self.control.continuous()) {
+            return;
+        }
+        if let Some(rate) = self.control.frame_rate() {
+            let period = 1.0 / f64::from(rate);
+            if self
+                .last_render_now
+                .is_some_and(|last| now + 1.0e-6 < last + period)
+            {
+                return;
+            }
+        }
+        let Some(mut target) = targets.acquire() else {
+            // Every slot is still on screen. Keep the frame owed so the next
+            // tick retries instead of dropping it.
+            self.dirty.store(true, Ordering::Release);
+            return;
+        };
+        // Clear the flag before building the frame: a resize that lands
+        // after this point sets it again and gets its own frame.
+        self.dirty.store(false, Ordering::Release);
+        let size = target.size();
+        let view = View::new(size, self.control.scale_factor());
+        let mut frame = std::mem::take(&mut self.frame);
+        frame.clear_for_reuse();
+        frame.seed_pick_ids(self.next_pick_id);
+        if let Err(error) = self.scene.frame(&view, &mut frame) {
+            self.frame = frame;
+            (self.events)(RenderEvent::Error(error));
+            self.dirty.store(true, Ordering::Release);
+            return;
+        }
+        self.next_pick_id += frame.picks().len() as u64;
+        let pixels = raster::rasterize(&frame, size);
+        if !frame.picks().is_empty() {
+            // The pick buffers exist only for a frame that owes a pick; the
+            // colour pass above is the only other rasterisation.
+            let channels = requested_channels(&frame);
+            let buffers = raster::rasterize_picks(&frame, size, channels);
+            self.answer_picks(&frame, &view, Some(&buffers));
+        }
+        self.frame = frame;
+        match write_pixels_into_target(&mut target, &pixels, description.format) {
+            Ok(()) => {
+                // The CPU renderer finished synchronously, so the slot is
+                // ready the moment it returns.
+                if let Err(error) = target.submit(TargetCompletion::ready(1)) {
+                    (self.events)(RenderEvent::Error(error));
+                }
+            }
+            Err(_) => {
+                // Not a mapped-CPU slot (or too small): return it unused and
+                // present through stage 1 so the frame is not lost.
+                drop(target);
+                self.frames
+                    .present(Frame::Readback(RenderFrame::new(pixels, size)));
+            }
+        }
         self.last_render_now = Some(now);
     }
 

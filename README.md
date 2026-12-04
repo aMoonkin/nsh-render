@@ -54,6 +54,13 @@ pixels (`Frame::Readback`) on the web. A CPU renderer on a native platform goes
 through the framework's one upload — `nsh_render::cpu::surface`, or
 `cpu::shared` on Windows — so its frames present the same way as a GPU engine's.
 
+The host can also own the target (stage 2). When a presenter attaches a pool,
+`ViewBinding::targets` hands the source an `AcquiredTarget` to render into
+directly — an IOSurface, a shared D3D12 texture, or mapped CPU pixels — and the
+source submits a `TargetCompletion` instead of a `Frame`.
+`examples/minimal-source` and `examples/vello-source` use it, and fall back to
+the `Frame` path when a host offers no pool.
+
 The host owns the view and the presenter; the source owns the device, its
 resources and, unless it asks to be driven, its loop. Registration is
 `register_renderer` inside one `components!` body:
@@ -366,8 +373,9 @@ macOS, Windows and the web.
 - **Native presenters are strictly zero-copy:** Apple platforms accept
   `Frame::Surface` (IOSurface), Windows accepts `Frame::Shared` (shared D3D12
   texture with `TexturePool`); `examples/vulkan-source` demonstrates both. CPU
-  sources use `nsh_render::cpu::surface` / `cpu::shared` (the framework's
-  single upload, reported as `upload`). `Frame::Readback` exists only on the
+  sources use `nsh_render::cpu::surface` / `cpu::shared` (the stage 1 single
+  upload, reported as `upload`), or — with a stage 2 host pool — write the
+  host's mapped `CpuPixels` slot directly. `Frame::Readback` exists only on the
   web or under the test-only `readback-frames` feature, and a native target
   that cannot export fails explicitly instead of silently reading back.
 - **Starter scene vocabulary scope:** supports flat/Lambert meshes, instanced
@@ -446,7 +454,7 @@ docs build (including empty-target doc checks), the demo host check, the app
 check, the facade feature matrix, the Windows and wasm cross-checks, the
 standalone web host check, the dependency-direction / vocabulary-free /
 renderer-removable guards and the no-`readback-frames`-in-apps guard. A full run
-is 22 steps, and `cargo test --workspace` runs 319 tests (including
+is 22 steps, and `cargo test --workspace` runs 354 tests (including
 multi-viewport, resize-storm, loss-storm, Rust↔TS protocol parity and
 throughput regression suites). Each step logs under `target/verify/`.
 

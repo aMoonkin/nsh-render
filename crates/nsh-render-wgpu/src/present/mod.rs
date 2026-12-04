@@ -28,6 +28,7 @@ pub(crate) use shared_texture::Handshake;
 #[cfg_attr(not(any(feature = "readback-frames", test)), allow(dead_code))]
 pub(crate) mod readback;
 
+pub(crate) mod host;
 #[cfg(target_vendor = "apple")]
 pub(crate) mod iosurface;
 pub(crate) mod shared_texture;
@@ -441,7 +442,11 @@ impl TargetPool {
 }
 
 /// A multisampled colour attachment of `size` for `format`.
-fn multisample_target(
+///
+/// Shared with the stage 2 host-target adapter: an imported host surface is
+/// single-sampled, so a multisampled frame resolves into it from this
+/// attachment exactly as the worker's own pool does.
+pub(crate) fn multisample_target(
     device: &wgpu::Device,
     size: PhysicalSize,
     format: wgpu::TextureFormat,

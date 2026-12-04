@@ -104,6 +104,21 @@ fn select_adapter(
             return Ok(adapter);
         }
     }
+    // On software-only Windows hosts (such as headless CI VMs running WARP),
+    // hardware enumeration may omit the fallback software adapter. Probe it
+    // explicitly when software adapters are allowed, still requiring an exact
+    // LUID match so a shared texture can never cross adapters.
+    if options.allow_software_adapter
+        && let Ok(fallback) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: options.power_preference,
+                force_fallback_adapter: true,
+                compatible_surface: None,
+            }))
+        && windows_adapter_luid(&fallback) == Some(luid)
+    {
+        return Ok(fallback);
+    }
     Err(RenderError::unavailable(format!(
         "no wgpu adapter matches the host adapter's LUID {luid:?}"
     )))

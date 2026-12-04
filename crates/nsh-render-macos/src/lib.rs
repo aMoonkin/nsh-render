@@ -21,8 +21,10 @@ mod clock;
 pub mod cpu;
 mod host;
 mod input;
+mod iosurface;
 mod mailbox;
 mod presenter;
+mod targets;
 mod view;
 
 /// Registers a renderer as an NSH native component: every mounted view

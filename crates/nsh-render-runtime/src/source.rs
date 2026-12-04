@@ -64,8 +64,20 @@ where
             events,
             size,
             scale,
+            // Stage 2: the runtime renders into the host's pool when the
+            // binding carries one, and keeps its own pool otherwise.
+            targets,
         } = view;
-        let handle = self.runtime.spawn((self.make_content)(), outlet, events);
+        // A Windows host pins the source before it attaches; a binding that
+        // somehow carries a pool without that pin still names the adapter a
+        // shared texture can cross, so pin defensively here.
+        #[cfg(target_os = "windows")]
+        if let Some(luid) = targets.as_ref().and_then(|targets| targets.adapter_luid()) {
+            let _ = self.runtime.pin_adapter(luid);
+        }
+        let handle =
+            self.runtime
+                .spawn_with_targets((self.make_content)(), outlet, events, targets);
         handle.resize(size);
         handle.set_scale_factor(scale);
         let updates: UpdateSink = {

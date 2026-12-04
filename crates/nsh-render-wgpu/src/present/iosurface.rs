@@ -70,6 +70,33 @@ pub(super) fn slots(
 
 fn slot(device: &wgpu::Device, size: PhysicalSize, layout: &Layout) -> Option<TargetSlot> {
     let surface = surface(size.width, size.height, layout)?;
+    let texture = import(device, &surface, size, layout)?;
+    Some(TargetSlot {
+        view: texture.create_view(&Default::default()),
+        texture,
+        msaa: None,
+        size,
+        in_flight: false,
+        backing: TargetBacking::IoSurface { surface },
+        submitted_at: None,
+        presented_at: None,
+        presenter_held: Default::default(),
+    })
+}
+
+/// Imports a live IOSurface as a single-sample `wgpu::Texture` of `size` in
+/// `layout`.
+///
+/// This is the one place the Metal texture descriptor and the
+/// `wgpu-hal` raw-texture hand-off live: the worker's own pool (stage 1)
+/// and the host-owned target adapter (stage 2) both call it, so an imported
+/// surface and an allocated one are described identically.
+fn import(
+    device: &wgpu::Device,
+    surface: &IOSurfaceRef,
+    size: PhysicalSize,
+    layout: &Layout,
+) -> Option<wgpu::Texture> {
     // SAFETY: the raw device is only read to create a texture on that device.
     let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
     // SAFETY: the descriptor is a 2D texture matching the IOSurface and
@@ -84,7 +111,7 @@ fn slot(device: &wgpu::Device, size: PhysicalSize, layout: &Layout) -> Option<Ta
             );
         descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
         hal.raw_device()
-            .newTextureWithDescriptor_iosurface_plane(&descriptor, &surface, 0)?
+            .newTextureWithDescriptor_iosurface_plane(&descriptor, surface, 0)?
     };
     drop(hal);
     // SAFETY: `raw` is a single-level, single-layer, single-sample 2D
@@ -105,7 +132,7 @@ fn slot(device: &wgpu::Device, size: PhysicalSize, layout: &Layout) -> Option<Ta
         )
     };
     // SAFETY: the descriptor exactly describes `hal_texture` above.
-    let texture = unsafe {
+    Some(unsafe {
         device.create_texture_from_hal::<wgpu::hal::api::Metal>(
             hal_texture,
             &wgpu::TextureDescriptor {
@@ -126,18 +153,38 @@ fn slot(device: &wgpu::Device, size: PhysicalSize, layout: &Layout) -> Option<Ta
                 view_formats: &[],
             },
         )
-    };
-    Some(TargetSlot {
-        view: texture.create_view(&Default::default()),
-        texture,
-        msaa: None,
-        size,
-        in_flight: false,
-        backing: TargetBacking::IoSurface { surface },
-        submitted_at: None,
-        presented_at: None,
-        presenter_held: Default::default(),
     })
+}
+
+/// Imports a host-owned, raw `IOSurfaceRef` pointer as a render target
+/// texture.
+///
+/// Stage 2 acquires a target lease and hands the surface's opaque pointer
+/// here; the surface must stay alive for the call, which the lease
+/// guarantees for the duration of the frame. The created texture retains
+/// the surface, so the worker may keep the import across frames.
+pub(crate) fn import_raw_surface(
+    device: &wgpu::Device,
+    ptr: std::ptr::NonNull<std::ffi::c_void>,
+    size: PhysicalSize,
+    format: wgpu::TextureFormat,
+) -> Option<wgpu::Texture> {
+    let layout = layout(format)?;
+    // SAFETY: the caller (the host target adapter) holds an
+    // `AcquiredTarget` whose lease keeps this IOSurface alive across the
+    // call, and the pointer names that surface.
+    let surface = unsafe { &*(ptr.as_ptr() as *const IOSurfaceRef) };
+    import(device, surface, size, &layout)
+}
+
+/// Creates one IOSurface in `format`'s layout for a test that imports a
+/// host-owned surface without building a pool.
+#[cfg(test)]
+pub(crate) fn test_surface(
+    size: PhysicalSize,
+    format: wgpu::TextureFormat,
+) -> Option<CFRetained<IOSurfaceRef>> {
+    surface(size.width, size.height, &layout(format)?)
 }
 
 fn surface(width: u32, height: u32, layout: &Layout) -> Option<CFRetained<IOSurfaceRef>> {

@@ -18,10 +18,11 @@ use nsh_render_core::RenderFrame;
 use nsh_render_core::SharedFrame;
 #[cfg(target_vendor = "apple")]
 use nsh_render_core::SharedSurface;
-use nsh_render_core::{RenderError, protocol::codes};
+use nsh_render_core::{RenderError, TargetCompletion, protocol::codes};
 
 use super::Worker;
-use super::generation::stats_snapshot;
+use super::generation::{PresentationPool, stats_snapshot};
+use crate::present::host::AcquireOutcome;
 use crate::present::{TargetBacking, TargetPool};
 use crate::{RenderEvent, WgpuScene, WgpuTarget};
 
@@ -56,6 +57,14 @@ impl<S: WgpuScene> Worker<S> {
         allow(unreachable_code, unused_variables)
     )]
     pub(crate) fn collect_completed(&mut self) -> Option<RenderError> {
+        // Stage 2: completions name a host flight, not a worker-pool slot.
+        if self
+            .generation
+            .as_ref()
+            .is_some_and(|generation| matches!(generation.pool, PresentationPool::Host(_)))
+        {
+            return self.collect_host_completed();
+        }
         let generation = self.generation.as_mut()?;
         let mut cause = None;
         while let Ok((index, callback_at, result)) = generation.completed.try_recv() {
@@ -68,9 +77,12 @@ impl<S: WgpuScene> Worker<S> {
             // The handle commits `index` only if the presenter confirms it
             // actually took this frame; a delivery a newer one supersedes
             // never advances the slot the layer shows.
+            let PresentationPool::Owned(pool) = &mut generation.pool else {
+                continue;
+            };
             #[cfg(target_vendor = "apple")]
-            let commit = generation.pool.commit_handle();
-            let Some(slot) = generation.pool.slots.get_mut(index) else {
+            let commit = pool.commit_handle();
+            let Some(slot) = pool.slots.get_mut(index) else {
                 continue;
             };
             slot.in_flight = false;
@@ -253,6 +265,94 @@ impl<S: WgpuScene> Worker<S> {
         cause
     }
 
+    /// Collects completed host-owned frames, submits their leases back to
+    /// the host and emits the authoritative stats snapshot of each. Returns
+    /// the restart cause when a submit or the GPU work failed.
+    ///
+    /// The completion's snapshot is taken with the frame still counted in
+    /// flight, matching the worker-pool path: one presented frame reports
+    /// exactly once, with the pool occupancy it observed.
+    fn collect_host_completed(&mut self) -> Option<RenderError> {
+        let mut cause = None;
+        loop {
+            let completion =
+                self.generation
+                    .as_ref()
+                    .and_then(|generation| match &generation.pool {
+                        PresentationPool::Host(host) => host.try_completed(),
+                        PresentationPool::Owned(_) => None,
+                    });
+            let Some((flight_id, callback_at, result)) = completion else {
+                break;
+            };
+            let collected_at = Instant::now();
+            let Some(generation) = self.generation.as_mut() else {
+                break;
+            };
+            let live = generation.live_facts();
+            let source_generation = generation.cx.generation;
+            let frame = match &mut generation.pool {
+                PresentationPool::Host(host) => host.take(flight_id),
+                PresentationPool::Owned(_) => None,
+            };
+            let Some(frame) = frame else {
+                continue;
+            };
+            self.pacing
+                .submit_to_callback
+                .record(callback_at.saturating_duration_since(frame.submitted_at));
+            self.pacing
+                .callback_to_collect
+                .record(collected_at.saturating_duration_since(callback_at));
+            match result {
+                Ok(()) => {
+                    if let Err(error) = frame
+                        .target
+                        .submit(TargetCompletion::ready(source_generation))
+                    {
+                        // The host rejected the frame after it was rendered:
+                        // report it as the restart cause rather than
+                        // panicking. The lease was consumed either way.
+                        if cause.is_none() {
+                            cause = Some(error);
+                        }
+                        continue;
+                    }
+                    // The host took the frame: report the whole submission
+                    // span and the main-thread hop, exactly as the worker-pool
+                    // path does.
+                    let presented_at = Instant::now();
+                    self.pacing
+                        .present
+                        .record(presented_at.saturating_duration_since(frame.submitted_at));
+                    self.pacing
+                        .collect_to_present
+                        .record(presented_at.saturating_duration_since(collected_at));
+                    self.stats.displayed += 1;
+                    (self.event_sink)(RenderEvent::Stats(stats_snapshot(
+                        self.stats,
+                        self.timings,
+                        Some(live),
+                    )));
+                }
+                Err(error) => {
+                    if cause.is_none() {
+                        cause = Some(RenderError::new(
+                            codes::DEVICE_LOST,
+                            format!("host target completion failed: {error}"),
+                        ));
+                    } else {
+                        log::warn!(
+                            "another host target completion failed during the same restart: \
+                             {error}"
+                        );
+                    }
+                }
+            }
+        }
+        cause
+    }
+
     /// Renders and submits one frame for the tick at `now` (queued at
     /// `queued_at`), and returns the restart cause when the scene's `render`
     /// failed. A tick produces
@@ -262,6 +362,15 @@ impl<S: WgpuScene> Worker<S> {
     /// slot is still in flight (`skipped_busy`). A tick with nothing to
     /// draw (on-demand and clean) passes quietly.
     pub(crate) fn render_on_tick(&mut self, now: f64, queued_at: Instant) -> Option<RenderError> {
+        // Stage 2: a host-owned pool replaces the worker's own presentation
+        // slots, so the frame is acquired and submitted through it instead.
+        if self
+            .generation
+            .as_ref()
+            .is_some_and(|generation| matches!(generation.pool, PresentationPool::Host(_)))
+        {
+            return self.render_host_frame(now, queued_at);
+        }
         let generation = self.generation.as_mut()?;
         // One extent for the whole frame. The host resizes from another
         // thread at any time, and the pool, the scene's depth buffer and
@@ -288,34 +397,39 @@ impl<S: WgpuScene> Worker<S> {
             self.schedule.dirty = false;
             return None;
         }
-        if !size.is_empty() && generation.pool.size() != size {
-            if generation.pool.any_in_flight() {
-                // The old extent's frames still hold their slots, so the
-                // pool cannot be rebuilt this turn — and drawing into the
-                // old slots at the new extent would attach a depth buffer
-                // of one size to a colour target of another. Keep the tick
-                // owed: the completion poll retries it once a slot frees.
-                self.stats.skipped_busy += 1;
-                self.schedule.busy_deferred = true;
-                self.schedule.dirty = true;
-                return None;
-            }
+        let PresentationPool::Owned(pool) = &generation.pool else {
+            return None;
+        };
+        let rebuild = !size.is_empty() && pool.size() != size;
+        let rebuild_blocked = rebuild && pool.any_in_flight();
+        if rebuild_blocked {
+            // The old extent's frames still hold their slots, so the pool
+            // cannot be rebuilt this turn — and drawing into the old slots
+            // at the new extent would attach a depth buffer of one size to a
+            // colour target of another. Keep the tick owed: the completion
+            // poll retries it once a slot frees.
+            self.stats.skipped_busy += 1;
+            self.schedule.busy_deferred = true;
+            self.schedule.dirty = true;
+            return None;
+        }
+        if rebuild {
             let capabilities = generation.cx.capabilities();
-            generation.pool = match TargetPool::build(
+            match TargetPool::build(
                 &generation.cx.device,
                 size,
                 &capabilities,
                 self.presenter.allow_shared(),
                 self.options.slots,
             ) {
-                Ok(pool) => pool,
+                Ok(pool) => generation.pool = PresentationPool::Owned(pool),
                 Err(error) => {
                     // A native presenter has no readback fallback: report
                     // the unavailable zero-copy target and restart.
                     (self.event_sink)(RenderEvent::Error(error.clone()));
                     return Some(error);
                 }
-            };
+            }
             self.schedule.dirty = true;
         }
 
@@ -340,10 +454,13 @@ impl<S: WgpuScene> Worker<S> {
             }
         }
         self.pacing.tick_to_render.record(queued_at.elapsed());
-        let shown = generation.pool.committed_slot();
-        let Some(index) = generation.pool.free_slot(shown) else {
+        let PresentationPool::Owned(pool) = &mut generation.pool else {
+            return None;
+        };
+        let shown = pool.committed_slot();
+        let Some(index) = pool.free_slot(shown) else {
             self.stats.skipped_busy += 1;
-            for (index, slot) in generation.pool.slots.iter().enumerate() {
+            for (index, slot) in pool.slots.iter().enumerate() {
                 if slot.in_flight {
                     self.pacing.busy_in_flight += 1;
                 } else if shown == Some(index) {
@@ -359,7 +476,7 @@ impl<S: WgpuScene> Worker<S> {
             self.schedule.dirty = true;
             return None;
         };
-        let slot = &mut generation.pool.slots[index];
+        let slot = &mut pool.slots[index];
         // The GPU must not overwrite a texture the host still shows. The
         // selection above already ruled that out on the CPU side; the queue
         // wait states it for the frame itself, and is already satisfied
@@ -589,6 +706,276 @@ impl<S: WgpuScene> Worker<S> {
         // No submit-time stats: the presented frame's completion emits the
         // one authoritative snapshot, so a host serializes `frameStats`
         // once per displayed frame instead of three times.
+        None
+    }
+
+    /// Renders and submits one frame into a host-owned target (stage 2).
+    ///
+    /// The host's description — not the viewport's requested size — is the
+    /// authority for the extent, format and sample count. An exhausted pool
+    /// leaves the tick owed (`busy_deferred`), so the completion poll
+    /// retries as soon as the host frees a slot. The submission registers a
+    /// completion callback exactly like the worker-pool path; the lease is
+    /// returned to the host when the completion is collected.
+    fn render_host_frame(&mut self, now: f64, queued_at: Instant) -> Option<RenderError> {
+        let size = self.control.size();
+        if !self.control.visible() || size.is_empty() {
+            self.stats.skipped_invisible += 1;
+            return None;
+        }
+        let (description, sample_count) = {
+            let generation = self.generation.as_ref()?;
+            let PresentationPool::Host(host) = &generation.pool else {
+                return None;
+            };
+            // The host surface is always single-sampled; the render pass
+            // follows the worker's negotiated grant, resolving into the
+            // imported surface when multisampled.
+            (
+                host.description(),
+                generation.cx.capabilities().sample_count.max(1),
+            )
+        };
+        if description.size.is_empty() {
+            self.stats.skipped_invisible += 1;
+            return None;
+        }
+        let max_size = self
+            .generation
+            .as_ref()
+            .map_or(u32::MAX, |generation| generation.cx.capabilities().max_size);
+        if description.size.width > max_size || description.size.height > max_size {
+            (self.event_sink)(RenderEvent::Error(RenderError::new(
+                codes::QUOTA_EXCEEDED,
+                format!(
+                    "render target {}x{} exceeds the configured quota",
+                    description.size.width, description.size.height
+                ),
+            )));
+            // Nothing renders at this extent, so no busy retry is owed: a
+            // deferred flag would keep the completion poll spinning.
+            self.schedule.busy_deferred = false;
+            self.schedule.dirty = false;
+            return None;
+        }
+        if !(self.schedule.dirty || self.control.continuous()) {
+            return None;
+        }
+        let cap = self.control.frame_rate().or(self.options.frame_rate);
+        if let Some(cap) = cap {
+            let due = self
+                .schedule
+                .last_render_now
+                .is_none_or(|last| now + 0.0001 >= last + 1.0 / f64::from(cap));
+            if !due {
+                self.stats.skipped_capped += 1;
+                self.schedule.busy_deferred = false;
+                return None;
+            }
+        }
+        self.pacing.tick_to_render.record(queued_at.elapsed());
+        let outcome = {
+            let generation = self.generation.as_mut()?;
+            let PresentationPool::Host(host) = &mut generation.pool else {
+                return None;
+            };
+            host.acquire_and_import(&generation.cx.device, sample_count)
+        };
+        let frame = match outcome {
+            AcquireOutcome::Ready(frame) => *frame,
+            AcquireOutcome::Busy => {
+                self.stats.skipped_busy += 1;
+                // The tick's frame is owed: retry on the completion poll's
+                // cadence, so a host slot freed mid-vsync is picked up at
+                // once instead of idling until the next tick.
+                self.schedule.busy_deferred = true;
+                self.schedule.dirty = true;
+                return None;
+            }
+            AcquireOutcome::Empty => {
+                self.stats.skipped_invisible += 1;
+                self.schedule.busy_deferred = false;
+                return None;
+            }
+            AcquireOutcome::Unsupported => {
+                self.schedule.busy_deferred = false;
+                self.schedule.dirty = false;
+                if !self.host_unsupported_reported {
+                    self.host_unsupported_reported = true;
+                    (self.event_sink)(RenderEvent::Error(RenderError::new(
+                        codes::FEATURE_UNAVAILABLE,
+                        "this backend cannot render into the host's target handle",
+                    )));
+                }
+                return None;
+            }
+        };
+        let size = frame.size;
+        let generation = self.generation.as_mut()?;
+        self.serial += 1;
+        let serial = self.serial;
+        let mut encoder =
+            generation
+                .cx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("nsh-render host frame"),
+                });
+        generation
+            .profiler
+            .begin_frame(&mut encoder, frame.slot_index);
+        let encode_at = Instant::now();
+        {
+            let mut target = WgpuTarget {
+                view: &frame.attachment,
+                resolve_target: frame.resolve_target.as_ref(),
+                encoder: &mut encoder,
+                size,
+                format: frame.format,
+                sample_count: frame.sample_count,
+                serial,
+                now: Instant::now(),
+                readback: &mut generation.readback,
+                profiler: &mut generation.profiler,
+                profile_slot: frame.slot_index,
+                generation: generation.cx.generation,
+                events: &self.event_sink,
+            };
+            if let Err(error) = self.scene.render(&generation.cx, &mut target) {
+                // Dropping `frame` releases its lease back to the host.
+                return Some(error);
+            }
+        }
+        generation
+            .profiler
+            .end_frame(&mut encoder, frame.slot_index);
+        // Windows: a driver that did not expose the host's resource as a
+        // render target was rendered privately. Copy the frame into the
+        // host's shared texture in the same submission.
+        #[cfg(target_os = "windows")]
+        if let Some(copy_target) = &frame.copy_target {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &frame.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: copy_target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: size.width,
+                    height: size.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        let finished = encoder.finish();
+        self.pacing.encode.record(encode_at.elapsed());
+        // The device can be lost (or replaced) while the scene records. Do
+        // not submit into it: the restart owns the next turn and dropping
+        // the frame returns its slot to the host unused.
+        if self.domain.device_lost_since(generation.cx.generation)
+            || self.domain.current_generation() != generation.cx.generation
+        {
+            return Some(RenderError::new(
+                codes::DEVICE_LOST,
+                "the device was lost while a host-owned frame was recording",
+            ));
+        }
+        // Windows hands the lease back on this turn (there is no completion
+        // round-trip), so presentation is timed here: submit → fence signal
+        // → lease returned.
+        #[cfg(target_os = "windows")]
+        let submitted_at = Instant::now();
+        generation.cx.queue.submit([finished]);
+        // The frame is on the queue: the readback copies it carries can be
+        // mapped now. A completed map wakes this worker.
+        generation.readback.submit(self.wake.clone());
+        generation.profiler.submit(&self.wake);
+        // Windows: the host waits on the shared `produced` fence itself, on
+        // the GPU, so signalling it on this queue is the whole hand-off —
+        // the lease goes back at once and no completion round-trip (and no
+        // CPU wait) is needed.
+        #[cfg(target_os = "windows")]
+        {
+            let source_generation = generation.cx.generation;
+            let value = frame.fence_value;
+            let signaled = {
+                let produced = &frame.produced;
+                // SAFETY: the queue is this generation's live D3D12 queue and
+                // the fence was opened on the same device from the host's
+                // shared NT handle. A queue signal is GPU-side work: it never
+                // blocks the worker thread.
+                unsafe { generation.cx.queue.as_hal::<wgpu::hal::api::Dx12>() }
+                    .ok_or_else(|| {
+                        RenderError::new(
+                            codes::DEVICE_LOST,
+                            "the queue is not a D3D12 queue; the host's fence cannot be signalled",
+                        )
+                    })
+                    .and_then(|hal| {
+                        // SAFETY: a signal on the live queue with the shared
+                        // fence opened on this device; GPU-side work.
+                        unsafe { hal.as_raw().Signal(produced, value) }.map_err(|error| {
+                            RenderError::new(
+                                codes::DEVICE_LOST,
+                                format!("cannot signal the host frame's fence: {error}"),
+                            )
+                        })
+                    })
+            };
+            if let Err(error) = signaled {
+                return Some(error);
+            }
+            if let Err(error) = frame
+                .target
+                .submit(TargetCompletion::fence(source_generation, value))
+            {
+                return Some(error);
+            }
+            // The host shows the frame when its GPU reaches `value`; returning
+            // the lease is the worker's ground truth that it was handed over.
+            self.pacing.present.record(submitted_at.elapsed());
+            self.stats.displayed += 1;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            // Stash the lease under a fresh flight id and wake the worker when
+            // the GPU finishes; nothing here blocks on the host.
+            let PresentationPool::Host(host) = &mut generation.pool else {
+                return None;
+            };
+            host.submit(&generation.cx.queue, frame, &self.wake);
+        }
+        // The bookkeeping every submitted frame shares, whichever platform
+        // took the hand-off above.
+        self.stats.submitted += 1;
+        self.stats.rendered += 1;
+        self.schedule.busy_deferred = false;
+        self.schedule.last_render_now = Some(now);
+        self.schedule.rate_frames += 1;
+        if self.schedule.rate_start.is_none() {
+            self.schedule.rate_start = Some(now);
+        }
+        self.schedule.dirty = false;
+        if !self.diagnostics.forced_loss_fired
+            && self.diagnostics.force_device_lost_at == Some(serial)
+        {
+            self.diagnostics.forced_loss_fired = true;
+            log::warn!("NSH_RENDER_FORCE_DEVICE_LOST: destroying the device at frame {serial}");
+            generation.cx.device.destroy();
+        }
+        // Windows hands the lease back at once, so it emits the submitted
+        // frame's one authoritative snapshot here — after the counters above,
+        // so the snapshot includes this frame. The non-Windows host emits it
+        // when the completion is collected.
+        #[cfg(target_os = "windows")]
+        self.emit_stats();
         None
     }
 }

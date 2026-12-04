@@ -36,6 +36,7 @@ mod presenter;
 pub mod protocol;
 mod source;
 mod stats;
+mod targets;
 mod update;
 
 /// The JSON value props, commands and business events carry. Re-exported so
@@ -63,6 +64,10 @@ pub use source::{
     AttachedView, FrameClock, FrameKinds, Renderer, SourceCapabilities, SourceView, ViewBinding,
 };
 pub use stats::RenderStats;
+pub use targets::{
+    AcquiredTarget, TargetCompletion, TargetDescription, TargetHandle, TargetHint, TargetLease,
+    TargetSync, Targets,
+};
 pub use update::{DEFAULT_UPDATE_CAPACITY, RenderUpdate, UpdateQueue, UpdateSink};
 
 pub use protocol::{error_json, stats_json};

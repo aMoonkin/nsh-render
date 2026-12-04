@@ -32,6 +32,7 @@ use nsh_render_core::{
 
 use crate::clock::ClockControl;
 use crate::input;
+use crate::targets::MacTargetPool;
 
 /// One trackpad contact the view is reporting.
 #[derive(Debug)]
@@ -52,6 +53,9 @@ pub(crate) struct NativeRenderViewIvars {
     /// The view's update channel, when the source took one: input and
     /// business updates for whatever the attach returned.
     pub(crate) updates: RefCell<Option<UpdateSink>>,
+    /// The host-owned target pool, when the presenter exposes one: a
+    /// resize must rebuild it before the source hears the new size.
+    pub(crate) targets: RefCell<Option<MacTargetPool>>,
     pub(crate) clock: RefCell<Option<Box<dyn ClockControl>>>,
     /// The capture request, taken by the first frame it matches.
     pub(crate) capture: RefCell<Option<CaptureRequest>>,
@@ -81,6 +85,7 @@ impl Default for NativeRenderViewIvars {
         Self {
             view: RefCell::new(None),
             updates: RefCell::new(None),
+            targets: RefCell::new(None),
             clock: RefCell::new(None),
             capture: RefCell::new(None),
             held_buttons: RefCell::new(Vec::new()),
@@ -841,6 +846,12 @@ pub(crate) fn extent(view: &NativeRenderView) -> (PhysicalSize, f32) {
 
 pub(crate) fn resize(view: &NativeRenderView) {
     let (size, scale) = extent(view);
+    // The pool moves first: a source that calls `targets.description()` or
+    // `targets.acquire()` from its own `resize` must already see the new
+    // extent and the bumped pool generation.
+    if let Some(targets) = view.ivars().targets.borrow().as_ref() {
+        targets.resize(size);
+    }
     if let Some(target) = view.ivars().view.borrow().as_ref() {
         target.set_scale_factor(scale);
         target.set_render_scale(view.ivars().render_scale.get());

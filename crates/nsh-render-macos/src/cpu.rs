@@ -13,18 +13,10 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::ffi::c_void;
-use std::ptr::NonNull;
 
-use nsh_render_core::{PhysicalSize, RenderError, SharedSurface};
-use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType};
-use objc2_io_surface::{
-    IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceBytesPerRow, kIOSurfaceColorSpace,
-    kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth,
-};
+use nsh_render_core::{ColorSpace, FrameFormat, PhysicalSize, RenderError, SharedSurface};
 
-/// The `BGRA` IOSurface pixel format, memory order B, G, R, A.
-const IOSURFACE_BGRA: i32 = 0x4247_5241;
+use crate::iosurface::{OwnedSurface, SurfaceLayout};
 
 /// How many recently written surfaces stay retained. The presenter presents
 /// synchronously and the layer retains what it shows, so a handful covers
@@ -33,7 +25,7 @@ const KEPT_SURFACES: usize = 8;
 
 thread_local! {
     /// The surfaces recent calls returned, kept until they age out.
-    static KEPT: RefCell<VecDeque<CFRetained<IOSurfaceRef>>> = const { RefCell::new(VecDeque::new()) };
+    static KEPT: RefCell<VecDeque<OwnedSurface>> = const { RefCell::new(VecDeque::new()) };
 }
 
 /// Writes tightly packed RGBA8 pixels into a fresh BGRA8 IOSurface and
@@ -57,11 +49,11 @@ pub fn surface(size: PhysicalSize, rgba: &[u8]) -> Result<SharedSurface, RenderE
         )));
     }
 
-    let surface = create_surface(size.width as usize, size.height as usize)?;
-    let stride = surface.bytes_per_row();
+    let surface = create_surface(size)?;
+    let stride = surface.bytes_per_row() as usize;
     let width = size.width as usize;
     let height = size.height as usize;
-    let base = surface.base_address().as_ptr().cast::<u8>();
+    let base = surface.base_address();
     // SAFETY: the surface is this call's, its allocation covers
     // `stride * height` bytes, and the source buffer has
     // `width * height * 4` bytes (checked above). Core Animation reads the
@@ -85,8 +77,7 @@ pub fn surface(size: PhysicalSize, rgba: &[u8]) -> Result<SharedSurface, RenderE
         }
     }
 
-    let ptr = NonNull::new(surface.as_ref() as *const IOSurfaceRef as *mut c_void)
-        .ok_or_else(|| RenderError::invalid("the IOSurface pointer is null"))?;
+    let ptr = surface.ptr();
     // Keep the surface alive past the presenter's synchronous present call,
     // releasing the oldest once the ring is full.
     KEPT.with(|kept| {
@@ -103,36 +94,10 @@ pub fn surface(size: PhysicalSize, rgba: &[u8]) -> Result<SharedSurface, RenderE
 
 /// Creates a BGRA8, sRGB-tagged surface with IOSurface's required row
 /// stride.
-fn create_surface(width: usize, height: usize) -> Result<CFRetained<IOSurfaceRef>, RenderError> {
-    // SAFETY: IOSurface's property keys and alignment function.
-    let (keys, row) = unsafe {
-        (
-            [
-                kIOSurfaceWidth,
-                kIOSurfaceHeight,
-                kIOSurfaceBytesPerElement,
-                kIOSurfaceBytesPerRow,
-                kIOSurfacePixelFormat,
-            ],
-            IOSurfaceRef::align_property(kIOSurfaceBytesPerRow, width * 4),
-        )
-    };
-    let numbers = [
-        CFNumber::new_i64(width as i64),
-        CFNumber::new_i64(height as i64),
-        CFNumber::new_i32(4),
-        CFNumber::new_i64(row as i64),
-        CFNumber::new_i32(IOSURFACE_BGRA),
-    ];
-    let values: Vec<&CFType> = numbers.iter().map(|number| number.as_ref()).collect();
-    let properties = CFDictionary::<CFString, CFType>::from_slices(&keys, &values);
-    // SAFETY: the dictionary holds IOSurface properties with CFNumber values.
-    let surface = unsafe { IOSurfaceRef::new(properties.as_opaque()) }
-        .ok_or_else(|| RenderError::invalid("IOSurfaceCreate failed for a CPU frame"))?;
-    let srgb = CFString::from_static_str("kCGColorSpaceSRGB");
-    // SAFETY: the sRGB name is a valid IOSurface color-space value.
-    unsafe { surface.set_value(kIOSurfaceColorSpace, srgb.as_ref()) };
-    Ok(surface)
+fn create_surface(size: PhysicalSize) -> Result<OwnedSurface, RenderError> {
+    let layout = SurfaceLayout::new(FrameFormat::Bgra8, ColorSpace::Srgb);
+    OwnedSurface::create(size, layout)
+        .ok_or_else(|| RenderError::invalid("IOSurfaceCreate failed for a CPU frame"))
 }
 
 #[cfg(test)]

@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use nsh_render_core::{EventSink, FrameOutlet, PhysicalSize, RenderUpdate, TARGET_SLOTS};
+use nsh_render_core::{EventSink, FrameOutlet, PhysicalSize, RenderUpdate, TARGET_SLOTS, Targets};
 
 #[cfg(target_os = "windows")]
 use nsh_render_core::AdapterLuid;
@@ -35,6 +35,24 @@ pub trait Runtime: Clone + Send + Sync + 'static {
     /// presents through it.
     fn spawn(&self, content: Self::Content, outlet: FrameOutlet, events: EventSink)
     -> Self::Handle;
+
+    /// Starts a content instance like [`Self::spawn`], rendering into the
+    /// host's own target pool when `targets` is `Some`.
+    ///
+    /// Stage 2: a source attached to a host-owned pool acquires the host's
+    /// slots and submits them back instead of presenting through `outlet`.
+    /// The default ignores `targets` and spawns the stage 1 worker, which is
+    /// the right fallback for a runtime with no host-target path.
+    fn spawn_with_targets(
+        &self,
+        content: Self::Content,
+        outlet: FrameOutlet,
+        events: EventSink,
+        targets: Option<Arc<dyn Targets>>,
+    ) -> Self::Handle {
+        let _ = targets;
+        self.spawn(content, outlet, events)
+    }
 
     /// A process-unique identifier useful for diagnostics and cache scoping.
     fn id(&self) -> u64;

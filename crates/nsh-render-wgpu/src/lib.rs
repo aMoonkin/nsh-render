@@ -561,11 +561,14 @@ fn emit_overload_recovered(event_sink: &EventSink, dropped: u64) {
     event::emit(event_sink, &event::OverloadRecovered { dropped });
 }
 
-pub(crate) fn spawn<S: WgpuScene>(
+/// Spawns one scene worker, optionally rendering into the host's own target
+/// pool (stage 2) instead of the worker's presentation pool (stage 1).
+pub(crate) fn spawn_with_targets<S: WgpuScene>(
     domain: WgpuDeviceDomain,
     scene: S,
     outlet: FrameOutlet,
     event_sink: EventSink,
+    targets: Option<Arc<dyn nsh_render_core::Targets>>,
 ) -> WgpuHandle {
     let (tx, rx) = crossbeam_channel::bounded(domain.options().update_capacity.max(1));
     let control = Arc::new(ViewportControl::new());
@@ -598,6 +601,7 @@ pub(crate) fn spawn<S: WgpuScene>(
                 rx,
                 outlet,
                 worker_events,
+                targets,
                 WorkerShared {
                     overload: worker_overload,
                     control: worker_control,

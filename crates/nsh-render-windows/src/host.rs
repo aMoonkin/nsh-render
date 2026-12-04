@@ -19,9 +19,9 @@ use nsh_render_component::{
     gated_frame_sink, keymap,
 };
 use nsh_render_core::{
-    AdapterLuid, AlphaMode, AttachedView, ColorSpace, EventSink, Frame, FrameClock, FrameDelivery,
-    FrameOutlet, Modifiers, PhysicalSize, PresentMode, RenderError, RenderEvent, RenderInput,
-    RenderStats, RenderUpdate, Renderer, TexturePool, ViewBinding,
+    AlphaMode, AttachedView, ColorSpace, EventSink, Frame, FrameClock, FrameDelivery, FrameOutlet,
+    Modifiers, PhysicalSize, PresentMode, RenderError, RenderEvent, RenderInput, RenderStats,
+    RenderUpdate, Renderer, Targets, TexturePool, ViewBinding,
     protocol::{CaptureCommand, capture_ready_json, codes, commands, events},
 };
 use serde_json::{Value as JsonValue, json};
@@ -35,10 +35,15 @@ use crate::presenter::CachedBitmap;
 #[cfg(feature = "readback-frames")]
 use crate::presenter::readback::frame_bitmap;
 use crate::presenter::shared::{host_devices, make_snapshot, open_shared_pool};
-use crate::presenter::{PresenterState, draw_bitmap};
+use crate::presenter::{HostTargetSnapshot, PresenterState, draw_bitmap};
+use crate::targets::WindowsTargetPool;
 use nsh_platform_windows::windows::Win32::Graphics::DirectComposition::{
     IDCompositionDesktopDevice, IDCompositionVisual2,
 };
+
+/// The closure that attaches the source's view, carrying the host's target
+/// pool when the window's device could offer one.
+type AttachFn = Box<dyn FnOnce(Option<Arc<dyn Targets>>) -> AttachedView>;
 
 pub(crate) struct WindowsHost<S: Renderer> {
     /// Set false before the source's view shuts down: no frame callback may
@@ -70,6 +75,10 @@ pub(crate) struct WindowsHost<S: Renderer> {
     /// The viewport's content when it is composed, made by the first
     /// placement: the visuals the window stacks and the surface they show.
     composed: RefCell<Option<ComposedPresenter>>,
+    /// The host-owned shared-texture slots a stage 2 source renders into,
+    /// made by the first paint once the window's device is live. Torn down
+    /// with the host so a late acquire hands out nothing.
+    targets: RefCell<Option<WindowsTargetPool>>,
     /// The renderer this viewport belongs to, kept so the first
     /// `draw` can pin it to the host's adapter before any device exists.
     source: Arc<S>,
@@ -86,7 +95,7 @@ pub(crate) struct WindowsHost<S: Renderer> {
     /// `draw`: the host adapter's LUID is only knowable from a live device
     /// context, so the view — and with it the source's device — starts on
     /// the first paint, not at registration.
-    attach: RefCell<Option<Box<dyn FnOnce() -> AttachedView>>>,
+    attach: RefCell<Option<AttachFn>>,
     /// The attached view, once the first `draw` made it.
     attached: RefCell<Option<AttachedView>>,
     /// Capture requests waiting for the next frame the window takes. The
@@ -158,8 +167,9 @@ impl<S: Renderer> WindowsHost<S> {
             let source = source.clone();
             // The size and scale the attach binds are placeholders: the
             // first `consume` reports the window's real ones, as it does
-            // for every later change.
-            move || {
+            // for every later change. The host's target pool, when the
+            // window's device can offer one, is passed in by `ensure_worker`.
+            move |targets: Option<Arc<dyn Targets>>| {
                 source.attach(ViewBinding {
                     // The outlet's credits are the depth of the pool the
                     // backend builds, so a pushing source's backpressure
@@ -168,6 +178,7 @@ impl<S: Renderer> WindowsHost<S> {
                     events: event_sink,
                     size: PhysicalSize::new(1, 1),
                     scale: 1.0,
+                    targets,
                 })
             }
         };
@@ -198,6 +209,7 @@ impl<S: Renderer> WindowsHost<S> {
             pointer: RefCell::new(PointerAdapter::new()),
             compose: std::env::var_os("NSH_RENDER_NO_COMPOSE").is_none(),
             composed: RefCell::new(None),
+            targets: RefCell::new(None),
             state: RefCell::new(PresenterState {
                 capture,
                 ..PresenterState::default()
@@ -258,21 +270,32 @@ impl<S: Renderer> WindowsHost<S> {
     /// disagrees with an earlier viewport's keeps the device where it is;
     /// this viewport's frames then take the readback path (a shared texture
     /// cannot cross adapters).
-    pub(crate) fn ensure_worker(&self, dc: &ID2D1DeviceContext) {
+    ///
+    /// The host-owned target pool is built here, before the attach, so the
+    /// source's [`ViewBinding::targets`] is live from the first device it
+    /// creates and its `adapter_luid()` already names the host's adapter.
+    pub(crate) fn ensure_worker(&self, dc: &ID2D1DeviceContext, size: PhysicalSize) {
         if self.attached.borrow().is_some() {
             return;
         }
         let Some(attach) = self.attach.borrow_mut().take() else {
             return;
         };
-        match host_adapter_luid(dc) {
-            Some(luid) => {
-                let pinned = self.source.pin_adapter(luid);
-                if pinned != luid {
+        let devices = host_devices(dc);
+        let mut targets: Option<Arc<dyn Targets>> = None;
+        match devices.as_ref() {
+            Some(host) => {
+                let pinned = self.source.pin_adapter(host.luid);
+                if pinned != host.luid {
                     log::warn!(
-                        "nsh-render-windows: the host adapter {luid:?} differs from the source's \
-                         pinned adapter {pinned:?}; this viewport presents through CPU readback"
+                        "nsh-render-windows: the host adapter {:?} differs from the source's \
+                         pinned adapter {pinned:?}; this viewport presents through CPU readback",
+                        host.luid
                     );
+                }
+                if let Some(pool) = self.build_targets(host, size) {
+                    targets = Some(Arc::new(pool.clone()));
+                    *self.targets.borrow_mut() = Some(pool);
                 }
             }
             None => log::warn!(
@@ -280,7 +303,7 @@ impl<S: Renderer> WindowsHost<S> {
                  presentation stays disabled for this viewport"
             ),
         }
-        let attached = attach();
+        let attached = attach(targets);
         let (pending, dropped) = {
             let mut queue = self.pending.borrow_mut();
             let messages = queue.drain();
@@ -298,6 +321,33 @@ impl<S: Renderer> WindowsHost<S> {
             });
         }
         *self.attached.borrow_mut() = Some(attached);
+    }
+
+    /// Builds the host-owned target pool for `host` at `size`, or `None`
+    /// when a stage 1 source keeps its own presentation memory.
+    ///
+    /// A CPU source (its preferred mode is readback) gets no pool until
+    /// work package 5 wires direct CPU writes into a host slot.
+    fn build_targets(
+        &self,
+        host: &crate::presenter::HostDevices,
+        size: PhysicalSize,
+    ) -> Option<WindowsTargetPool> {
+        if self.source.capabilities().preferred == PresentMode::Readback {
+            return None;
+        }
+        let redraw: Arc<dyn Fn() + Send + Sync> = {
+            let context = self.context.clone();
+            Arc::new(move || context.redraw())
+        };
+        WindowsTargetPool::new(
+            self.source.target_hint(),
+            self.source.capabilities(),
+            size,
+            host,
+            self.alive.clone(),
+            redraw,
+        )
     }
 
     /// Delivers a source-bound message, or queues it for the attach replay
@@ -347,6 +397,7 @@ impl<S: Renderer> WindowsHost<S> {
             if let Some(open) = state.shared.take() {
                 open.pool.reject(true);
             }
+            state.host_target = None;
             state.host = None;
             return;
         };
@@ -365,6 +416,7 @@ impl<S: Renderer> WindowsHost<S> {
                 open.pool.reject(true);
             }
             state.bitmap = None;
+            state.host_target = None;
             log::warn!(
                 "nsh-render-windows: the window's D3D11 device was replaced; re-handshaking the \
                  shared texture pool"
@@ -489,6 +541,130 @@ impl<S: Renderer> WindowsHost<S> {
         Prepared::Shown
     }
 
+    /// Adopts one stage 2 host-owned frame: waits for its produced fence on
+    /// the GPU, copies the shared texture into the window's snapshot and
+    /// releases the slot, all in the same submission.
+    ///
+    /// Returns whether the frame reached the snapshot; only
+    /// [`Prepared::Shown`] may be drawn or captured. A stale device or an
+    /// unavailable pool releases the slot without presenting it.
+    fn prepare_target(
+        &self,
+        dc: &ID2D1DeviceContext,
+        state: &mut PresenterState,
+        pending: &crate::targets::PendingSubmission,
+        scale: f32,
+    ) -> Prepared {
+        let Some(host) = state.host.as_ref() else {
+            pending.pool.release_slot(pending.slot);
+            return Prepared::Unavailable;
+        };
+        // A frame of a device the window no longer draws on cannot be copied
+        // here; release its slot and let the worker's next generation take
+        // over.
+        if pending.pool.device_identity() != host.identity as usize {
+            pending.pool.release_slot(pending.slot);
+            return Prepared::Unavailable;
+        }
+        let size = pending.pool.size();
+        let format = pending.pool.format();
+        let current = state.host_target.as_ref().is_some_and(|target| {
+            target.snapshot.size == size
+                && target.snapshot.scale == scale
+                && target.format == format
+        });
+        if !current {
+            state.host_target = make_snapshot(host, dc, size, scale, format, self.alpha)
+                .map(|snapshot| HostTargetSnapshot { snapshot, format });
+            if state.host_target.is_none() {
+                pending.pool.release_slot(pending.slot);
+                return Prepared::Unavailable;
+            }
+        }
+        let Some(target) = state.host_target.as_ref() else {
+            pending.pool.release_slot(pending.slot);
+            return Prepared::Unavailable;
+        };
+        let Some(source) = pending.pool.texture(pending.slot) else {
+            pending.pool.release_slot(pending.slot);
+            return Prepared::Unavailable;
+        };
+        let wait_at = Instant::now();
+        // The wait is queued on the window's queue: it blocks the GPU, never
+        // the window thread, until the source's frame writes are submitted.
+        if let Err(error) = pending.pool.wait_produced(&host.ctx4, pending.value) {
+            if let Some(cause) = device_loss(&error) {
+                state.device_lost = Some(cause);
+            }
+            log::warn!("nsh-render-windows: cannot wait for a host target frame: {error}");
+            pending.pool.release_slot(pending.slot);
+            return Prepared::Unavailable;
+        }
+        // SAFETY: two live textures of the same extent and format on the
+        // window's device; the shared one is only read here.
+        unsafe { host.imm.CopyResource(&target.snapshot.texture, source) };
+        // The consumed signal follows the copy in the same submission, so
+        // the source cannot render into the slot before the window stopped
+        // reading it. Recording the value lets the slot come back as soon as
+        // the GPU passes the signal, without a CPU wait.
+        if let Err(error) = pending.pool.signal_consumed(&host.ctx4, pending.value) {
+            if let Some(cause) = device_loss(&error) {
+                state.device_lost = Some(cause);
+            }
+            log::warn!("nsh-render-windows: cannot release a host target frame: {error}");
+        }
+        pending.pool.mark_consumed(pending.slot, pending.value);
+        state.stages.wait.record(wait_at.elapsed());
+        Prepared::Shown
+    }
+
+    /// Answers every pending capture from the stage 2 frame the window just
+    /// took; the snapshot holds the exact pixels the window shows.
+    fn take_target_captures(&self, state: &mut PresenterState, serial: u64) {
+        let Some(target) = state.host_target.as_ref() else {
+            return;
+        };
+        let Some(host) = state.host.as_ref() else {
+            return;
+        };
+        let captured = || {
+            crate::capture::capture_texture(
+                host,
+                &target.snapshot.texture,
+                target.snapshot.size,
+                target.format,
+                self.alpha,
+            )
+        };
+        // The one-shot environment dump takes the first frame it matches.
+        if let Some(capture) = state.capture.take_if(|capture| capture.wants(serial)) {
+            match captured() {
+                Ok(png) => match std::fs::write(capture.path(), &png) {
+                    Ok(()) => log::info!(
+                        "nsh-render-windows: wrote the frame capture to {}",
+                        capture.path().display()
+                    ),
+                    Err(error) => {
+                        log::warn!("cannot write {}: {error}", capture.path().display())
+                    }
+                },
+                Err(error) => log::warn!("{error}"),
+            }
+        }
+        let commands: Vec<CaptureCommand> = self.captures.borrow_mut().drain(..).collect();
+        for command in commands {
+            match captured() {
+                Ok(png) => self.emit_capture(
+                    command,
+                    target.snapshot.size.width,
+                    target.snapshot.size.height,
+                    &png,
+                ),
+                Err(error) => self.report(RenderEvent::Error(error)),
+            }
+        }
+    }
+
     /// Takes the newest delivered frame as `state`'s content at `physical`
     /// pixels and `scale`: the readback bitmap, or the source's shared frame
     /// copied into the window's own snapshot, which releases the slot.
@@ -506,6 +682,14 @@ impl<S: Renderer> WindowsHost<S> {
         compositor_blocked: bool,
     ) -> ConsumeOutcome {
         let resized = (physical, scale.to_bits());
+        self.track_host(dc, state);
+        // The stage 2 pool follows the window's device and extent. A rebuilt
+        // generation bumps its number here, before the source is resized, so
+        // the next acquire reports the new extent; a device replacement is
+        // detected by the identity comparison inside.
+        if let (Some(host), Some(targets)) = (state.host.as_ref(), self.targets.borrow().as_ref()) {
+            targets.resize_or_rebuild(host, physical);
+        }
         if state.resized != Some(resized) {
             if let Some(attached) = self.attached.borrow().as_ref() {
                 attached.view.set_scale_factor(scale);
@@ -513,7 +697,31 @@ impl<S: Renderer> WindowsHost<S> {
             }
             state.resized = Some(resized);
         }
-        self.track_host(dc, state);
+        // A stage 2 frame the worker submitted is this paint's content. A
+        // stage 1 delivery that also arrived (a source that ignored the
+        // pool) is released rather than drawn, so no credit is held.
+        let pending = self
+            .targets
+            .borrow()
+            .as_ref()
+            .and_then(WindowsTargetPool::take_pending);
+        if let Some(pending) = pending {
+            drop(self.latest.lock().unwrap_or_else(|e| e.into_inner()).take());
+            let prepared = self.prepare_target(dc, state, &pending, scale);
+            if prepared == Prepared::Shown {
+                if compositor_blocked {
+                    // The slot's copy and its consumed signal are already
+                    // queued; the frame is simply not shown this turn.
+                    state.present_skipped += 1;
+                    state.present_skipped_compositor += 1;
+                } else {
+                    self.take_target_captures(state, pending.serial);
+                }
+            } else {
+                state.present_skipped += 1;
+            }
+            return consume_outcome(state);
+        }
         // The newest delivered frame becomes what the next frame shows. A
         // device restart changes the generation: the old generation's content
         // is dropped first, so a failed hand-over never shows it. The
@@ -523,6 +731,9 @@ impl<S: Renderer> WindowsHost<S> {
         let Some(delivery) = delivery else {
             return consume_outcome(state);
         };
+        // A stage 1 frame is now the window's content: a stage 2 snapshot
+        // from an earlier path must not stay in front of it.
+        state.host_target = None;
         // Whether the frame is ready to be drawn and captured. Only a shared
         // frame that reached the window's snapshot may be captured: the
         // previous frame's snapshot is not this frame's pixels.
@@ -742,10 +953,15 @@ impl<S: Renderer> WindowsHost<S> {
     }
 
     /// Draws the content `state` holds across `size` points: the readback
-    /// bitmap, or the shared snapshot behind the frame on screen.
+    /// bitmap, a stage 2 host-owned frame's snapshot, or the shared snapshot
+    /// behind the frame on screen.
     pub(crate) fn paint(&self, dc: &ID2D1DeviceContext, state: &PresenterState, size: (f32, f32)) {
         if let Some(cached) = &state.bitmap {
             draw_bitmap(dc, &cached.bitmap, size);
+            return;
+        }
+        if let Some(target) = &state.host_target {
+            draw_bitmap(dc, &target.snapshot.bitmap, size);
             return;
         }
         if let Some(snapshot) = state
@@ -756,16 +972,6 @@ impl<S: Renderer> WindowsHost<S> {
             draw_bitmap(dc, &snapshot.bitmap, size);
         }
     }
-}
-
-/// The window's scale, in pixels per point.
-///
-/// The host's [`Placement`] is in window pixels, so a composed viewport cannot
-/// read the scale from it, and the ambient `pixel_ratio` belongs to the engine
-/// thread and panics here: this process's own visible window answers instead.
-/// A component is made for one window, which the host makes on this thread.
-pub(crate) fn host_adapter_luid(dc: &ID2D1DeviceContext) -> Option<AdapterLuid> {
-    host_devices(dc).map(|host| host.luid)
 }
 
 /// Delivers one source-bound message to an attached view: control
@@ -797,6 +1003,11 @@ impl<S: Renderer> Drop for WindowsHost<S> {
         self.alive.store(false, Ordering::Release);
         if let Some(clock) = &self.clock {
             release_clock(self.source_id, clock);
+        }
+        // No later acquire hands out a slot, and a target submitted while
+        // the host tears down is released instead of presented.
+        if let Some(targets) = self.targets.get_mut().take() {
+            targets.shutdown();
         }
         // A view that was never attached (the window never painted) has
         // nothing to shut down.
@@ -849,8 +1060,6 @@ impl<S: Renderer> NativeComponent for WindowsHost<S> {
         if let Some(clock) = &self.clock {
             *clock.last_draw.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         }
-        self.ensure_worker(dc);
-        let mut state = self.state.borrow_mut();
         // The context's DPI names the window's scale: 96 DPI is scale 1.
         let mut dpi_x = 0.0;
         let mut dpi_y = 0.0;
@@ -869,6 +1078,8 @@ impl<S: Renderer> NativeComponent for WindowsHost<S> {
         );
         let scale =
             nsh_render_component::control::effective_scale(f64::from(display_scale), render_scale);
+        self.ensure_worker(dc, physical);
+        let mut state = self.state.borrow_mut();
         // The drawn path paints into the window's own surface, whose swap
         // chain is already latency-gated by the platform: this frame is only
         // skipped when the source's own frame was not ready.
@@ -1043,6 +1254,7 @@ pub(crate) fn frame_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nsh_render_core::AdapterLuid;
 
     struct Pool;
 

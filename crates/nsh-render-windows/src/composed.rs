@@ -486,7 +486,7 @@ impl ComposedPresenter {
         }
         {
             let devices = self.devices.as_ref().expect("made above");
-            owner.ensure_worker(&devices.context);
+            owner.ensure_worker(&devices.context, size);
         }
         // Whether the compositor has room for another frame. The token is
         // taken before any drawing, so a slow compositor costs neither GPU

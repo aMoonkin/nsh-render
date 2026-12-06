@@ -47,7 +47,7 @@ fn host() -> Option<HostDevices> {
     HostDevices::of(d3d11_device()?)
 }
 
-/// A pool of `slots` RGBA8 slots at `size`, with its liveness flag.
+/// A pool of `slots` Rgba8 slots at `size`, with its liveness flag.
 fn pool(
     host: &HostDevices,
     size: PhysicalSize,
@@ -71,6 +71,45 @@ fn pool(
     )
     .expect("a host target pool");
     (pool, alive)
+}
+
+/// A CPU pool of `slots` Rgba8 pixel buffers at `size`, with its liveness
+/// flag.
+fn cpu_pool(
+    host: &HostDevices,
+    size: PhysicalSize,
+    slots: usize,
+) -> (WindowsTargetPool, Arc<AtomicBool>) {
+    let hint = TargetHint::new(
+        FrameFormat::Rgba8,
+        ColorSpace::Srgb,
+        AlphaMode::Opaque,
+        slots,
+    );
+    let alive = Arc::new(AtomicBool::new(true));
+    let redraw: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let pool = WindowsTargetPool::new(
+        hint,
+        SourceCapabilities::readback(),
+        size,
+        host,
+        alive.clone(),
+        redraw,
+    )
+    .expect("a CPU host target pool");
+    (pool, alive)
+}
+
+/// Fills an acquired CPU target's pixels with `value` and returns the byte
+/// length the handle exposed.
+fn write_pattern(target: &mut AcquiredTarget, value: u8) -> usize {
+    match target.handle() {
+        TargetHandle::CpuPixels { bytes, .. } => {
+            bytes.fill(value);
+            bytes.len()
+        }
+        other => panic!("a CPU target hands out pixels, not {other:?}"),
+    }
 }
 
 /// The handle a lease reports, asserting it is a shared D3D12 target.
@@ -203,15 +242,17 @@ fn a_pending_submission_is_taken_once_and_frees_the_slot_when_consumed() {
 
     // What the host does after the copy: enqueue the consumed signal, record
     // the value and then wait for the GPU to pass it.
-    pending
-        .pool
+    let GenerationBacking::Shared(shared) = &pending.pool else {
+        panic!("a GPU pool queues a shared backing");
+    };
+    shared
         .signal_consumed(&host.ctx4, pending.value)
         .expect("a consumed signal");
     // SAFETY: a plain submission of the queued signal.
     unsafe { host.imm.Flush() };
-    pending.pool.mark_consumed(pending.slot, pending.value);
+    shared.mark_consumed(pending.slot, pending.value);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !pending.pool.consumed_reached(pending.value) {
+    while !shared.consumed_reached(pending.value) {
         assert!(
             std::time::Instant::now() < deadline,
             "the GPU must pass the consumed signal"
@@ -307,24 +348,250 @@ fn repeated_empty_resizes_keep_the_pool_generation() {
 }
 
 #[test]
-fn a_readback_source_is_offered_no_pool() {
+fn a_readback_source_is_offered_cpu_pixels() {
     let Some(host) = host() else {
         return;
     };
-    let hint = TargetHint::new(FrameFormat::Rgba8, ColorSpace::Srgb, AlphaMode::Opaque, 3);
-    let alive = Arc::new(AtomicBool::new(true));
-    let redraw: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let size = PhysicalSize::new(8, 4);
+    let (pool, _alive) = cpu_pool(&host, size, 3);
+    let description = pool.description();
+    assert_eq!(description.size, size);
+    assert_eq!(description.format, FrameFormat::Rgba8);
+    assert_eq!(description.color_space, ColorSpace::Srgb);
+    assert_eq!(description.sample_count, 1);
+    assert_eq!(
+        pool.adapter_luid(),
+        Some(host.luid),
+        "a CPU pool still names the adapter its frames upload to"
+    );
+    let mut target = pool.acquire().expect("a CPU slot");
+    match target.handle() {
+        TargetHandle::CpuPixels {
+            bytes,
+            padded_bytes_per_row,
+        } => {
+            assert_eq!(padded_bytes_per_row, 8 * 4);
+            assert_eq!(bytes.len(), 8 * 4 * 4);
+        }
+        other => panic!("a CPU target hands out pixels, not {other:?}"),
+    }
+}
+
+#[test]
+fn cpu_pool_grants_rgba8_and_reuses_preallocated_buffers() {
+    let Some(host) = host() else {
+        return;
+    };
+    let size = PhysicalSize::new(8, 4);
+    let (pool, _alive) = cpu_pool(&host, size, 2);
+    let bytes_per_slot = 8 * 4 * 4;
+
+    let mut target = pool.acquire().expect("a CPU slot");
+    let slot = target.slot_index();
+    let address;
+    {
+        let (bytes, row) = match target.handle() {
+            TargetHandle::CpuPixels {
+                bytes,
+                padded_bytes_per_row,
+            } => (bytes, padded_bytes_per_row),
+            other => panic!("a CPU target hands out pixels, not {other:?}"),
+        };
+        assert_eq!(row, 8 * 4, "rows are tightly packed");
+        assert_eq!(bytes.len(), bytes_per_slot);
+        address = bytes.as_ptr();
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+    }
+    target
+        .submit(TargetCompletion::ready(1))
+        .expect("a ready CPU target submits");
+
+    let pending = pool.take_pending().expect("the queued CPU frame");
+    assert_eq!(pending.slot, slot);
+    assert_eq!(pending.source_generation, 1);
+    let GenerationBacking::Cpu(cpu) = &pending.pool else {
+        panic!("a CPU pool queues a CPU backing");
+    };
     assert!(
-        WindowsTargetPool::new(
-            hint,
-            SourceCapabilities::readback(),
-            PhysicalSize::new(8, 8),
-            &host,
-            alive,
-            redraw,
-        )
-        .is_none(),
-        "a CPU source keeps stage 1 until work package 5"
+        cpu.with_slot_pixels(slot, |pixels, row| {
+            assert_eq!(row, 8 * 4);
+            assert_eq!(pixels.len(), bytes_per_slot);
+            for (index, byte) in pixels.iter().enumerate() {
+                assert_eq!(
+                    *byte,
+                    (index % 251) as u8,
+                    "pixel {index} survives the hand-off"
+                );
+            }
+        }),
+        "the submitted buffer is still in its slot"
+    );
+
+    // The upload freed the slot; the same pre-allocated buffer comes back.
+    let mut reused = pool.acquire().expect("the consumed slot is free");
+    assert_eq!(reused.slot_index(), slot);
+    match reused.handle() {
+        TargetHandle::CpuPixels { bytes, .. } => {
+            assert_eq!(bytes.len(), bytes_per_slot);
+            assert_eq!(
+                bytes.as_ptr(),
+                address,
+                "the pre-allocated buffer is reused, not re-allocated"
+            );
+        }
+        other => panic!("a CPU target hands out pixels, not {other:?}"),
+    }
+}
+
+#[test]
+fn cpu_pool_rejects_fence_sync_and_returns_slot() {
+    let Some(host) = host() else {
+        return;
+    };
+    let (pool, _alive) = cpu_pool(&host, PhysicalSize::new(8, 4), 2);
+    let target = pool.acquire().expect("a CPU slot");
+    let error = target
+        .submit(TargetCompletion::fence(1, 9))
+        .expect_err("a CPU frame cannot be signalled through a fence");
+    assert_eq!(
+        error.code,
+        nsh_render_core::protocol::codes::INVALID_OPERATION
+    );
+
+    // The rejected submission restored the buffer and freed the slot.
+    let mut again = pool.acquire().expect("the released slot");
+    match again.handle() {
+        TargetHandle::CpuPixels { bytes, .. } => assert_eq!(bytes.len(), 8 * 4 * 4),
+        other => panic!("a CPU target hands out pixels, not {other:?}"),
+    }
+}
+
+#[test]
+fn cpu_pool_drop_without_submit_restores_buffer_and_frees_slot() {
+    let Some(host) = host() else {
+        return;
+    };
+    let size = PhysicalSize::new(8, 4);
+    let (pool, _alive) = cpu_pool(&host, size, 2);
+    let first = pool.acquire().expect("a first slot");
+    let second = pool.acquire().expect("a second slot");
+    assert!(pool.acquire().is_none(), "every slot is held");
+
+    let first_slot = first.slot_index();
+    drop(first);
+    let mut reused = pool.acquire().expect("the dropped slot returns");
+    assert_eq!(reused.slot_index(), first_slot);
+    match reused.handle() {
+        TargetHandle::CpuPixels { bytes, .. } => {
+            assert_eq!(bytes.len(), 8 * 4 * 4, "the buffer came back intact")
+        }
+        other => panic!("a CPU target hands out pixels, not {other:?}"),
+    }
+    drop(reused);
+    drop(second);
+}
+
+#[test]
+fn cpu_pool_superseded_submission_releases_previous_slot() {
+    let Some(host) = host() else {
+        return;
+    };
+    let (pool, _alive) = cpu_pool(&host, PhysicalSize::new(8, 4), 2);
+    let mut first = pool.acquire().expect("a first slot");
+    let first_slot = first.slot_index();
+    assert_eq!(write_pattern(&mut first, 0x11), 8 * 4 * 4);
+    first
+        .submit(TargetCompletion::ready(1))
+        .expect("the first frame");
+
+    let mut second = pool.acquire().expect("a second slot");
+    let second_slot = second.slot_index();
+    assert_ne!(second_slot, first_slot);
+    assert_eq!(write_pattern(&mut second, 0x22), 8 * 4 * 4);
+    second
+        .submit(TargetCompletion::ready(1))
+        .expect("the second frame");
+
+    // The newest frame wins; the first slot returned without a paint.
+    let pending = pool.take_pending().expect("the newest submission");
+    assert_eq!(pending.slot, second_slot);
+    let reused = pool.acquire().expect("the superseded slot returned");
+    assert_eq!(reused.slot_index(), first_slot);
+
+    let GenerationBacking::Cpu(cpu) = &pending.pool else {
+        panic!("a CPU pool queues a CPU backing");
+    };
+    assert!(
+        cpu.with_slot_pixels(second_slot, |pixels, _| {
+            assert!(
+                pixels.iter().all(|byte| *byte == 0x22),
+                "the pending frame carries the second slot's pixels"
+            );
+        }),
+        "the pending slot still holds its buffer"
+    );
+    drop(reused);
+}
+
+#[test]
+fn cpu_pool_resize_bumps_generation_and_updates_buffer_extent() {
+    let Some(host) = host() else {
+        return;
+    };
+    let first = PhysicalSize::new(8, 4);
+    let (pool, _alive) = cpu_pool(&host, first, 2);
+    assert_eq!(pool.description().pool_generation, 1);
+
+    let mut target = pool.acquire().expect("a slot of the first generation");
+    match target.handle() {
+        TargetHandle::CpuPixels {
+            bytes,
+            padded_bytes_per_row,
+        } => {
+            assert_eq!(padded_bytes_per_row, 8 * 4);
+            assert_eq!(bytes.len(), 8 * 4 * 4);
+        }
+        other => panic!("a CPU target hands out pixels, not {other:?}"),
+    }
+    drop(target);
+
+    let second = PhysicalSize::new(16, 12);
+    pool.resize_or_rebuild(&host, second);
+    let description = pool.description();
+    assert_eq!(description.pool_generation, 2);
+    assert_eq!(description.size, second);
+    let mut target = pool.acquire().expect("a slot of the second generation");
+    assert_eq!(target.pool_generation(), 2);
+    match target.handle() {
+        TargetHandle::CpuPixels {
+            bytes,
+            padded_bytes_per_row,
+        } => {
+            assert_eq!(padded_bytes_per_row, 16 * 4);
+            assert_eq!(bytes.len(), 16 * 12 * 4);
+        }
+        other => panic!("a CPU target hands out pixels, not {other:?}"),
+    }
+    drop(target);
+
+    // An empty extent suspends acquisition; repeated empty resizes are a
+    // no-op rather than another generation bump.
+    let empty = PhysicalSize::new(0, 0);
+    pool.resize_or_rebuild(&host, empty);
+    assert_eq!(pool.description().pool_generation, 3);
+    assert!(
+        pool.acquire().is_none(),
+        "an empty extent hands out no slot"
+    );
+    for _ in 0..4 {
+        pool.resize_or_rebuild(&host, empty);
+    }
+    assert_eq!(
+        pool.description().pool_generation,
+        3,
+        "repeated empty resizes must not bump the generation"
     );
 }
 

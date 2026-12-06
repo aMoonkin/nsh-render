@@ -19,9 +19,9 @@ use nsh_render_component::{
     gated_frame_sink, keymap,
 };
 use nsh_render_core::{
-    AlphaMode, AttachedView, ColorSpace, EventSink, Frame, FrameClock, FrameDelivery, FrameOutlet,
-    Modifiers, PhysicalSize, PresentMode, RenderError, RenderEvent, RenderInput, RenderStats,
-    RenderUpdate, Renderer, Targets, TexturePool, ViewBinding,
+    AlphaMode, AttachedView, ColorSpace, EventSink, Frame, FrameClock, FrameDelivery, FrameFormat,
+    FrameOutlet, Modifiers, PhysicalSize, PresentMode, RenderError, RenderEvent, RenderInput,
+    RenderStats, RenderUpdate, Renderer, Targets, TexturePool, ViewBinding,
     protocol::{CaptureCommand, capture_ready_json, codes, commands, events},
 };
 use serde_json::{Value as JsonValue, json};
@@ -36,7 +36,9 @@ use crate::presenter::CachedBitmap;
 use crate::presenter::readback::frame_bitmap;
 use crate::presenter::shared::{host_devices, make_snapshot, open_shared_pool};
 use crate::presenter::{HostTargetSnapshot, PresenterState, draw_bitmap};
-use crate::targets::WindowsTargetPool;
+use crate::targets::{
+    CpuGenerationPool, GenerationBacking, WindowsGenerationPool, WindowsTargetPool,
+};
 use nsh_platform_windows::windows::Win32::Graphics::DirectComposition::{
     IDCompositionDesktopDevice, IDCompositionVisual2,
 };
@@ -91,6 +93,12 @@ pub(crate) struct WindowsHost<S: Renderer> {
     /// Whether the granted target is HDR (an extended-linear-sRGB
     /// half-float swap chain and shared texture).
     hdr: bool,
+    /// Whether this host emits [`RenderEvent::Stats`] for stage 2 frames.
+    ///
+    /// A worker-backed source reports its own once per presented frame (the
+    /// wgpu backend), while a CPU source depends on the presenter; the
+    /// source's declaration decides, exactly as the macOS presenter does.
+    reports_stats: bool,
     /// Everything needed to attach the source's view, taken by the first
     /// `draw`: the host adapter's LUID is only knowable from a live device
     /// context, so the view — and with it the source's device — starts on
@@ -200,6 +208,9 @@ impl<S: Renderer> WindowsHost<S> {
         // recovered viewport instead of the startup one.
         let capture = CaptureRequest::from_env();
         let pending_capacity = source.update_capacity();
+        // Only a source that does not report its own per-frame statistics
+        // depends on the presenter; a worker-backed source does (wgpu).
+        let reports_stats = !source.reports_frame_stats();
         Self {
             alive,
             latest,
@@ -218,6 +229,7 @@ impl<S: Renderer> WindowsHost<S> {
             render_scale: Cell::new(nsh_render_component::control::DEFAULT_RENDER_SCALE),
             alpha: capabilities.alpha,
             hdr: capabilities.color_space == ColorSpace::Hdr,
+            reports_stats,
             attach: RefCell::new(Some(Box::new(attach))),
             attached: RefCell::new(None),
             captures: RefCell::new(Vec::new()),
@@ -324,18 +336,17 @@ impl<S: Renderer> WindowsHost<S> {
     }
 
     /// Builds the host-owned target pool for `host` at `size`, or `None`
-    /// when a stage 1 source keeps its own presentation memory.
+    /// when the allocation fails (the source then keeps its own
+    /// presentation memory).
     ///
-    /// A CPU source (its preferred mode is readback) gets no pool until
-    /// work package 5 wires direct CPU writes into a host slot.
+    /// A CPU source gets host-owned pixel buffers and a GPU source shared
+    /// textures; [`WindowsTargetPool::new`] picks the backing from the
+    /// source's preferred presentation mode.
     fn build_targets(
         &self,
         host: &crate::presenter::HostDevices,
         size: PhysicalSize,
     ) -> Option<WindowsTargetPool> {
-        if self.source.capabilities().preferred == PresentMode::Readback {
-            return None;
-        }
         let redraw: Arc<dyn Fn() + Send + Sync> = {
             let context = self.context.clone();
             Arc::new(move || context.redraw())
@@ -541,9 +552,12 @@ impl<S: Renderer> WindowsHost<S> {
         Prepared::Shown
     }
 
-    /// Adopts one stage 2 host-owned frame: waits for its produced fence on
-    /// the GPU, copies the shared texture into the window's snapshot and
-    /// releases the slot, all in the same submission.
+    /// Adopts one stage 2 host-owned frame into the window's snapshot.
+    ///
+    /// A shared-texture frame is waited on through its produced fence and
+    /// copied on the GPU; a CPU frame is uploaded with one synchronous
+    /// `UpdateSubresource`. Both release the slot so the source can render
+    /// its next frame.
     ///
     /// Returns whether the frame reached the snapshot; only
     /// [`Prepared::Shown`] may be drawn or captured. A stale device or an
@@ -555,19 +569,41 @@ impl<S: Renderer> WindowsHost<S> {
         pending: &crate::targets::PendingSubmission,
         scale: f32,
     ) -> Prepared {
+        match &pending.pool {
+            GenerationBacking::Shared(pool) => {
+                self.prepare_shared_target(dc, state, pool, pending.slot, pending.value, scale)
+            }
+            GenerationBacking::Cpu(pool) => {
+                self.prepare_cpu_target(dc, state, pool, pending.slot, scale)
+            }
+        }
+    }
+
+    /// Adopts one stage 2 shared-texture frame: waits for its produced fence
+    /// on the GPU, copies the shared texture into the window's snapshot and
+    /// releases the slot, all in the same submission.
+    fn prepare_shared_target(
+        &self,
+        dc: &ID2D1DeviceContext,
+        state: &mut PresenterState,
+        pool: &Arc<WindowsGenerationPool>,
+        slot: usize,
+        value: u64,
+        scale: f32,
+    ) -> Prepared {
         let Some(host) = state.host.as_ref() else {
-            pending.pool.release_slot(pending.slot);
+            pool.release_slot(slot);
             return Prepared::Unavailable;
         };
         // A frame of a device the window no longer draws on cannot be copied
         // here; release its slot and let the worker's next generation take
         // over.
-        if pending.pool.device_identity() != host.identity as usize {
-            pending.pool.release_slot(pending.slot);
+        if pool.device_identity() != host.identity as usize {
+            pool.release_slot(slot);
             return Prepared::Unavailable;
         }
-        let size = pending.pool.size();
-        let format = pending.pool.format();
+        let size = pool.size();
+        let format = pool.format();
         let current = state.host_target.as_ref().is_some_and(|target| {
             target.snapshot.size == size
                 && target.snapshot.scale == scale
@@ -577,27 +613,27 @@ impl<S: Renderer> WindowsHost<S> {
             state.host_target = make_snapshot(host, dc, size, scale, format, self.alpha)
                 .map(|snapshot| HostTargetSnapshot { snapshot, format });
             if state.host_target.is_none() {
-                pending.pool.release_slot(pending.slot);
+                pool.release_slot(slot);
                 return Prepared::Unavailable;
             }
         }
         let Some(target) = state.host_target.as_ref() else {
-            pending.pool.release_slot(pending.slot);
+            pool.release_slot(slot);
             return Prepared::Unavailable;
         };
-        let Some(source) = pending.pool.texture(pending.slot) else {
-            pending.pool.release_slot(pending.slot);
+        let Some(source) = pool.texture(slot) else {
+            pool.release_slot(slot);
             return Prepared::Unavailable;
         };
         let wait_at = Instant::now();
         // The wait is queued on the window's queue: it blocks the GPU, never
         // the window thread, until the source's frame writes are submitted.
-        if let Err(error) = pending.pool.wait_produced(&host.ctx4, pending.value) {
+        if let Err(error) = pool.wait_produced(&host.ctx4, value) {
             if let Some(cause) = device_loss(&error) {
                 state.device_lost = Some(cause);
             }
             log::warn!("nsh-render-windows: cannot wait for a host target frame: {error}");
-            pending.pool.release_slot(pending.slot);
+            pool.release_slot(slot);
             return Prepared::Unavailable;
         }
         // SAFETY: two live textures of the same extent and format on the
@@ -607,15 +643,90 @@ impl<S: Renderer> WindowsHost<S> {
         // the source cannot render into the slot before the window stopped
         // reading it. Recording the value lets the slot come back as soon as
         // the GPU passes the signal, without a CPU wait.
-        if let Err(error) = pending.pool.signal_consumed(&host.ctx4, pending.value) {
+        if let Err(error) = pool.signal_consumed(&host.ctx4, value) {
             if let Some(cause) = device_loss(&error) {
                 state.device_lost = Some(cause);
             }
             log::warn!("nsh-render-windows: cannot release a host target frame: {error}");
         }
-        pending.pool.mark_consumed(pending.slot, pending.value);
+        pool.mark_consumed(slot, value);
         state.stages.wait.record(wait_at.elapsed());
         Prepared::Shown
+    }
+
+    /// Adopts one stage 2 CPU frame: uploads the slot's pre-written RGBA8
+    /// rows into the window's snapshot with one synchronous
+    /// `UpdateSubresource`, then frees the slot before returning.
+    ///
+    /// The upload is the whole hand-off — not a `CopyResource` from another
+    /// texture — so the snapshot is filled exactly as the D3D11 shared path
+    /// fills it, and the existing draw, capture and skip accounting apply
+    /// unchanged.
+    fn prepare_cpu_target(
+        &self,
+        dc: &ID2D1DeviceContext,
+        state: &mut PresenterState,
+        pool: &Arc<CpuGenerationPool>,
+        slot: usize,
+        scale: f32,
+    ) -> Prepared {
+        let Some(host) = state.host.as_ref() else {
+            pool.release_slot(slot);
+            return Prepared::Unavailable;
+        };
+        // A frame of a device the window no longer draws on cannot be
+        // uploaded here; release its slot and let the source's next
+        // generation take over.
+        if pool.device_identity() != host.identity as usize {
+            pool.release_slot(slot);
+            return Prepared::Unavailable;
+        }
+        let size = pool.size();
+        let format = pool.format();
+        let current = state.host_target.as_ref().is_some_and(|target| {
+            target.snapshot.size == size
+                && target.snapshot.scale == scale
+                && target.format == format
+        });
+        if !current {
+            state.host_target = make_snapshot(host, dc, size, scale, format, self.alpha)
+                .map(|snapshot| HostTargetSnapshot { snapshot, format });
+            if state.host_target.is_none() {
+                pool.release_slot(slot);
+                return Prepared::Unavailable;
+            }
+        }
+        let Some(target) = state.host_target.as_ref() else {
+            pool.release_slot(slot);
+            return Prepared::Unavailable;
+        };
+        // The upload borrows the slot's pixels only for the synchronous
+        // copy; `with_slot_pixels` frees the slot before it returns, so the
+        // source can render its next frame immediately.
+        let uploaded = pool.with_slot_pixels(slot, |pixels, row_pitch| {
+            // SAFETY: `pixels` is the slot's pre-allocated buffer of
+            // `row_pitch * height` bytes — `CpuGenerationPool::build`
+            // validated that product and allocates exactly it — and
+            // `target.snapshot.texture` is a live `Rgba8` texture of the
+            // same `size` on the window's device. `UpdateSubresource`
+            // copies the rows synchronously into the driver's resource and
+            // returns before the borrow ends, so no read outlives `pixels`.
+            unsafe {
+                host.imm.UpdateSubresource(
+                    &target.snapshot.texture,
+                    0,
+                    None,
+                    pixels.as_ptr().cast(),
+                    row_pitch,
+                    0,
+                );
+            }
+        });
+        if uploaded {
+            Prepared::Shown
+        } else {
+            Prepared::Unavailable
+        }
     }
 
     /// Answers every pending capture from the stage 2 frame the window just
@@ -663,6 +774,31 @@ impl<S: Renderer> WindowsHost<S> {
                 Err(error) => self.report(RenderEvent::Error(error)),
             }
         }
+    }
+
+    /// Reports the statistics of one stage 2 frame the window took.
+    ///
+    /// A shared-texture frame reaches the screen zero-copy; a CPU frame is
+    /// uploaded from its host-owned pixels, so it reports [`PresentMode::Upload`]
+    /// and the uploaded byte count exactly as a stage 1 CPU source's shared
+    /// frame does. Only a source that does not report its own statistics
+    /// reaches here, so a worker-backed source never double-reports.
+    fn emit_target_stats(
+        &self,
+        state: &PresenterState,
+        pending: &crate::targets::PendingSubmission,
+    ) {
+        let (size, format, cpu) = match &pending.pool {
+            GenerationBacking::Shared(pool) => (pool.size(), pool.format(), false),
+            GenerationBacking::Cpu(pool) => (pool.size(), pool.format(), true),
+        };
+        let mut stats =
+            target_frame_stats(size, format, cpu, pending.serial, pending.source_generation);
+        stats.present_skipped = state.present_skipped + self.superseded.load(Ordering::Relaxed);
+        stats.present_skipped_not_ready = state.present_skipped_not_ready;
+        stats.present_skipped_compositor = state.present_skipped_compositor;
+        stats.render_scale = self.render_scale.get();
+        (self.events)(RenderEvent::Stats(stats));
     }
 
     /// Takes the newest delivered frame as `state`'s content at `physical`
@@ -719,6 +855,9 @@ impl<S: Renderer> WindowsHost<S> {
                 }
             } else {
                 state.present_skipped += 1;
+            }
+            if self.reports_stats {
+                self.emit_target_stats(state, &pending);
             }
             return consume_outcome(state);
         }
@@ -1213,6 +1352,40 @@ fn consume_outcome(state: &mut PresenterState) -> ConsumeOutcome {
     }
 }
 
+/// The statistics one presented stage 2 frame reports, from the backing
+/// that carried it.
+///
+/// A shared-texture frame reaches the screen zero-copy; a CPU frame is
+/// uploaded from its host-owned pixels, so it reports [`PresentMode::Upload`]
+/// and the uploaded byte count, matching a stage 1 CPU source's shared
+/// frame.
+pub(crate) fn target_frame_stats(
+    size: PhysicalSize,
+    format: FrameFormat,
+    cpu: bool,
+    serial: u64,
+    generation: u64,
+) -> RenderStats {
+    let target_bytes = u64::from(size.width)
+        .saturating_mul(u64::from(size.height))
+        .saturating_mul(u64::from(format.bytes_per_texel()));
+    RenderStats {
+        displayed: serial,
+        generation,
+        target: size,
+        target_bytes,
+        present_mode: if cpu {
+            PresentMode::Upload
+        } else {
+            PresentMode::SharedTexture
+        },
+        // A CPU frame is copied from host memory into the snapshot; a shared
+        // texture is drawn in place, so its byte count is zero.
+        readback_bytes: if cpu { target_bytes } else { 0 },
+        ..RenderStats::default()
+    }
+}
+
 /// The statistics one presented frame reports: the ground truth of the
 /// presentation path, which a capability cannot express.
 pub(crate) fn frame_stats(
@@ -1297,5 +1470,26 @@ mod tests {
         let stats = frame_stats(&shared_frame(size, true), 1, 0, size, 4);
         assert_eq!(stats.present_mode, PresentMode::Upload);
         assert_eq!(stats.readback_bytes, 4 * 2 * 4);
+    }
+
+    #[test]
+    fn a_stage_two_cpu_target_reports_the_direct_upload() {
+        let size = PhysicalSize::new(4, 2);
+        let stats = target_frame_stats(size, FrameFormat::Rgba8, true, 7, 3);
+        assert_eq!(stats.present_mode, PresentMode::Upload);
+        assert_eq!(stats.readback_bytes, 4 * 2 * 4);
+        assert_eq!(stats.target_bytes, 4 * 2 * 4);
+        assert_eq!(stats.displayed, 7);
+        assert_eq!(stats.generation, 3);
+        assert_eq!(stats.target, size);
+    }
+
+    #[test]
+    fn a_stage_two_shared_target_reports_the_shared_texture() {
+        let size = PhysicalSize::new(4, 2);
+        let stats = target_frame_stats(size, FrameFormat::Rgba16Float, false, 9, 5);
+        assert_eq!(stats.present_mode, PresentMode::SharedTexture);
+        assert_eq!(stats.readback_bytes, 0);
+        assert_eq!(stats.target_bytes, 4 * 2 * 8);
     }
 }

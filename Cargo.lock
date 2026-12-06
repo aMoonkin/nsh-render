@@ -1830,6 +1830,7 @@ dependencies = [
  "nsh-render",
  "objc2-core-foundation",
  "objc2-io-surface",
+ "windows",
 ]
 
 [[package]]

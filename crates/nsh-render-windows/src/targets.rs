@@ -4,10 +4,19 @@
 //! Stage 1 has the source own its presentation memory. This pool inverts the
 //! flow for a source attached with
 //! [`ViewBinding::targets`](nsh_render_core::ViewBinding::targets): the host
-//! creates a generation of D3D11 shared textures and two shared fences, hands
-//! one slot out on [`Targets::acquire`](nsh_render_core::Targets::acquire),
-//! and the source (a D3D12 wgpu worker) opens the NT handles, renders into the
-//! texture and submits it back once its GPU work is queued.
+//! creates a generation of slots, hands one out on
+//! [`Targets::acquire`](nsh_render_core::Targets::acquire), and the source
+//! renders into it and submits it back.
+//!
+//! Two kinds of slot back a generation, chosen by the source's preferred
+//! presentation mode. A GPU source gets D3D11 shared textures and two shared
+//! fences; its D3D12 worker opens the NT handles, renders into the texture
+//! and submits it once its GPU work is queued. A CPU source (its preferred
+//! mode is readback) gets host-owned pixel buffers instead: it writes its
+//! rows straight into the memory the lease exposes and submits a ready
+//! target, which the host uploads into its own snapshot with one
+//! `UpdateSubresource`. The format is `Rgba8` in that case — the layout of
+//! the host's D3D11 snapshot — so no channel swizzle is needed.
 //!
 //! # Handles and ownership
 //!
@@ -34,12 +43,12 @@
 //!
 //! A slot is borrowed from [`Targets::acquire`] until the host consumes the
 //! frame it carried (or the frame is superseded before a paint). Claiming a
-//! slot is a compare-and-swap *before* the consumed-fence check, so two
-//! acquirers can never both observe it free. A resize or a replaced device
-//! builds a fresh generation and swaps it in; the old generation stays alive
-//! through the leases, the pending submission and the host's own references,
-//! so a target acquired before the rebuild is released safely — never into
-//! the new generation.
+//! slot is a compare-and-swap *before* the consumed-fence check (or the CPU
+//! buffer is taken), so two acquirers can never both observe it free. A
+//! resize or a replaced device builds a fresh generation and swaps it in;
+//! the old generation stays alive through the leases, the pending submission
+//! and the host's own references, so a target acquired before the rebuild is
+//! released safely — never into the new generation.
 
 use std::sync::{
     Arc, Mutex,
@@ -54,19 +63,56 @@ use nsh_render_core::{
 };
 
 use crate::presenter::shared::HostDevices;
-use generation::WindowsGenerationPool;
 
+mod cpu_generation;
 mod generation;
 mod resources;
+
+pub(crate) use cpu_generation::CpuGenerationPool;
+pub(crate) use generation::WindowsGenerationPool;
+
+/// The storage behind one pool generation.
+///
+/// A source's preferred presentation mode picks exactly one backing: a GPU
+/// source renders into shared textures, a CPU source into host-owned pixels.
+/// The enum makes that a single value the pool, the pending submission and
+/// the host's paint dispatch on, rather than a pair of mutually exclusive
+/// `Option`s.
+#[derive(Clone)]
+pub(crate) enum GenerationBacking {
+    /// D3D11 shared textures a GPU source renders into.
+    Shared(Arc<WindowsGenerationPool>),
+    /// Host-owned pixel buffers a CPU source writes into.
+    Cpu(Arc<CpuGenerationPool>),
+}
+
+impl GenerationBacking {
+    /// The generation number handed out with acquired targets.
+    fn generation(&self) -> u64 {
+        match self {
+            Self::Shared(pool) => pool.generation(),
+            Self::Cpu(pool) => pool.generation(),
+        }
+    }
+
+    /// Returns a slot the host will not present to its pool.
+    fn release(&self, slot: usize) {
+        match self {
+            Self::Shared(pool) => pool.release(slot),
+            Self::Cpu(pool) => pool.release_slot(slot),
+        }
+    }
+}
 
 /// One submitted host frame waiting for the window's next paint.
 pub(crate) struct PendingSubmission {
     /// The generation the frame was rendered into; keeps it alive past a
     /// rebuild.
-    pub(crate) pool: Arc<WindowsGenerationPool>,
+    pub(crate) pool: GenerationBacking,
     /// Which slot carries the frame.
     pub(crate) slot: usize,
-    /// The `produced` value the source signalled.
+    /// The `produced` value the source signalled (`0` for a CPU frame,
+    /// which needs no fence).
     pub(crate) value: u64,
     /// The source device generation that drew the frame.
     pub(crate) source_generation: u64,
@@ -87,6 +133,9 @@ struct Inner {
     color_space: ColorSpace,
     /// The granted alpha mode.
     alpha: AlphaMode,
+    /// Whether this pool serves a CPU source: its slots are host-owned pixel
+    /// buffers rather than D3D11 shared textures.
+    cpu: bool,
     /// The granted pool depth.
     slot_count: usize,
     /// The current generation and extent.
@@ -114,7 +163,7 @@ struct PoolState {
     luid: AdapterLuid,
     /// The slots a source may acquire, absent when the extent is empty or
     /// the allocation failed.
-    current: Option<Arc<WindowsGenerationPool>>,
+    current: Option<GenerationBacking>,
 }
 
 /// The Windows host-owned target pool.
@@ -128,14 +177,15 @@ pub(crate) struct WindowsTargetPool {
 }
 
 impl WindowsTargetPool {
-    /// Builds the pool a source's hint asks for, granting the host's shared
+    /// Builds the pool a source's hint asks for, granting the host's
     /// presentation format.
     ///
-    /// The depth is the hint's, clamped to the contract's range; the grant is
-    /// `Rgba16Float` for an HDR hint and `Rgba8` otherwise, the two formats a
-    /// D3D11/D3D12 shared texture is created in here. A CPU source (its
-    /// preferred mode is readback) gets no pool until work package 5 wires
-    /// direct CPU writes; it keeps stage 1's own path meanwhile.
+    /// The depth is the hint's, clamped to the contract's range. A GPU
+    /// source's grant is `Rgba16Float` for an HDR hint and `Rgba8` otherwise,
+    /// the two formats a D3D11/D3D12 shared texture is created in here. A CPU
+    /// source (its preferred mode is readback) gets host-owned `Rgba8` pixel
+    /// buffers instead, tightly packed, which is exactly the layout of the
+    /// host's D3D11 snapshot — no channel swizzle.
     pub(crate) fn new(
         hint: TargetHint,
         capabilities: SourceCapabilities,
@@ -144,30 +194,35 @@ impl WindowsTargetPool {
         alive: Arc<AtomicBool>,
         redraw: Arc<dyn Fn() + Send + Sync>,
     ) -> Option<Self> {
-        if capabilities.preferred == PresentMode::Readback {
-            return None;
-        }
+        let cpu = capabilities.preferred == PresentMode::Readback;
         let slot_count = if hint.slot_count == 0 {
             TARGET_SLOTS
         } else {
             hint.slot_count
         }
         .clamp(MIN_TARGET_SLOTS, MAX_TARGET_SLOTS);
-        let format =
-            if hint.format == FrameFormat::Rgba16Float || hint.color_space == ColorSpace::Hdr {
-                FrameFormat::Rgba16Float
-            } else {
-                FrameFormat::Rgba8
-            };
+        let (format, color_space) = if cpu {
+            // The host's snapshot is `DXGI_FORMAT_R8G8B8A8_UNORM` and sRGB:
+            // a CPU source writes RGBA8 straight into it.
+            (FrameFormat::Rgba8, ColorSpace::Srgb)
+        } else {
+            let format =
+                if hint.format == FrameFormat::Rgba16Float || hint.color_space == ColorSpace::Hdr {
+                    FrameFormat::Rgba16Float
+                } else {
+                    FrameFormat::Rgba8
+                };
+            (format, hint.color_space)
+        };
         let current = if size.is_empty() {
             None
         } else {
-            match WindowsGenerationPool::build(host, 1, size, format, slot_count) {
-                Some(pool) => Some(Arc::new(pool)),
+            match build_generation(cpu, host, 1, size, format, slot_count) {
+                Some(backing) => Some(backing),
                 None => {
                     log::warn!(
-                        "nsh-render-windows: the host target pool could not allocate its shared \
-                         textures; the source keeps its own presentation memory"
+                        "nsh-render-windows: the host target pool could not allocate its \
+                         presentation storage; the source keeps its own presentation memory"
                     );
                     return None;
                 }
@@ -178,8 +233,9 @@ impl WindowsTargetPool {
                 alive,
                 redraw,
                 format,
-                color_space: hint.color_space,
+                color_space,
                 alpha: hint.alpha,
+                cpu,
                 slot_count,
                 state: Mutex::new(PoolState {
                     pool_generation: 1,
@@ -232,18 +288,19 @@ impl WindowsTargetPool {
         state.current = if size.is_empty() {
             None
         } else {
-            match WindowsGenerationPool::build(
+            match build_generation(
+                self.inner.cpu,
                 host,
                 generation,
                 size,
                 self.inner.format,
                 self.inner.slot_count,
             ) {
-                Some(pool) => Some(Arc::new(pool)),
+                Some(backing) => Some(backing),
                 None => {
                     log::warn!(
-                        "nsh-render-windows: the host target pool could not rebuild its shared \
-                         textures"
+                        "nsh-render-windows: the host target pool could not rebuild its \
+                         presentation storage"
                     );
                     None
                 }
@@ -280,7 +337,9 @@ impl WindowsTargetPool {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take()?;
-        if state.current.as_ref().map(|pool| pool.generation()) != Some(pending.pool.generation()) {
+        if state.current.as_ref().map(GenerationBacking::generation)
+            != Some(pending.pool.generation())
+        {
             pending.pool.release(pending.slot);
             return None;
         }
@@ -318,19 +377,37 @@ impl Targets for WindowsTargetPool {
                 .unwrap_or_else(|error| error.into_inner());
             state.current.clone()?
         };
-        let slot = pool.claim_slot()?;
-        let value = pool.next_value();
-        Some(AcquiredTarget::new(
-            pool.generation(),
-            slot,
-            pool.size(),
-            Box::new(SlotLease {
-                inner: self.inner.clone(),
-                pool,
-                slot,
-                value,
-            }),
-        ))
+        match pool {
+            GenerationBacking::Shared(pool) => {
+                let slot = pool.claim_slot()?;
+                let value = pool.next_value();
+                Some(AcquiredTarget::new(
+                    pool.generation(),
+                    slot,
+                    pool.size(),
+                    Box::new(SharedSlotLease {
+                        inner: self.inner.clone(),
+                        pool,
+                        slot,
+                        value,
+                    }),
+                ))
+            }
+            GenerationBacking::Cpu(pool) => {
+                let (slot, pixels) = pool.claim_slot()?;
+                Some(AcquiredTarget::new(
+                    pool.generation(),
+                    slot,
+                    pool.size(),
+                    Box::new(CpuSlotLease {
+                        inner: self.inner.clone(),
+                        pool,
+                        slot,
+                        pixels,
+                    }),
+                ))
+            }
+        }
     }
 
     fn adapter_luid(&self) -> Option<AdapterLuid> {
@@ -343,9 +420,9 @@ impl Targets for WindowsTargetPool {
     }
 }
 
-/// One slot's lease: it reports the shared handles and submits the frame
-/// back to the window's paint.
-struct SlotLease {
+/// One shared-texture slot's lease: it reports the shared handles and
+/// submits the frame back to the window's paint.
+struct SharedSlotLease {
     /// The state shared with the pool: the submission queue and liveness.
     inner: Arc<Inner>,
     /// The generation the slot belongs to; keeps its resources alive past a
@@ -357,7 +434,7 @@ struct SlotLease {
     value: u64,
 }
 
-impl TargetLease for SlotLease {
+impl TargetLease for SharedSlotLease {
     fn handle(&mut self) -> TargetHandle<'_> {
         TargetHandle::SharedD3d12 {
             texture_handle: self.pool.texture_handle(self.slot),
@@ -392,7 +469,7 @@ impl TargetLease for SlotLease {
         }
         let serial = this.inner.next_serial.fetch_add(1, Ordering::Relaxed);
         let pending = PendingSubmission {
-            pool: Arc::clone(&this.pool),
+            pool: GenerationBacking::Shared(Arc::clone(&this.pool)),
             slot: this.slot,
             value,
             source_generation: completion.source_generation,
@@ -423,6 +500,103 @@ impl TargetLease for SlotLease {
 
     fn release(self: Box<Self>) {
         self.pool.release(self.slot);
+    }
+}
+
+/// One CPU slot's lease: it hands out the pre-allocated pixels and submits
+/// the frame back to the window's paint.
+///
+/// The buffer travels with the lease, not the slot: it is taken out on
+/// acquire and put back on release or submit, so no per-frame allocation
+/// happens and the pixels cannot be aliased while a source writes them.
+struct CpuSlotLease {
+    /// The state shared with the pool: the submission queue and liveness.
+    inner: Arc<Inner>,
+    /// The generation the slot belongs to; keeps its buffer alive past a
+    /// rebuild.
+    pool: Arc<CpuGenerationPool>,
+    /// Which of the generation's slots this lease holds.
+    slot: usize,
+    /// The slot's pixels, owned by the lease until it releases or submits.
+    pixels: Vec<u8>,
+}
+
+impl TargetLease for CpuSlotLease {
+    fn handle(&mut self) -> TargetHandle<'_> {
+        TargetHandle::CpuPixels {
+            bytes: &mut self.pixels,
+            padded_bytes_per_row: self.pool.padded_bytes_per_row(),
+        }
+    }
+
+    fn submit(self: Box<Self>, completion: TargetCompletion) -> Result<(), RenderError> {
+        let this = *self;
+        if !matches!(completion.sync, TargetSync::Ready) {
+            this.pool.restore_and_release(this.slot, this.pixels);
+            return Err(RenderError::invalid(
+                "the Windows presenter composites only a synchronously ready CPU target",
+            ));
+        }
+        if !this.inner.alive.load(Ordering::Acquire) {
+            // The host tore down between acquire and submit: the frame will
+            // never be presented, so return the buffer and report success.
+            this.pool.restore_and_release(this.slot, this.pixels);
+            return Ok(());
+        }
+        let serial = this.inner.next_serial.fetch_add(1, Ordering::Relaxed);
+        // The buffer goes back into its slot while the slot stays borrowed:
+        // the host's next paint is the only reader until it uploads.
+        this.pool.store_and_keep_borrowed(this.slot, this.pixels);
+        let pending = PendingSubmission {
+            pool: GenerationBacking::Cpu(Arc::clone(&this.pool)),
+            slot: this.slot,
+            value: 0,
+            source_generation: completion.source_generation,
+            serial,
+        };
+        let previous = this
+            .inner
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .replace(pending);
+        if let Some(previous) = previous {
+            // A newer frame wins. The superseded slot's buffer was stored
+            // with its submission, so freeing the slot is all it needs.
+            previous.pool.release(previous.slot);
+            log::debug!(
+                "nsh-render-windows: host target frame {} (source generation {}) was \
+                 superseded before a paint",
+                previous.serial,
+                previous.source_generation
+            );
+        }
+        (this.inner.redraw)();
+        Ok(())
+    }
+
+    fn release(self: Box<Self>) {
+        let this = *self;
+        this.pool.restore_and_release(this.slot, this.pixels);
+    }
+}
+
+/// Builds one generation of the kind `cpu` selects: host-owned pixels for a
+/// CPU source, shared textures otherwise.
+fn build_generation(
+    cpu: bool,
+    host: &HostDevices,
+    generation: u64,
+    size: PhysicalSize,
+    format: FrameFormat,
+    slot_count: usize,
+) -> Option<GenerationBacking> {
+    if cpu {
+        CpuGenerationPool::build(host, generation, size, slot_count)
+            .map(|pool| GenerationBacking::Cpu(Arc::new(pool)))
+    } else {
+        WindowsGenerationPool::build(host, generation, size, format, slot_count)
+            .map(|pool| GenerationBacking::Shared(Arc::new(pool)))
     }
 }
 

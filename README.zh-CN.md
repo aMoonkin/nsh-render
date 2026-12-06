@@ -14,11 +14,15 @@
 
 <table>
   <tr>
-    <td width="50%">
+    <td width="33%">
       <img src="docs/images/macos.png" alt="macOS 上的 dcc-demo：上下两个视口共享一个设备域，经 IOSurface 呈现并显示实时统计。" />
       <br /><sub><b>macOS（dcc-demo）</b>— 双视口共享 <code>WgpuDeviceDomain</code>，经 <code>IOSurface</code> 零拷贝呈现</sub>
     </td>
-    <td width="50%">
+    <td width="33%">
+      <img src="docs/images/windows.png" alt="Windows 上的 dcc-demo：上下两个视口共享一个 DX12 设备域，经 DirectComposition 共享纹理呈现并显示实时统计。" />
+      <br /><sub><b>Windows（dcc-demo）</b>— 双视口共享 DX12 <code>WgpuDeviceDomain</code>，经 DirectComposition 共享纹理零拷贝呈现</sub>
+    </td>
+    <td width="33%">
       <img src="docs/images/web.png" alt="浏览器里的同一个 dcc-demo：经 WebGPU 呈现。" />
       <br /><sub><b>Web（dcc-demo）</b>— 同一场景与控制面板在浏览器中经 WebGPU 运行</sub>
     </td>
@@ -33,7 +37,7 @@
 
 `Renderer` 负责为指定视图产出 `Frame`：Apple 平台为 `IOSurface`（`Frame::Surface`），Windows 平台为共享 D3D12 纹理（`Frame::Shared`），web 平台为 CPU 像素缓冲（`Frame::Readback`）。原生平台上的 CPU 渲染器可通过框架提供的单次上传接口（macOS 使用 `nsh_render::cpu::surface`，Windows 使用 `cpu::shared`）接入，与 GPU 引擎共享同一条呈现通路。
 
-宿主也可以反向持有渲染目标（Stage 2）：当 presenter 提供目标池时，`ViewBinding::targets` 会向渲染源交付一个 `AcquiredTarget`，源可直接渲染至 `IOSurface`、共享 D3D12 纹理或映射后的 CPU 像素，并以 `TargetCompletion` 提交，而不再交付 `Frame`。`examples/minimal-source` 与 `examples/vello-source` 已接入该路径；当宿主未提供目标池时，它们自动回退到 `Frame` 通路。
+宿主也可以反向持有渲染目标（Stage 2）：当 presenter 提供目标池时，`ViewBinding::targets` 会向渲染源交付一个 `AcquiredTarget`，源可直接渲染至 `IOSurface`、共享 D3D12 纹理或映射后的 CPU 像素，并以 `TargetCompletion` 提交，而不再交付 `Frame`。Windows 目标池会按渲染源首选的呈现模式选择后备：GPU 源使用共享 D3D12 纹理，CPU 源使用预分配的 RGBA8 槽位（宿主以一次 `UpdateSubresource` 采纳）。`examples/minimal-source` 与 `examples/vello-source` 使用 CPU 槽位，`examples/vulkan-source` 则把宿主目标导入自有 Vulkan 设备；当宿主未提供目标池时，三者都会自动回退到 `Frame` 通路。
 
 在职责划分上，宿主负责管理视图生命周期与 presenter；渲染源（source）全权掌控图形设备、显存资源与渲染循环（除非主动选择由宿主驱动）。通过 `components!` 宏中的 `register_renderer` 完成注册：
 
@@ -98,7 +102,7 @@ outlet.deliver(lease, frame);
 - **极简契约**：仅需实现 2 个 trait 共 6 个方法（`Renderer` 3 个、`SourceView` 3 个）、2 个结构体和 1 次注册，无需手动维护序列号（serial）、代际（generation）、ID 或平台宏。`set_visible`、`resize` 和 `shutdown` 是控制产出的核心必填方法；`id`、循环控制（`set_continuous`、`set_frame_rate`、`set_scale_factor`、`set_render_scale`）及无破坏性控制钩子（`request_frame`、`reset`、`recover`）均提供安全默认实现。`examples/minimal-source` 用一个 CPU 渐变在三端完整跑通了这一流程。
 - **真实引擎示例**：
   - `examples/vello-source`：使用 `vello_cpu` 在 CPU 上光栅化矢量场景。
-  - `examples/vulkan-source`：构建独立的 Vulkan 设备（自建 instance、管线与离屏图像）并由独立循环推帧。macOS 上通过 `VK_EXT_metal_objects` 导入 `IOSurface`，提交由 Metal 支撑的 `Frame::Surface`；Windows 上导出为共享 D3D12 资源，配合自有 `TexturePool` 提交 `Frame::Shared`。两种方案合成上屏时均无 CPU 拷贝，且设备所有权完全归属应用。
+  - `examples/vulkan-source`：构建独立的 Vulkan 设备（自建 instance、管线与离屏图像）并由独立循环推帧。macOS 上通过 `VK_EXT_metal_objects` 导入 `IOSurface`，提交由 Metal 支撑的 `Frame::Surface`；Windows 上导出为共享 D3D12 资源，配合自有 `TexturePool` 提交 `Frame::Shared`。两种方案合成上屏时均无 CPU 拷贝，且设备所有权完全归属应用。当宿主提供 Stage 2 目标池时，它改为把宿主目标导入自有设备：macOS 为 `IOSurface`，Windows 为共享 D3D12 纹理加时间线信号量（timeline semaphore），并保持同样的零拷贝形态。
 - **时钟模式（`FrameClock`）**：`Driven` 表示仅在宿主调用 `tick(now, interval)` 时绘制（wgpu 后端即采用此模式）；`Pushing` 表示渲染源自主运行循环，产出前先申请租约、就绪后提交，最多领先 presenter 一个缓冲池槽位（视图隐藏或尺寸为零时不会收到调度）。
 - **无状态帧标识**：帧本身不携带身份信息，每次提交的身份由 outlet 自动盖章——包含视图序列号，以及通过 `FrameOutlet::set_generation` 上报的最新设备代际（仅在重建设备时上报）。渲染源无需自行编号，属于已废弃设备代的过期帧永远不会抵达 presenter。
 - **独立更新与拾取通道**：通过 `AttachedView::new(view).with_updates(sink)` 可订阅视图的 props、命令与输入事件（场景词汇内部同样消费此数据流）；若仅调用 `AttachedView::new(view)`，宿主将丢弃这些事件。自带渲染器的拾取逻辑由应用自行实现，契约中的 `Pick` 与 `DrawId` 仅属于场景词汇——两套契约完全正交，`Renderer` 感知不到场景与后端类型，场景词汇也与具体设备和平台解耦。
@@ -214,7 +218,7 @@ const Viewport = renderComponent("app.viewport", {
 ## 平台支持详情
 
 - **macOS**：wgpu 后端使用 Metal 渲染至复用的 `IOSurface`（支持 SDR BGRA8 或 HDR `Rgba16Float`、4× MSAA resolve 与预乘透明），经非阻塞合并邮箱交由图层 `contents` 显示。每个视图拥有独立的 `CADisplayLink`，支持可见性调度、空闲自动暂停（pause-when-clean）与帧率上限控制。无法导出为 `IOSurface` 的渲染目标会直接报错；CPU 源像素由框架单次上传（`upload`）。
-- **Windows**：wgpu 后端使用 D3D12 渲染至共享纹理（支持 SDR 或 HDR `R16G16B16A16_FLOAT` scRGB、4× MSAA resolve 与预乘透明），经 DirectComposition visual 合成并支持合成模式设备丢失有界恢复。渲染 worker 由 paint gate 时钟驱动。无法导出为共享纹理的目标会直接报错；CPU 源像素由框架单次上传（`upload`）。
+- **Windows**：wgpu 后端使用 D3D12 渲染至共享纹理（支持 SDR 或 HDR `R16G16B16A16_FLOAT` scRGB、4× MSAA resolve 与预乘透明），经 DirectComposition visual 合成并支持合成模式设备丢失有界恢复。渲染 worker 由 paint gate 时钟驱动。无法导出为共享纹理的 GPU 目标会直接报错；Stage 1 的 CPU 源像素由框架单次上传（`upload`），而 Stage 2 的 CPU 源直接写入宿主映射的 `CpuPixels` 槽位，由宿主以一次 `UpdateSubresource` 采纳（仍报告为 `upload`）。
 - **web**：场景词汇通过 WebGPU 渲染至离屏目标，回读为 PNG 字节流并通过 Blob URL 展示，支持 `register_scene` 延迟初始化、`device.lost` 自动恢复与真实 WebGPU 拾取/辅助缓冲查询。内置场景与裸 `Renderer` 均接入由 `requestAnimationFrame` 驱动的核心 presenter，`renderComponent` 通过 `RenderHost` 与 `<Image>` 挂载各个视图。
 - **测试后端**：`nsh-render-cpu` 软件光栅化器在无头环境下确定性地完成绘制与拾取回归测试。
 
@@ -224,7 +228,7 @@ const Viewport = renderComponent("app.viewport", {
 
 - **暂不支持 Linux**（规划在 Phase 2）：`FrameKinds::DMA_BUF` 已在协议中声明且上游 `vendor/nsh` 已有 `nsh-platform-linux`，但尚未落地 `nsh-render-linux` 与 `Frame::DmaBuf`。
 - **暂不支持移动端**（规划在 Phase 4：先复用 IOSurface/Metal 落地 iOS，再基于 `AHardwareBuffer` 推进 Android）。
-- **严格零拷贝策略**：原生 presenter 仅接受零拷贝帧（Apple 平台为 `IOSurface`，Windows 为共享 D3D12 纹理）。GPU 源必须交付其中之一（`Frame::Surface`，或搭配自有 `TexturePool` 的 `Frame::Shared`，参考 `examples/vulkan-source`）；CPU 源可使用 `nsh_render::cpu::surface` / `cpu::shared` 执行 Stage 1 的单次上传（报告为 `upload`），或在 Stage 2 宿主目标池下直接写入宿主映射的 `CpuPixels` 槽位。`Frame::Readback` 仅限 web 或 `readback-frames` 测试 feature 使用，不支持导出的目标会直接报错，绝不静默回读。
+- **严格零拷贝策略**：原生 presenter 仅接受零拷贝帧（Apple 平台为 `IOSurface`，Windows 为共享 D3D12 纹理）。GPU 源必须交付其中之一（`Frame::Surface`，或搭配自有 `TexturePool` 的 `Frame::Shared`，参考 `examples/vulkan-source`；该示例在 macOS 与 Windows 上还会走 Stage 2 宿主目标导入）；CPU 源可使用 `nsh_render::cpu::surface` / `cpu::shared` 执行 Stage 1 的单次上传（报告为 `upload`），或在 Stage 2 宿主目标池下直接写入宿主映射的 `CpuPixels` 槽位（由宿主以一次 `UpdateSubresource` 采纳）。`Frame::Readback` 仅限 web 或 `readback-frames` 测试 feature 使用，不支持导出的目标会直接报错，绝不静默回读。
 - **起步场景词汇边界**：内置 `Scene` 已支持 flat/Lambert 网格、实例化绘制、线段、4× MSAA、HDR、预乘透明及拾取/辅助缓冲查询，但刻意不包含纹理贴图、alpha 混合、自定义多 pass 及自定义着色器。需要完整 GPU 能力时，请使用 `register_wgpu_scene` 搭配 `WgpuScene` 逃生舱。
 - **延后至上游 `vendor/nsh` 演进的能力**（Phase 3，仓库 public 后视反馈推进）：
   - **web 零拷贝**：web 端仍通过 PNG/Blob 回读上屏，需等待上游 `nsh-platform-web` 暴露 wasm 可寻址 `<canvas>` / `GPUCanvasContext`（[docs/design/web-canvas.md](docs/design/web-canvas.md) Route C）；此外每个 `WebSceneRuntime` 仍持有独立 WebGPU 设备。
@@ -299,14 +303,17 @@ NSH_RENDER_CPU_UPDATE_GOLDEN=1 cargo test -p nsh-render-cpu --test golden
 
 ### 端到端冒烟测试与诊断开关
 
-以下脚本会拉起真实渲染管线，需在已解锁的图形桌面会话中运行：
+以下脚本会拉起真实渲染管线；其中两个原生脚本需在已解锁的图形桌面会话中运行：
 
 ```sh
-scripts/smoke-macos.sh   # 在临时 .app 中启动 demo，截图保存至 target/verify/smoke-macos.png
-scripts/smoke-web.sh     # 通过 CDP 驱动无头 Chrome 运行，截图保存至 target/verify/smoke-web.png
+scripts/smoke-macos.sh    # 在临时 .app 中启动 demo，截图保存至 target/verify/smoke-macos.png
+scripts/smoke-windows.ps1 # 在 Windows 上启动 demo，截图保存至 target/verify/smoke-windows.png
+scripts/smoke-web.sh      # 通过 CDP 驱动无头 Chrome 运行，截图保存至 target/verify/smoke-web.png
 ```
 
 *注：若 macOS 处于锁屏状态，`smoke-macos.sh` 将以退出码 `2` 终止。*
+
+`smoke-windows.ps1` 会在首次运行时构建 demo 的 Windows 宿主、启动 dev server，并带上 `NSH_RENDER_CAPTURE` 启动宿主；通过 SSH（session 0）运行时，它会用临时 `schtasks /IT` 任务在交互式桌面会话中启动宿主并在结束后删除该任务。若没有可用的交互式桌面会话，则以退出码 `2` 终止。
 
 `smoke-web.sh` 针对的是 `dcc-demo`；若需单独验证裸渲染源路径，可运行 `nsh package --target web examples/minimal-source` 构建 web 运行时（打包产物仅保留静态导入引用的模块，因此应用需对 UI 模块执行一次副作用导入）。
 
@@ -345,12 +352,12 @@ NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo           # 输出指�
 | `crates/nsh-render-cpu` | CPU 软件光栅化后端（颜色、ID、深度/法线/UV 拾取）及其基准图回归测试 |
 | `crates/nsh-render-component` | 平台无关的宿主规则：处理属性同步、捕获、事件转发、多键和弦/多点触控指针适配与便携键位映射（原生与 web 共用） |
 | `crates/nsh-render-macos` | macOS 平台实现：原生视图、非阻塞合并邮箱 presenter、空闲暂停 `CADisplayLink` 时钟、原生输入/IME/触控与捕获 |
-| `crates/nsh-render-windows` | Windows 平台实现：DirectComposition 与绘制 presenter、合成模式设备恢复、D3D11 staging 捕获与时钟线程 |
+| `crates/nsh-render-windows` | Windows 平台实现：DirectComposition 与绘制 presenter、Stage 2 目标池（共享 D3D12 与 CPU 像素）、合成模式设备恢复、D3D11 staging 捕获与时钟线程 |
 | `crates/nsh-render-web` | web 宿主实现：presenter、`Components` 源注册表、`RenderHost` 类；开启 `renderer` feature 后包含延迟 WebGPU `WebSceneRuntime`、`device.lost` 恢复与 WebGPU 拾取 |
 | `examples/dcc-demo` | 完整交互示例：包含 TSX 工作区与 `native/` 下的 Rust 渲染 crate |
 | `examples/minimal-source` | 最小跨平台桥接示例：单个视口搭配 `Driven` 模式的 CPU 渐变源，支持 macOS、Windows 与 web |
 | `examples/vello-source` | 自带 CPU 矢量渲染器示例（基于 `vello_cpu`） |
-| `examples/vulkan-source` | 自带 Vulkan 引擎示例，零拷贝交付 IOSurface（macOS）与共享 D3D12 纹理（Windows） |
+| `examples/vulkan-source` | 自带 Vulkan 引擎示例，零拷贝交付 IOSurface（macOS）与共享 D3D12 纹理（Windows）帧，并支持 Stage 2 宿主目标导入 |
 | `ts/render-component.ts` | 跨应用共享的视口协议声明（与 `protocol.rs` 自动校验一致）与 web 挂载辅助模块 |
 
 ## 延伸文档

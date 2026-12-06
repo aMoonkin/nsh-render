@@ -51,7 +51,7 @@ use std::ffi::c_void;
 use super::create_surface_image_from_raw;
 #[cfg(target_os = "windows")]
 use super::find_memory_type;
-use super::{CLEAR_COLOR, RendererError, allocate_command_buffer};
+use super::{DrawPipeline, RendererError, allocate_command_buffer, record_triangle_pass};
 
 /// The device generation this source reports on every completion. One
 /// renderer instance is one generation; a rebuilt host pool does not
@@ -72,12 +72,8 @@ struct ImportedSlot {
 /// The stage 2 import cache and the one command buffer/fence pair that
 /// draws into host-owned targets.
 pub(crate) struct HostTargetsCache {
-    /// A clone used only to tear resources down in [`Drop`]; the renderer
-    /// drops this cache before it destroys the device it came from.
-    device: ash::Device,
     instance: ash::Instance,
     physical_device: vk::PhysicalDevice,
-    command_pool: vk::CommandPool,
     /// The Vulkan format the host granted.
     format: vk::Format,
     /// The command buffer one stage 2 frame records into.
@@ -111,13 +107,17 @@ impl HostTargetsCache {
     ) -> Result<Self, RendererError> {
         let command = allocate_command_buffer(device, command_pool)?;
         // SAFETY: the fence belongs to this device and starts unsignalled.
-        let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
-            .map_err(RendererError::from)?;
+        let fence = match unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) } {
+            Ok(fence) => fence,
+            Err(error) => {
+                // SAFETY: the command buffer was allocated here and is unused.
+                unsafe { device.free_command_buffers(command_pool, &[command]) };
+                return Err(RendererError::from(error));
+            }
+        };
         Ok(Self {
-            device: device.clone(),
             instance: instance.clone(),
             physical_device,
-            command_pool,
             format,
             command,
             fence,
@@ -429,17 +429,11 @@ impl HostTargetsCache {
     /// submission signals the imported timeline semaphore at it and returns
     /// a fence completion without waiting. On macOS the submission is waited
     /// on here and reported ready.
-    // The parameters are the renderer's fixed pipeline objects plus the
-    // slot and angle; grouping them would only rename the list.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_and_submit(
         &mut self,
         device: &ash::Device,
         queue: vk::Queue,
-        render_pass: vk::RenderPass,
-        pipeline: vk::Pipeline,
-        pipeline_layout: vk::PipelineLayout,
-        vertex_buffer: vk::Buffer,
+        draw: DrawPipeline,
         slot: usize,
         angle: f32,
         signal_value: Option<u64>,
@@ -457,63 +451,10 @@ impl HostTargetsCache {
         unsafe { device.reset_fences(&[self.fence]) }.map_err(RendererError::from)?;
 
         let framebuffer = self.framebuffer(slot)?;
-        let size = self.size;
-        let (width, height) = (size.width, size.height);
         let command = self.command;
-        // SAFETY: the command buffer is not recording; the pool was created
-        // with `RESET_COMMAND_BUFFER` and the previous submission completed.
+        record_triangle_pass(device, command, draw, framebuffer, self.size, angle)?;
+        // SAFETY: the command buffer is recording and the render pass ended.
         unsafe {
-            device
-                .reset_command_buffer(command, vk::CommandBufferResetFlags::empty())
-                .map_err(RendererError::from)?;
-            let begin = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            device
-                .begin_command_buffer(command, &begin)
-                .map_err(RendererError::from)?;
-        }
-
-        let clear_values = [vk::ClearValue {
-            color: vk::ClearColorValue {
-                float32: CLEAR_COLOR,
-            },
-        }];
-        let render_area = vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
-            extent: vk::Extent2D { width, height },
-        };
-        let begin_render_pass = vk::RenderPassBeginInfo::default()
-            .render_pass(render_pass)
-            .framebuffer(framebuffer)
-            .render_area(render_area)
-            .clear_values(&clear_values);
-        let viewport = vk::Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: width as f32,
-            height: height as f32,
-            min_depth: 0.0,
-            max_depth: 1.0,
-        };
-        let push_constants = angle.to_ne_bytes();
-
-        // SAFETY: the command buffer is recording, every handle belongs to
-        // this device, and the submission below waits on or tracks it.
-        unsafe {
-            device.cmd_begin_render_pass(command, &begin_render_pass, vk::SubpassContents::INLINE);
-            device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
-            device.cmd_set_viewport(command, 0, std::slice::from_ref(&viewport));
-            device.cmd_set_scissor(command, 0, std::slice::from_ref(&render_area));
-            device.cmd_bind_vertex_buffers(command, 0, &[vertex_buffer], &[0]);
-            device.cmd_push_constants(
-                command,
-                pipeline_layout,
-                vk::ShaderStageFlags::VERTEX,
-                0,
-                &push_constants,
-            );
-            device.cmd_draw(command, 3, 1, 0, 0);
-            device.cmd_end_render_pass(command);
             device
                 .end_command_buffer(command)
                 .map_err(RendererError::from)?;
@@ -580,18 +521,20 @@ impl HostTargetsCache {
         }
         self.in_flight = false;
     }
-}
 
-impl Drop for HostTargetsCache {
-    fn drop(&mut self) {
-        let device = self.device.clone();
-        // SAFETY: the renderer calls `device_wait_idle` before dropping the
-        // cache, and this device clone is still valid at that point. Every
-        // handle was created by that device.
+    /// Destroys the imports, the command buffer and the local fence.
+    ///
+    /// # Safety
+    ///
+    /// `device` must own every handle this cache created, `command_pool`
+    /// must be the pool the command buffer came from, the device must be
+    /// idle, and the cache must not be used afterwards.
+    pub(crate) unsafe fn destroy(&mut self, device: &ash::Device, command_pool: vk::CommandPool) {
+        // SAFETY: the caller guarantees the device is idle and owns every
+        // handle; `clear_imports` only destroys objects from this device.
         unsafe {
-            let _ = device.device_wait_idle();
-            self.clear_imports(&device);
-            device.free_command_buffers(self.command_pool, &[self.command]);
+            self.clear_imports(device);
+            device.free_command_buffers(command_pool, &[self.command]);
             device.destroy_fence(self.fence, None);
         }
     }

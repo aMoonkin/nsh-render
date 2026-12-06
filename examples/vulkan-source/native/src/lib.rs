@@ -190,10 +190,13 @@ fn run_targets(binding: &ViewBinding, targets: Arc<dyn Targets>, view: &Arc<Vulk
             thread::sleep(Duration::from_millis(1));
             continue;
         };
+        // The acquired lease is the authority for the granted format: a
+        // resize or host rebuild may have changed it between the description
+        // above and the acquire.
+        let format = targets.description().format;
 
         if renderer.is_none() {
-            match VulkanRenderer::new_for_targets(description.format, target_adapter_luid(&targets))
-            {
+            match VulkanRenderer::new_for_targets(format, target_adapter_luid(&targets)) {
                 Ok(created) => renderer = Some(created),
                 Err(error) => {
                     report(binding, &error);
@@ -207,7 +210,7 @@ fn run_targets(binding: &ViewBinding, targets: Arc<dyn Targets>, view: &Arc<Vulk
         // The granted format is stable per pool in practice; this keeps a
         // host that changes it across generations correct rather than
         // drawing through a stale render pass.
-        if let Err(error) = active.ensure_target_format(description.format) {
+        if let Err(error) = active.ensure_target_format(format) {
             report(binding, &error);
             break;
         }

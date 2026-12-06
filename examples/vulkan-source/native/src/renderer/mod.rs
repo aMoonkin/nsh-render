@@ -342,6 +342,38 @@ impl Target {
     }
 }
 
+/// How the renderer reaches its presentation memory.
+// A renderer holds one mode for its lifetime, so the variant size difference
+// is irrelevant here; boxing the stage 2 cache would only add an allocation
+// to the owning path.
+#[allow(clippy::large_enum_variant)]
+enum TargetMode {
+    /// Stage 1: the source owns the target and the fence that gates its
+    /// submissions.
+    Owned {
+        delivery: Delivery,
+        target: Target,
+        fence: vk::Fence,
+        /// The surface slot the last `render_surface` filled, so a test can
+        /// read exactly that frame back.
+        #[cfg(target_vendor = "apple")]
+        last_surface: Option<usize>,
+    },
+    /// Stage 2: the host owns the target pool, and this cache imports its
+    /// slots.
+    Host(HostTargetsCache),
+}
+
+/// The fixed draw state shared by both target models: the render pass and
+/// the pipeline recorded into it, plus the triangle's vertex buffer.
+#[derive(Clone, Copy)]
+pub(crate) struct DrawPipeline {
+    pub(crate) render_pass: vk::RenderPass,
+    pub(crate) pipeline: vk::Pipeline,
+    pub(crate) pipeline_layout: vk::PipelineLayout,
+    pub(crate) vertex_buffer: vk::Buffer,
+}
+
 /// The renderer: the device, the fixed pipeline and the current target.
 pub struct VulkanRenderer {
     // Held only for its drop: the loader must stay loaded until the
@@ -357,19 +389,8 @@ pub struct VulkanRenderer {
     pipeline: vk::Pipeline,
     vertex_buffer: vk::Buffer,
     vertex_memory: vk::DeviceMemory,
-    fence: vk::Fence,
     format: vk::Format,
-    delivery: Delivery,
-    /// The stage 1 target. `None` for a renderer built for host-owned
-    /// targets ([`Self::new_for_targets`]), which imports the host's slots
-    /// instead of owning presentation memory.
-    target: Option<Target>,
-    /// The stage 2 host-target import cache. `None` for a stage 1 renderer.
-    host: Option<HostTargetsCache>,
-    /// The surface slot the last `render_surface` filled, so a test can read
-    /// exactly that frame back.
-    #[cfg(target_vendor = "apple")]
-    last_surface: Option<usize>,
+    target_mode: TargetMode,
 }
 
 impl VulkanRenderer {
@@ -421,7 +442,20 @@ impl VulkanRenderer {
             .ok_or_else(|| RendererError("the device lost its target format".to_owned()))?;
 
         let queue_family = graphics_queue_family(&instance, physical_device)?;
-        let enabled_extensions = stage1_extensions(&instance, physical_device, delivery)?;
+        #[cfg(target_vendor = "apple")]
+        let need_apple_metal = delivery == Delivery::Surface;
+        #[cfg(not(target_vendor = "apple"))]
+        let need_apple_metal = false;
+        #[cfg(target_os = "windows")]
+        let need_windows_external = delivery == Delivery::Shared;
+        #[cfg(not(target_os = "windows"))]
+        let need_windows_external = false;
+        let enabled_extensions = collect_device_extensions(
+            &instance,
+            physical_device,
+            need_apple_metal,
+            need_windows_external,
+        )?;
         // SAFETY: the create info names one queue family of the physical
         // device and extensions it advertises.
         let device = create_logical_device(
@@ -465,13 +499,14 @@ impl VulkanRenderer {
             pipeline,
             vertex_buffer,
             vertex_memory,
-            fence,
             format,
-            delivery,
-            target: Some(target),
-            host: None,
-            #[cfg(target_vendor = "apple")]
-            last_surface: None,
+            target_mode: TargetMode::Owned {
+                delivery,
+                target,
+                fence,
+                #[cfg(target_vendor = "apple")]
+                last_surface: None,
+            },
         })
     }
 
@@ -496,7 +531,12 @@ impl VulkanRenderer {
         let physical_device = host_target_physical_device(&instance, vulkan_format, adapter_luid)?;
 
         let queue_family = graphics_queue_family(&instance, physical_device)?;
-        let enabled_extensions = host_target_extensions(&instance, physical_device)?;
+        let enabled_extensions = collect_device_extensions(
+            &instance,
+            physical_device,
+            cfg!(target_vendor = "apple"),
+            cfg!(target_os = "windows"),
+        )?;
         #[cfg(target_os = "windows")]
         verify_timeline_semaphore(&instance, physical_device)?;
         // Windows imports a D3D12 fence into a timeline semaphore, so the
@@ -518,7 +558,6 @@ impl VulkanRenderer {
         let pipeline = create_pipeline(&device, render_pass, pipeline_layout)?;
 
         let (vertex_buffer, vertex_memory) = upload_vertices(&instance, physical_device, &device)?;
-        let fence = create_fence(&device)?;
         let host = HostTargetsCache::new(
             &instance,
             physical_device,
@@ -539,14 +578,8 @@ impl VulkanRenderer {
             pipeline,
             vertex_buffer,
             vertex_memory,
-            fence,
             format: vulkan_format,
-            // Stage 2 imports the host's slots; no stage 1 delivery mode.
-            delivery: Delivery::Readback,
-            target: None,
-            host: Some(host),
-            #[cfg(target_vendor = "apple")]
-            last_surface: None,
+            target_mode: TargetMode::Host(host),
         })
     }
 
@@ -555,19 +588,21 @@ impl VulkanRenderer {
     /// A stage 1 renderer reports its own target's extent; a stage 2
     /// renderer reports the extent of the host pool's last generation.
     pub fn size(&self) -> PhysicalSize {
-        match (&self.target, &self.host) {
-            (Some(target), _) => target.size,
-            (None, Some(host)) => host.size(),
-            (None, None) => PhysicalSize::default(),
+        match &self.target_mode {
+            TargetMode::Owned { target, .. } => target.size,
+            TargetMode::Host(host) => host.size(),
         }
     }
 
     /// The stage 1 target, or an error for a renderer built for host-owned
     /// targets.
     fn staged_target(&self) -> Result<&Target, RendererError> {
-        self.target
-            .as_ref()
-            .ok_or_else(|| RendererError("this renderer draws into host-owned targets".to_owned()))
+        match &self.target_mode {
+            TargetMode::Owned { target, .. } => Ok(target),
+            TargetMode::Host(_) => Err(RendererError(
+                "this renderer draws into host-owned targets".to_owned(),
+            )),
+        }
     }
 
     /// Rebuilds the target when the view reports a new size.
@@ -575,10 +610,16 @@ impl VulkanRenderer {
     /// A stage 2 renderer has no target of its own: the host's pool rebuilds
     /// its generations, and the import cache follows `pool_generation`.
     pub fn resize(&mut self, size: PhysicalSize) -> Result<(), RendererError> {
-        let Some(current) = &self.target else {
+        let TargetMode::Owned {
+            delivery,
+            target: current,
+            ..
+        } = &self.target_mode
+        else {
             return Ok(());
         };
-        if size.is_empty() || size == current.size {
+        let (delivery, current_size) = (*delivery, current.size);
+        if size.is_empty() || size == current_size {
             return Ok(());
         }
         // Build the replacement before tearing the old one down, so a
@@ -591,18 +632,26 @@ impl VulkanRenderer {
             self.render_pass,
             self.format,
             size,
-            self.delivery,
+            delivery,
         )?;
-        // SAFETY: every submit for the old target was waited on, so no
-        // command buffer or image is in use.
-        unsafe {
-            let _ = self.device.device_wait_idle();
-            destroy_target(&self.device, self.command_pool, current);
-        }
-        self.target = Some(target);
-        #[cfg(target_vendor = "apple")]
+        if let TargetMode::Owned {
+            target: current,
+            #[cfg(target_vendor = "apple")]
+            last_surface,
+            ..
+        } = &mut self.target_mode
         {
-            self.last_surface = None;
+            // SAFETY: every submit for the old target was waited on, so no
+            // command buffer or image is in use.
+            unsafe {
+                let _ = self.device.device_wait_idle();
+                destroy_target(&self.device, self.command_pool, current);
+            }
+            *current = target;
+            #[cfg(target_vendor = "apple")]
+            {
+                *last_surface = None;
+            }
         }
         Ok(())
     }
@@ -612,7 +661,12 @@ impl VulkanRenderer {
     /// Only a readback renderer has pixels to return; a surface renderer
     /// hands its frame to the compositor instead.
     pub fn render(&mut self, angle: f32) -> Result<Vec<u8>, RendererError> {
-        if self.delivery != Delivery::Readback {
+        let TargetMode::Owned { delivery, .. } = &self.target_mode else {
+            return Err(RendererError(
+                "this renderer draws into host-owned targets".to_owned(),
+            ));
+        };
+        if *delivery != Delivery::Readback {
             return Err(RendererError(
                 "this renderer delivers surfaces, not CPU pixels".to_owned(),
             ));
@@ -630,7 +684,12 @@ impl VulkanRenderer {
     /// this tick rather than tearing a frame that is on screen.
     #[cfg(target_vendor = "apple")]
     pub fn render_surface(&mut self, angle: f32) -> Result<Option<SurfaceFrame>, RendererError> {
-        if self.delivery != Delivery::Surface {
+        let TargetMode::Owned { delivery, .. } = &self.target_mode else {
+            return Err(RendererError(
+                "this renderer draws into host-owned targets".to_owned(),
+            ));
+        };
+        if *delivery != Delivery::Surface {
             return Err(RendererError(
                 "this renderer copies frames to the CPU, not to an IOSurface".to_owned(),
             ));
@@ -640,7 +699,9 @@ impl VulkanRenderer {
         };
         self.record(angle, Some(slot))?;
         self.submit()?;
-        self.last_surface = Some(slot);
+        if let TargetMode::Owned { last_surface, .. } = &mut self.target_mode {
+            *last_surface = Some(slot);
+        }
         let target = self.staged_target()?;
         let size = target.size;
         let TargetKind::Surface { slots } = &target.kind else {
@@ -657,7 +718,10 @@ impl VulkanRenderer {
     /// The first surface slot the compositor is not reading, if any.
     #[cfg(target_vendor = "apple")]
     fn free_surface_slot(&self) -> Option<usize> {
-        let TargetKind::Surface { slots } = &self.target.as_ref()?.kind else {
+        let TargetMode::Owned { target, .. } = &self.target_mode else {
+            return None;
+        };
+        let TargetKind::Surface { slots } = &target.kind else {
             return None;
         };
         slots.iter().position(|slot| !slot.surface.is_in_use())
@@ -669,14 +733,22 @@ impl VulkanRenderer {
     /// never reads the surface back.
     #[cfg(target_vendor = "apple")]
     pub fn surface_pixels(&self) -> Result<Vec<u8>, RendererError> {
-        let target = self.staged_target()?;
+        let TargetMode::Owned {
+            target,
+            last_surface,
+            ..
+        } = &self.target_mode
+        else {
+            return Err(RendererError(
+                "this renderer draws into host-owned targets".to_owned(),
+            ));
+        };
         let TargetKind::Surface { slots } = &target.kind else {
             return Err(RendererError(
                 "the target is not a surface target".to_owned(),
             ));
         };
-        let slot = self
-            .last_surface
+        let slot = last_surface
             .and_then(|index| slots.get(index))
             .ok_or_else(|| RendererError("no surface frame was rendered".to_owned()))?;
         let size = target.size;
@@ -721,14 +793,19 @@ impl VulkanRenderer {
     /// defers frames instead of tearing one on screen.
     #[cfg(target_os = "windows")]
     pub fn render_shared(&mut self, angle: f32) -> Result<Option<SharedFrame>, RendererError> {
-        if self.delivery != Delivery::Shared {
+        let TargetMode::Owned {
+            delivery, target, ..
+        } = &self.target_mode
+        else {
+            return Err(RendererError(
+                "this renderer draws into host-owned targets".to_owned(),
+            ));
+        };
+        if *delivery != Delivery::Shared {
             return Err(RendererError(
                 "this renderer does not deliver shared textures".to_owned(),
             ));
         }
-        let target = self.target.as_ref().ok_or_else(|| {
-            RendererError("this renderer draws into host-owned targets".to_owned())
-        })?;
         let TargetKind::Shared { consumed, .. } = &target.kind else {
             return Err(RendererError(
                 "the target is not a shared target".to_owned(),
@@ -738,9 +815,9 @@ impl VulkanRenderer {
         let consumed_value = unsafe { self.device.get_semaphore_counter_value(*consumed) }
             .map_err(RendererError::from)?;
         let (index, value, pool, produced, size) = {
-            let target = self.target.as_mut().ok_or_else(|| {
-                RendererError("this renderer draws into host-owned targets".to_owned())
-            })?;
+            let TargetMode::Owned { target, .. } = &mut self.target_mode else {
+                unreachable!("a stage 1 renderer stays stage 1");
+            };
             let TargetKind::Shared {
                 pool,
                 slots,
@@ -749,9 +826,7 @@ impl VulkanRenderer {
                 ..
             } = &mut target.kind
             else {
-                return Err(RendererError(
-                    "the target is not a shared target".to_owned(),
-                ));
+                unreachable!("the target was checked as shared above");
             };
             // A slot is reusable once the host consumed the frame that last
             // filled it; a slot that never held one is free.
@@ -786,7 +861,7 @@ impl VulkanRenderer {
                 )
                 .map_err(RendererError::from)?;
         }
-        if let Some(target) = self.target.as_mut()
+        if let TargetMode::Owned { target, .. } = &mut self.target_mode
             && let TargetKind::Shared { slots, .. } = &mut target.kind
         {
             slots[index].last_value = value;
@@ -804,8 +879,10 @@ impl VulkanRenderer {
     /// the source reports the failure rather than falling back to readback.
     #[cfg(target_os = "windows")]
     pub fn shared_unsupported(&self) -> bool {
-        self.target.as_ref().is_some_and(
-            |target| matches!(&target.kind, TargetKind::Shared { pool, .. } if pool.unsupported()),
+        matches!(
+            &self.target_mode,
+            TargetMode::Owned { target, .. }
+                if matches!(&target.kind, TargetKind::Shared { pool, .. } if pool.unsupported())
         )
     }
 
@@ -813,27 +890,33 @@ impl VulkanRenderer {
     /// no CPU copy.
     #[cfg(target_os = "windows")]
     pub fn shared_accepted(&self) -> bool {
-        self.target.as_ref().is_some_and(
-            |target| matches!(&target.kind, TargetKind::Shared { pool, .. } if pool.is_accepted()),
+        matches!(
+            &self.target_mode,
+            TargetMode::Owned { target, .. }
+                if matches!(&target.kind, TargetKind::Shared { pool, .. } if pool.is_accepted())
         )
     }
 
     /// Submits the recorded command buffer and waits for it.
     fn submit(&self) -> Result<(), RendererError> {
-        let target = self.staged_target()?;
+        let TargetMode::Owned { target, fence, .. } = &self.target_mode else {
+            return Err(RendererError(
+                "this renderer draws into host-owned targets".to_owned(),
+            ));
+        };
         let command_buffers = [target.command];
         let submit = vk::SubmitInfo::default().command_buffers(&command_buffers);
         // SAFETY: the command buffer was recorded and is not in use; the
         // fence was reset after the previous wait.
         unsafe {
             self.device
-                .queue_submit(self.queue, std::slice::from_ref(&submit), self.fence)
+                .queue_submit(self.queue, std::slice::from_ref(&submit), *fence)
                 .map_err(RendererError::from)?;
             self.device
-                .wait_for_fences(&[self.fence], true, u64::MAX)
+                .wait_for_fences(&[*fence], true, u64::MAX)
                 .map_err(RendererError::from)?;
             self.device
-                .reset_fences(&[self.fence])
+                .reset_fences(&[*fence])
                 .map_err(RendererError::from)?;
         }
         Ok(())
@@ -850,72 +933,17 @@ impl VulkanRenderer {
         let command = target.command;
         let framebuffer = target.framebuffer(surface)?;
         let readback = target.readback_image();
+        let draw = self.draw_pipeline();
 
-        // SAFETY: the command buffer is not recording; the pool was created
-        // with `RESET_COMMAND_BUFFER` and the previous submission completed.
-        unsafe {
-            self.device
-                .reset_command_buffer(command, vk::CommandBufferResetFlags::empty())
-                .map_err(RendererError::from)?;
-            let begin = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            self.device
-                .begin_command_buffer(command, &begin)
-                .map_err(RendererError::from)?;
-        }
+        record_triangle_pass(&self.device, command, draw, framebuffer, size, angle)?;
 
-        let clear_values = [vk::ClearValue {
-            color: vk::ClearColorValue {
-                float32: CLEAR_COLOR,
-            },
-        }];
-        let render_area = vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
-            extent: vk::Extent2D { width, height },
-        };
-        let render_pass = vk::RenderPassBeginInfo::default()
-            .render_pass(self.render_pass)
-            .framebuffer(framebuffer)
-            .render_area(render_area)
-            .clear_values(&clear_values);
-
-        let viewport = vk::Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: width as f32,
-            height: height as f32,
-            min_depth: 0.0,
-            max_depth: 1.0,
-        };
-        let push_constants = angle.to_ne_bytes();
-
-        // SAFETY: the command buffer is recording, and every handle named
-        // here belongs to this device and outlives the submission, which is
-        // waited on before the frame is returned.
-        unsafe {
-            self.device
-                .cmd_begin_render_pass(command, &render_pass, vk::SubpassContents::INLINE);
-            self.device
-                .cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
-            self.device
-                .cmd_set_viewport(command, 0, std::slice::from_ref(&viewport));
-            self.device
-                .cmd_set_scissor(command, 0, std::slice::from_ref(&render_area));
-            self.device
-                .cmd_bind_vertex_buffers(command, 0, &[self.vertex_buffer], &[0]);
-            self.device.cmd_push_constants(
-                command,
-                self.pipeline_layout,
-                vk::ShaderStageFlags::VERTEX,
-                0,
-                &push_constants,
-            );
-            self.device.cmd_draw(command, 3, 1, 0, 0);
-            self.device.cmd_end_render_pass(command);
-
-            // A surface frame is shown straight from the image; only the
-            // readback target copies it into a host-visible buffer.
-            if let Some((image, buffer)) = readback {
+        // A surface frame is shown straight from the image; only the
+        // readback target copies it into a host-visible buffer.
+        if let Some((image, buffer)) = readback {
+            // SAFETY: the command buffer is still recording, and every handle
+            // named here belongs to this device and outlives the submission,
+            // which is waited on before the frame is returned.
+            unsafe {
                 // The render pass leaves the image in TRANSFER_SRC_OPTIMAL;
                 // this copies it into the host-visible buffer.
                 let region = vk::BufferImageCopy::default()
@@ -961,12 +989,29 @@ impl VulkanRenderer {
                     std::slice::from_ref(&barrier),
                     &[],
                 );
+                self.device
+                    .end_command_buffer(command)
+                    .map_err(RendererError::from)?;
             }
-            self.device
-                .end_command_buffer(command)
-                .map_err(RendererError::from)?;
+        } else {
+            // SAFETY: the command buffer is recording.
+            unsafe {
+                self.device
+                    .end_command_buffer(command)
+                    .map_err(RendererError::from)?;
+            }
         }
         Ok(())
+    }
+
+    /// The fixed draw state both target models record with.
+    fn draw_pipeline(&self) -> DrawPipeline {
+        DrawPipeline {
+            render_pass: self.render_pass,
+            pipeline: self.pipeline,
+            pipeline_layout: self.pipeline_layout,
+            vertex_buffer: self.vertex_buffer,
+        }
     }
 
     /// Copies the image's pixels out of the readback buffer and returns
@@ -1021,11 +1066,12 @@ impl VulkanRenderer {
         target: &mut AcquiredTarget,
         angle: f32,
     ) -> Result<TargetCompletion, RendererError> {
-        let cache = self.host.as_mut().ok_or_else(|| {
-            RendererError(
+        let draw = self.draw_pipeline();
+        let TargetMode::Host(cache) = &mut self.target_mode else {
+            return Err(RendererError(
                 "this renderer owns its target; it cannot draw into a host pool".to_owned(),
-            )
-        })?;
+            ));
+        };
         // A new generation tears the previous imports down after the device
         // idles; the same generation is a cache hit.
         cache.prepare_generation(&self.device, target.pool_generation(), target.size())?;
@@ -1068,17 +1114,7 @@ impl VulkanRenderer {
                 }
             }
         };
-        cache.record_and_submit(
-            &self.device,
-            self.queue,
-            self.render_pass,
-            self.pipeline,
-            self.pipeline_layout,
-            self.vertex_buffer,
-            slot,
-            angle,
-            signal_value,
-        )
+        cache.record_and_submit(&self.device, self.queue, draw, slot, angle, signal_value)
     }
 
     /// Rebuilds the stage 2 render pass and pipeline when the host grants a
@@ -1091,7 +1127,7 @@ impl VulkanRenderer {
         if vulkan_format == self.format {
             return Ok(());
         }
-        if self.host.is_none() {
+        if !matches!(&self.target_mode, TargetMode::Host(_)) {
             return Err(RendererError(
                 "this renderer owns its target; its format is fixed".to_owned(),
             ));
@@ -1112,7 +1148,7 @@ impl VulkanRenderer {
         unsafe {
             let _ = self.device.device_wait_idle();
         }
-        if let Some(cache) = self.host.as_mut() {
+        if let TargetMode::Host(cache) = &mut self.target_mode {
             cache.switch_format(&self.device, vulkan_format);
         }
         // SAFETY: the old pair is unused after the wait above.
@@ -1136,10 +1172,15 @@ impl Drop for VulkanRenderer {
         unsafe {
             let _ = self.device.device_wait_idle();
             // The host-target imports reference the render pass and pipeline
-            // below, so they are dropped (and their cache waits idle) first.
-            self.host = None;
-            if let Some(target) = self.target.take() {
-                destroy_target(&self.device, self.command_pool, &target);
+            // below, so the cache is torn down first.
+            match &mut self.target_mode {
+                TargetMode::Owned { target, fence, .. } => {
+                    destroy_target(&self.device, self.command_pool, target);
+                    self.device.destroy_fence(*fence, None);
+                }
+                TargetMode::Host(cache) => {
+                    cache.destroy(&self.device, self.command_pool);
+                }
             }
             self.device.destroy_pipeline(self.pipeline, None);
             self.device
@@ -1148,7 +1189,6 @@ impl Drop for VulkanRenderer {
             self.device.destroy_command_pool(self.command_pool, None);
             self.device.destroy_buffer(self.vertex_buffer, None);
             self.device.free_memory(self.vertex_memory, None);
-            self.device.destroy_fence(self.fence, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
@@ -1283,6 +1323,81 @@ fn allocate_command_buffer(
     let command =
         unsafe { device.allocate_command_buffers(&command_info) }.map_err(RendererError::from)?;
     Ok(command[0])
+}
+
+/// Resets `command`, begins recording, and records one triangle pass into
+/// `framebuffer`.
+///
+/// The command buffer is left recording with the render pass ended, so the
+/// caller can append its own work (a readback copy) and end the buffer. A
+/// target's command buffer is never recorded for a second submission until
+/// the previous one has been waited on.
+pub(crate) fn record_triangle_pass(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    draw: DrawPipeline,
+    framebuffer: vk::Framebuffer,
+    size: PhysicalSize,
+    angle: f32,
+) -> Result<(), RendererError> {
+    let (width, height) = (size.width, size.height);
+
+    // SAFETY: the command buffer is not recording; the pool was created with
+    // `RESET_COMMAND_BUFFER` and the previous submission completed.
+    unsafe {
+        device
+            .reset_command_buffer(command, vk::CommandBufferResetFlags::empty())
+            .map_err(RendererError::from)?;
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        device
+            .begin_command_buffer(command, &begin)
+            .map_err(RendererError::from)?;
+    }
+
+    let clear_values = [vk::ClearValue {
+        color: vk::ClearColorValue {
+            float32: CLEAR_COLOR,
+        },
+    }];
+    let render_area = vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent: vk::Extent2D { width, height },
+    };
+    let render_pass = vk::RenderPassBeginInfo::default()
+        .render_pass(draw.render_pass)
+        .framebuffer(framebuffer)
+        .render_area(render_area)
+        .clear_values(&clear_values);
+    let viewport = vk::Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: width as f32,
+        height: height as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let push_constants = angle.to_ne_bytes();
+
+    // SAFETY: the command buffer is recording, and every handle named here
+    // belongs to the same device and outlives the submission.
+    unsafe {
+        device.cmd_begin_render_pass(command, &render_pass, vk::SubpassContents::INLINE);
+        device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, draw.pipeline);
+        device.cmd_set_viewport(command, 0, std::slice::from_ref(&viewport));
+        device.cmd_set_scissor(command, 0, std::slice::from_ref(&render_area));
+        device.cmd_bind_vertex_buffers(command, 0, &[draw.vertex_buffer], &[0]);
+        device.cmd_push_constants(
+            command,
+            draw.pipeline_layout,
+            vk::ShaderStageFlags::VERTEX,
+            0,
+            &push_constants,
+        );
+        device.cmd_draw(command, 3, 1, 0, 0);
+        device.cmd_end_render_pass(command);
+    }
+    Ok(())
 }
 
 #[cfg(target_vendor = "apple")]
@@ -1977,45 +2092,40 @@ fn graphics_queue_family(
         .ok_or_else(|| RendererError("the device has no graphics queue".to_owned()))
 }
 
-/// Whether `physical_device` advertises device extension `name`.
-fn device_has_extension(
+/// The device extensions this renderer enables, from one enumeration of what
+/// `physical_device` advertises.
+///
+/// `VK_KHR_portability_subset` is enabled whenever it is advertised (the
+/// spec requires it on portability implementations). `need_apple_metal`
+/// requires `VK_EXT_metal_objects`; `need_windows_external` requires the
+/// external-memory and external-semaphore extensions. A required extension
+/// the device lacks is an error: the source reports it rather than falling
+/// back to a CPU readback.
+fn collect_device_extensions(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
-    name: &std::ffi::CStr,
-) -> Result<bool, RendererError> {
+    need_apple_metal: bool,
+    need_windows_external: bool,
+) -> Result<Vec<*const std::ffi::c_char>, RendererError> {
     // SAFETY: `physical_device` came from this instance; the returned
     // extension list belongs to it.
-    let extensions = unsafe { instance.enumerate_device_extension_properties(physical_device) }
+    let available = unsafe { instance.enumerate_device_extension_properties(physical_device) }
         .map_err(RendererError::from)?;
-    Ok(extensions.iter().any(|extension| {
-        extension
-            .extension_name_as_c_str()
-            .is_ok_and(|advertised| advertised == name)
-    }))
-}
+    let has = |name: &std::ffi::CStr| {
+        available.iter().any(|extension| {
+            extension
+                .extension_name_as_c_str()
+                .is_ok_and(|advertised| advertised == name)
+        })
+    };
 
-/// The device extensions a stage 1 delivery mode needs beyond portability.
-fn stage1_extensions(
-    instance: &ash::Instance,
-    physical_device: vk::PhysicalDevice,
-    delivery: Delivery,
-) -> Result<Vec<*const std::ffi::c_char>, RendererError> {
     let mut enabled: Vec<*const std::ffi::c_char> = Vec::new();
-    // MoltenVK advertises `VK_KHR_portability_subset`; the spec requires
-    // enabling it when it is advertised, or device creation is invalid.
-    if device_has_extension(
-        instance,
-        physical_device,
-        ash::khr::portability_subset::NAME,
-    )? {
+    if has(ash::khr::portability_subset::NAME) {
         enabled.push(ash::khr::portability_subset::NAME.as_ptr());
     }
-    // The IOSurface path is Metal-object import: without the device
-    // extension there is no way to hand a Metal-backed image over, and the
-    // source reports that rather than reading the frame back.
     #[cfg(target_vendor = "apple")]
-    if delivery == Delivery::Surface {
-        if !device_has_extension(instance, physical_device, ash::ext::metal_objects::NAME)? {
+    if need_apple_metal {
+        if !has(ash::ext::metal_objects::NAME) {
             return Err(RendererError(
                 "the Vulkan device does not support VK_EXT_metal_objects: an \
                  IOSurface frame cannot be imported, and this source does not fall \
@@ -2025,16 +2135,13 @@ fn stage1_extensions(
         }
         enabled.push(ash::ext::metal_objects::NAME.as_ptr());
     }
-    // The shared-texture path exports D3D12 resources and fences; without
-    // both extensions there is no NT handle to hand over, and the source
-    // reports that rather than reading the frame back.
     #[cfg(target_os = "windows")]
-    if delivery == Delivery::Shared {
+    if need_windows_external {
         for name in [
             ash::khr::external_memory_win32::NAME,
             ash::khr::external_semaphore_win32::NAME,
         ] {
-            if !device_has_extension(instance, physical_device, name)? {
+            if !has(name) {
                 return Err(RendererError(format!(
                     "the Vulkan device does not support {}: a shared D3D12 frame \
                      cannot be exported, and this source does not fall back to a CPU \
@@ -2045,51 +2152,10 @@ fn stage1_extensions(
             enabled.push(name.as_ptr());
         }
     }
-    Ok(enabled)
-}
-
-/// The device extensions the stage 2 host-target path needs.
-fn host_target_extensions(
-    instance: &ash::Instance,
-    physical_device: vk::PhysicalDevice,
-) -> Result<Vec<*const std::ffi::c_char>, RendererError> {
-    let mut enabled: Vec<*const std::ffi::c_char> = Vec::new();
-    if device_has_extension(
-        instance,
-        physical_device,
-        ash::khr::portability_subset::NAME,
-    )? {
-        enabled.push(ash::khr::portability_subset::NAME.as_ptr());
-    }
-    #[cfg(target_vendor = "apple")]
-    {
-        if !device_has_extension(instance, physical_device, ash::ext::metal_objects::NAME)? {
-            return Err(RendererError(
-                "the Vulkan device does not support VK_EXT_metal_objects: a host-owned \
-                 IOSurface cannot be imported, and this source does not fall back to a \
-                 CPU readback"
-                    .to_owned(),
-            ));
-        }
-        enabled.push(ash::ext::metal_objects::NAME.as_ptr());
-    }
-    #[cfg(target_os = "windows")]
-    {
-        for name in [
-            ash::khr::external_memory_win32::NAME,
-            ash::khr::external_semaphore_win32::NAME,
-        ] {
-            if !device_has_extension(instance, physical_device, name)? {
-                return Err(RendererError(format!(
-                    "the Vulkan device does not support {}: a host-owned shared texture \
-                     cannot be imported, and this source does not fall back to a CPU \
-                     readback",
-                    name.to_string_lossy()
-                )));
-            }
-            enabled.push(name.as_ptr());
-        }
-    }
+    #[cfg(not(target_vendor = "apple"))]
+    let _ = need_apple_metal;
+    #[cfg(not(target_os = "windows"))]
+    let _ = need_windows_external;
     Ok(enabled)
 }
 

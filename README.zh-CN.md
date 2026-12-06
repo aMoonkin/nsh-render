@@ -14,11 +14,15 @@
 
 <table>
   <tr>
-    <td width="50%">
+    <td width="33%">
       <img src="docs/images/macos.png" alt="macOS 上的 dcc-demo：上下两个视口共享一个设备域，经 IOSurface 呈现并显示实时统计。" />
       <br /><sub><b>macOS（dcc-demo）</b>— 双视口共享 <code>WgpuDeviceDomain</code>，经 <code>IOSurface</code> 零拷贝呈现</sub>
     </td>
-    <td width="50%">
+    <td width="33%">
+      <img src="docs/images/windows.png" alt="Windows 上的 dcc-demo：上下两个视口共享一个 DX12 设备域，经 DirectComposition 共享纹理呈现并显示实时统计。" />
+      <br /><sub><b>Windows（dcc-demo）</b>— 双视口共享 DX12 <code>WgpuDeviceDomain</code>，经 DirectComposition 共享纹理零拷贝呈现</sub>
+    </td>
+    <td width="33%">
       <img src="docs/images/web.png" alt="浏览器里的同一个 dcc-demo：经 WebGPU 呈现。" />
       <br /><sub><b>Web（dcc-demo）</b>— 同一场景与控制面板在浏览器中经 WebGPU 运行</sub>
     </td>

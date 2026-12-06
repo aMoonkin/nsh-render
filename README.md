@@ -31,11 +31,15 @@ promise:
 
 <table>
   <tr>
-    <td width="50%">
+    <td width="33%">
       <img src="docs/images/macos.png" alt="dcc-demo on macOS: two stacked viewports sharing one device domain over IOSurface, with live present statistics." />
       <br /><sub><b>macOS (dcc-demo)</b> — two viewports on one shared <code>WgpuDeviceDomain</code> over <code>IOSurface</code></sub>
     </td>
-    <td width="50%">
+    <td width="33%">
+      <img src="docs/images/windows.png" alt="dcc-demo on Windows: two stacked viewports sharing one DX12 device domain over DirectComposition shared textures, with live present statistics." />
+      <br /><sub><b>Windows (dcc-demo)</b> — two viewports on one shared DX12 <code>WgpuDeviceDomain</code> over DirectComposition shared textures</sub>
+    </td>
+    <td width="33%">
       <img src="docs/images/web.png" alt="The same dcc-demo running in Chrome over WebGPU." />
       <br /><sub><b>Web (dcc-demo)</b> — same scene and controls in the browser via WebGPU</sub>
     </td>

@@ -2,13 +2,17 @@
 //! viewport.
 //!
 //! The renderer owns its own loop and its own device: `renderer::VulkanRenderer`
-//! brings up an instance and a logical device and draws into an offscreen
-//! image that is presented without a CPU copy. On macOS the image is backed
-//! by an `IOSurface` imported through `VK_EXT_metal_objects`, and the source
-//! hands the host a Metal-backed `Frame::Surface`. On Windows the image's
-//! memory is an exported D3D12 resource (and the fences are exported D3D12
-//! fences), and the source hands the host a `Frame::Shared` over its own
-//! `TexturePool`. Either way the device stays the application's.
+//! brings up an instance and a logical device and draws into a target the
+//! host presents without a CPU copy.
+//!
+//! When the host attaches a stage 2 target pool (`ViewBinding::targets`), the
+//! loop acquires a host-owned slot, imports its `IOSurface` (macOS) or shared
+//! D3D12 texture (Windows) into Vulkan and submits the lease back. Otherwise
+//! it keeps the stage 1 model: the source owns presentation memory — an
+//! `IOSurface` imported through `VK_EXT_metal_objects`, handed over as a
+//! Metal-backed `Frame::Surface`, or an exported D3D12 resource and fences
+//! handed over as `Frame::Shared` through its own `TexturePool`. Either way
+//! the device stays the application's.
 //!
 //! The crate builds against the facade with no default features, so the
 //! graph holds the bridge contract alone; registration is one `components!`
@@ -29,7 +33,7 @@ use nsh_core::prelude::*;
 use nsh_render::SharedSurface;
 use nsh_render::{
     AttachedView, Frame, FrameClock, FrameLease, PhysicalSize, RenderError, RenderEvent, Renderer,
-    SourceCapabilities, SourceView, ViewBinding,
+    SourceCapabilities, SourceView, Targets, ViewBinding,
 };
 
 pub mod renderer;
@@ -90,9 +94,18 @@ impl SourceView for VulkanView {
     }
 }
 
-/// One view's render loop: build the device on the first non-empty size,
-/// then render, read back and deliver while the view is live.
+/// One view's render loop: when the host owns the target pool, draw into its
+/// slots (stage 2); otherwise keep the source-owned stage 1 loop.
 fn run(binding: ViewBinding, view: Arc<VulkanView>) {
+    match binding.targets.clone() {
+        Some(targets) => run_targets(&binding, targets, &view),
+        None => run_outlet(&binding, &view),
+    }
+}
+
+/// The stage 1 loop: build the device and its own target on the first
+/// non-empty size, then render, present and deliver while the view is live.
+fn run_outlet(binding: &ViewBinding, view: &Arc<VulkanView>) {
     let start = Instant::now();
     let mut renderer: Option<VulkanRenderer> = None;
 
@@ -112,7 +125,7 @@ fn run(binding: ViewBinding, view: Arc<VulkanView>) {
                     true
                 }
                 Err(error) => {
-                    report(&binding, &error);
+                    report(binding, &error);
                     false
                 }
             },
@@ -120,7 +133,7 @@ fn run(binding: ViewBinding, view: Arc<VulkanView>) {
             Some(active) => match active.resize(size) {
                 Ok(()) => true,
                 Err(error) => {
-                    report(&binding, &error);
+                    report(binding, &error);
                     false
                 }
             },
@@ -139,19 +152,97 @@ fn run(binding: ViewBinding, view: Arc<VulkanView>) {
             break;
         };
         let angle = start.elapsed().as_secs_f32();
-        match deliver(&binding, active, lease, size, angle) {
+        match deliver(binding, active, lease, size, angle) {
             // A surface the compositor still shows was not rendered into;
             // the credit is already back and the next turn retries.
             Ok(false) => {}
             Ok(true) => {}
             Err(error) => {
-                report(&binding, &error);
+                report(binding, &error);
                 break;
             }
         }
 
         thread::sleep(Duration::from_millis(16));
     }
+}
+
+/// The stage 2 loop: acquire a slot from the host's pool, draw into it with
+/// a device created for the granted format, and submit the lease back.
+///
+/// The host's [`Targets`] description is the authority for the extent and
+/// format. A pool generation bump (a resize or a host device rebuild) is
+/// absorbed by the renderer's import cache; a new *format* rebuilds the
+/// stage 2 render pass and pipeline. The device itself is reused for the
+/// view's lifetime.
+fn run_targets(binding: &ViewBinding, targets: Arc<dyn Targets>, view: &Arc<VulkanView>) {
+    let start = Instant::now();
+    let mut renderer: Option<VulkanRenderer> = None;
+
+    while !view.shutdown.load(Ordering::Relaxed) {
+        let description = targets.description();
+        if !view.visible.load(Ordering::Relaxed) || description.size.is_empty() {
+            thread::sleep(Duration::from_millis(16));
+            continue;
+        }
+        let Some(mut target) = targets.acquire() else {
+            // Every slot is still on screen; retry shortly.
+            thread::sleep(Duration::from_millis(1));
+            continue;
+        };
+
+        if renderer.is_none() {
+            match VulkanRenderer::new_for_targets(description.format, target_adapter_luid(&targets))
+            {
+                Ok(created) => renderer = Some(created),
+                Err(error) => {
+                    report(binding, &error);
+                    break;
+                }
+            }
+        }
+        let Some(active) = renderer.as_mut() else {
+            break;
+        };
+        // The granted format is stable per pool in practice; this keeps a
+        // host that changes it across generations correct rather than
+        // drawing through a stale render pass.
+        if let Err(error) = active.ensure_target_format(description.format) {
+            report(binding, &error);
+            break;
+        }
+
+        let angle = start.elapsed().as_secs_f32();
+        let completion = match active.render_host_target(&mut target, angle) {
+            Ok(completion) => completion,
+            Err(error) => {
+                report(binding, &error);
+                break;
+            }
+        };
+        // A stale submission (a resize raced the frame) returns the slot to
+        // the pool as a success; a closed pool is a normal stop. A real
+        // rejection is reported and stops the source.
+        if let Err(error) = target.submit(completion) {
+            (binding.events)(RenderEvent::Error(error));
+            break;
+        }
+
+        thread::sleep(Duration::from_millis(16));
+    }
+}
+
+/// The adapter the source's device must share with the host on Windows,
+/// where a shared texture has no meaning across adapters.
+#[cfg(target_os = "windows")]
+fn target_adapter_luid(targets: &Arc<dyn Targets>) -> Option<nsh_render::AdapterLuid> {
+    targets.adapter_luid()
+}
+
+/// Every other platform has no cross-adapter shared texture to pin.
+#[cfg(not(target_os = "windows"))]
+fn target_adapter_luid(_targets: &Arc<dyn Targets>) -> Option<nsh_render::AdapterLuid> {
+    None
 }
 
 /// Builds the renderer for this platform: Metal-backed surfaces on Apple,

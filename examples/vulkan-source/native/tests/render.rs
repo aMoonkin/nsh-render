@@ -154,3 +154,843 @@ fn a_shared_frame_is_a_d3d12_texture_handle() {
         "the host has not refused the pool"
     );
 }
+
+/// Stage 2 on macOS: a real `IOSurface`-backed `Targets` pool, two slots and
+/// one resize. The renderer imports each slot into MoltenVK, draws into it
+/// and submits it back; this test locks the host surfaces afterwards and
+/// checks the triangle actually landed there.
+#[cfg(target_os = "macos")]
+mod stage2_apple {
+    use std::ffi::c_void;
+    use std::ptr::NonNull;
+    use std::sync::{Arc, Mutex};
+
+    use ash::vk;
+    use nsh_render::{
+        AcquiredTarget, AlphaMode, ColorSpace, FrameFormat, PhysicalSize, RenderError,
+        TargetCompletion, TargetDescription, TargetHandle, TargetLease, TargetSync, Targets,
+    };
+    use nsh_vulkan_source_native::renderer::{VulkanRenderer, rgba8_from, vulkan_available};
+    use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType};
+    use objc2_io_surface::{
+        IOSurfaceLockOptions, IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceBytesPerRow,
+        kIOSurfaceColorSpace, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth,
+    };
+
+    /// The `BGRA` IOSurface pixel format.
+    const BGRA: i32 = 0x4247_5241;
+
+    /// A retained IOSurface the pool hands out.
+    struct Surface(CFRetained<IOSurfaceRef>);
+
+    // SAFETY: an IOSurface is reference counted and CFRetain/CFRelease are
+    // thread-safe; the pool only reads the retained pointer.
+    unsafe impl Send for Surface {}
+    // SAFETY: shared access only reads the retained pointer.
+    unsafe impl Sync for Surface {}
+
+    impl Surface {
+        fn new(size: PhysicalSize) -> Self {
+            let width = size.width as usize;
+            let height = size.height as usize;
+            // SAFETY: IOSurface's property keys and alignment function.
+            let (keys, row) = unsafe {
+                (
+                    [
+                        kIOSurfaceWidth,
+                        kIOSurfaceHeight,
+                        kIOSurfaceBytesPerElement,
+                        kIOSurfaceBytesPerRow,
+                        kIOSurfacePixelFormat,
+                    ],
+                    IOSurfaceRef::align_property(kIOSurfaceBytesPerRow, width * 4),
+                )
+            };
+            let numbers = [
+                CFNumber::new_i64(width as i64),
+                CFNumber::new_i64(height as i64),
+                CFNumber::new_i32(4),
+                CFNumber::new_i64(row as i64),
+                CFNumber::new_i32(BGRA),
+            ];
+            let values: Vec<&CFType> = numbers.iter().map(|number| number.as_ref()).collect();
+            let properties = CFDictionary::<CFString, CFType>::from_slices(&keys, &values);
+            // SAFETY: the dictionary holds IOSurface properties with CFNumber
+            // values.
+            let surface = unsafe { IOSurfaceRef::new(properties.as_opaque()) }
+                .expect("an IOSurface for the stage 2 pool");
+            let srgb = CFString::from_static_str("kCGColorSpaceSRGB");
+            // SAFETY: the sRGB name is a valid IOSurface color-space value.
+            unsafe { surface.set_value(kIOSurfaceColorSpace, srgb.as_ref()) };
+            Self(surface)
+        }
+
+        fn ptr(&self) -> NonNull<c_void> {
+            NonNull::new(self.0.as_ref() as *const IOSurfaceRef as *mut c_void)
+                .expect("a retained IOSurface is never null")
+        }
+
+        /// Locks the surface and copies tightly packed RGBA8 out of it.
+        fn pixels(&self, size: PhysicalSize) -> Vec<u8> {
+            let row = self.0.bytes_per_row();
+            let mut seed = 0_u32;
+            let options = IOSurfaceLockOptions::ReadOnly;
+            // SAFETY: a live surface locked read-only for the copy.
+            let locked = unsafe { self.0.lock(options, &mut seed) };
+            assert_eq!(locked, 0, "IOSurfaceLock");
+            let base = self.0.base_address().as_ptr().cast::<u8>();
+            let tight = size.width as usize * 4;
+            let mut pixels = vec![0_u8; tight * size.height as usize];
+            // SAFETY: the lock guarantees `row` readable bytes per row and
+            // the base addresses `row * height` readable bytes.
+            unsafe {
+                for (index, target) in pixels.chunks_exact_mut(tight).enumerate() {
+                    let source = std::slice::from_raw_parts(base.add(index * row), tight);
+                    target.copy_from_slice(source);
+                }
+                let unlocked = self.0.unlock(options, &mut seed);
+                assert_eq!(unlocked, 0, "IOSurfaceUnlock");
+            }
+            rgba8_from(vk::Format::B8G8R8A8_UNORM, &mut pixels).expect("BGRA8 converts");
+            pixels
+        }
+    }
+
+    struct Slot {
+        surface: Surface,
+        generation: u64,
+        borrowed: bool,
+    }
+
+    struct PoolState {
+        description: TargetDescription,
+        slots: Vec<Slot>,
+    }
+
+    struct PoolInner {
+        state: Mutex<PoolState>,
+        submissions: Mutex<Vec<TargetCompletion>>,
+    }
+
+    struct Pool {
+        inner: Arc<PoolInner>,
+    }
+
+    impl Pool {
+        fn new(size: PhysicalSize, slot_count: usize) -> Self {
+            let description = TargetDescription::new(
+                1,
+                size,
+                FrameFormat::Bgra8,
+                ColorSpace::Srgb,
+                AlphaMode::Opaque,
+                1,
+                slot_count,
+            );
+            Self {
+                inner: Arc::new(PoolInner {
+                    state: Mutex::new(PoolState {
+                        description,
+                        slots: Self::slots(size, 1, slot_count),
+                    }),
+                    submissions: Mutex::new(Vec::new()),
+                }),
+            }
+        }
+
+        fn slots(size: PhysicalSize, generation: u64, count: usize) -> Vec<Slot> {
+            (0..count)
+                .map(|_| Slot {
+                    surface: Surface::new(size),
+                    generation,
+                    borrowed: false,
+                })
+                .collect()
+        }
+
+        /// Rebuilds every slot at `size`, bumping the pool generation.
+        fn resize(&self, size: PhysicalSize) {
+            let mut state = self.inner.state.lock().expect("pool state");
+            let generation = state.description.pool_generation + 1;
+            let count = state.description.slot_count;
+            state.description.pool_generation = generation;
+            state.description.size = size;
+            state.slots = Self::slots(size, generation, count);
+        }
+
+        /// The pixels of `slot` in its current generation.
+        fn pixels(&self, slot: usize, size: PhysicalSize) -> Vec<u8> {
+            let state = self.inner.state.lock().expect("pool state");
+            state.slots[slot].surface.pixels(size)
+        }
+    }
+
+    impl Targets for Pool {
+        fn description(&self) -> TargetDescription {
+            self.inner.state.lock().expect("pool state").description
+        }
+
+        fn acquire(&self) -> Option<AcquiredTarget> {
+            let mut state = self.inner.state.lock().expect("pool state");
+            let slot = state.slots.iter().position(|slot| !slot.borrowed)?;
+            state.slots[slot].borrowed = true;
+            let generation = state.slots[slot].generation;
+            let size = state.description.size;
+            let surface = Surface(state.slots[slot].surface.0.clone());
+            drop(state);
+            Some(AcquiredTarget::new(
+                generation,
+                slot,
+                size,
+                Box::new(Lease {
+                    inner: self.inner.clone(),
+                    slot,
+                    generation,
+                    surface,
+                }),
+            ))
+        }
+    }
+
+    struct Lease {
+        inner: Arc<PoolInner>,
+        slot: usize,
+        generation: u64,
+        surface: Surface,
+    }
+
+    impl Lease {
+        fn finish(&self) {
+            let mut state = self.inner.state.lock().expect("pool state");
+            if state
+                .slots
+                .get(self.slot)
+                .is_some_and(|slot| slot.generation == self.generation)
+            {
+                state.slots[self.slot].borrowed = false;
+            }
+        }
+    }
+
+    impl TargetLease for Lease {
+        fn handle(&mut self) -> TargetHandle<'_> {
+            TargetHandle::IoSurface(self.surface.ptr())
+        }
+
+        fn submit(self: Box<Self>, completion: TargetCompletion) -> Result<(), RenderError> {
+            self.inner
+                .submissions
+                .lock()
+                .expect("submissions")
+                .push(completion);
+            self.finish();
+            Ok(())
+        }
+
+        fn release(self: Box<Self>) {
+            self.finish();
+        }
+    }
+
+    fn assert_triangle(pixels: &[u8], size: PhysicalSize) {
+        assert_eq!(
+            pixels.len(),
+            size.width as usize * size.height as usize * 4,
+            "tightly packed RGBA8"
+        );
+        let background: [u8; 4] = pixels[..4].try_into().expect("one RGBA pixel");
+        let centre =
+            ((size.height as usize / 2) * size.width as usize + size.width as usize / 2) * 4;
+        assert_ne!(
+            pixels[centre..centre + 4],
+            background,
+            "the triangle is drawn over the clear colour"
+        );
+        let painted = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| **pixel != background)
+            .count();
+        assert!(
+            painted > (size.width as usize * size.height as usize) / 20,
+            "the triangle covers a visible share of the frame ({painted} px)"
+        );
+    }
+
+    #[test]
+    fn host_targets_render_into_iosurfaces_and_survive_a_resize() {
+        if !vulkan_available() {
+            println!("skipped: no Vulkan loader");
+            return;
+        }
+
+        let first = PhysicalSize::new(96, 64);
+        let pool = Arc::new(Pool::new(first, 2));
+        let targets: Arc<dyn Targets> = pool.clone();
+        let mut renderer = VulkanRenderer::new_for_targets(FrameFormat::Bgra8, None)
+            .expect("a device for host-owned BGRA targets");
+
+        let mut target = targets.acquire().expect("a slot in generation 1");
+        assert_eq!(target.pool_generation(), 1);
+        assert_eq!(target.size(), first);
+        let slot = target.slot_index();
+        let completion = renderer
+            .render_host_target(&mut target, std::f32::consts::FRAC_PI_6)
+            .expect("one host frame");
+        assert_eq!(completion.source_generation, 1);
+        assert!(
+            matches!(completion.sync, TargetSync::Ready),
+            "an IOSurface target is ready before submit returns"
+        );
+        target.submit(completion).expect("submitted");
+        assert_triangle(&pool.pixels(slot, first), first);
+
+        let second = PhysicalSize::new(128, 96);
+        pool.resize(second);
+        assert_eq!(targets.description().pool_generation, 2);
+        assert_eq!(targets.description().size, second);
+
+        let mut target = targets.acquire().expect("a slot in generation 2");
+        assert_eq!(target.pool_generation(), 2);
+        assert_eq!(target.size(), second);
+        let slot = target.slot_index();
+        let completion = renderer
+            .render_host_target(&mut target, std::f32::consts::FRAC_PI_3)
+            .expect("one resized host frame");
+        assert_eq!(completion.source_generation, 1);
+        target.submit(completion).expect("submitted");
+        assert_triangle(&pool.pixels(slot, second), second);
+    }
+}
+
+/// Stage 2 on Windows: a real D3D11 shared-texture + shared-fence `Targets`
+/// pool, built exactly as `WindowsGenerationPool` builds it. A renderer
+/// pinned to the pool's adapter imports the NT handles into Vulkan, draws,
+/// signals the produced fence and the D3D11 side waits for that signal,
+/// copies the texture to staging and checks the pixels. A second generation
+/// exercises the resize/import-rebuild path.
+#[cfg(target_os = "windows")]
+mod stage2_windows {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use nsh_render::{
+        AcquiredTarget, AdapterLuid, AlphaMode, ColorSpace, FrameFormat, PhysicalSize, RenderError,
+        TargetCompletion, TargetDescription, TargetHandle, TargetLease, TargetSync, Targets,
+    };
+    use nsh_vulkan_source_native::renderer::{VulkanRenderer, vulkan_available};
+    use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
+    };
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FENCE_FLAG_SHARED, D3D11_MAP_READ,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
+        D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+        D3D11CreateDevice, ID3D11Device, ID3D11Device5, ID3D11DeviceContext, ID3D11Fence,
+        ID3D11Resource, ID3D11Texture2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIDevice, IDXGIResource1,
+    };
+    use windows::core::{Interface, PCWSTR};
+
+    /// The NT-handle access rights the host exports its textures with.
+    const TEXTURE_ACCESS: u32 = DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0;
+
+    struct Generation {
+        generation: u64,
+        size: PhysicalSize,
+        textures: Vec<ID3D11Texture2D>,
+        handles: Vec<HANDLE>,
+        borrowed: Vec<bool>,
+        next_value: u64,
+        produced: ID3D11Fence,
+        produced_handle: HANDLE,
+        /// Kept alive so the exported `consumed_handle` stays valid.
+        _consumed: ID3D11Fence,
+        consumed_handle: HANDLE,
+    }
+
+    struct PoolInner {
+        device: ID3D11Device,
+        device5: ID3D11Device5,
+        context: ID3D11DeviceContext,
+        generation: Mutex<Generation>,
+        description: Mutex<TargetDescription>,
+        submissions: Mutex<Vec<TargetCompletion>>,
+        /// Handles of replaced generations, kept open until the pool drops so
+        /// a late Vulkan resource teardown never races a closed handle.
+        retired: Mutex<Vec<HANDLE>>,
+    }
+
+    // SAFETY: the pool carries only process-wide NT handles, free-threaded
+    // D3D11 interfaces and synchronised state.
+    unsafe impl Send for PoolInner {}
+    // SAFETY: as above; shared access reads handles and locked state.
+    unsafe impl Sync for PoolInner {}
+
+    impl Drop for PoolInner {
+        fn drop(&mut self) {
+            // SAFETY: the pool owns every handle and closes each once.
+            unsafe {
+                for handle in self.retired.lock().expect("retired").drain(..) {
+                    let _ = CloseHandle(handle);
+                }
+                let generation = self.generation.lock().expect("generation");
+                for handle in &generation.handles {
+                    let _ = CloseHandle(*handle);
+                }
+                let _ = CloseHandle(generation.produced_handle);
+                let _ = CloseHandle(generation.consumed_handle);
+            }
+        }
+    }
+
+    struct Pool {
+        inner: Arc<PoolInner>,
+        adapter_luid: AdapterLuid,
+    }
+
+    impl Pool {
+        fn new(
+            device: ID3D11Device,
+            context: ID3D11DeviceContext,
+            size: PhysicalSize,
+            slot_count: usize,
+        ) -> Option<Self> {
+            let device5: ID3D11Device5 = device.cast().ok()?;
+            let adapter_luid = adapter_luid(&device)?;
+            let generation = build_generation(&device5, 1, size, slot_count)?;
+            Some(Self {
+                inner: Arc::new(PoolInner {
+                    device,
+                    device5,
+                    context,
+                    generation: Mutex::new(generation),
+                    description: Mutex::new(TargetDescription::new(
+                        1,
+                        size,
+                        FrameFormat::Rgba8,
+                        ColorSpace::Srgb,
+                        AlphaMode::Opaque,
+                        1,
+                        slot_count,
+                    )),
+                    submissions: Mutex::new(Vec::new()),
+                    retired: Mutex::new(Vec::new()),
+                }),
+                adapter_luid,
+            })
+        }
+
+        fn resize(&self, size: PhysicalSize) {
+            let count = self
+                .inner
+                .description
+                .lock()
+                .expect("description")
+                .slot_count;
+            let next_generation = self.inner.generation.lock().expect("generation").generation + 1;
+            let Some(fresh) = build_generation(&self.inner.device5, next_generation, size, count)
+            else {
+                return;
+            };
+            let mut retired = self.inner.retired.lock().expect("retired");
+            {
+                let mut generation = self.inner.generation.lock().expect("generation");
+                retired.extend(generation.handles.iter().copied());
+                retired.push(generation.produced_handle);
+                retired.push(generation.consumed_handle);
+                *generation = fresh;
+            }
+            drop(retired);
+            let mut description = self.inner.description.lock().expect("description");
+            description.pool_generation = next_generation;
+            description.size = size;
+        }
+
+        /// The `produced` fence of `generation`.
+        fn produced_of(&self, generation: u64) -> Option<ID3D11Fence> {
+            let current = self.inner.generation.lock().expect("generation");
+            (current.generation == generation).then(|| current.produced.clone())
+        }
+
+        /// The pixels of `slot` in `generation`, copied to a staging texture.
+        fn pixels(&self, generation: u64, slot: usize, size: PhysicalSize) -> Vec<u8> {
+            let current = self.inner.generation.lock().expect("generation");
+            assert_eq!(current.generation, generation);
+            read_texture(
+                &self.inner.device,
+                &self.inner.context,
+                &current.textures[slot],
+                size,
+            )
+        }
+    }
+
+    impl Targets for Pool {
+        fn description(&self) -> TargetDescription {
+            *self.inner.description.lock().expect("description")
+        }
+
+        fn acquire(&self) -> Option<AcquiredTarget> {
+            let mut generation = self.inner.generation.lock().expect("generation");
+            let slot = generation.borrowed.iter().position(|borrowed| !borrowed)?;
+            generation.borrowed[slot] = true;
+            let number = generation.generation;
+            let size = generation.size;
+            let texture_handle = generation.handles[slot];
+            let produced_handle = generation.produced_handle;
+            let consumed_handle = generation.consumed_handle;
+            let value = generation.next_value;
+            generation.next_value += 1;
+            drop(generation);
+            Some(AcquiredTarget::new(
+                number,
+                slot,
+                size,
+                Box::new(Lease {
+                    inner: self.inner.clone(),
+                    slot,
+                    generation: number,
+                    value,
+                    texture_handle,
+                    produced_handle,
+                    consumed_handle,
+                }),
+            ))
+        }
+
+        fn adapter_luid(&self) -> Option<AdapterLuid> {
+            Some(self.adapter_luid)
+        }
+    }
+
+    struct Lease {
+        inner: Arc<PoolInner>,
+        slot: usize,
+        generation: u64,
+        value: u64,
+        texture_handle: HANDLE,
+        produced_handle: HANDLE,
+        consumed_handle: HANDLE,
+    }
+
+    // SAFETY: the lease carries process-wide NT handles and shared state;
+    // nothing in it is thread-affine. `TargetLease` requires `Send`.
+    unsafe impl Send for Lease {}
+
+    impl Lease {
+        fn finish(&self) {
+            let mut generation = self.inner.generation.lock().expect("generation");
+            if generation.generation == self.generation {
+                generation.borrowed[self.slot] = false;
+            }
+        }
+    }
+
+    impl TargetLease for Lease {
+        fn handle(&mut self) -> TargetHandle<'_> {
+            TargetHandle::SharedD3d12 {
+                texture_handle: self.texture_handle.0,
+                produced_fence: self.produced_handle.0,
+                consumed_fence: self.consumed_handle.0,
+                next_fence_value: self.value,
+            }
+        }
+
+        fn submit(self: Box<Self>, completion: TargetCompletion) -> Result<(), RenderError> {
+            self.inner
+                .submissions
+                .lock()
+                .expect("submissions")
+                .push(completion);
+            self.finish();
+            Ok(())
+        }
+
+        fn release(self: Box<Self>) {
+            self.finish();
+        }
+    }
+
+    fn build_generation(
+        device5: &ID3D11Device5,
+        generation: u64,
+        size: PhysicalSize,
+        slot_count: usize,
+    ) -> Option<Generation> {
+        let device: ID3D11Device = device5.cast().ok()?;
+        let mut textures = Vec::with_capacity(slot_count);
+        let mut handles = Vec::with_capacity(slot_count);
+        for _ in 0..slot_count {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: size.width.max(1),
+                Height: size.height.max(1),
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED).0
+                    as u32,
+            };
+            let mut texture: Option<ID3D11Texture2D> = None;
+            // SAFETY: a valid descriptor and an out pointer.
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }.ok()?;
+            let texture = texture?;
+            let resource: IDXGIResource1 = texture.cast().ok()?;
+            // SAFETY: a live shared texture; read/write access, no name.
+            let handle =
+                unsafe { resource.CreateSharedHandle(None, TEXTURE_ACCESS, PCWSTR::null()) }
+                    .ok()?;
+            textures.push(texture);
+            handles.push(handle);
+        }
+        let (produced, produced_handle) = create_fence(device5)?;
+        let (consumed, consumed_handle) = create_fence(device5)?;
+        Some(Generation {
+            generation,
+            size,
+            textures,
+            handles,
+            borrowed: vec![false; slot_count],
+            next_value: 1,
+            produced,
+            produced_handle,
+            _consumed: consumed,
+            consumed_handle,
+        })
+    }
+
+    fn create_fence(device5: &ID3D11Device5) -> Option<(ID3D11Fence, HANDLE)> {
+        let mut fence: Option<ID3D11Fence> = None;
+        // SAFETY: a plain shared-fence creation on the live device.
+        unsafe { device5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut fence) }.ok()?;
+        let fence = fence?;
+        // SAFETY: a live shared fence; every right and no name.
+        let handle =
+            unsafe { fence.CreateSharedHandle(None, GENERIC_ALL.0, PCWSTR::null()) }.ok()?;
+        Some((fence, handle))
+    }
+
+    fn create_device(driver: D3D_DRIVER_TYPE) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        // SAFETY: a plain device creation with valid out pointers.
+        let created = unsafe {
+            D3D11CreateDevice(
+                None,
+                driver,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        };
+        created.ok()?;
+        Some((device?, context?))
+    }
+
+    fn adapter_luid(device: &ID3D11Device) -> Option<AdapterLuid> {
+        let dxgi: IDXGIDevice = device.cast().ok()?;
+        // SAFETY: COM calls on the live DXGI device and adapter.
+        let adapter = unsafe { dxgi.GetAdapter() }.ok()?;
+        let desc = unsafe { adapter.GetDesc() }.ok()?;
+        Some(AdapterLuid::new(
+            desc.AdapterLuid.HighPart as u32,
+            desc.AdapterLuid.LowPart,
+        ))
+    }
+
+    /// Polls the D3D11 side of the shared fence until the Vulkan signal
+    /// crosses, or reports the timeout.
+    fn wait_for_produced(fence: &ID3D11Fence, value: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            // SAFETY: a completed-value query on the live shared fence.
+            if unsafe { fence.GetCompletedValue() } >= value {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn read_texture(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        texture: &ID3D11Texture2D,
+        size: PhysicalSize,
+    ) -> Vec<u8> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.width.max(1),
+            Height: size.height.max(1),
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging: Option<ID3D11Texture2D> = None;
+        // SAFETY: a valid staging descriptor and an out pointer.
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }
+            .expect("a staging texture");
+        let staging = staging.expect("a staging texture");
+        let destination: ID3D11Resource = staging.cast().expect("a D3D11 resource");
+        let source: ID3D11Resource = texture.cast().expect("a D3D11 resource");
+        // SAFETY: both textures live on this device and match in shape.
+        unsafe { context.CopyResource(&destination, &source) };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: a read mapping of the live staging texture.
+        unsafe { context.Map(&destination, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+            .expect("a read mapping");
+        let width = size.width as usize;
+        let height = size.height as usize;
+        let row = mapped.RowPitch as usize;
+        let mut pixels = vec![0_u8; width * height * 4];
+        let base = mapped.pData.cast::<u8>();
+        // SAFETY: the mapping covers `RowPitch * height` readable bytes.
+        unsafe {
+            for y in 0..height {
+                std::ptr::copy_nonoverlapping(
+                    base.add(y * row),
+                    pixels.as_mut_ptr().add(y * width * 4),
+                    width * 4,
+                );
+            }
+            context.Unmap(&destination, 0);
+        }
+        pixels
+    }
+
+    fn assert_triangle(pixels: &[u8], size: PhysicalSize) {
+        assert_eq!(
+            pixels.len(),
+            size.width as usize * size.height as usize * 4,
+            "tightly packed RGBA8"
+        );
+        let background: [u8; 4] = pixels[..4].try_into().expect("one RGBA pixel");
+        let centre =
+            ((size.height as usize / 2) * size.width as usize + size.width as usize / 2) * 4;
+        assert_ne!(
+            pixels[centre..centre + 4],
+            background,
+            "the triangle crossed Vulkan -> D3D11"
+        );
+        let painted = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| **pixel != background)
+            .count();
+        assert!(
+            painted > (size.width as usize * size.height as usize) / 20,
+            "the triangle covers a visible share of the frame ({painted} px)"
+        );
+    }
+
+    fn build_rig(size: PhysicalSize) -> Option<(Arc<Pool>, VulkanRenderer)> {
+        for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+            let Some((device, context)) = create_device(driver) else {
+                continue;
+            };
+            let Some(pool) = Pool::new(device, context, size, 2) else {
+                continue;
+            };
+            let pool = Arc::new(pool);
+            match VulkanRenderer::new_for_targets(FrameFormat::Rgba8, Some(pool.adapter_luid)) {
+                Ok(renderer) => return Some((pool, renderer)),
+                Err(error) => {
+                    println!("skipping adapter {:?}: {error}", pool.adapter_luid);
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn host_targets_render_through_shared_textures_and_resize() {
+        if !vulkan_available() {
+            println!("skipped: no Vulkan loader");
+            return;
+        }
+        let first = PhysicalSize::new(96, 64);
+        let Some((pool, mut renderer)) = build_rig(first) else {
+            println!("skipped: no D3D11 adapter that a Vulkan device can also use");
+            return;
+        };
+        let targets: Arc<dyn Targets> = pool.clone();
+
+        let mut target = targets.acquire().expect("a slot in generation 1");
+        let slot = target.slot_index();
+        let generation = target.pool_generation();
+        assert_eq!(generation, 1);
+        let completion = renderer
+            .render_host_target(&mut target, std::f32::consts::FRAC_PI_6)
+            .expect("one host frame");
+        assert_eq!(completion.source_generation, 1);
+        let TargetSync::FenceValue(value) = completion.sync else {
+            panic!("a Windows host target reports the produced fence value");
+        };
+        target.submit(completion).expect("submitted");
+
+        let produced = pool
+            .produced_of(generation)
+            .expect("the generation's fence");
+        assert!(
+            wait_for_produced(&produced, value),
+            "the D3D11 side observes the Vulkan signal at {value}"
+        );
+        assert_triangle(&pool.pixels(generation, slot, first), first);
+
+        let second = PhysicalSize::new(128, 96);
+        pool.resize(second);
+        assert_eq!(targets.description().pool_generation, 2);
+        assert_eq!(targets.description().size, second);
+
+        let mut target = targets.acquire().expect("a slot in generation 2");
+        let slot = target.slot_index();
+        let generation = target.pool_generation();
+        assert_eq!(generation, 2);
+        let completion = renderer
+            .render_host_target(&mut target, std::f32::consts::FRAC_PI_3)
+            .expect("one resized host frame");
+        let TargetSync::FenceValue(value) = completion.sync else {
+            panic!("a Windows host target reports the produced fence value");
+        };
+        target.submit(completion).expect("submitted");
+
+        let produced = pool.produced_of(generation).expect("the new fence");
+        assert!(
+            wait_for_produced(&produced, value),
+            "the resized generation's signal crosses to D3D11"
+        );
+        assert_triangle(&pool.pixels(generation, slot, second), second);
+
+        // The renderer's imports and semaphore must die before the pool
+        // closes the NT handles they alias.
+        drop(renderer);
+        drop(targets);
+    }
+}

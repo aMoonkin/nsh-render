@@ -9,10 +9,14 @@ renders into a target the host can show:
   BGRA8 rows directly. Submission is non-blocking: the worker registers a
   `queue.on_submitted_work_done` callback, and the presenter composites from
   the coalescing mailbox without ever waiting on the main thread.
-- **Windows** — `WindowsTargetPool` creates D3D11 shared textures and two
-  shared fences per generation; the D3D12 worker opens the NT handles, renders
-  into the shared texture and signals `produced`, and the D3D11 host waits on
-  the GPU (never the CPU) before its copy and signals `consumed`.
+- **Windows** — `WindowsTargetPool` backs a generation with either D3D11
+  shared textures and two shared fences (a GPU source: the D3D12 worker opens
+  the NT handles, renders into the shared texture and signals `produced`, and
+  the D3D11 host waits on the GPU — never the CPU — before its copy and signals
+  `consumed`), or pre-allocated RGBA8 `CpuPixels` slots (a CPU source: it
+  writes the granted rows directly and the host uploads the slot with one
+  synchronous `UpdateSubresource`). The source's preferred presentation mode
+  picks the backing.
 - **`nsh-render-wgpu`** — `HostTargets` adapts any `Targets` pool for one
   device generation: a per-slot import cache (`(size, format, sample_count)`
   keyed, rebuilt on a `pool_generation` bump), an MSAA render attachment that
@@ -21,9 +25,13 @@ renders into a target the host can show:
 - **`nsh-render-cpu`** — a CPU source writes `TargetHandle::CpuPixels`
   directly through `write_pixels_into_target`, rejecting an under-sized
   mapping or a source frame whose length is not exactly the granted extent.
-- **BYOR examples** — `minimal-source` and `vello-source` render into
-  `ViewBinding::targets` when the host attaches one, and keep the stage 1
-  `FrameOutlet` path otherwise.
+- **BYOR examples** — `minimal-source`, `vello-source` and `vulkan-source`
+  render into `ViewBinding::targets` when the host attaches one, and keep the
+  stage 1 `FrameOutlet` path otherwise. `vulkan-source` imports the host's
+  `IOSurface` through `VK_EXT_metal_objects` on macOS (submitting
+  `TargetSync::Ready`) and the shared D3D12 texture plus a timeline semaphore
+  imported from the host's produced fence on Windows (submitting
+  `TargetCompletion::fence`), from a generation-keyed import cache.
 
 Remaining for later phases: the Linux `Frame::DmaBuf` presenter (Phase 2), Web
 Route C over `GPUCanvasContext` (Phase 3, upstream), and removal of the stage 1
@@ -202,6 +210,20 @@ copies or composites, and signals `consumed`. The worker may render into the
 slot again only once `consumed` reached the value the host recorded. No CPU
 wait happens on either side.
 
+### Windows / CPU direct write
+
+A CPU source's preferred presentation mode is `Readback`, so the Windows pool
+backs its generation with `CpuGenerationPool` instead of shared textures: a
+generation of pre-allocated RGBA8 slots, the D3D11 snapshot's layout, exposed
+through `TargetHandle::CpuPixels` at the granted row pitch. The source writes
+the rows and submits `TargetSync::Ready`; the D3D11 host uploads the slot into
+its snapshot with one synchronous `UpdateSubresource` and releases the slot
+before returning. No fence is involved, and the upload is the hand-off — not a
+`CopyResource` from another texture — so draw, capture and skip accounting are
+identical to the shared path. This is what makes `nsh-render-windows` a
+Stage 2 host for CPU sources on Windows; `minimal-source` and `vello-source`
+use it, and `examples/vulkan-source` exercises the shared-texture backing.
+
 ### Web / WebGPU
 
 `GPUCanvasContext::getCurrentTexture()` gives the texture the browser
@@ -245,7 +267,11 @@ only the `nsh-render-wgpu` adapter and the platform presenters changed.
 2. **Host presenters — landed.** macOS (`MacTargetPool`) and Windows
    (`WindowsTargetPool`) build a pool from the source's hint (platform default
    otherwise), attach it, and accept `AcquiredTarget::submit` as an
-   alternative to a delivered `Frame`. They reuse the stage 1 slot rules.
+   alternative to a delivered `Frame`. They reuse the stage 1 slot rules. On
+   Windows the source's preferred mode picks the shared-texture backing (GPU)
+   or the `CpuPixels` backing (CPU). Both backings and the shared-texture
+   import path have run on real Windows hardware — an RTX 5070 alongside an
+   AMD Radeon iGPU — including a live `dcc-demo` capture.
 3. **Built-in backend — landed.** `nsh-render-wgpu`'s worker wraps
    `binding.targets` in `HostTargets` when present and otherwise keeps its own
    pool. `HostTargets` caches one import per slot, rebuilds it when the host's
@@ -259,6 +285,11 @@ only the `nsh-render-wgpu` adapter and the platform presenters changed.
 5. **BYOR examples — landed.** `examples/minimal-source` and
    `examples/vello-source` consume `ViewBinding::targets`; the latter also
    checks the acquired extent against the frame it rendered before copying.
+   `examples/vulkan-source` imports the host target into Vulkan: an
+   `IOSurface` through `VK_EXT_metal_objects` on macOS (`TargetSync::Ready`)
+   and a shared D3D12 texture plus a timeline semaphore imported from the
+   host's produced fence on Windows (`TargetCompletion::fence`). All three
+   keep the stage 1 path when no pool is attached.
 6. **Web — deferred (upstream).** Route C over `getCurrentTexture()` waits
    for a wasm-addressable canvas handle.
 7. **Remove** the source-owned pool path once every presenter offers targets

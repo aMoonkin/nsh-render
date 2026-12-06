@@ -438,10 +438,13 @@ stays as the stage 1 compatibility path.
   a submitted target through the same outlet the stage 1 presenter drains, so
   the coalescing mailbox and capture need no second path. A submitted target
   stays borrowed while it waits in the mailbox; the layer never blocks.
-  `nsh-render-windows`'s `WindowsTargetPool` owns a generation of D3D11 shared
-  textures and two shared fences; the D3D12 worker opens the NT handles,
+  `nsh-render-windows`'s `WindowsTargetPool` picks the generation's backing
+  from the source's preferred presentation mode: D3D11 shared textures and two
+  shared fences for a GPU source (the D3D12 worker opens the NT handles,
   signals `produced`, and the D3D11 host waits on the GPU before its copy and
-  signals `consumed`.
+  signals `consumed`), or pre-allocated RGBA8 `CpuPixels` slots for a CPU
+  source (it writes the rows directly and the host uploads the slot with one
+  synchronous `UpdateSubresource`).
 - **Worker adapter.** `nsh-render-wgpu` wraps the host's pool in `HostTargets`
   inside `PresentationPool::Host`. It caches one import per slot keyed by
   `(size, format, sample_count)`, drops the cache when `pool_generation`
@@ -589,8 +592,12 @@ and `examples/vulkan-source` owns a Vulkan instance and device and draws an
 offscreen image. On macOS it renders into an `IOSurface` imported through
 `VK_EXT_metal_objects` and delivers `Frame::Surface`; on Windows it exports
 the image as a shared D3D12 resource and delivers `Frame::Shared` over its
-own `TexturePool`, with exported D3D12 fences ordering the two devices. Both
-are the GPU shape with no CPU copy.
+own `TexturePool`, with exported D3D12 fences ordering the two devices. When
+the host attaches a Stage 2 pool it instead imports the host's target:
+`IOSurface` on macOS (`VK_EXT_metal_objects`, reporting `TargetSync::Ready`)
+or shared D3D12 texture plus a timeline semaphore imported from the host's
+produced fence on Windows (reporting `TargetCompletion::fence`), from a
+generation-keyed import cache. Both are the GPU shape with no CPU copy.
 
 Deliberately not in version 1: a `Frame` variant for Linux external
 memory (the `DMA_BUF` kind is declared; the variant arrives with the

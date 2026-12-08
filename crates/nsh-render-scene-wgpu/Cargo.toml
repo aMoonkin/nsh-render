@@ -5,6 +5,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 # Portable on purpose: the native worker and the web presenter share this
 # renderer, so it names neither a host nor a platform. It must build on

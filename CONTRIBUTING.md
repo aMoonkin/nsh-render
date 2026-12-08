@@ -4,7 +4,7 @@ Thank you for your interest in contributing to `nsh-render`!
 
 ## Prerequisites
 
-- **Rust toolchain**: pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (`1.98.1`, edition 2024).
+- **Rust toolchain**: `stable` via [`rust-toolchain.toml`](rust-toolchain.toml) (MSRV `1.98`, edition 2024).
 - **Submodule**: clone with `--recursive` (or run `git submodule update --init --recursive`) to populate `vendor/nsh`.
 - **Node.js**: required when running `nsh check` / `nsh package` or the web smoke script.
 - **macOS wasm32 builds**: building the web runtime on macOS requires LLVM `clang`/`llvm-ar` (e.g. Homebrew `llvm`).

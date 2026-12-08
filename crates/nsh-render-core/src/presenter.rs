@@ -601,15 +601,25 @@ impl FrameOutlet {
     /// Takes one credit for a frame a pushing source is about to produce,
     /// or returns `None` while the presenter still holds all of them.
     pub fn acquire(&self) -> Option<FrameLease> {
-        self.ledger
-            .held
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-                (held < self.credits).then_some(held + 1)
-            })
-            .ok()
-            .map(|_| FrameLease {
-                ledger: self.ledger.clone(),
-            })
+        let mut held = self.ledger.held.load(Ordering::Acquire);
+        loop {
+            if held >= self.credits {
+                return None;
+            }
+            match self.ledger.held.compare_exchange_weak(
+                held,
+                held + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(FrameLease {
+                        ledger: self.ledger.clone(),
+                    });
+                }
+                Err(actual) => held = actual,
+            }
+        }
     }
 
     /// Hands `frame` to the presenter under `lease`; the lease — and with

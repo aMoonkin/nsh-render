@@ -4,12 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-  workflow_dispatch:
-    inputs:
-      soak:
-        description: Run the ignored multi-viewport soak test
-        type: boolean
-        default: false
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -23,9 +17,8 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  # Hosted macOS runners are not available to this private repository, so the
-  # half of the verification that needs no GPU and no platform SDK runs on
-  # Linux. `--portable` skips exactly the tests that need a device.
+  # Fast Linux verification for all portable crates, docs, facade feature
+  # combinations, and architectural boundary guards.
   verify:
     name: Verify (Linux)
     runs-on: ubuntu-latest
@@ -35,10 +28,7 @@ jobs:
         with:
           submodules: recursive
 
-      # `rust-toolchain.toml` pins the channel, and rustup overrides any other
-      # installed toolchain with it, so the components have to be installed
-      # for the pinned channel rather than for `stable`.
-      - name: Read the pinned toolchain
+      - name: Read the toolchain channel
         id: rust
         run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
 
@@ -56,9 +46,8 @@ jobs:
       - name: Verify
         run: scripts/verify.sh --quick --portable
 
-  # Cross-compiling the Windows target from macOS checks it but never links
-  # it, and it builds the test targets for another operating system. A native
-  # check compiles every test target on the platform it runs on.
+  # Native Windows test and compile verification across the Windows presenter,
+  # shared-texture/CPU target pools, and wgpu readback worker suite.
   windows:
     name: Windows crates
     runs-on: windows-latest
@@ -67,7 +56,7 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Read the pinned toolchain
+      - name: Read the toolchain channel
         id: rust
         shell: bash
         run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
@@ -89,19 +78,12 @@ jobs:
           cache-all-crates: true
           cache-on-failure: true
 
-      # Everything that runs on Windows runs its tests here: the cross
-      # check below only compiles, and the macOS runner never exercises the
-      # Windows-only branches (shared-texture pools, the D3D12 uploader), so
-      # a Windows-only regression would otherwise reach a real machine.
       - name: Test the crates that run on Windows
         run: >-
           cargo test --profile ci -p nsh-render-core -p nsh-render-runtime
           -p nsh-render-scene -p nsh-render-cpu -p nsh-render-component
           -p nsh-render-windows
 
-      # The worker tests assert on the pixels a frame carries, and a shared
-      # texture has none: the feature asks for the CPU-readback pool, the
-      # same build the parity test needs.
       - name: Test the wgpu worker against a readback pool
         run: cargo test --profile ci -p nsh-render-wgpu --features readback-frames
 
@@ -110,31 +92,21 @@ jobs:
           cargo check --profile ci -p nsh-render -p nsh-render-wgpu
           -p nsh-render-windows -p nsh-render-component --all-targets
 
-  # The development Mac is registered as a self-hosted runner: it is the only
-  # machine with a Metal device, so the workspace tests and the macOS
-  # presenter are verified here. `--quick` keeps the cross-target directories
-  # off the shared build host.
+  # GitHub-hosted Apple Silicon macOS runner: verifies macOS compilation,
+  # clippy across all targets, portable suite, docs, guards, and the
+  # macOS presenter / IOSurface target pool tests. (Real Metal GPU tests and
+  # the ignored soak suite run locally on physical hardware via `scripts/verify.sh`.)
   macos:
     name: Verify (macOS)
-    runs-on: [self-hosted, nsh-mac]
+    runs-on: macos-15
     timeout-minutes: 45
-    # A self-hosted runner executes the code it is handed, so only the
-    # repository owner's own pushes and pull requests may reach this machine.
-    if: >-
-      github.actor == github.repository_owner &&
-      (github.event_name != 'pull_request' ||
-       github.event.pull_request.head.repo.full_name == github.repository)
-    env:
-      # `actions/checkout` cleans the workspace between runs; keeping the
-      # build cache outside it lets dependencies survive.
-      CARGO_TARGET_DIR: ${{ github.workspace }}/../target
     steps:
       - name: Check out the workspace and the NSH submodule
         uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: Read the pinned toolchain
+      - name: Read the toolchain channel
         id: rust
         run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
 
@@ -144,36 +116,13 @@ jobs:
           toolchain: ${{ steps.rust.outputs.channel }}
           components: clippy, rustfmt
 
-      - name: Verify
-        run: scripts/verify.sh --quick
-
-  # The soak is too long for every push, but a maintainer can request it:
-  # the same self-hosted Mac that runs the workspace tests renders three
-  # viewports through resizes, picks, cache churn and two device losses.
-  soak:
-    name: Soak (macOS)
-    runs-on: [self-hosted, nsh-mac]
-    timeout-minutes: 20
-    if: >-
-      github.event_name == 'workflow_dispatch' &&
-      github.event.inputs.soak == 'true' &&
-      github.actor == github.repository_owner
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/../target
-    steps:
-      - name: Check out the workspace and the NSH submodule
-        uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
         with:
-          submodules: recursive
+          shared-key: macos-ci-v1
+          cache-on-failure: true
 
-      - name: Read the pinned toolchain
-        id: rust
-        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - name: Verify (portable + macOS clippy/docs/guards)
+        run: scripts/verify.sh --quick --portable
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ steps.rust.outputs.channel }}
-
-      - name: Run the soak
-        run: cargo test -p nsh-render-wgpu --test soak -- --ignored --nocapture
+      - name: Test macOS presenter and IOSurface target pool
+        run: cargo test -p nsh-render-macos

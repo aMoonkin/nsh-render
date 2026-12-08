@@ -6,7 +6,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 
 # Every dependency is native-only; off native targets (WebAssembly) the
 # crate is empty, like NSH's other platform crates.

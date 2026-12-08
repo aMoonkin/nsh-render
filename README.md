@@ -416,8 +416,8 @@ macOS, Windows and the web.
 
 ## Running the demo
 
-The workspace uses the `vendor/nsh` submodule and its pinned Rust 1.98.1
-toolchain. With `nsh` on `PATH`:
+The workspace uses the `vendor/nsh` submodule and Rust `stable` (MSRV `1.98`,
+edition 2024). With `nsh` on `PATH`:
 
 ```sh
 nsh run examples/dcc-demo
@@ -437,7 +437,7 @@ between Lambert and flat shading.
 ### Web
 
 ```sh
-AR_wasm32_unknown_unknown="$HOME/.rustup/toolchains/1.98.1-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-ar" \
+AR_wasm32_unknown_unknown="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-ar" \
 CC_wasm32_unknown_unknown=clang \
   nsh run --target web examples/dcc-demo
 ```
@@ -539,17 +539,19 @@ NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo           # log the sce
 
 ### Continuous integration
 
-GitHub Actions runs this matrix on every pull request and every push to `main`.
-The Linux and Windows jobs run `scripts/verify.sh --quick --portable` and the
-native Windows check on hosted runners; the macOS half (the workspace tests
-against a real Metal device, the macOS presenter and the full clippy pass) runs
-on a self-hosted runner, which also exposes an opt-in `workflow_dispatch`
-`soak` job.
+GitHub Actions runs this matrix on every pull request and every push to `main`,
+entirely on GitHub-hosted runners:
 
-That runner only accepts the repository owner's commits
-(`github.actor == github.repository_owner`). A self-hosted runner executes
-whatever code its workflow checks out, so a pull request from a fork stays on
-the hosted runners.
+- **Linux (`ubuntu-latest`)**: `scripts/verify.sh --quick --portable` (format,
+  clippy, portable tests, docs, facade feature matrix, and architecture guards).
+- **Windows (`windows-latest`)**: native tests for all Windows crates (including
+  `nsh-render-windows` shared-texture & CPU target pools and `nsh-render-wgpu
+  --features readback-frames`) plus `--all-targets` compilation checks.
+- **macOS (`macos-15`)**: `scripts/verify.sh --quick --portable` (full macOS
+  clippy, docs, and guards) plus `cargo test -p nsh-render-macos` (`IOSurface`
+  target pool and presenter unit tests). Real Metal GPU tests and the ignored
+  multi-viewport `soak` suite run locally on physical macOS hardware via
+  `scripts/verify.sh` and `cargo test -p nsh-render-wgpu --test soak -- --ignored`.
 
 ## Repository layout
 

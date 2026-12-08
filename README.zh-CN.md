@@ -237,7 +237,7 @@ const Viewport = renderComponent("app.viewport", {
 
 ## 运行示例
 
-本工作区依赖 `vendor/nsh` 子模块及其锁定的 Rust `1.98.1` 工具链。若 `nsh` 已在 `PATH` 中，可直接运行：
+本工作区依赖 `vendor/nsh` 子模块与 Rust `stable` 工具链（MSRV `1.98`，edition 2024）。若 `nsh` 已在 `PATH` 中，可直接运行：
 
 ```sh
 nsh run examples/dcc-demo
@@ -254,7 +254,7 @@ Windows 平台命令相同。在示例窗口中：左键拖拽或 `Alt + 拖拽`
 ### 运行 web 示例
 
 ```sh
-AR_wasm32_unknown_unknown="$HOME/.rustup/toolchains/1.98.1-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-ar" \
+AR_wasm32_unknown_unknown="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-ar" \
 CC_wasm32_unknown_unknown=clang \
   nsh run --target web examples/dcc-demo
 ```
@@ -335,9 +335,11 @@ NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo           # 输出指�
 
 ### 持续集成（CI）
 
-每次提交 pull request 或推送至 `main` 分支时，GitHub Actions 会自动执行验证矩阵：Linux 与 Windows 作业在 GitHub 托管 runner 上运行 `scripts/verify.sh --quick --portable` 及 Windows 原生编译检查；涉及真实 Metal 设备的 macOS 完整测试、macOS presenter 与全量 clippy 则运行在自托管（self-hosted）runner 上，同时提供按需触发的 `workflow_dispatch` `soak` 长稳任务。
+每次提交 pull request 或推送至 `main` 分支时，GitHub Actions 均在 GitHub 官方托管 runner 上自动执行三端验证矩阵：
 
-出于安全考量，自托管 runner 仅响应仓库所有者的提交（`github.actor == github.repository_owner`），来自 fork 仓库的 pull request 仅在托管 runner 上执行检查。
+- **Linux（`ubuntu-latest`）**：运行 `scripts/verify.sh --quick --portable`（格式化、clippy、可移植单元测试、文档、facade feature 矩阵与架构边界守卫）。
+- **Windows（`windows-latest`）**：运行全量 Windows 原生 crate 测试（含 `nsh-render-windows` 共享纹理与 CPU 目标池、`nsh-render-wgpu --features readback-frames`）及 `--all-targets` 编译检查。
+- **macOS（`macos-15`）**：运行 `scripts/verify.sh --quick --portable`（含全量 macOS clippy、文档与守卫）以及 `cargo test -p nsh-render-macos`（`IOSurface` 目标池与 presenter 单元测试）；涉及真实 Metal 硬件设备的完整 GPU 测试与 `soak` 长稳套件在本地物理机上通过 `scripts/verify.sh` 与 `cargo test -p nsh-render-wgpu --test soak -- --ignored` 执行。
 
 ## 仓库结构
 

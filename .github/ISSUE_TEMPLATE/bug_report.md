@@ -12,7 +12,7 @@ A concise description of the bug.
 - **Platform**: (macOS / Windows / Web)
 - **OS version**:
 - **GPU / Adapter**:
-- **Rust toolchain**: (e.g. `1.98.1`)
+- **Rust toolchain**: (e.g. `rustc --version`)
 - **Commit / Release**:
 
 ## Steps to Reproduce

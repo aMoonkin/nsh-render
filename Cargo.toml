@@ -25,16 +25,13 @@ edition = "2024"
 rust-version = "1.98"
 license = "Apache-2.0"
 repository = "https://github.com/aMoonkin/nsh-render"
-homepage = "https://github.com/aMoonkin/nsh-render"
 readme = "README.md"
 
 [workspace.dependencies]
 # A run-time Vulkan loader: the example links no Vulkan and builds where
 # none is installed.
 ash = { version = "0.38", default-features = false, features = ["loaded"] }
-bytemuck = { version = "1.24", features = ["derive"] }
 crossbeam-channel = "0.5"
-env_logger = "0.11"
 glam = "0.30"
 log = "0.4"
 js-sys = "0.3"
@@ -47,7 +44,6 @@ web-sys = { version = "0.3", features = ["Document", "Event", "EventTarget", "Pe
 wgpu = { version = "29.0.4", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12", "metal", "vulkan", "gles"] }
 
 nsh-core = { path = "vendor/nsh/crates/nsh-core" }
-nsh-base = { path = "vendor/nsh/crates/nsh-base" }
 nsh-platform-macos = { path = "vendor/nsh/crates/nsh-platform-macos", default-features = false }
 nsh-platform-windows = { path = "vendor/nsh/crates/nsh-platform-windows", default-features = false }
 nsh-render = { path = "crates/nsh-render" }
@@ -56,11 +52,7 @@ nsh-render-cpu = { path = "crates/nsh-render-cpu" }
 nsh-render-runtime = { path = "crates/nsh-render-runtime" }
 nsh-render-scene = { path = "crates/nsh-render-scene" }
 nsh-render-scene-wgpu = { path = "crates/nsh-render-scene-wgpu" }
-nsh-render-wgpu = { path = "crates/nsh-render-wgpu" }
 nsh-render-component = { path = "crates/nsh-render-component" }
-nsh-render-macos = { path = "crates/nsh-render-macos" }
-nsh-render-web = { path = "crates/nsh-render-web" }
-nsh-render-windows = { path = "crates/nsh-render-windows" }
 
 [profile.dev]
 opt-level = 1

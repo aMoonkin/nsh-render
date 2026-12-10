@@ -5,11 +5,18 @@
 //! `WebPresenter` is the web's counterpart of the macOS and Windows
 //! hosts, written against `nsh-render-core` alone: it attaches one
 //! `Renderer` per view, arms the driven clock on `requestAnimationFrame`
-//! while the view is visible and non-empty, presents `Frame::Readback`
-//! frames as PNG bytes on the component's surface, forwards visibility,
-//! size, scale, the frame-rate cap and shutdown to the source's
-//! `SourceView`, and reports statistics and events through the same
-//! `EventSink` the native hosts use. It knows no renderer.
+//! while the view is visible and non-empty, forwards visibility, size,
+//! scale, the frame-rate cap and shutdown to the source's `SourceView`, and
+//! reports statistics and events through the same `EventSink` the native
+//! hosts use. It knows no renderer.
+//!
+//! Presentation has two stages. With a page `<canvas>` attached before
+//! start (the page's `web.host` registers the `nsh-render.surface`
+//! component), the presenter owns the target: a GPU source configures a
+//! WebGPU surface over the canvas and presents zero-copy, while a CPU source
+//! writes its pixels with one `putImageData`. Without a canvas it keeps the
+//! stage 1 path and presents `Frame::Readback` frames as PNG bytes on the
+//! component's surface, shown by an `<Image>`.
 //!
 //! The built-in renderer is the `renderer` feature (on by default):
 //! `WebSceneRuntime` owns a WebGPU device domain, draws the
@@ -35,6 +42,8 @@
 //! the alpha and extent rules are tested on the host.
 
 mod borrow;
+#[cfg(all(target_arch = "wasm32", feature = "renderer"))]
+mod canvas_surface;
 #[cfg(target_arch = "wasm32")]
 mod components;
 mod options;
@@ -44,6 +53,10 @@ mod presenter;
 mod recovery;
 #[cfg(all(target_arch = "wasm32", feature = "renderer"))]
 mod runtime;
+// The target policy is target-independent and unit-tested on the host; the
+// browser half compiles only on WebAssembly.
+#[cfg(any(target_arch = "wasm32", test))]
+mod targets;
 
 #[cfg(target_arch = "wasm32")]
 pub use components::{Components, HostFrame, RenderHost};

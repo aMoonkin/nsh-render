@@ -205,6 +205,20 @@ pub enum TargetHandle<'a> {
         /// The value to signal on `produced_fence` for this frame.
         next_fence_value: u64,
     },
+    /// A browser `<canvas>` surface owned by the web host, identified by its
+    /// host-assigned surface id.
+    ///
+    /// The source resolves the element through its own web host (the
+    /// `nsh-render-web` runtime looks it up with `canvas_for_surface`) and
+    /// presents into it directly: a WebGPU surface for a GPU source, or
+    /// `putImageData` for a CPU source. The handle carries no browser type,
+    /// so this crate stays free of `web-sys` and `wasm-bindgen`, exactly as
+    /// the Apple and Windows handles stay free of their platform crates.
+    #[cfg(target_arch = "wasm32")]
+    WebCanvas {
+        /// Opaque identifier resolved through `nsh-render-web::canvas_for_surface`.
+        surface_id: u64,
+    },
     /// Mapped CPU pixels the source writes directly.
     ///
     /// The buffer is `padded_bytes_per_row` per row rather than tightly
@@ -236,6 +250,11 @@ impl fmt::Debug for TargetHandle<'_> {
                 .field("produced_fence", produced_fence)
                 .field("consumed_fence", consumed_fence)
                 .field("next_fence_value", next_fence_value)
+                .finish(),
+            #[cfg(target_arch = "wasm32")]
+            Self::WebCanvas { surface_id } => f
+                .debug_struct("WebCanvas")
+                .field("surface_id", surface_id)
                 .finish(),
             Self::CpuPixels {
                 bytes,

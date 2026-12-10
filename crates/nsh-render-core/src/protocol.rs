@@ -221,7 +221,13 @@ export type FrameStats = {
   tickTimestamp: number;
   tickInterval: number;
   effectiveRate: number;
-  presentMode: "iosurface" | "sharedTexture" | "dmaBuf" | "readback" | "upload";
+  presentMode:
+    | "iosurface"
+    | "sharedTexture"
+    | "dmaBuf"
+    | "readback"
+    | "upload"
+    | "webgpuCanvas";
   generation: number;
   targetWidth: number;
   targetHeight: number;
@@ -346,6 +352,7 @@ pub fn stats_json(stats: RenderStats) -> JsonValue {
         PresentMode::DmaBuf => "dmaBuf",
         PresentMode::Readback => "readback",
         PresentMode::Upload => "upload",
+        PresentMode::WebGpuCanvas => "webgpuCanvas",
         // A mode this build does not know yet: report it as readback
         // rather than as a zero-copy path it may not be. Unreachable only
         // because the defining crate sees every variant of the

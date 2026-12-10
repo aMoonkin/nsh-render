@@ -75,6 +75,8 @@ fn stats_json_maps_the_present_mode() {
     assert_eq!(payload(PresentMode::SharedTexture), "sharedTexture");
     assert_eq!(payload(PresentMode::DmaBuf), "dmaBuf");
     assert_eq!(payload(PresentMode::Readback), "readback");
+    assert_eq!(payload(PresentMode::Upload), "upload");
+    assert_eq!(payload(PresentMode::WebGpuCanvas), "webgpuCanvas");
 }
 
 #[test]

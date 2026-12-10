@@ -1,5 +1,8 @@
 {
   "name": "NSH Render DCC Demo",
   "id": "dev.nsh.render.dccdemo",
-  "rust": "native"
+  "rust": "native",
+  "web": {
+    "host": "web-host.js"
+  }
 }

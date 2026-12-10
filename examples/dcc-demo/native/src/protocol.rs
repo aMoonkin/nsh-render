@@ -37,11 +37,3 @@ pub(crate) const FIELD_IDS: &str = "ids";
 
 /// The document id of the demo's one selectable object.
 pub(crate) const CUBE: &str = "cube";
-
-/// The web host's pointer phase strings; anything else falls back to `up`.
-pub(crate) const PHASE_DOWN: &str = "down";
-pub(crate) const PHASE_MOVE: &str = "move";
-
-/// The web host's button strings; anything else falls back to `left`.
-pub(crate) const BUTTON_RIGHT: &str = "right";
-pub(crate) const BUTTON_MIDDLE: &str = "middle";

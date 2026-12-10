@@ -1,7 +1,6 @@
 //! Native registration for the TSX DCC example. Layout and controls live in
-//! `App.tsx`; this crate owns the neutral scene and the web host.
+//! `App.tsx`; this crate owns the neutral scene.
 
-mod hosts;
 mod protocol;
 mod scene;
 
@@ -9,14 +8,12 @@ use nsh_core::prelude::*;
 #[cfg(any(target_os = "macos", target_os = "windows", target_arch = "wasm32"))]
 use nsh_render::RenderOptions;
 
-/// The crate's UI set, which `App.tsx` imports as `dcc-demo/native`. On
-/// native platforms it registers nothing to render: the viewport is
-/// declared with `nativeComponent("dcc.viewport")` below. On the web there
-/// are no native components, so the set exports the `WebHost` class, which
-/// renders the same neutral scene through WebGPU and `<Canvas>`.
+/// The crate's UI set, which `App.tsx` imports as `dcc-demo/native`. On the
+/// native platforms it registers nothing of its own; on the web it publishes
+/// the viewport's source, which `renderComponent` mounts through the
+/// `RenderHost` class. The same neutral scene draws on every target.
 #[native_module("dcc-demo/native")]
 fn native(registry: &mut Registry) {
-    registry.class::<hosts::WebHost>();
     __nsh_render_components_web(registry);
 }
 
@@ -30,13 +27,13 @@ fn native(registry: &mut Registry) {
 //
 // The same body registers the scene on every presenter target: on macOS and
 // Windows behind the platform hosts, and on wasm through the web runtime
-// (`register_scene` wraps the neutral scene in `PlainWebScene`). The crate's
-// `WebHost` class stays for the status readout and its CPU-side placeholder
-// selection; it renders the same scene through its own runtime.
+// (`register_scene` wraps the neutral scene in `PlainWebScene`), which draws
+// into the page's `<canvas>` when its host registered one.
 //
-// Requesting 4x MSAA exercises the negotiation path in a real app: MSAA
-// is not implemented yet, so the domain grants 1x and each viewport
-// reports the downgrade once as `targetChanged` (shown in STATUS).
+// Requesting 4x MSAA exercises the negotiation path in a real app: the web
+// canvas renders at 4x into a multisampled attachment, while the native
+// backend does not implement MSAA yet and reports the downgrade once as
+// `targetChanged` (shown in STATUS).
 nsh_render::components!(
     fn register(components: &nsh_render::Components) {
         let mut options = RenderOptions::default();

@@ -22,6 +22,10 @@ pub enum PresentMode {
     /// one copy a CPU source pays, not a GPU readback. The framework owns
     /// the upload; the source only produced pixels.
     Upload,
+    /// A browser `<canvas>` the source draws into directly: a WebGPU
+    /// surface for a GPU source, or `putImageData` for a CPU source. The
+    /// host owns the canvas, so no frame crosses the WebAssembly boundary.
+    WebGpuCanvas,
 }
 
 /// The texel layout of a frame's presentation representation.

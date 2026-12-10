@@ -231,10 +231,10 @@ pub fn register_scene<S, F>(
     S: nsh_render_scene::Scene + Send,
     F: Fn() -> S + Send + Sync + 'static,
 {
-    // The web runtime has no MSAA, HDR or adapter pin yet; the alpha mode
-    // carries through so a premultiplied viewport is un-premultiplied for
-    // the PNG the component shows.
-    let capabilities = SourceCapabilities::readback().with_alpha(options.alpha);
+    // The web runtime presents into a host-owned `<canvas>` when the page
+    // registers one, with the stage 1 readback as its fallback. The alpha
+    // mode carries through so a premultiplied viewport is handled correctly.
+    let capabilities = SourceCapabilities::webgpu_canvas().with_alpha(options.alpha);
     let runtime = nsh_render_web::WebSceneRuntime::<nsh_render_web::PlainWebScene<S>>::lazy(
         nsh_render_web::WebOptions::default(),
     );

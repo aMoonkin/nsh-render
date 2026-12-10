@@ -1,5 +1,8 @@
 {
   "name": "NSH Render Minimal Source",
   "id": "dev.nsh.render.minimalsource",
-  "rust": "native"
+  "rust": "native",
+  "web": {
+    "host": "web-host.js"
+  }
 }

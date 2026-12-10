@@ -145,7 +145,9 @@ pub enum FrameClock {
 /// A native GPU source declares its platform's zero-copy kind; a CPU source
 /// declares [`FrameKinds::READBACK`], which is also what the web host takes.
 /// A declaration is truthful: it never lists a kind the source cannot
-/// produce.
+/// produce. A web source declares [`FrameKinds::WEBGPU_CANVAS`] when the
+/// host may own a `<canvas>` for it, keeping [`FrameKinds::READBACK`] for
+/// the view attached without one.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FrameKinds(u32);
 
@@ -159,6 +161,9 @@ impl FrameKinds {
     /// A Linux DMA-BUF. Declared for the contract's users; no `Frame`
     /// variant carries one until the Linux presenter lands.
     pub const DMA_BUF: Self = Self(1 << 3);
+    /// A browser `<canvas>` the host owns and the source draws into
+    /// directly, with no frame crossing the WebAssembly boundary.
+    pub const WEBGPU_CANVAS: Self = Self(1 << 4);
 
     /// The empty set.
     pub const fn empty() -> Self {
@@ -183,7 +188,9 @@ impl FrameKinds {
     /// The representation a host should prepare for first: a zero-copy
     /// kind when one is offered, else CPU readback.
     pub fn preferred(self) -> PresentMode {
-        if self.contains(Self::IOSURFACE) {
+        if self.contains(Self::WEBGPU_CANVAS) {
+            PresentMode::WebGpuCanvas
+        } else if self.contains(Self::IOSURFACE) {
             PresentMode::IoSurface
         } else if self.contains(Self::SHARED_TEXTURE) {
             PresentMode::SharedTexture
@@ -203,7 +210,8 @@ impl FrameKinds {
 /// possibility, not a claim about one delivered frame.
 ///
 /// The standard platforms have constructors — [`Self::readback`],
-/// [`Self::iosurface`] and [`Self::shared_texture`] — and [`Self::with_format`]
+/// [`Self::iosurface`], [`Self::shared_texture`] and
+/// [`Self::webgpu_canvas`] — and [`Self::with_format`]
 /// and [`Self::with_color_space`] carry deviations from them, so a
 /// capability stays a truthful statement. The constructors are plain values,
 /// available on every target: a source declares what it can deliver,
@@ -274,6 +282,20 @@ impl SourceCapabilities {
         Self::new(
             FrameKinds::SHARED_TEXTURE,
             PresentMode::SharedTexture,
+            FrameFormat::Rgba8,
+            ColorSpace::Srgb,
+        )
+    }
+
+    /// The web standard: a host-owned `<canvas>` preferred, RGBA8, sRGB.
+    ///
+    /// The CPU-readback kind stays in the set: a view attached without a
+    /// canvas (no `web.host`, so no `nsh-render.surface` component) falls
+    /// back to the stage 1 PNG path.
+    pub fn webgpu_canvas() -> Self {
+        Self::new(
+            FrameKinds::WEBGPU_CANVAS.union(FrameKinds::READBACK),
+            PresentMode::WebGpuCanvas,
             FrameFormat::Rgba8,
             ColorSpace::Srgb,
         )

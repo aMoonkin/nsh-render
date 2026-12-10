@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # One real browser run of the demo's web target.
 #
-# Starts the demo's web dev server, drives a headless Chrome over the
-# DevTools protocol, waits for the status panel's frame counter to move,
-# and saves a screenshot. Exits non-zero when the page never rendered, so
-# a blank page cannot pass.
+# Starts the demo's web development host (`nsh run --target web`, which
+# builds the web runtime when it is missing or stale), drives a headless
+# Chrome over the DevTools protocol, waits for the status panel's frame
+# counter to move, and saves a screenshot. Exits non-zero when the page
+# never rendered, so a blank page cannot pass.
 #
 # Requirements: a Chrome/Chromium/Edge binary, python3, and the wasm tool
 # chain `nsh run --target web` needs (llvm-ar; see README).
@@ -71,24 +72,26 @@ cleanup() {
     [ "$KEEP" = 1 ] && return
     [ -n "${DEV_PID:-}" ] && kill "$DEV_PID" 2>/dev/null
     [ -n "${CHROME_PID:-}" ] && kill "$CHROME_PID" 2>/dev/null
-    pkill -f "nsh dev --server-only --port $PORT" 2>/dev/null
+    pkill -f "nsh run --target web --port $PORT" 2>/dev/null
     pkill -f "user-data-dir=$OUT_DIR/chrome-smoke" 2>/dev/null
 }
 trap cleanup EXIT
 
-echo "smoke-web: starting the dev server on port $PORT"
-"$NSH" dev --server-only --port "$PORT" "$DEMO" >>"$LOG" 2>&1 &
+echo "smoke-web: starting the web dev server on port $PORT"
+"$NSH" run --target web --port "$PORT" "$DEMO" >>"$LOG" 2>&1 &
 DEV_PID=$!
 
 deadline=$((SECONDS + 600))
-until grep -q '^→ dev server ws://127.0.0.1:' "$LOG" 2>/dev/null; do
+# The session prints the page's address once the runtime is built and the
+# server listens; keep polling until then.
+until grep -q 'open in a browser: http://127.0.0.1:' "$LOG" 2>/dev/null; do
     if ! kill -0 "$DEV_PID" 2>/dev/null; then
-        echo "smoke-web: the dev server exited" >&2
+        echo "smoke-web: the web dev server exited" >&2
         tail -20 "$LOG" >&2
         exit 1
     fi
     if [ "$SECONDS" -ge "$deadline" ]; then
-        echo "smoke-web: the dev server did not start" >&2
+        echo "smoke-web: the web dev server did not start" >&2
         tail -20 "$LOG" >&2
         exit 1
     fi

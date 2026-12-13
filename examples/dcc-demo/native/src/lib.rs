@@ -1,7 +1,23 @@
 //! Native registration for the TSX DCC example. Layout and controls live in
 //! `App.tsx`; this crate owns the neutral scene.
 
+// The scene and its protocol are reachable only through the presenter
+// entries (macOS, Windows, wasm) or the scene's unit tests. A target with
+// no presenter — the Linux host build — has neither use, so compiling them
+// there would leave every item dead; gate the modules to exactly those.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_arch = "wasm32",
+    test
+))]
 mod protocol;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_arch = "wasm32",
+    test
+))]
 mod scene;
 
 use nsh_core::prelude::*;
@@ -30,9 +46,10 @@ fn native(registry: &mut Registry) {
 // (`register_scene` wraps the neutral scene in `PlainWebScene`), which draws
 // into the page's `<canvas>` when its host registered one.
 //
-// Requesting 4x MSAA exercises the negotiation path in a real app: the web
-// canvas renders at 4x into a multisampled attachment, while the native
-// backend does not implement MSAA yet and reports the downgrade once as
+// Requesting 4x MSAA exercises the negotiation path in a real app: the
+// native backends and the web canvas all render into a multisampled
+// attachment, so the request is honoured on every presenter target. A
+// device that cannot supply four samples reports the downgrade once as
 // `targetChanged` (shown in STATUS).
 nsh_render::components!(
     fn register(components: &nsh_render::Components) {

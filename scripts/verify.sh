@@ -52,6 +52,40 @@ FAILED=()
 PASSED=0
 TOTAL=0
 
+# Print why a step failed. Cargo emits manifest warnings (`unused_dependencies`
+# on Cargo 1.100) after the compile diagnostics, so the tail alone can bury a
+# rustc error entirely. When the log has `error:`/`error[CODE]:` lines, print
+# each error with the lines that locate and explain it first, then the tail.
+print_failure_excerpt() {
+    local log="$1" plain esc
+    esc=$(printf '\033')
+    plain=$(sed "s/${esc}\\[[0-9;]*m//g" "$log")
+    if printf '%s\n' "$plain" | grep -qE '^error(\[|:)'; then
+        printf '    | errors:\n'
+        printf '%s\n' "$plain" | awk '
+            { line[NR] = $0 }
+            END {
+                # Keep each error and the location, snippet and notes that
+                # follow it; overlapping windows print a line only once.
+                for (i = 1; i <= NR; i++) {
+                    if (line[i] ~ /^error(\[|:)/) {
+                        for (j = i; j <= i + 12 && j <= NR; j++) {
+                            keep[j] = 1
+                        }
+                    }
+                }
+                for (i = 1; i <= NR; i++) {
+                    if (keep[i]) {
+                        print "    | " line[i]
+                    }
+                }
+            }
+        '
+        printf '    | --- last 40 lines ---\n'
+    fi
+    printf '%s\n' "$plain" | tail -n 40 | sed 's/^/    | /'
+}
+
 step() {
     local name="$1"
     shift
@@ -68,7 +102,7 @@ step() {
         PASSED=$((PASSED + 1))
     else
         printf '    FAILED (%ss); log: %s\n' "$((SECONDS - start))" "$log"
-        tail -n 40 "$log" | sed 's/^/    | /'
+        print_failure_excerpt "$log"
         FAILED+=("$name")
     fi
 }

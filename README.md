@@ -40,8 +40,8 @@ promise:
       <br /><sub><b>Windows (dcc-demo)</b> — two viewports on one shared DX12 <code>WgpuDeviceDomain</code> over DirectComposition shared textures</sub>
     </td>
     <td width="33%">
-      <img src="docs/images/web.png" alt="The same dcc-demo running in Chrome over WebGPU." />
-      <br /><sub><b>Web (dcc-demo)</b> — same scene and controls in the browser via WebGPU</sub>
+      <img src="docs/images/web.png" alt="dcc-demo in Chrome: two live WebGPU canvases presenting zero-copy, with live present statistics." />
+      <br /><sub><b>Web (dcc-demo)</b> — two live WebGPU canvases via NSH 0.9 <code>web.host</code>, <code>readback 0 B</code>, 4× MSAA</sub>
     </td>
   </tr>
 </table>
@@ -60,14 +60,22 @@ through the framework's one upload — `nsh_render::cpu::surface`, or
 
 The host can also own the target (stage 2). When a presenter attaches a pool,
 `ViewBinding::targets` hands the source an `AcquiredTarget` to render into
-directly — an IOSurface, a shared D3D12 texture, or mapped CPU pixels — and the
-source submits a `TargetCompletion` instead of a `Frame`. On Windows the pool
-backs a generation with shared D3D12 textures for a GPU source, or with
-pre-allocated RGBA8 CPU slots for a CPU source (the host adopts the slot with
-one `UpdateSubresource`). `examples/minimal-source` and `examples/vello-source`
-use the CPU slot; `examples/vulkan-source` imports the host's IOSurface (macOS)
-or shared D3D12 texture (Windows) into its own Vulkan device; and all three
-fall back to the `Frame` path when a host offers no pool.
+directly — an IOSurface, a shared D3D12 texture, mapped CPU pixels, or the web
+`TargetHandle::WebCanvas` surface — and the source submits a
+`TargetCompletion` instead of a `Frame`. On Windows the pool backs a generation
+with shared D3D12 textures for a GPU source, or with pre-allocated RGBA8 CPU
+slots for a CPU source (the host adopts the slot with one `UpdateSubresource`).
+On the web, an `nsh.json` `web.host` registers the `nsh-render.surface`
+component (NSH 0.9 `player.registerComponent`) and `WebTargetPool` presents a
+GPU source through that host-owned `<canvas>` on the shared `GPUDevice`
+(`PresentMode::WebGpuCanvas`, 4× MSAA resolve, `readbackBytes` 0), or a CPU
+source with one `putImageData` (`PresentMode::Upload`); without a `web.host` the
+presenter keeps the stage 1 `<Image>` + PNG `Blob` URL fallback.
+`examples/minimal-source` and `examples/vello-source` use the CPU slot;
+`examples/vulkan-source` imports the host's IOSurface (macOS) or shared D3D12
+texture (Windows) into its own Vulkan device; and all three fall back to the
+`Frame` path when a host offers no pool. `examples/dcc-demo` mounts one unified
+`<Viewport>` across macOS, Windows and the web.
 
 The host owns the view and the presenter; the source owns the device, its
 resources and, unless it asks to be driven, its loop. Registration is
@@ -113,9 +121,12 @@ fn native(registry: &mut Registry) {
 }
 ```
 
-On the web, TSX mounts the registered source through the `RenderHost` class and
-an `<Image>` presenting each frame as a PNG; on macOS and Windows the generated
-hosts attach it to the native view.
+On the web, TSX mounts the registered source through the `RenderHost` class.
+With an `nsh.json` `web.host`, the page's `web-host.js` supplies a host-owned
+`<canvas>` that a GPU source presents into zero-copy and a CPU source fills with
+one `putImageData`; without one, frames go through the stage 1 `<Image>` + PNG
+`Blob` URL path. On macOS and Windows the generated hosts attach the source to
+the native view.
 
 ### The loop and backpressure
 
@@ -262,9 +273,9 @@ type-checks and bundles all four examples with the NSH CLI.
 A bring-your-own-renderer viewport mounts on the web too. Pass `module`, the app
 set's specifier, and import that set once for its side effect, so a packaged
 build keeps it. On the web the helper resolves the set's `RenderHost` class and
-presents the registered source through an `<Image>`; on macOS and Windows the
-`module` and the import are inert. `examples/minimal-source` is the runnable
-form:
+presents it into the page's host-owned canvas when `web.host` is configured
+(otherwise the stage 1 `<Image>` PNG path); on macOS and Windows the `module`
+and the import are inert. `examples/minimal-source` is the runnable form:
 
 ```tsx
 import "minimal-source/native";
@@ -358,12 +369,19 @@ every run are in [nsh-bench](https://github.com/aMoonkin/nsh-bench).
   framework (`upload`), while a stage 2 CPU source writes the host's mapped
   `CpuPixels` slot directly and the host adopts it with one
   `UpdateSubresource` (still reported as `upload`).
-- **Web.** The scene vocabulary renders with WebGPU into an offscreen target
-  read back as PNG bytes shown through a Blob URL, with lazy `register_scene`
+- **Web.** With an `nsh.json` `web.host`, the page creates a host-owned
+  `<canvas>` (`nsh-render.surface`, NSH 0.9 `player.registerComponent`) whose
+  visibility is driven by a browser `IntersectionObserver`. The scene
+  vocabulary then renders with WebGPU straight into that canvas through the
+  shared device — 4× MSAA resolved into the swap chain, `PresentMode::WebGpuCanvas`,
+  `readbackBytes` 0 — with lazy `register_scene`
   initialization, `device.lost` automatic recovery and real WebGPU picking /
-  auxiliary buffer queries. Both built-in scenes and bare `Renderer` sources
-  cross the same core presenter driven by `requestAnimationFrame`, mounted by
-  `renderComponent` through `RenderHost` and `<Image>`.
+  auxiliary buffer queries. A CPU source writes the host's reusable RGBA8
+  buffer and the pool presents it with one `putImageData` (`upload`). Without
+  a `web.host`, the presenter keeps the stage 1 `<Image>` + PNG `Blob` URL
+  path. Both built-in scenes and bare `Renderer` sources cross the same core
+  presenter driven by `requestAnimationFrame`, mounted by `renderComponent`
+  through `RenderHost`.
 - **Tests.** The `nsh-render-cpu` software rasteriser draws and picks the same
   scene vocabulary deterministically without a GPU.
 
@@ -397,12 +415,14 @@ macOS, Windows and the web.
   draws, lines, 4× MSAA, HDR, premultiplied alpha and picking/aux queries —
   deliberately no textures, blending, multiple custom passes or custom shaders.
   `register_wgpu_scene` with a `WgpuScene` is the escape hatch.
+- **Web zero-copy is landed:** an `nsh.json` `web.host` registers the
+  `nsh-render.surface` component through NSH 0.9's `player.registerComponent`,
+  and `WebTargetPool` presents a GPU source through `TargetHandle::WebCanvas`
+  on the shared `GPUDevice` (`readbackBytes` 0, 4× MSAA) or a CPU source with
+  one `putImageData`. Without a `web.host` the presenter automatically falls
+  back to the stage 1 `<Image>` + PNG `Blob` URL path. Each `WebSceneRuntime`
+  still owns its own WebGPU device domain.
 - **Deferred upstream (`vendor/nsh`) capabilities** (Phase 3, post-public):
-  - **Web zero-copy:** web still presents via PNG/Blob readback until
-    `nsh-platform-web` exposes a wasm-addressable `<canvas>` /
-    `GPUCanvasContext` (Route C in
-    [docs/design/web-canvas.md](docs/design/web-canvas.md)). Each
-    `WebSceneRuntime` also owns its own WebGPU device.
   - **Windows visibility & multi-monitor DPI:** Windows visibility is a
     domain-wide paint gate (covered viewports keep rendering while their domain
     paints), and window DPI is read from the process's first visible window
@@ -515,9 +535,10 @@ when no interactive desktop session exists.
 
 `smoke-web.sh` drives the demo. The bare-source path packages on its own.
 `nsh package --target web examples/minimal-source` builds the app's web
-runtime, and the packaged page presents the source's frames through an
-`<Image>`. A packaged build keeps only what a static import referenced, which
-is why the app imports its UI set for its side effect.
+runtime, and the packaged page presents the source through the app's
+`web-host.js` canvas (falling back to `<Image>` only without a `web.host`). A
+packaged build keeps only what a static import referenced, which is why the app
+imports its UI set for its side effect.
 
 To capture the real Metal pipeline and AppKit composition:
 
@@ -567,7 +588,7 @@ entirely on GitHub-hosted runners:
 | `crates/nsh-render-component` | Platform-independent host rules: props, capture, event forwarding, chord/multi-touch pointer adapter, portable keymap; native and web |
 | `crates/nsh-render-macos` | macOS component: view, coalescing mailbox presenter, pause-when-clean `CADisplayLink` clock, native input/IME/touch, capture |
 | `crates/nsh-render-windows` | Windows component: DirectComposition & drawn presenters, stage 2 target pools (shared D3D12 and CPU pixels), composed device-loss recovery, D3D11 staging capture, clock thread |
-| `crates/nsh-render-web` | Web host: presenter, `Components` source table, `RenderHost` class; the `renderer` feature adds lazy WebGPU `WebSceneRuntime`, `device.lost` recovery and WebGPU picking |
+| `crates/nsh-render-web` | Web host: presenter, `Components` source table, `RenderHost` class, `WebTargetPool` (zero-copy WebGPU canvas + CPU `putImageData`); the `renderer` feature adds lazy WebGPU `WebSceneRuntime`, `device.lost` recovery and WebGPU picking |
 | `examples/dcc-demo` | Full DCC demo: two viewports sharing a scene, TSX controls and live diagnostics |
 | `examples/minimal-source` | Bridge-only app: one viewport, a driven CPU source on macOS, Windows and the web |
 | `examples/vello-source` | Bring-your-own CPU vector renderer using `vello_cpu` |
@@ -580,6 +601,6 @@ entirely on GitHub-hosted runners:
 - [docs/roadmap.md](docs/roadmap.md) — strategic direction (short-term DCC foundation, long-term BYOR zero-copy host) and phased status.
 - [docs/design/phase-1-plan.md](docs/design/phase-1-plan.md) — completed Phase 1 (v0.2) work-package specification.
 - [docs/design/target-handoff.md](docs/design/target-handoff.md) — Stage 2 host-owned render targets design (Phase 2).
-- [docs/design/web-canvas.md](docs/design/web-canvas.md) — web zero-copy presentation analysis (Route C, Phase 3 upstream).
+- [docs/design/web-canvas.md](docs/design/web-canvas.md) — web zero-copy presentation (Route C, landed via NSH 0.9 `web.host` + Stage 2 targets).
 - [docs/design/render-integration-benchmark-results.md](docs/design/render-integration-benchmark-results.md) — six-stack integration benchmark results and methodology ([plan](docs/design/render-integration-benchmark.md)).
 - [examples/dcc-demo](examples/dcc-demo) — runnable demo application.

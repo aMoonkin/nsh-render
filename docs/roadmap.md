@@ -35,11 +35,13 @@ verified against the code: **done**, **partial**, **not started** or
    planned until this repository is public and external feedback validates
    upstream priorities. Items that require new upstream NSH APIs are explicitly
    marked **deferred (upstream)** and kept off the short-term critical path:
-   - Web zero-copy presentation (Route C in `docs/design/web-canvas.md`,
-     requiring a wasm-addressable `<canvas>` and `GPUCanvasContext` handle).
    - Windows per-view visibility callbacks (today a domain-wide paint gate).
    - Windows per-window DPI in `Placement` (today read from the process's first
      visible window via `EnumWindows`).
+   Web zero-copy presentation is no longer in this list: NSH 0.9's
+   `player.registerComponent` plus Stage 2 `ViewBinding::targets` supplies the
+   wasm-addressable `<canvas>` and shared `GPUDevice`, so Route C is landed
+   (`docs/design/web-canvas.md`).
 
 ## Phased plan
 
@@ -67,22 +69,26 @@ verified against the code: **done**, **partial**, **not started** or
     (`MacTargetPool` + `IOSurface` + CPU `IOSurfaceLock`), Windows
     (`WindowsTargetPool`: D3D11↔D3D12 shared textures and fences for GPU
     sources, pre-allocated RGBA8 `CpuPixels` + `UpdateSubresource` for CPU
-    sources) and the CPU backend (direct `TargetHandle::CpuPixels` write),
-    with the `HostTargets` adapter (per-slot import cache, MSAA resolve) and
-    the `minimal-source`/`vello-source`/`vulkan-source` BYOR examples
-    consuming them. The Windows shared-texture and CPU backings, and the
-    Vulkan example's Stage 2 import on macOS and Windows, have run on real
-    Windows hardware (RTX 5070 + AMD Radeon, multi-GPU) with a live
-    `dcc-demo` capture. The Linux DMA-BUF presenter is the remaining Phase 2
-    BYOR piece.
+    sources), the CPU backend (direct `TargetHandle::CpuPixels` write) and the
+    web (`WebTargetPool`: `TargetHandle::WebCanvas` over the page's
+    `nsh-render.surface` canvas, shared `GPUDevice` + 4× MSAA resolve, and a
+    `Cpu2d` backing with `putImageData`), with the `HostTargets` adapter
+    (per-slot import cache, MSAA resolve) and the
+    `minimal-source`/`vello-source`/`vulkan-source` BYOR examples consuming
+    them. The Windows shared-texture and CPU backings, and the Vulkan
+    example's Stage 2 import on macOS and Windows, have run on real Windows
+    hardware (RTX 5070 + AMD Radeon, multi-GPU) with a live `dcc-demo`
+    capture. The Linux DMA-BUF presenter is the remaining Phase 2 BYOR piece.
   - Build the Linux presenter (`crates/nsh-render-linux`, item 7): portable
     GTK/`GdkMemoryTexture` readback first, followed by `Frame::DmaBuf` with
     Vulkan external memory and sync fds for full three-desktop zero-copy.
 - **Phase 3 — Post-public: Upstream-coupled improvements.**
+  - Web zero-copy Route C has **landed** via NSH 0.9 (`nsh.json` `web.host` →
+    `player.registerComponent("nsh-render.surface")` + Stage 2
+    `TargetHandle::WebCanvas`; see `docs/design/web-canvas.md`).
   - Once the repository is public and feedback confirms demand, coordinate
-    upstream `vendor/nsh` changes for web zero-copy Route C over Stage 2
-    targets (`docs/design/web-canvas.md`), Windows per-view visibility and
-    Windows per-window DPI.
+    the remaining upstream `vendor/nsh` changes: Windows per-view visibility
+    and Windows per-window DPI.
 - **Phase 4 — Long term (v1.0): Mobile hosts, BYOR ecosystem & contract
   freeze.**
   - Mobile presenters (item 17): iOS first (reusing the Apple IOSurface /
@@ -104,7 +110,7 @@ verified against the code: **done**, **partial**, **not started** or
 | 4 | Native frame clock & pause-when-clean visibility scheduling | P0 | **done** (Win per-view **deferred (upstream)**) | P0 / Phase 1 / Phase 3 |
 | 5 | Backpressure and overload recovery | P0 | **done** | P0 |
 | 6 | Windows presenter (D3D12 shared texture + DirectComposition) | P1 | **done** (per-window DPI **deferred (upstream)**) | P1 / Phase 1 / Phase 3 |
-| 6b | Zero-copy frame contract (`Frame::Surface` / `Frame::Shared`) | P1 | **done** (web Route C **deferred (upstream)**) | P1 / Phase 2 / Phase 3 |
+| 6b | Zero-copy frame contract (`Frame::Surface` / `Frame::Shared`) | P1 | **done** (web Route C **landed** via Stage 2 `TargetHandle::WebCanvas`) | P1 / Phase 2 / Phase 3 |
 | 7 | Linux presenter and capability negotiation (`Frame::DmaBuf`) | P1 | **not started** | Phase 2 |
 | 8 | Render target capability protocol (MSAA, HDR, alpha, `renderScale`) | P1 | **done** (Stage 2 convergence in Phase 2) | Phase 1 / Phase 2 |
 | 9 | Picking and asynchronous queries (point/hover/box/aux + web) | P1 | **done** | Phase 1 |
@@ -114,7 +120,7 @@ verified against the code: **done**, **partial**, **not started** or
 | 13 | Statistics, GPU timestamps, percentiles & diagnostics | P2 | **done** | Phase 1 |
 | 14 | Automated verification (stress, soak, throughput regression) | P2 | **partial** (multi-config perf baselines open) | Phase 1+ |
 | 15 | Built-in scene throughput and driven pacing | P2 | **done** | Phase 1 |
-| 16 | Host-owned render targets (Stage 2) & BYOR ecosystem | P3 | **partial** (macOS + Windows shared/CPU landed, verified on real Windows hardware; `vulkan-source` Stage 2; Linux, web Route C & Stage 1 removal/1.0 freeze remain) | Phase 2 / Phase 3 / Phase 4 |
+| 16 | Host-owned render targets (Stage 2) & BYOR ecosystem | P3 | **partial** (macOS + Windows shared/CPU + web Route C landed, verified on real Windows hardware; `vulkan-source` Stage 2; Linux DMA-BUF, Windows per-view visibility / per-window DPI, mobile & Stage 1 removal/1.0 freeze remain) | Phase 2 / Phase 3 / Phase 4 |
 | 17 | Mobile presenters (iOS and Android) | P3 | **not started** | Phase 4 |
 
 ## Target structure
@@ -483,10 +489,13 @@ path on macOS and Windows), and `examples/minimal-source` /
 
 **What remains.** Stage 2 host-owned targets have landed (item 16): a CPU
 source attached to a host pool writes the mapped slot directly, so the upload
-copy above is the stage 1 fallback only. On the
-web, zero-copy presentation over `GPUCanvasContext::getCurrentTexture()`
-(Route C in `docs/design/web-canvas.md`) is **deferred (upstream)** until
-`vendor/nsh` exposes a wasm-addressable canvas handle.
+copy above is the stage 1 fallback only. On the web, zero-copy presentation
+over the canvas is **landed** as part of Stage 2: the page's
+`nsh-render.surface` component (NSH 0.9 `player.registerComponent`) supplies
+the `<canvas>`, and a GPU source presents through `TargetHandle::WebCanvas`
+with `readbackBytes` 0 (`docs/design/web-canvas.md`). Stage 1's PNG
+`<Image>` path remains the automatic fallback when no `web.host` is
+configured.
 
 ### 7. Linux presenter and capability negotiation — not started (Phase 2)
 
@@ -866,11 +875,12 @@ sorting/binning pass could merge runs at the cost of submission order.
 host-owned render targets (`docs/design/target-handoff.md`), and establish
 `nsh-render` as the standard zero-copy host for external engines. A source
 acquires an `AcquiredTarget` from `ViewBinding::targets`, draws into the host's
-native handle (`IOSurfaceRef`, `ID3D12Resource`, mapped `CpuPixels`, or — once
-upstream lands — web `GPUCanvasContext` texture), and submits a
-`TargetCompletion` with its fence and generation.
+native handle (`IOSurfaceRef`, `ID3D12Resource`, mapped `CpuPixels`, or the web
+`TargetHandle::WebCanvas` surface), and submits a `TargetCompletion` with its
+fence and generation.
 
-**Today.** Stage 2 is implemented on macOS, Windows and the CPU backend:
+**Today.** Stage 2 is implemented on macOS, Windows, the CPU backend and the
+web:
 
 - **Contract** (`nsh-render-core/src/targets.rs`): `Targets`,
   `TargetDescription`, `TargetHint`, `AcquiredTarget`, `TargetHandle`,
@@ -893,6 +903,17 @@ upstream lands — web `GPUCanvasContext` texture), and submits a
   `(size, format, sample_count)`, rebuilt on a `pool_generation` bump; MSAA
   renders into a cached multisampled attachment and resolves into the host's
   single-sampled target.
+- **Web** (`WebTargetPool`): the page's `nsh-render.surface` component (NSH 0.9
+  `player.registerComponent`, `ts/web-host.js` / per-app `web-host.js`)
+  creates a host-owned `<canvas>` and drives visibility with a browser
+  `IntersectionObserver`. A GPU source receives
+  `TargetHandle::WebCanvas { surface_id }`, resolves it with the public
+  `nsh_render_web::canvas_for_surface` and presents through a `wgpu::Surface`
+  on the domain's shared `GPUDevice` — 4× MSAA resolve, `readbackBytes` 0,
+  `PresentMode::WebGpuCanvas`, captures only on demand. A CPU source writes a
+  reusable RGBA8 buffer that the pool puts on a 2D canvas with one
+  `putImageData` (`PresentMode::Upload`). Without a `web.host` module the
+  presenter keeps the stage 1 `<Image>` + PNG `Blob` URL path.
 - **`nsh-render-cpu`** writes `TargetHandle::CpuPixels` directly and rejects a
   source frame whose length is not exactly the granted extent, so a shrink
   resize cannot copy sheared rows.
@@ -911,9 +932,9 @@ upstream lands — web `GPUCanvasContext` texture), and submits a
 - **Phase 2 (Linux BYOR):** build `crates/nsh-render-linux` — portable
   GTK/`GdkMemoryTexture` readback first, then `Frame::DmaBuf` over Vulkan
   external memory and sync fds (item 7).
-- **Phase 3 (deferred — upstream):** wire WebGPU Route C
-  (`context.getCurrentTexture()`) once `vendor/nsh` exposes a wasm-addressable
-  canvas handle.
+- **Phase 3 (upstream gaps):** web zero-copy Route C is **landed**; the
+  remaining upstream work is Windows per-view visibility and per-window DPI
+  (`nsh-platform-windows`, items 4 and 6).
 - **Phase 4 (ecosystem & 1.0):** provide reference BYOR adapters/templates for
   external engines (C/C++ Vulkan/Metal/DX12 via FFI, GPU Vello, Bevy/custom
   engines), retire the stage 1 source-owned compatibility paths after
@@ -960,9 +981,10 @@ diagnostics.
    the CPU backend **landed** (item 16) and verified on real Windows hardware;
    the Linux presenter starting with GTK readback and advancing to
    `Frame::DmaBuf` zero-copy remains (item 7).
-3. **Phase 3 (Post-public — Upstream `vendor/nsh` coordination):** Revisit
-   once public feedback lands: WebGPU zero-copy Route C (`nsh-platform-web`),
-   Windows per-view visibility and per-window DPI (`nsh-platform-windows`).
+3. **Phase 3 (Post-public — Upstream `vendor/nsh` coordination):** Web zero-copy
+   Route C **landed** via NSH 0.9 `web.host` + `player.registerComponent` and
+   Stage 2 targets; the remaining upstream work is Windows per-view visibility
+   and per-window DPI (`nsh-platform-windows`).
 4. **Phase 4 (Long term — Mobile, BYOR ecosystem & 1.0):** iOS then Android
    presenters (item 17); reference external-engine BYOR adapters (item 16);
    Stage 2 cleanup and `1.0` contract freeze.
@@ -978,8 +1000,9 @@ pause-when-clean clocking, real picking, input and target capabilities,
 public capture/reset APIs, a revisioned resource cache, GPU profiling, and
 multi-viewport storm/soak/regression coverage. Stage 2 host-owned render
 targets have since landed on macOS, Windows (shared textures and CPU
-`CpuPixels`) and the CPU backend and were verified on real Windows hardware,
-so the path forward is the **medium-term** Linux DMA-BUF presenter, then the
-**long-term** double-down on `nsh-render`'s real moat — a host-owned,
-zero-copy BYOR presentation bridge spanning macOS, Windows, Linux, web
-(post-public upstream) and mobile.
+`CpuPixels`), the CPU backend and the web (zero-copy `TargetHandle::WebCanvas`
+over NSH 0.9's `web.host` component), and were verified on real Windows
+hardware, so the path forward is the **medium-term** Linux DMA-BUF presenter,
+the remaining Windows upstream visibility/DPI gaps, and the **long-term**
+double-down on `nsh-render`'s real moat — a host-owned, zero-copy BYOR
+presentation bridge spanning macOS, Windows, Linux, web and mobile.

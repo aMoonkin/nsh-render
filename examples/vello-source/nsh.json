@@ -1,8 +1,5 @@
 {
   "name": "NSH Render Vello Demo",
   "id": "dev.nsh.render.vellodemo",
-  "rust": "native",
-  "web": {
-    "host": "web-host.js"
-  }
+  "rust": "native"
 }

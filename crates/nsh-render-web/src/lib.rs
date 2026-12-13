@@ -64,6 +64,10 @@ pub use options::WebOptions;
 pub use png::{png_bytes, png_bytes_with_alpha};
 #[cfg(target_arch = "wasm32")]
 pub use presenter::{PresentedFrame, WebPresenter, WebSurface};
+// Exposed regardless of the `renderer` feature: a bring-your-own-renderer
+// WebGPU/WebGL source resolves `TargetHandle::WebCanvas` with it.
 pub use recovery::RecoveryOptions;
 #[cfg(all(target_arch = "wasm32", feature = "renderer"))]
 pub use runtime::{PlainWebScene, TARGET_FORMAT, WebHandle, WebScene, WebSceneRuntime};
+#[cfg(target_arch = "wasm32")]
+pub use targets::canvas_for_surface;

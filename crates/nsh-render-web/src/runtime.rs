@@ -27,9 +27,9 @@ use std::{
 };
 
 use nsh_render_core::{
-    AlphaMode, DEFAULT_UPDATE_CAPACITY, EventSink, Frame, FrameOutlet, JsonValue, PhysicalSize,
-    RenderError, RenderEvent, RenderFrame, RenderStats, RenderUpdate, SourceCapabilities,
-    TargetCompletion, TargetHandle, Targets, UpdateQueue,
+    DEFAULT_UPDATE_CAPACITY, EventSink, Frame, FrameOutlet, JsonValue, PhysicalSize, RenderError,
+    RenderEvent, RenderFrame, RenderStats, RenderUpdate, SourceCapabilities, TargetCompletion,
+    TargetHandle, Targets, UpdateQueue,
     protocol::{codes, events},
 };
 use nsh_render_runtime::{Runtime, ViewHandle};
@@ -1141,8 +1141,9 @@ impl<S: WebScene> WorkerState<S> {
         self.next_pick_id += frame.picks().len() as u64;
         self.drain_events(shared);
         self.ensure_target(&device, size);
-        if self.renderer_generation != self.generation || self.renderer.is_none() {
-            self.renderer = Some(SceneRenderer::new(&device, TARGET_FORMAT, 1));
+        if self.renderer_generation != self.generation {
+            // A device rebuild invalidates the renderer's resources.
+            self.renderer = None;
             self.renderer_generation = self.generation;
         }
         let Some(slot_index) = self.slots.iter().position(|slot| !slot.in_flight) else {
@@ -1155,17 +1156,26 @@ impl<S: WebScene> WorkerState<S> {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("nsh-render web frame"),
         });
-        let renderer = self.renderer.as_mut().expect("created above");
-        let (_, target_view, _) = self.target.as_ref().expect("created above");
-        renderer.render(
-            &device,
-            &queue,
-            &mut encoder,
-            target_view,
-            None,
-            size,
-            &frame,
-        );
+        {
+            let Some((_, target_view, _)) = self.target.as_ref() else {
+                // `ensure_target` guarantees both; returning keeps the frame
+                // owed and drops the unsubmitted encoder.
+                self.stats.skipped_busy += 1;
+                return;
+            };
+            let renderer = self
+                .renderer
+                .get_or_insert_with(|| SceneRenderer::new(&device, TARGET_FORMAT, 1));
+            renderer.render(
+                &device,
+                &queue,
+                &mut encoder,
+                target_view,
+                None,
+                size,
+                &frame,
+            );
+        }
         // The id pass and every auxiliary channel the picks requested are in
         // the encoder now. Copy each requested texel into a pooled staging
         // buffer in the same submission, then map it once the frame is
@@ -1173,9 +1183,13 @@ impl<S: WebScene> WorkerState<S> {
         let (immediate, new_readbacks) =
             self.record_picks(&mut encoder, &device, &frame, size, scale);
         let padded_bytes_per_row = self.slots[slot_index].padded_bytes_per_row;
+        let Some((target_texture, _, _)) = self.target.as_ref() else {
+            self.stats.skipped_busy += 1;
+            return;
+        };
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.target.as_ref().expect("created above").0,
+                texture: target_texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -1321,7 +1335,7 @@ impl<S: WebScene> WorkerState<S> {
                 &device,
                 surface_id,
                 size,
-                AlphaMode::Opaque,
+                targets.description().alpha,
             ) {
                 Ok(canvas) => self.canvas = Some(canvas),
                 Err(error) => {
@@ -1343,13 +1357,15 @@ impl<S: WebScene> WorkerState<S> {
         let format = canvas.format();
         let sample_count = canvas.sample_count();
         let copy_source = canvas.copy_source();
+        let alpha = canvas.alpha();
         if self.canvas_format != Some(format) {
             self.canvas_format = Some(format);
             self.renderer = None;
             self.renderer_generation = 0;
         }
-        if self.renderer.is_none() || self.renderer_generation != self.generation {
-            self.renderer = Some(SceneRenderer::new(&device, format, sample_count));
+        if self.renderer_generation != self.generation {
+            // A device rebuild invalidates the renderer's resources.
+            self.renderer = None;
             self.renderer_generation = self.generation;
         }
         let Some(frame_state) = self
@@ -1367,7 +1383,9 @@ impl<S: WebScene> WorkerState<S> {
             label: Some("nsh-render web canvas frame"),
         });
         {
-            let renderer = self.renderer.as_mut().expect("created above");
+            let renderer = self
+                .renderer
+                .get_or_insert_with(|| SceneRenderer::new(&device, format, sample_count));
             renderer.render(
                 &device,
                 &queue,
@@ -1399,6 +1417,7 @@ impl<S: WebScene> WorkerState<S> {
                     &frame_state.texture.texture,
                     size,
                     format,
+                    alpha,
                     commands,
                     Arc::clone(&shared.events),
                 ))

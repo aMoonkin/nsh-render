@@ -11,7 +11,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
 };
 
@@ -44,8 +44,13 @@ thread_local! {
 }
 
 /// The canvas a source's surface id names, cloned for the runtime.
-#[cfg(feature = "renderer")]
-pub(crate) fn canvas_for_surface(surface_id: u64) -> Option<HtmlCanvasElement> {
+///
+/// A bring-your-own-renderer WebGPU/WebGL source resolves a
+/// [`TargetHandle::WebCanvas`] with this function; it is public precisely so
+/// an external renderer built against `nsh-render-web --no-default-features`
+/// can reach the element the presenter attached. `None` when no live pool
+/// owns `surface_id`.
+pub fn canvas_for_surface(surface_id: u64) -> Option<HtmlCanvasElement> {
     SURFACE_CANVASES.with(|canvases| canvases.borrow().get(&surface_id).cloned())
 }
 
@@ -80,18 +85,35 @@ pub(crate) struct WebTargetPool {
     inner: Arc<PoolInner>,
 }
 
+/// The storage one pool generation presents through.
+///
+/// A source's preferred presentation mode picks exactly one backing, so the
+/// pool dispatches on a single value instead of a set of mutually exclusive
+/// `Option`s: a WebGPU canvas holds no 2D context, and a CPU canvas always
+/// has one.
+enum PoolBacking {
+    /// A browser `<canvas>` the runtime configures a WebGPU surface over.
+    WebGpu,
+    /// A browser 2D canvas the pool fills with `putImageData`.
+    Cpu2d {
+        context: CanvasRenderingContext2d,
+        /// The reusable RGBA8 buffer a CPU source writes into. It travels
+        /// with its lease while a frame is acquired, so two writers can never
+        /// alias one buffer and steady-state frames allocate nothing.
+        pixels: Mutex<Option<Vec<u8>>>,
+    },
+}
+
 struct PoolInner {
     surface_id: u64,
-    backing: WebTargetBacking,
+    backing: PoolBacking,
     canvas: HtmlCanvasElement,
-    /// The 2D context of a CPU canvas; `None` for a WebGPU canvas, which the
-    /// runtime claims with its own surface.
-    context: Option<CanvasRenderingContext2d>,
     extent: Mutex<TargetExtent>,
-    /// The reusable RGBA8 buffer a CPU source writes into. It travels with
-    /// its lease while a frame is acquired, so two writers can never alias
-    /// one buffer and steady-state frames allocate nothing.
-    pixels: Mutex<Option<Vec<u8>>>,
+    /// Whether the one target slot is currently leased. A one-slot pool
+    /// hands out nothing while a lease is outstanding, exactly as the native
+    /// pools do, so a re-entrant or concurrent `acquire` cannot allocate a
+    /// second buffer the first lease would alias.
+    borrowed: AtomicBool,
     alpha: AlphaMode,
     events: EventSink,
     /// Whether this pool reports `frameStats` itself (a source that does not
@@ -102,7 +124,7 @@ struct PoolInner {
     render_scale: AtomicU32,
     /// The presentation serial; `displayed` in the statistics.
     serial: AtomicU64,
-    /// The measured CPU presentation rate.
+    /// The measured presentation rate.
     rate: Mutex<RateWindow>,
 }
 
@@ -149,13 +171,16 @@ impl WebTargetPool {
         reports_stats: bool,
         render_scale: f32,
     ) -> Option<Self> {
-        let backing = WebTargetBacking::for_source(capabilities);
-        let context = match backing {
+        let backing = match WebTargetBacking::for_source(capabilities) {
+            WebTargetBacking::WebGpu => PoolBacking::WebGpu,
             WebTargetBacking::Cpu2d => {
                 let context = canvas.get_context("2d").ok().flatten()?;
-                Some(context.dyn_into::<CanvasRenderingContext2d>().ok()?)
+                let context = context.dyn_into::<CanvasRenderingContext2d>().ok()?;
+                PoolBacking::Cpu2d {
+                    context,
+                    pixels: Mutex::new(None),
+                }
             }
-            WebTargetBacking::WebGpu => None,
         };
         let surface_id = NEXT_SURFACE_ID.fetch_add(1, Ordering::Relaxed);
         SURFACE_CANVASES.with(|canvases| {
@@ -171,9 +196,8 @@ impl WebTargetPool {
                 surface_id,
                 backing,
                 canvas,
-                context,
                 extent: Mutex::new(TargetExtent::new(size)),
-                pixels: Mutex::new(None),
+                borrowed: AtomicBool::new(false),
                 alpha: capabilities.alpha,
                 events,
                 reports_stats,
@@ -232,18 +256,18 @@ impl PoolInner {
     /// Returns a lease's buffer to the pool, keeping it only while its
     /// length still matches the extent (a resize invalidates it).
     fn restore_pixels(&self, pixels: Vec<u8>) {
+        let PoolBacking::Cpu2d { pixels: slot, .. } = &self.backing else {
+            return;
+        };
         let len = rgba_bytes(self.size());
         if pixels.len() == len {
-            *self
-                .pixels
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = Some(pixels);
+            *slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(pixels);
         }
     }
 
     /// Writes one CPU frame into the canvas and reports it.
     fn present_cpu(&self, pixels: &[u8], size: PhysicalSize, generation: u64) {
-        let Some(context) = &self.context else {
+        let PoolBacking::Cpu2d { context, .. } = &self.backing else {
             return;
         };
         match ImageData::new_with_u8_clamped_array_and_sh(Clamped(pixels), size.width, size.height)
@@ -346,8 +370,19 @@ impl Targets for WebTargetPool {
         if size.is_empty() {
             return None;
         }
-        match self.inner.backing {
-            WebTargetBacking::WebGpu => Some(AcquiredTarget::new(
+        // The pool has one slot: while a lease holds it, a second acquire
+        // must not allocate another buffer over the same canvas. The native
+        // pools borrow their slots the same way.
+        if self
+            .inner
+            .borrowed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        match &self.inner.backing {
+            PoolBacking::WebGpu => Some(AcquiredTarget::new(
                 extent.generation(),
                 0,
                 size,
@@ -355,13 +390,9 @@ impl Targets for WebTargetPool {
                     inner: Arc::clone(&self.inner),
                 }),
             )),
-            WebTargetBacking::Cpu2d => {
+            PoolBacking::Cpu2d { pixels, .. } => {
                 let len = rgba_bytes(size);
-                let mut slot = self
-                    .inner
-                    .pixels
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
+                let mut slot = pixels.lock().unwrap_or_else(|error| error.into_inner());
                 let pixels = match slot.take() {
                     Some(buffer) if buffer.len() == len => buffer,
                     _ => vec![0; len],
@@ -400,6 +431,8 @@ impl TargetLease for WebCanvasLease {
 
     fn submit(self: Box<Self>, completion: TargetCompletion) -> Result<(), RenderError> {
         let this = *self;
+        // The lease is consumed either way: free the pool's one slot.
+        this.inner.borrowed.store(false, Ordering::Release);
         if !matches!(completion.sync, TargetSync::Ready) {
             return Err(RenderError::invalid(
                 "the web presenter accepts only a synchronously ready canvas target",
@@ -413,13 +446,21 @@ impl TargetLease for WebCanvasLease {
             let serial = this.inner.serial.fetch_add(1, Ordering::Relaxed) + 1;
             let mut stats = canvas_target_stats(size, serial, completion.source_generation);
             stats.render_scale = f32::from_bits(this.inner.render_scale.load(Ordering::Relaxed));
+            stats.effective_rate = this
+                .inner
+                .rate
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .record(now_ms());
             (this.inner.events)(RenderEvent::Stats(stats));
         }
         Ok(())
     }
 
     fn release(self: Box<Self>) {
-        // A GPU canvas owns no lease state: dropping it is the whole release.
+        // A GPU canvas owns no lease state: freeing the slot is the whole
+        // release.
+        self.inner.borrowed.store(false, Ordering::Release);
     }
 }
 
@@ -444,6 +485,8 @@ impl TargetLease for Cpu2dLease {
 
     fn submit(self: Box<Self>, completion: TargetCompletion) -> Result<(), RenderError> {
         let this = *self;
+        // The lease is consumed either way: free the pool's one slot.
+        this.inner.borrowed.store(false, Ordering::Release);
         if !matches!(completion.sync, TargetSync::Ready) {
             this.inner.restore_pixels(this.pixels);
             return Err(RenderError::invalid(
@@ -467,6 +510,7 @@ impl TargetLease for Cpu2dLease {
 
     fn release(self: Box<Self>) {
         let this = *self;
+        this.inner.borrowed.store(false, Ordering::Release);
         this.inner.restore_pixels(this.pixels);
     }
 }

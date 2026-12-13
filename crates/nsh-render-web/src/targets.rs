@@ -153,9 +153,13 @@ mod wasm;
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) use wasm::{WebTargetPool, queue_capture};
+// Every wasm build exposes the surface registry, so a bring-your-own-renderer
+// source resolves a `TargetHandle::WebCanvas` without the built-in renderer.
+#[cfg(target_arch = "wasm32")]
+pub use wasm::canvas_for_surface;
 // The runtime (the `renderer` feature) is the only consumer of these.
 #[cfg(all(target_arch = "wasm32", feature = "renderer"))]
-pub(crate) use wasm::{canvas_for_surface, take_captures};
+pub(crate) use wasm::take_captures;
 
 #[cfg(test)]
 mod tests;

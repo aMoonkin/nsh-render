@@ -29,6 +29,9 @@ pub(crate) struct CanvasSurface {
     config: wgpu::SurfaceConfiguration,
     format: TextureFormat,
     size: PhysicalSize,
+    /// The alpha mode the surface was configured for; captures encode the
+    /// copied texels with it.
+    alpha: AlphaMode,
     /// The multisampled colour attachment and the view the pass renders
     /// into; `None` when the browser grants no multisampling.
     msaa: Option<(wgpu::Texture, TextureView)>,
@@ -94,6 +97,7 @@ impl CanvasSurface {
             config,
             format,
             size,
+            alpha,
             msaa,
         })
     }
@@ -101,6 +105,11 @@ impl CanvasSurface {
     /// The granted surface format.
     pub(crate) fn format(&self) -> TextureFormat {
         self.format
+    }
+
+    /// The alpha mode the surface was configured for.
+    pub(crate) fn alpha(&self) -> AlphaMode {
+        self.alpha
     }
 
     /// The render pass's sample count.
@@ -238,6 +247,9 @@ pub(crate) struct PendingCapture {
     size: PhysicalSize,
     padded_bytes_per_row: u32,
     bgra: bool,
+    /// The surface's alpha mode; the PNG encoder interprets the copied
+    /// texels with it.
+    alpha: AlphaMode,
     commands: Vec<CaptureCommand>,
     events: EventSink,
 }
@@ -245,12 +257,14 @@ pub(crate) struct PendingCapture {
 /// Records one `commands::CAPTURE` copy of the swap-chain texture into a
 /// one-shot staging buffer. The caller submits and then calls [`arm_capture`];
 /// no normal frame records this.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_capture_copy(
     encoder: &mut wgpu::CommandEncoder,
     device: &wgpu::Device,
     texture: &wgpu::Texture,
     size: PhysicalSize,
     format: wgpu::TextureFormat,
+    alpha: AlphaMode,
     commands: Vec<CaptureCommand>,
     events: EventSink,
 ) -> PendingCapture {
@@ -291,6 +305,7 @@ pub(crate) fn record_capture_copy(
             format,
             wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
         ),
+        alpha,
         commands,
         events,
     }
@@ -304,6 +319,7 @@ pub(crate) fn arm_capture(capture: PendingCapture) {
         size,
         padded_bytes_per_row,
         bgra,
+        alpha,
         commands,
         events,
     } = capture;
@@ -325,11 +341,11 @@ pub(crate) fn arm_capture(capture: PendingCapture) {
             }
             mapped.unmap();
             if bgra {
-                for pixel in rgba.chunks_exact_mut(4) {
+                for pixel in rgba.as_chunks_mut::<4>().0 {
                     pixel.swap(0, 2);
                 }
             }
-            match png_bytes_with_alpha(size.width, size.height, &rgba, AlphaMode::Opaque) {
+            match png_bytes_with_alpha(size.width, size.height, &rgba, alpha) {
                 Ok(png) => {
                     for command in commands {
                         (events)(RenderEvent::Business {

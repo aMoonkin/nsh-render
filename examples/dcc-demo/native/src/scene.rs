@@ -339,9 +339,6 @@ pub(crate) struct Scene {
     last_frame: Option<Instant>,
     /// Whether the cube is selected.
     selected: bool,
-    /// The latest resolved click in logical points, for a host without a
-    /// ray test of its own (the web placeholder selection).
-    click: Option<[f32; 2]>,
     /// A local-mode click waiting for a view to test against.
     pending_pick: Option<[f32; 2]>,
     /// Runtime-mode clicks waiting for the next frame to record them.
@@ -370,7 +367,6 @@ impl Scene {
             #[cfg(not(target_arch = "wasm32"))]
             last_frame: None,
             selected: false,
-            click: None,
             pending_pick: None,
             pending_runtime_picks: Vec::new(),
             awaiting_runtime: Vec::new(),
@@ -379,26 +375,10 @@ impl Scene {
         }
     }
 
-    /// The camera's yaw, pitch and distance for status displays.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn camera(&self) -> (f32, f32, f32) {
-        (self.camera.yaw, self.camera.pitch, self.camera.distance)
-    }
-
-    /// Takes the latest click without a ray test. The web host's pointer
-    /// protocol carries deltas rather than positions, so it keeps its
-    /// placeholder selection instead of picking through the scene; on web
-    /// the host tracks that press itself, because the scene's updates now
-    /// arrive asynchronously and no click can be read back synchronously.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn take_click(&mut self) -> Option<[f32; 2]> {
-        self.click.take()
-    }
-
     /// Advances the turntable by `dt` seconds, unless a drag holds the
-    /// camera. The web host passes the animation frame's delta; the native
-    /// path measures it in [`Self::frame`].
-    pub(crate) fn advance(&mut self, dt: f32) {
+    /// camera. The native path measures the delta in [`Self::frame`]; the
+    /// web clock reaches the same body through [`scene::Scene::advance`].
+    pub(crate) fn advance_turntable(&mut self, dt: f32) {
         if self.view.turntable && !self.camera.dragging() {
             use std::f32::consts::PI;
             self.camera.yaw = (self.camera.yaw + dt * 0.32).rem_euclid(2.0 * PI);
@@ -451,7 +431,6 @@ impl Scene {
             }
             PointerPhase::Up => {
                 if let Some(position) = self.camera.release() {
-                    self.click = Some(position);
                     match self.picking {
                         Picking::Runtime => self.pending_runtime_picks.push(position),
                         Picking::Local => self.pending_pick = Some(position),
@@ -567,16 +546,20 @@ impl scene::Scene for Scene {
         Ok(())
     }
 
+    fn advance(&mut self, dt: f32) {
+        self.advance_turntable(dt);
+    }
+
     fn frame(&mut self, view: &View, frame: &mut DrawFrame) -> Result<(), RenderError> {
-        // The native host owns the clock; the web host supplies
-        // its animation frame's delta before calling this.
+        // The native host owns the clock; the web runtime supplies
+        // its driven clock's delta through `Scene::advance`.
         #[cfg(not(target_arch = "wasm32"))]
         {
             let now = Instant::now();
             let dt = self.last_frame.replace(now).map_or(0.0, |previous| {
                 now.duration_since(previous).as_secs_f32().min(0.1)
             });
-            self.advance(dt);
+            self.advance_turntable(dt);
         }
         self.last_view = Some(*view);
         frame.clear(CLEAR_COLOR);

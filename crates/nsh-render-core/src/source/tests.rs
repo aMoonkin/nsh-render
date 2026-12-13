@@ -30,6 +30,12 @@ fn the_preferred_kind_is_zero_copy_when_one_is_offered() {
         FrameKinds::DMA_BUF.union(FrameKinds::READBACK).preferred(),
         PresentMode::DmaBuf
     );
+    assert_eq!(
+        FrameKinds::WEBGPU_CANVAS
+            .union(FrameKinds::READBACK)
+            .preferred(),
+        PresentMode::WebGpuCanvas
+    );
     assert_eq!(FrameKinds::READBACK.preferred(), PresentMode::Readback);
 }
 
@@ -68,6 +74,16 @@ fn the_standard_platforms_have_capability_constructors() {
     assert_eq!(shared_texture.preferred, PresentMode::SharedTexture);
     assert_eq!(shared_texture.format, FrameFormat::Rgba8);
     assert_eq!(shared_texture.color_space, ColorSpace::Srgb);
+
+    let canvas = SourceCapabilities::webgpu_canvas();
+    assert_eq!(
+        canvas.kinds,
+        FrameKinds::WEBGPU_CANVAS.union(FrameKinds::READBACK),
+        "a canvas source keeps the stage 1 readback fallback"
+    );
+    assert_eq!(canvas.preferred, PresentMode::WebGpuCanvas);
+    assert_eq!(canvas.format, FrameFormat::Rgba8);
+    assert_eq!(canvas.color_space, ColorSpace::Srgb);
 }
 
 #[test]

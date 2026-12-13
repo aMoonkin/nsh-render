@@ -43,6 +43,17 @@ pub trait Scene: 'static {
     /// frame asks again.
     fn frame(&mut self, view: &View, frame: &mut Frame) -> Result<(), RenderError>;
 
+    /// Advances the scene's own animation by `dt` seconds.
+    ///
+    /// The native workers measure their delta inside [`Self::frame`]; the
+    /// web runtime has no clock of its own and passes the driven clock's
+    /// delta here before each frame, so a scene that animates on the native
+    /// targets animates on the web through the same body. The default
+    /// advances nothing, for a scene without animation of its own.
+    fn advance(&mut self, dt: f32) {
+        let _ = dt;
+    }
+
     /// Delivers the runtime's answer to a pick recorded with
     /// [`Frame::pick`].
     ///

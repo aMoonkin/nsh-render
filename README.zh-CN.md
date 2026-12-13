@@ -23,8 +23,8 @@
       <br /><sub><b>Windows（dcc-demo）</b>— 双视口共享 DX12 <code>WgpuDeviceDomain</code>，经 DirectComposition 共享纹理零拷贝呈现</sub>
     </td>
     <td width="33%">
-      <img src="docs/images/web.png" alt="浏览器里的同一个 dcc-demo：经 WebGPU 呈现。" />
-      <br /><sub><b>Web（dcc-demo）</b>— 同一场景与控制面板在浏览器中经 WebGPU 运行</sub>
+      <img src="docs/images/web.png" alt="浏览器中的 dcc-demo：两个实时 WebGPU canvas 零拷贝呈现，并显示实时呈现统计。" />
+      <br /><sub><b>Web（dcc-demo）</b>— 两个实时 WebGPU canvas，经 NSH 0.9 <code>web.host</code> 零拷贝呈现，<code>readback 0 B</code>，4× MSAA</sub>
     </td>
   </tr>
 </table>
@@ -35,9 +35,9 @@
 
 ## 接入方式一：自带渲染器（`Renderer`）
 
-`Renderer` 负责为指定视图产出 `Frame`：Apple 平台为 `IOSurface`（`Frame::Surface`），Windows 平台为共享 D3D12 纹理（`Frame::Shared`），web 平台为 CPU 像素缓冲（`Frame::Readback`）。原生平台上的 CPU 渲染器可通过框架提供的单次上传接口（macOS 使用 `nsh_render::cpu::surface`，Windows 使用 `cpu::shared`）接入，与 GPU 引擎共享同一条呈现通路。
+`Renderer` 负责为指定视图产出 `Frame`：Apple 平台为 `IOSurface`（`Frame::Surface`），Windows 平台为共享 D3D12 纹理（`Frame::Shared`）；web 平台在配置 `web.host` 时通过宿主 `<canvas>` 的 `TargetHandle::WebCanvas` 零拷贝呈现，未配置时回退为 CPU 像素缓冲（`Frame::Readback`）。原生平台上的 CPU 渲染器可通过框架提供的单次上传接口（macOS 使用 `nsh_render::cpu::surface`，Windows 使用 `cpu::shared`）接入，与 GPU 引擎共享同一条呈现通路。
 
-宿主也可以反向持有渲染目标（Stage 2）：当 presenter 提供目标池时，`ViewBinding::targets` 会向渲染源交付一个 `AcquiredTarget`，源可直接渲染至 `IOSurface`、共享 D3D12 纹理或映射后的 CPU 像素，并以 `TargetCompletion` 提交，而不再交付 `Frame`。Windows 目标池会按渲染源首选的呈现模式选择后备：GPU 源使用共享 D3D12 纹理，CPU 源使用预分配的 RGBA8 槽位（宿主以一次 `UpdateSubresource` 采纳）。`examples/minimal-source` 与 `examples/vello-source` 使用 CPU 槽位，`examples/vulkan-source` 则把宿主目标导入自有 Vulkan 设备；当宿主未提供目标池时，三者都会自动回退到 `Frame` 通路。
+宿主也可以反向持有渲染目标（Stage 2）：当 presenter 提供目标池时，`ViewBinding::targets` 会向渲染源交付一个 `AcquiredTarget`，源可直接渲染至 `IOSurface`、共享 D3D12 纹理、映射后的 CPU 像素或 web `TargetHandle::WebCanvas` 表面，并以 `TargetCompletion` 提交，而不再交付 `Frame`。Windows 目标池会按渲染源首选的呈现模式选择后备：GPU 源使用共享 D3D12 纹理，CPU 源使用预分配的 RGBA8 槽位（宿主以一次 `UpdateSubresource` 采纳）。web 端通过 `nsh.json` 的 `web.host` 注册 `nsh-render.surface` 组件（NSH 0.9 `player.registerComponent`）：`WebTargetPool` 让 GPU 源经宿主 `<canvas>` 在共享 `GPUDevice` 上呈现（`PresentMode::WebGpuCanvas`、4× MSAA resolve、`readbackBytes` 为 0），CPU 源则以一次 `putImageData` 呈现（`PresentMode::Upload`）；未配置 `web.host` 时自动回退到 Stage 1 的 `<Image>` + PNG `Blob` URL 通路。`examples/minimal-source` 与 `examples/vello-source` 使用 CPU 槽位，`examples/vulkan-source` 则把宿主目标导入自有 Vulkan 设备；当宿主未提供目标池时，三者都会自动回退到 `Frame` 通路。`examples/dcc-demo` 在 macOS、Windows 与 web 上复用同一个统一的 `<Viewport>`。
 
 在职责划分上，宿主负责管理视图生命周期与 presenter；渲染源（source）全权掌控图形设备、显存资源与渲染循环（除非主动选择由宿主驱动）。通过 `components!` 宏中的 `register_renderer` 完成注册：
 
@@ -80,7 +80,7 @@ fn native(registry: &mut Registry) {
 }
 ```
 
-在 web 端，TSX 通过 `RenderHost` 类与 `<Image>` 标签挂载已注册的渲染源，每帧以 PNG 呈现；在 macOS 和 Windows 上，生成的宿主代码会将其直接绑定到原生视图。
+在 web 端，TSX 通过 `RenderHost` 类挂载已注册的渲染源。配置 `nsh.json` 的 `web.host` 时，页面的 `web-host.js` 提供宿主 `<canvas>`：GPU 源零拷贝呈现至该 canvas，CPU 源以一次 `putImageData` 写入；未配置时则走 Stage 1 的 `<Image>` + PNG `Blob` URL 通路。在 macOS 和 Windows 上，生成的宿主代码会将其直接绑定到原生视图。
 
 ### 渲染循环与背压控制
 
@@ -169,7 +169,7 @@ nsh_render::components!(fn register(components: &nsh_render::Components) {
 
 在 TSX 侧，通过 `ts/render-component.ts` 中的 `renderComponent("app.viewport", { props, events })` 声明视口组件。它会自动合并宿主内置的 3 项属性（`paused`、`frameRate`、`renderScale`）、7 类生命周期事件（`deviceReady`、`deviceRecovered`、`overloadRecovered`、`targetChanged`、`frameStats`、`captureReady`、`error`）以及 3 项强类型宿主命令（`reset`、`recover`、`capture`）——声明直接源自 `nsh-render-core/src/protocol.rs` 并由单元测试校验，确保 Rust 与 TypeScript 永不漂移（完整用法参见 `examples/dcc-demo`；`scripts/check-apps.sh` 会对全部四个示例执行类型检查与打包）。
 
-自带渲染器的视口同样支持无缝挂载到 web 端：只需传入 `module`（应用模块路径）并执行一次副作用导入（确保打包器保留该模块）。web 端辅助函数会自动解析模块中的 `RenderHost` 类并通过 `<Image>` 渲染帧；在 macOS 和 Windows 上，`module` 参数与该导入语句均为空操作（no-op）。完整示例参见 `examples/minimal-source`：
+自带渲染器的视口同样支持无缝挂载到 web 端：只需传入 `module`（应用模块路径）并执行一次副作用导入（确保打包器保留该模块）。web 端辅助函数会自动解析模块中的 `RenderHost` 类：配置 `web.host` 时呈现至宿主 `<canvas>`，否则回退到 Stage 1 的 `<Image>` PNG 通路；在 macOS 和 Windows 上，`module` 参数与该导入语句均为空操作（no-op）。完整示例参见 `examples/minimal-source`：
 
 ```tsx
 import "minimal-source/native";
@@ -219,7 +219,7 @@ const Viewport = renderComponent("app.viewport", {
 
 - **macOS**：wgpu 后端使用 Metal 渲染至复用的 `IOSurface`（支持 SDR BGRA8 或 HDR `Rgba16Float`、4× MSAA resolve 与预乘透明），经非阻塞合并邮箱交由图层 `contents` 显示。每个视图拥有独立的 `CADisplayLink`，支持可见性调度、空闲自动暂停（pause-when-clean）与帧率上限控制。无法导出为 `IOSurface` 的渲染目标会直接报错；CPU 源像素由框架单次上传（`upload`）。
 - **Windows**：wgpu 后端使用 D3D12 渲染至共享纹理（支持 SDR 或 HDR `R16G16B16A16_FLOAT` scRGB、4× MSAA resolve 与预乘透明），经 DirectComposition visual 合成并支持合成模式设备丢失有界恢复。渲染 worker 由 paint gate 时钟驱动。无法导出为共享纹理的 GPU 目标会直接报错；Stage 1 的 CPU 源像素由框架单次上传（`upload`），而 Stage 2 的 CPU 源直接写入宿主映射的 `CpuPixels` 槽位，由宿主以一次 `UpdateSubresource` 采纳（仍报告为 `upload`）。
-- **web**：场景词汇通过 WebGPU 渲染至离屏目标，回读为 PNG 字节流并通过 Blob URL 展示，支持 `register_scene` 延迟初始化、`device.lost` 自动恢复与真实 WebGPU 拾取/辅助缓冲查询。内置场景与裸 `Renderer` 均接入由 `requestAnimationFrame` 驱动的核心 presenter，`renderComponent` 通过 `RenderHost` 与 `<Image>` 挂载各个视图。
+- **web**：配置 `nsh.json` 的 `web.host` 后，页面通过 `nsh-render.surface`（NSH 0.9 `player.registerComponent`）创建宿主 `<canvas>`，并由浏览器 `IntersectionObserver` 驱动可见性。场景词汇随后通过 WebGPU 直接渲染至该 canvas（共享设备、4× MSAA resolve 至交换链、`PresentMode::WebGpuCanvas`、`readbackBytes` 为 0），并支持 `register_scene` 延迟初始化、`device.lost` 自动恢复与真实 WebGPU 拾取/辅助缓冲查询。CPU 源写入宿主复用的 RGBA8 缓冲，由目标池以一次 `putImageData` 呈现（`upload`）。未配置 `web.host` 时保留 Stage 1 的 `<Image>` + PNG `Blob` URL 通路。内置场景与裸 `Renderer` 均接入由 `requestAnimationFrame` 驱动的核心 presenter，`renderComponent` 通过 `RenderHost` 挂载各个视图。
 - **测试后端**：`nsh-render-cpu` 软件光栅化器在无头环境下确定性地完成绘制与拾取回归测试。
 
 输入系统覆盖指针（Hover、Enter/Leave、多键和弦、Capture、压感笔压力/倾角与多点触控）、修饰键、便携键位映射、滚轮、缩放/旋转手势、焦点、文本/IME（macOS 通过 `NSTextInputClient`，Windows 与 web 通过命令协议）以及相机 generation 标记。运行时拾取（点选、Hover、框选、按需深度/法线/UV）、`frameStats`（含 GPU timestamp 耗时与 p95 分位）、带显存预算的版本化共享资源缓存、设备丢失恢复以及零拷贝安全的 PNG 帧捕获已在 macOS、Windows 与 web 三端完整支持。
@@ -230,8 +230,8 @@ const Viewport = renderComponent("app.viewport", {
 - **暂不支持移动端**（规划在 Phase 4：先复用 IOSurface/Metal 落地 iOS，再基于 `AHardwareBuffer` 推进 Android）。
 - **严格零拷贝策略**：原生 presenter 仅接受零拷贝帧（Apple 平台为 `IOSurface`，Windows 为共享 D3D12 纹理）。GPU 源必须交付其中之一（`Frame::Surface`，或搭配自有 `TexturePool` 的 `Frame::Shared`，参考 `examples/vulkan-source`；该示例在 macOS 与 Windows 上还会走 Stage 2 宿主目标导入）；CPU 源可使用 `nsh_render::cpu::surface` / `cpu::shared` 执行 Stage 1 的单次上传（报告为 `upload`），或在 Stage 2 宿主目标池下直接写入宿主映射的 `CpuPixels` 槽位（由宿主以一次 `UpdateSubresource` 采纳）。`Frame::Readback` 仅限 web 或 `readback-frames` 测试 feature 使用，不支持导出的目标会直接报错，绝不静默回读。
 - **起步场景词汇边界**：内置 `Scene` 已支持 flat/Lambert 网格、实例化绘制、线段、4× MSAA、HDR、预乘透明及拾取/辅助缓冲查询，但刻意不包含纹理贴图、alpha 混合、自定义多 pass 及自定义着色器。需要完整 GPU 能力时，请使用 `register_wgpu_scene` 搭配 `WgpuScene` 逃生舱。
+- **web 零拷贝已落地**：`nsh.json` 的 `web.host` 通过 NSH 0.9 `player.registerComponent` 注册 `nsh-render.surface` 组件，`WebTargetPool` 让 GPU 源经 `TargetHandle::WebCanvas` 在共享 `GPUDevice` 上零拷贝呈现（`readbackBytes` 为 0、4× MSAA），CPU 源则以一次 `putImageData` 呈现。未配置 `web.host` 时自动回退到 Stage 1 的 `<Image>` + PNG `Blob` URL 通路；每个 `WebSceneRuntime` 仍持有独立的 WebGPU 设备域。
 - **延后至上游 `vendor/nsh` 演进的能力**（Phase 3，仓库 public 后视反馈推进）：
-  - **web 零拷贝**：web 端仍通过 PNG/Blob 回读上屏，需等待上游 `nsh-platform-web` 暴露 wasm 可寻址 `<canvas>` / `GPUCanvasContext`（[docs/design/web-canvas.md](docs/design/web-canvas.md) Route C）；此外每个 `WebSceneRuntime` 仍持有独立 WebGPU 设备。
   - **Windows 逐视口可见性与多屏独立 DPI**：Windows 可见性目前为 domain 级 paint gate（只要所在 domain 仍在绘制，被遮挡的视口仍会继续渲染），窗口 DPI 也取自进程首个可见窗口，需等待上游 `nsh-platform-windows` 提供逐视口可见性回调与 `Placement` 缩放因子。
 - **跨栈基准测试范围**：公开的六栈对比采集自每平台一台测试机且测于 Phase 1 提速之前（详见[报告](docs/design/render-integration-benchmark-results.md)）；Phase 1 的绘制提交预算由 `crates/nsh-render-wgpu/tests/bench_regression.rs` 在 CI 中守护。
 
@@ -315,7 +315,7 @@ scripts/smoke-web.sh      # 通过 CDP 驱动无头 Chrome 运行，截图保存
 
 `smoke-windows.ps1` 会在首次运行时构建 demo 的 Windows 宿主、启动 dev server，并带上 `NSH_RENDER_CAPTURE` 启动宿主；通过 SSH（session 0）运行时，它会用临时 `schtasks /IT` 任务在交互式桌面会话中启动宿主并在结束后删除该任务。若没有可用的交互式桌面会话，则以退出码 `2` 终止。
 
-`smoke-web.sh` 针对的是 `dcc-demo`；若需单独验证裸渲染源路径，可运行 `nsh package --target web examples/minimal-source` 构建 web 运行时（打包产物仅保留静态导入引用的模块，因此应用需对 UI 模块执行一次副作用导入）。
+`smoke-web.sh` 针对的是 `dcc-demo`；若需单独验证裸渲染源路径，可运行 `nsh package --target web examples/minimal-source` 构建 web 运行时——打包页面通过示例自带的 `web-host.js` canvas 呈现，仅在未配置 `web.host` 时回退到 `<Image>`（打包产物仅保留静态导入引用的模块，因此应用需对 UI 模块执行一次副作用导入）。
 
 捕获真实 Metal 管线与 AppKit 合成画面：
 
@@ -355,7 +355,7 @@ NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo           # 输出指�
 | `crates/nsh-render-component` | 平台无关的宿主规则：处理属性同步、捕获、事件转发、多键和弦/多点触控指针适配与便携键位映射（原生与 web 共用） |
 | `crates/nsh-render-macos` | macOS 平台实现：原生视图、非阻塞合并邮箱 presenter、空闲暂停 `CADisplayLink` 时钟、原生输入/IME/触控与捕获 |
 | `crates/nsh-render-windows` | Windows 平台实现：DirectComposition 与绘制 presenter、Stage 2 目标池（共享 D3D12 与 CPU 像素）、合成模式设备恢复、D3D11 staging 捕获与时钟线程 |
-| `crates/nsh-render-web` | web 宿主实现：presenter、`Components` 源注册表、`RenderHost` 类；开启 `renderer` feature 后包含延迟 WebGPU `WebSceneRuntime`、`device.lost` 恢复与 WebGPU 拾取 |
+| `crates/nsh-render-web` | web 宿主实现：presenter、`Components` 源注册表、`RenderHost` 类与 `WebTargetPool`（零拷贝 WebGPU canvas + CPU `putImageData`）；开启 `renderer` feature 后包含延迟 WebGPU `WebSceneRuntime`、`device.lost` 恢复与 WebGPU 拾取 |
 | `examples/dcc-demo` | 完整交互示例：包含 TSX 工作区与 `native/` 下的 Rust 渲染 crate |
 | `examples/minimal-source` | 最小跨平台桥接示例：单个视口搭配 `Driven` 模式的 CPU 渐变源，支持 macOS、Windows 与 web |
 | `examples/vello-source` | 自带 CPU 矢量渲染器示例（基于 `vello_cpu`） |
@@ -368,6 +368,6 @@ NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo           # 输出指�
 - [开发路线图（docs/roadmap.md）](docs/roadmap.md)：战略方向（短期补强内置 DCC 底座、长期做强 BYOR 零拷贝宿主）与分阶段进度。
 - [Phase 1 实施计划（docs/design/phase-1-plan.md）](docs/design/phase-1-plan.md)：已完成的 Phase 1（v0.2）工作包实施规格。
 - [Stage 2 目标移交设计（docs/design/target-handoff.md）](docs/design/target-handoff.md)：Phase 2 宿主托管渲染目标架构设计。
-- [Web 零拷贝分析（docs/design/web-canvas.md）](docs/design/web-canvas.md)：Phase 3（上游联动）WebGPU 零拷贝呈现分析（Route C）。
+- [Web 零拷贝设计（docs/design/web-canvas.md）](docs/design/web-canvas.md)：Web 零拷贝呈现架构（Route C，已通过 NSH 0.9 `web.host` + Stage 2 目标落地）。
 - [基准测试报告（docs/design/render-integration-benchmark-results.md）](docs/design/render-integration-benchmark-results.md)：六栈集成基准测试结果与方法（[计划](docs/design/render-integration-benchmark.md)）。
 - [交互示例（examples/dcc-demo）](examples/dcc-demo)：查看完整的双视口 3D 场景与 UI 联动实现。

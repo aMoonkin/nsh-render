@@ -1,8 +1,8 @@
 # Host-owned render targets (stage 2)
 
-Status: **implemented** for macOS, Windows and the CPU backend (Phase 2,
-[roadmap](../roadmap.md) item 16). The host owns the target pool and a source
-renders into a target the host can show:
+Status: **implemented** for macOS, Windows, the CPU backend and the web
+(Phase 2, [roadmap](../roadmap.md) item 16). The host owns the target pool and
+a source renders into a target the host can show:
 
 - **macOS** — `MacTargetPool` hands out `IOSurface` slots from a generation
   pool; a CPU source maps one with `IOSurfaceLock` and writes the granted
@@ -25,6 +25,15 @@ renders into a target the host can show:
 - **`nsh-render-cpu`** — a CPU source writes `TargetHandle::CpuPixels`
   directly through `write_pixels_into_target`, rejecting an under-sized
   mapping or a source frame whose length is not exactly the granted extent.
+- **Web** — `WebTargetPool` backs one host-owned `<canvas>` registered by the
+  page's `nsh-render.surface` component. A GPU source receives
+  `TargetHandle::WebCanvas { surface_id }`, resolves it with
+  `nsh_render_web::canvas_for_surface` and presents through a `wgpu::Surface`
+  on the shared `GPUDevice` (4× MSAA resolve, `readbackBytes` 0,
+  `PresentMode::WebGpuCanvas`); a CPU source writes a reusable RGBA8 buffer
+  that the pool puts on a 2D canvas with one `putImageData`
+  (`PresentMode::Upload`). Without a canvas the presenter keeps the stage 1
+  `<Image>` + PNG `Blob` URL path.
 - **BYOR examples** — `minimal-source`, `vello-source` and `vulkan-source`
   render into `ViewBinding::targets` when the host attaches one, and keep the
   stage 1 `FrameOutlet` path otherwise. `vulkan-source` imports the host's
@@ -33,9 +42,10 @@ renders into a target the host can show:
   imported from the host's produced fence on Windows (submitting
   `TargetCompletion::fence`), from a generation-keyed import cache.
 
-Remaining for later phases: the Linux `Frame::DmaBuf` presenter (Phase 2), Web
-Route C over `GPUCanvasContext` (Phase 3, upstream), and removal of the stage 1
-source-owned compatibility path once migration completes (Phase 4).
+Remaining for later phases: the Linux `Frame::DmaBuf` presenter (Phase 2),
+Windows per-view visibility / per-window DPI (upstream), mobile presenters
+(Phase 4), and removal of the stage 1 source-owned compatibility path once
+migration completes (Phase 4).
 
 ## 1. Why
 
@@ -229,9 +239,20 @@ use it, and `examples/vulkan-source` exercises the shared-texture backing.
 `GPUCanvasContext::getCurrentTexture()` gives the texture the browser
 composites; the source renders into it and the browser presents at the next
 animation frame. There is no explicit fence to hand over — the queue's
-submission order is the completion. The web route is therefore the easiest if
-the canvas handle exists, and the research in `docs/design/web-canvas.md`
-lists that as the upstream requirement.
+submission order is the completion.
+
+The web pool implements this in `crates/nsh-render-web/src/targets/wasm.rs`:
+the page's `nsh-render.surface` component (`ts/web-host.js`) creates the
+`<canvas>` and reports its id, the presenter attaches a `WebTargetPool`, and a
+GPU source receives `TargetHandle::WebCanvas { surface_id }`. The source
+resolves the element with the public `nsh_render_web::canvas_for_surface`,
+configures a `wgpu::Surface` on the domain's shared device, renders with 4×
+MSAA resolved into the swap-chain texture and presents in place. Captures copy
+the swap-chain texture only when a command asks; normal frames encode no PNG.
+A CPU source instead writes `TargetHandle::CpuPixels` and the pool presents it
+with one `putImageData` (`PresentMode::Upload`). Without a `web.host` module the
+presenter falls back to the stage 1 `<Image>` + PNG `Blob` URL path. The full
+architecture is in [web-canvas.md](web-canvas.md).
 
 ## 4. Precedent in the codebase
 
@@ -290,8 +311,15 @@ only the `nsh-render-wgpu` adapter and the platform presenters changed.
    and a shared D3D12 texture plus a timeline semaphore imported from the
    host's produced fence on Windows (`TargetCompletion::fence`). All three
    keep the stage 1 path when no pool is attached.
-6. **Web — deferred (upstream).** Route C over `getCurrentTexture()` waits
-   for a wasm-addressable canvas handle.
+6. **Web — landed.** `WebTargetPool` attaches to the page's
+   `nsh-render.surface` canvas. A GPU source resolves
+   `TargetHandle::WebCanvas { surface_id }` with the public
+   `nsh_render_web::canvas_for_surface` and presents through a `wgpu::Surface`
+   on the domain's shared `GPUDevice` — 4× MSAA resolve, `readbackBytes` 0,
+   `PresentMode::WebGpuCanvas`, and captures only on demand. A CPU source
+   writes the pool's reusable RGBA8 buffer and the host presents it with one
+   `putImageData` (`PresentMode::Upload`). Without a `web.host` module the
+   presenter keeps the stage 1 `<Image>` + PNG `Blob` URL path.
 7. **Remove** the source-owned pool path once every presenter offers targets
    and third-party examples have migrated. That is a breaking change and gets
    its own release note (Phase 4).

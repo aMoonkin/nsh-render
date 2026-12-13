@@ -38,6 +38,7 @@ class Session:
         host_port, path = url.split("//", 1)[1].split("/", 1)
         host, port = host_port.split(":")
         self.sock = socket.create_connection((host, int(port)), timeout=30)
+        self.events = []
         key = base64.b64encode(os.urandom(16)).decode()
         self.sock.sendall(
             (
@@ -95,39 +96,117 @@ class Session:
             msg = json.loads(self.recv())
             if msg.get("id") == ident:
                 return msg.get("result", {})
+            if msg.get("method"):
+                self.events.append(msg)
 
 session = Session(page_target())
 session.call(1, "Page.enable")
+session.call(2, "Runtime.enable")
+session.call(3, "Log.enable")
+
+PROBE = """(() => {
+  const canvases = [...document.querySelectorAll("canvas")];
+  return {
+    text: document.body.innerText,
+    canvases: canvases.map((c) => {
+      let pixels = 0;
+      try {
+        pixels = c.toDataURL("image/png").length;
+      } catch (error) {
+        pixels = 0;
+      }
+      return { width: c.width, height: c.height, id: c.id, pixels };
+    }),
+  };
+})()"""
 
 deadline = time.time() + WAIT_SECONDS
 status = ""
 while time.time() < deadline:
     time.sleep(1.0)
-    result = session.call(2, "Runtime.evaluate", {
+    result = session.call(4, "Runtime.evaluate", {
         "expression": "document.body.innerText",
         "returnByValue": True,
     })
     status = result.get("result", {}).get("value") or ""
-    if "frames" in status and "WebGPU canvas" in status:
+    if "presented /" in status and "WebGPU canvas" in status:
         break
 
-shot = session.call(3, "Page.captureScreenshot", {"format": "png"})
+probe = session.call(5, "Runtime.evaluate", {
+    "expression": PROBE,
+    "returnByValue": True,
+}).get("result", {}).get("value") or {}
+text = probe.get("text") or status
+canvases = probe.get("canvases") or []
+
+shot = session.call(6, "Page.captureScreenshot", {"format": "png"})
 open(OUT, "wb").write(base64.b64decode(shot["data"]))
 
-lines = [line.strip() for line in status.splitlines()]
-frames = next((line for line in lines if "frames" in line), "")
+
+def console_error(event):
+    method = event.get("method")
+    params = event.get("params", {})
+    if method == "Runtime.exceptionThrown":
+        return params.get("exceptionDetails", {}).get("text") or "uncaught exception"
+    if method == "Log.entryAdded":
+        entry = params.get("entry", {})
+        if entry.get("level") != "error":
+            return None
+        # The dev server serves no favicon; a browser's automatic request for
+        # one is not an application error.
+        if "favicon" in (entry.get("url") or "") or "favicon" in (entry.get("text") or ""):
+            return None
+        return entry.get("text")
+    if method == "Runtime.consoleAPICalled" and params.get("type") == "error":
+        args = params.get("args", [])
+        return " ".join(
+            str(arg.get("value", arg.get("description", ""))) for arg in args
+        )
+    return None
+
+
+errors = [error for error in (console_error(e) for e in session.events) if error]
+if errors:
+    print(f"smoke-web: {len(errors)} console error(s)", file=sys.stderr)
+    for error in errors[:10]:
+        print(f"smoke-web:   {error}", file=sys.stderr)
+
+lines = [line.strip() for line in text.splitlines()]
+flat = " ".join(text.split())
+frames_line = next((line for line in lines if "presented /" in line), "")
 present = next((line for line in lines if line.startswith("Present ·")), "")
-mode = next((line for line in lines if line.startswith("Web ·")), "")
-print(f"smoke-web: {mode or status[:80]}")
+mode = frames_line or status[:80]
+frame_count = 0
+for token in frames_line.split():
+    if token.isdigit():
+        frame_count = int(token)
+        break
+print(f"smoke-web: {mode}")
 print(f"smoke-web: {present}")
-print(f"smoke-web: {frames}")
+print(
+    "smoke-web: canvases "
+    f"{[(c['width'], c['height'], c['pixels']) for c in canvases]}"
+)
+
 failed = []
-if not mode:
+if not frames_line:
     failed.append("no frame counter in the status panel")
-elif mode.split("·")[1].strip().startswith("0 "):
+elif frame_count <= 0:
     failed.append("the frame counter never moved")
 if "WebGPU canvas" not in present:
     failed.append("the presenter did not report a WebGPU canvas")
+if "readback 0 B" not in flat:
+    failed.append("the statistics did not report zero presentation readback")
+if "MSAA 4×" not in text:
+    failed.append("the granted target did not report 4× MSAA")
+if len(canvases) < 2:
+    failed.append(f"expected two viewport canvases, found {len(canvases)}")
+if any(c["width"] == 0 or c["height"] == 0 for c in canvases):
+    failed.append("a viewport canvas has a zero physical dimension")
+if any(c["pixels"] < 1000 for c in canvases):
+    failed.append("a viewport canvas holds no rendered pixels")
+if errors:
+    failed.append(f"{len(errors)} console error(s)")
 if failed:
     for why in failed:
         print(f"smoke-web: FAIL: {why}", file=sys.stderr)

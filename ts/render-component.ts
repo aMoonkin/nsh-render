@@ -25,6 +25,7 @@ import {
   type WheelEvent,
   Image,
   PanResponder,
+  View,
   cleanup,
   effect,
   nativeComponent,
@@ -77,7 +78,13 @@ export type FrameStats = {
   tickTimestamp: number;
   tickInterval: number;
   effectiveRate: number;
-  presentMode: "iosurface" | "sharedTexture" | "dmaBuf" | "readback" | "upload";
+  presentMode:
+    | "iosurface"
+    | "sharedTexture"
+    | "dmaBuf"
+    | "readback"
+    | "upload"
+    | "webgpuCanvas";
   generation: number;
   targetWidth: number;
   targetHeight: number;
@@ -260,6 +267,12 @@ type WebRenderHost = {
   ): void;
   resize(cssWidth: number, cssHeight: number, scale: number): void;
   setIntersecting(intersecting: boolean): void;
+  /**
+   * Resolves the page's `<canvas>` with `domId` and keeps it for `start`;
+   * returns whether the host will present into it. Called from
+   * `onSurfaceReady`, before `start`.
+   */
+  attachCanvas(domId: string): boolean;
   start(): void;
   dispose(): void;
 };
@@ -269,9 +282,37 @@ type WebRenderModule = {
   RenderHost: new (name: string) => WebRenderHost;
 };
 
+/** The props and events of the page's host-owned `<canvas>` component. */
+type RenderSurfaceProps = { surfaceId?: string };
+type RenderSurfaceEvents = {
+  /** The canvas is in the DOM; the host can resolve it by `domId`. */
+  surfaceReady: { domId: string };
+  /** The canvas entered or left the page's viewport. */
+  visibilityChange: { visible: boolean };
+};
+
 /**
- * The web component: one `<Image>` fed the presenter's PNG data URLs, with
- * the native viewport's props, events, ref commands and gestures.
+ * The page's render surface (`nsh-render.surface`).
+ *
+ * The page's `web.host` module registers this native component (see
+ * `ts/web-host.js`). Its factory creates a pristine `<canvas>` and emits
+ * `surfaceReady`, which is when the Rust host attaches the canvas and the
+ * source starts drawing into it. Without a `web.host`, the component never
+ * appears and the helper falls back to the stage 1 `<Image>`.
+ */
+const RenderSurface = nativeComponent<RenderSurfaceProps, RenderSurfaceEvents>(
+  "nsh-render.surface",
+  { props: ["surfaceId"], events: ["surfaceReady", "visibilityChange"] },
+);
+
+/** Each mounted viewport's surface id, unique within the page. */
+let nextSurfaceId = 1;
+
+/**
+ * The web component: one `<canvas>` the host draws into (stage 2), or an
+ * `<Image>` fed the presenter's PNG data URLs when no `web.host` provides a
+ * surface (stage 1). Both paths keep the native viewport's props, events,
+ * ref commands and gestures.
  *
  * The host class lives in the app's UI set, not in this module, so it is
  * resolved once per mount by the set's specifier; only a statically
@@ -284,9 +325,9 @@ function webComponent<P extends object, E extends object>(
 ): (props: NativeComponentProps<P & RenderHostProps, E & RenderHostEvents>) => JSX.Element {
   const ownProps = [...HOST_PROPS, ...(spec.props ?? [])] as string[];
   const ownEvents = [...HOST_EVENTS, ...(spec.events ?? [])] as string[];
-  // What `<Image>` does not receive: the component's own props and event
-  // handlers (the filtering `nativeComponent` applies), and the attributes
-  // this helper sets itself.
+  // What the outer view does not receive: the component's own props and
+  // event handlers (the filtering `nativeComponent` applies), and the
+  // attributes this helper sets itself.
   const handled = new Set<string>([
     ...ownProps,
     ...ownEvents.map(handlerName),
@@ -311,13 +352,31 @@ function webComponent<P extends object, E extends object>(
   return function WebViewport(props) {
     const source = props as unknown as Record<string, unknown>;
     const host = mountHost(name, spec.module);
+    const surfaceId = `nsh-render-${nextSurfaceId++}`;
 
     const frame = signal("");
     const measured = signal({ width: 0, height: 0 });
+    /** Whether the host attached the page's canvas (stage 2). */
+    const onCanvas = signal(false);
+    /** Whether the `<Image>` fallback is shown (no page canvas). */
+    const fallback = signal(false);
     let imageRef: ViewRef | undefined;
     let origin = { x: 0, y: 0 };
     let frameUrl: string | undefined;
     let disposed = false;
+    let started = false;
+    let startTimer: ReturnType<typeof setTimeout> | undefined;
+
+    /** Starts the source once, after the canvas attached or the fallback. */
+    const start = () => {
+      if (started) return;
+      started = true;
+      if (startTimer !== undefined) {
+        clearTimeout(startTimer);
+        startTimer = undefined;
+      }
+      host.start();
+    };
 
     /** The app's own handler for `name`, when it passed one. */
     const appHandler = (eventName: string, event: unknown) => {
@@ -344,6 +403,10 @@ function webComponent<P extends object, E extends object>(
     // realm has no IntersectionObserver, so visibility is polled here, on
     // layout and on window resizes.
     const reportIntersection = () => {
+      // On a page canvas the browser-native `IntersectionObserver` drives
+      // visibility (through `onVisibilityChange`); measuring would only
+      // fight it with a second, slower answer.
+      if (onCanvas()) return;
       const node = imageRef;
       if (!node) {
         host.setIntersecting(false);
@@ -561,9 +624,31 @@ function webComponent<P extends object, E extends object>(
     host.onEvent((eventName, data) => {
       if (!disposed) appHandler(handlerName(eventName), data);
     });
-    host.start();
+
+    // The page's `nsh-render.surface` component emitted `surfaceReady`: the
+    // canvas is in the DOM, so the host resolves it and the source will draw
+    // into it. Without a `web.host` the event never fires and the stage 1
+    // `<Image>` path takes over after the fallback delay.
+    const onSurfaceReady = ({ domId }: { domId: string }) => {
+      if (disposed) return;
+      const attached = host.attachCanvas(domId);
+      onCanvas.set(attached);
+      fallback.set(!attached);
+      start();
+    };
+    const onVisibilityChange = ({ visible }: { visible: boolean }) => {
+      if (!disposed && onCanvas()) host.setIntersecting(visible);
+    };
+    startTimer = setTimeout(() => {
+      if (!started) {
+        fallback.set(true);
+        start();
+      }
+    }, 120);
+
     cleanup(() => {
       disposed = true;
+      if (startTimer !== undefined) clearTimeout(startTimer);
       if (frameUrl) URL.revokeObjectURL(frameUrl);
       host.dispose();
     });
@@ -590,25 +675,21 @@ function webComponent<P extends object, E extends object>(
       else if (ref) (ref as unknown as { current?: NativeComponentRef }).current = shim;
     };
 
-    // The view props the component does not own go to `<Image>` as getters,
-    // so a dynamic one keeps updating without this helper reading it.
-    // `Image` is a host component value: calling it is the `<Image>` path,
-    // and the runtime reads these getters under its own render effect.
-    const imageProps: Record<string, unknown> = {};
+    // The view props the component does not own go to the outer `<View>` as
+    // getters, so a dynamic one keeps updating without this helper reading
+    // it. The canvas (or the `<Image>` fallback) is its child; the outer view
+    // owns every gesture and its ref measures the viewport.
+    const viewProps: Record<string, unknown> = {};
     for (const key of Object.keys(source)) {
       if (handled.has(key)) continue;
-      Object.defineProperty(imageProps, key, {
+      Object.defineProperty(viewProps, key, {
         enumerable: true,
         get: () => source[key],
       });
     }
-    Object.assign(imageProps, pan.panHandlers);
-    imageProps.ref = (node: ViewRef) => attachRef(node);
-    Object.defineProperty(imageProps, "src", {
-      enumerable: true,
-      get: () => frame(),
-    });
-    imageProps.onLayout = (e: { bounds: Bounds }) => {
+    Object.assign(viewProps, pan.panHandlers);
+    viewProps.ref = (node: ViewRef) => attachRef(node);
+    viewProps.onLayout = (e: { bounds: Bounds }) => {
       measured.set(e.bounds.size);
       reportIntersection();
       appHandler("onLayout", e);
@@ -616,15 +697,15 @@ function webComponent<P extends object, E extends object>(
     // A pointer that enters or leaves reports the transition; a move is a
     // hover sample when no button is down, and the pan responder owns the
     // primary button's drag so its deltas are not sent twice.
-    imageProps.onMouseEnter = (e: MouseEvent) => {
+    viewProps.onMouseEnter = (e: MouseEvent) => {
       appHandler("onMouseEnter", e);
       pointer("enter", e.position, mousePayload(e));
     };
-    imageProps.onMouseLeave = (e: MouseEvent) => {
+    viewProps.onMouseLeave = (e: MouseEvent) => {
       appHandler("onMouseLeave", e);
       pointer("leave", e.position, mousePayload(e));
     };
-    imageProps.onMouseMove = (e: MouseEvent) => {
+    viewProps.onMouseMove = (e: MouseEvent) => {
       appHandler("onMouseMove", e);
       if (panning) return;
       const pressed = e.pressedButton;
@@ -635,7 +716,7 @@ function webComponent<P extends object, E extends object>(
       }
       pointer("move", e.position, mousePayload(e));
     };
-    imageProps.onMouseUp = (e: MouseEvent) => {
+    viewProps.onMouseUp = (e: MouseEvent) => {
       appHandler("onMouseUp", e);
       const button = e.button;
       if (!button) return;
@@ -648,7 +729,7 @@ function webComponent<P extends object, E extends object>(
       held.delete(button);
       pointer("up", e.position, { button, ...mousePayload(e) });
     };
-    imageProps.onWheel = (e: WheelEvent) => {
+    viewProps.onWheel = (e: WheelEvent) => {
       appHandler("onWheel", e);
       // As the platform's own wheel zoom scales deltas: a line is about
       // 33 points, precise deltas are points already. The precise flag and
@@ -663,7 +744,7 @@ function webComponent<P extends object, E extends object>(
         e.modifiers,
       );
     };
-    imageProps.onKeyDown = (e: KeyEvent) => {
+    viewProps.onKeyDown = (e: KeyEvent) => {
       appHandler("onKeyDown", e);
       rememberModifiers(e.modifiers);
       host.command("key", {
@@ -672,7 +753,7 @@ function webComponent<P extends object, E extends object>(
         modifiers: e.modifiers,
       });
     };
-    imageProps.onKeyUp = (e: KeyEvent) => {
+    viewProps.onKeyUp = (e: KeyEvent) => {
       appHandler("onKeyUp", e);
       rememberModifiers(e.modifiers);
       host.command("key", {
@@ -684,13 +765,13 @@ function webComponent<P extends object, E extends object>(
     // Printable text and an input method's composition travel as `text`, so
     // an application draws the characters the keyboard produced rather than
     // reconstructing them from key codes.
-    imageProps.onKeyPress = (e: { key: string }) => {
+    viewProps.onKeyPress = (e: { key: string }) => {
       appHandler("onKeyPress", e);
       if (typeof e.key === "string" && e.key.length === 1) {
         host.command("text", { text: e.key, composition: "commit" });
       }
     };
-    imageProps.onCompositionChange = (e: { composing: boolean; text: string }) => {
+    viewProps.onCompositionChange = (e: { composing: boolean; text: string }) => {
       appHandler("onCompositionChange", e);
       if (e.composing) {
         host.command("text", {
@@ -705,15 +786,15 @@ function webComponent<P extends object, E extends object>(
         host.command("text", { text: "", composition: "cancel" });
       }
     };
-    imageProps.onFocus = () => {
+    viewProps.onFocus = () => {
       appHandler("onFocus", undefined);
       host.command("focus", { focused: true });
     };
-    imageProps.onBlur = () => {
+    viewProps.onBlur = () => {
       appHandler("onBlur", undefined);
       host.command("focus", { focused: false });
     };
-    imageProps.onPinch = (e: PinchEvent) => {
+    viewProps.onPinch = (e: PinchEvent) => {
       appHandler("onPinch", e);
       host.command("pinch", {
         phase: e.phase,
@@ -724,7 +805,36 @@ function webComponent<P extends object, E extends object>(
         modifiers: e.modifiers,
       });
     };
-    return Image(imageProps as ImageProps);
+
+    // Stage 1 fallback: the presenter's PNG frames through a `Blob` URL. The
+    // previous URL is revoked as it is replaced, and the image is only
+    // mounted when no page canvas was attached.
+    const imageProps: Record<string, unknown> = {};
+    for (const key of Object.keys(source)) {
+      if (handled.has(key) || key === "style") continue;
+      Object.defineProperty(imageProps, key, {
+        enumerable: true,
+        get: () => source[key],
+      });
+    }
+    Object.defineProperty(imageProps, "src", {
+      enumerable: true,
+      get: () => frame(),
+    });
+    imageProps.style = { flex: 1, objectFit: "cover" };
+
+    viewProps.children = fallback()
+      ? Image(imageProps as ImageProps)
+      : // The native component's host view has no intrinsic size: its
+        // `<canvas>` is absolutely positioned. `flex: 1` makes it fill the
+        // outer view, so the canvas gets the viewport's real box.
+        RenderSurface({
+          surfaceId,
+          style: { flex: 1 },
+          onSurfaceReady,
+          onVisibilityChange,
+        });
+    return View(viewProps as unknown as Parameters<typeof View>[0]);
   };
 }
 

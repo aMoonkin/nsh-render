@@ -29,6 +29,7 @@ use nsh_render_core::{
     EventSink, JsonValue, RenderError, RenderEvent, RenderInput, RenderUpdate, Renderer,
     protocol::{CaptureCommand, codes, commands},
 };
+use wasm_bindgen::JsCast;
 
 use crate::presenter::{PresentedFrame, WebPresenter, WebSurface};
 
@@ -162,6 +163,10 @@ pub struct RenderHost {
     /// Whether the element intersects the page, as the helper last
     /// reported it.
     intersecting: bool,
+    /// The page's `<canvas>` for this viewport, attached before `start`.
+    /// Present, the source draws into the canvas instead of handing the
+    /// presenter PNG frames.
+    canvas: Option<web_sys::HtmlCanvasElement>,
     /// Whether `start` already ran.
     started: bool,
 }
@@ -189,6 +194,7 @@ impl RenderHost {
             scale: None,
             render_scale: None,
             intersecting: true,
+            canvas: None,
             started: false,
         })
     }
@@ -203,6 +209,32 @@ impl RenderHost {
     /// source's sink reports, the payload the native hosts emit.
     pub fn on_event(&mut self, #[args(name, data)] callback: Callback<(String, JsonValue)>) {
         self.on_event = Some(callback);
+    }
+
+    /// Resolves the page's `<canvas>` with id `dom_id` and keeps it for
+    /// `start`.
+    ///
+    /// The page's host registers an `nsh-render.surface` component whose
+    /// factory creates the canvas and emits `surfaceReady` with its id once
+    /// it is in the DOM; the helper calls this before `start`, so the source
+    /// attaches with the canvas as its stage 2 target. `false` when `start`
+    /// already ran or the element is missing (the helper then keeps the
+    /// stage 1 `<Image>` presentation).
+    pub fn attach_canvas(&mut self, dom_id: String) -> bool {
+        if self.started {
+            return false;
+        }
+        let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+            return false;
+        };
+        let Some(element) = document.get_element_by_id(&dom_id) else {
+            return false;
+        };
+        let Ok(canvas) = element.dyn_into::<web_sys::HtmlCanvasElement>() else {
+            return false;
+        };
+        self.canvas = Some(canvas);
+        true
     }
 
     /// Starts the view: builds the presenter, applies the reported view
@@ -236,7 +268,7 @@ impl RenderHost {
                 format!("the pre-start render queue dropped {dropped} message(s)"),
             )));
         }
-        let presenter = WebPresenter::new(surface, events);
+        let presenter = WebPresenter::new(surface, events, self.canvas.clone());
         if let Some(scale) = self.scale {
             presenter.set_scale_factor(scale);
         }

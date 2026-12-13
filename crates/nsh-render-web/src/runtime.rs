@@ -28,7 +28,8 @@ use std::{
 
 use nsh_render_core::{
     DEFAULT_UPDATE_CAPACITY, EventSink, Frame, FrameOutlet, JsonValue, PhysicalSize, RenderError,
-    RenderEvent, RenderFrame, RenderStats, RenderUpdate, SourceCapabilities, UpdateQueue,
+    RenderEvent, RenderFrame, RenderStats, RenderUpdate, SourceCapabilities, TargetCompletion,
+    TargetHandle, Targets, UpdateQueue,
     protocol::{codes, events},
 };
 use nsh_render_runtime::{Runtime, ViewHandle};
@@ -39,8 +40,10 @@ use nsh_render_scene::{
 use nsh_render_scene_wgpu::SceneRenderer;
 use serde_json::json;
 
+use crate::canvas_surface::{CanvasSurface, arm_capture, record_capture_copy};
 use crate::options::WebOptions;
 use crate::recovery::{AttemptOutcome, DeviceState, readback_is_current};
+use crate::targets::take_captures;
 
 /// The offscreen target's format: RGBA8 bytes, exactly what `RenderFrame`
 /// and the PNG encoder carry. Browsers display the PNG as sRGB, as the
@@ -70,9 +73,10 @@ pub trait WebScene: Scene {
 /// wraps any [`Scene`] in it so an application registers the same scene on
 /// macOS, Windows and the web without an `#[cfg]`.
 ///
-/// The web has no scene clock, so [`WebScene::advance`] does nothing; a
-/// scene that animates on the native targets measures the delta itself in
-/// `Scene::frame`, where the web path also reaches it.
+/// The web has no scene clock, so [`WebScene::advance`] forwards the driven
+/// clock's delta to [`Scene::advance`]; a scene that measures the delta
+/// itself in `Scene::frame` leaves that hook at its default no-op and is
+/// driven the same way on both.
 pub struct PlainWebScene<S>(S);
 
 impl<S> PlainWebScene<S> {
@@ -105,13 +109,26 @@ impl<S: Scene> Scene for PlainWebScene<S> {
     }
 }
 
-impl<S: Scene> WebScene for PlainWebScene<S> {}
+impl<S: Scene> WebScene for PlainWebScene<S> {
+    fn advance(&mut self, dt: f32) {
+        // The scene's own hook: a scene that animates on the native
+        // targets measures its delta in `Scene::frame`, or implements
+        // `Scene::advance` and lets the web clock call it here.
+        Scene::advance(&mut self.0, dt);
+    }
+}
 
 /// One acquired device set, stored while it is the current generation.
+///
+/// The instance and adapter stay alongside the device: a viewport configures
+/// its own `wgpu::Surface` over the host's canvas from the same instance,
+/// while every viewport shares this one device and queue.
 struct WebDevice {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    adapter: wgpu::AdapterInfo,
+    adapter_info: wgpu::AdapterInfo,
 }
 
 /// One runtime's device phase: the GPU handles stay behind the mutex, and
@@ -183,10 +200,44 @@ impl<S> WebSceneRuntime<S> {
         self.inner.adapter().map(|info| info.name)
     }
 
-    /// What this runtime can deliver for a view on the web: CPU readback
-    /// frames, the portable declaration.
+    /// What this runtime can deliver for a view on the web: a host-owned
+    /// WebGPU canvas when the presenter attached one, with the stage 1 CPU
+    /// readback as the fallback when it did not.
     pub fn capabilities(&self) -> SourceCapabilities {
-        SourceCapabilities::readback()
+        SourceCapabilities::webgpu_canvas()
+    }
+}
+
+impl<S: WebScene + Send + 'static> WebSceneRuntime<S> {
+    /// Spawns one view's worker, optionally attached to the host's target
+    /// pool.
+    fn spawn_view(
+        &self,
+        scene: S,
+        outlet: FrameOutlet,
+        events: EventSink,
+        targets: Option<Arc<dyn Targets>>,
+    ) -> WebHandle<S> {
+        let view = Arc::new(WebView {
+            shared: WebViewShared {
+                control: ViewControl::new(),
+                shutdown: AtomicBool::new(false),
+                dirty: AtomicBool::new(true),
+                updates: Mutex::new(UpdateQueue::new(UPDATE_CAPACITY)),
+                coalesced: AtomicU64::new(0),
+                overloaded: AtomicBool::new(false),
+                events: events.clone(),
+                targets,
+            },
+            worker: Mutex::new(WorkerState::new(scene, outlet, self.inner.options)),
+        });
+        self.inner.register(&view);
+        self.inner.ensure_started();
+        self.inner.greet(&view);
+        WebHandle {
+            view,
+            domain: self.inner.clone(),
+        }
     }
 }
 
@@ -256,7 +307,7 @@ struct WebDomain<S> {
 impl<S> WebDomain<S> {
     fn adapter(&self) -> Option<wgpu::AdapterInfo> {
         match &*self.lock_state() {
-            DeviceState::Ready { device, .. } => Some(device.adapter.clone()),
+            DeviceState::Ready { device, .. } => Some(device.adapter_info.clone()),
             _ => None,
         }
     }
@@ -326,6 +377,13 @@ impl<S> WebDomain<S> {
             (view.shared.events)(event.clone());
         }
     }
+
+    /// Whether any live view draws into a host-owned canvas.
+    fn presents_to_canvas(&self) -> bool {
+        self.live_views()
+            .iter()
+            .any(|view| view.shared.targets.is_some())
+    }
 }
 
 impl<S: 'static> WebDomain<S> {
@@ -339,20 +397,26 @@ impl<S: 'static> WebDomain<S> {
         let domain = self.clone();
         wasm_bindgen_futures::spawn_local(async move {
             match create_device().await {
-                Ok((device, queue, adapter)) => {
+                Ok((instance, adapter, device, queue)) => {
                     // Another path may have installed a device (or started a
                     // recovery) while this request was in flight: its device
                     // is the truth, not this late answer.
                     if !matches!(*domain.lock_state(), DeviceState::Requesting) {
                         return;
                     }
-                    let backend = adapter.backend.to_str().to_owned();
-                    let name = adapter.name.clone();
-                    let generation = domain.install(device, queue, adapter);
+                    let backend = adapter.get_info().backend.to_str().to_owned();
+                    let name = adapter.get_info().name;
+                    let generation = domain.install(instance, adapter, device, queue);
                     domain.wake_all();
                     domain.broadcast(RenderEvent::Business {
                         name: events::DEVICE_READY.into(),
-                        data: device_ready_json(domain.id, &backend, &name, generation),
+                        data: device_ready_json(
+                            domain.id,
+                            &backend,
+                            &name,
+                            generation,
+                            domain.presents_to_canvas(),
+                        ),
                     });
                 }
                 Err(error) => {
@@ -373,8 +437,8 @@ impl<S: 'static> WebDomain<S> {
         }
         *self.lock_state() = DeviceState::Requesting;
         match create_device().await {
-            Ok((device, queue, adapter)) => {
-                self.install(device, queue, adapter);
+            Ok((instance, adapter, device, queue)) => {
+                self.install(instance, adapter, device, queue);
                 Ok(())
             }
             Err(error) => {
@@ -389,17 +453,21 @@ impl<S: 'static> WebDomain<S> {
     /// published, so a loss right after acquisition is never missed.
     fn install(
         self: &Arc<Self>,
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
         device: wgpu::Device,
         queue: wgpu::Queue,
-        adapter: wgpu::AdapterInfo,
     ) -> u64 {
         let generation = self.next_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.install_loss_callback(&device, generation);
+        let adapter_info = adapter.get_info();
         *self.lock_state() = DeviceState::Ready {
             device: WebDevice {
+                instance,
+                adapter,
                 device,
                 queue,
-                adapter,
+                adapter_info,
             },
             generation,
         };
@@ -481,14 +549,14 @@ impl<S: 'static> WebDomain<S> {
                     return;
                 }
                 match create_device().await {
-                    Ok((device, queue, adapter)) => {
+                    Ok((instance, adapter, device, queue)) => {
                         // The episode may have ended (a newer device, or the
                         // runtime was shut down) while the request ran: a
                         // late device must not replace it.
                         if !domain.lock_state().is_recovering(generation) {
                             return;
                         }
-                        let installed = domain.install(device, queue, adapter);
+                        let installed = domain.install(instance, adapter, device, queue);
                         domain.wake_all();
                         domain.broadcast(RenderEvent::Business {
                             name: events::DEVICE_RECOVERED.into(),
@@ -524,14 +592,21 @@ impl<S: 'static> WebDomain<S> {
 }
 
 /// The `deviceReady` payload shared by the lazy and awaited constructors.
-fn device_ready_json(domain_id: u64, backend: &str, adapter: &str, generation: u64) -> JsonValue {
+fn device_ready_json(
+    domain_id: u64,
+    backend: &str,
+    adapter: &str,
+    generation: u64,
+    zero_copy: bool,
+) -> JsonValue {
     json!({
         "domainId": domain_id,
         "backend": backend,
         "adapter": adapter,
         "generation": generation,
-        // WebGPU presents through a CPU readback on this host.
-        "zeroCopy": false,
+        // A canvas-attached viewport presents through WebGPU directly; one
+        // without a host canvas presents the stage 1 readback.
+        "zeroCopy": zero_copy,
     })
 }
 
@@ -547,7 +622,8 @@ fn device_recovered_json(generation: u64, attempts: u32, cause: &'static str) ->
 
 /// Requests one WebGPU adapter and device, rejecting a software adapter the
 /// way the awaited constructor always has.
-async fn create_device() -> Result<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo), RenderError> {
+async fn create_device()
+-> Result<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue), RenderError> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::BROWSER_WEBGPU,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -574,7 +650,7 @@ async fn create_device() -> Result<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo
         .map_err(|error| {
             RenderError::unavailable(format!("cannot create a WebGPU device: {error}"))
         })?;
-    Ok((device, queue, info))
+    Ok((instance, adapter, device, queue))
 }
 
 /// Waits `duration` on the browser's timers, so recovery backoff never
@@ -690,6 +766,10 @@ struct WebViewShared {
     /// Whether the current queue-full episode already reported its error.
     overloaded: AtomicBool,
     events: EventSink,
+    /// Stage 2: the host's own target pool, when the presenter attached a
+    /// canvas. Present, the worker draws straight into the host's canvas
+    /// instead of rendering offscreen and reading the frame back.
+    targets: Option<Arc<dyn Targets>>,
 }
 
 /// One spawned view: the shared state and the worker state beside it.
@@ -831,6 +911,10 @@ struct WorkerState<S> {
     /// has a device.
     device: Option<wgpu::Device>,
     queue: Option<wgpu::Queue>,
+    /// The domain's instance and adapter, kept for the viewport's own canvas
+    /// surface (created from the same instance the device came from).
+    instance: Option<wgpu::Instance>,
+    adapter: Option<wgpu::Adapter>,
     /// The construction options: the frame-pool depth this worker builds
     /// and reports.
     options: WebOptions,
@@ -855,6 +939,14 @@ struct WorkerState<S> {
     pending_readbacks: Vec<WebPendingReadback>,
     /// The token the next pick copy uses.
     next_readback_token: u64,
+    /// Stage 2: the canvas surface this worker draws into, cached per device
+    /// generation and extent.
+    canvas: Option<CanvasSurface>,
+    /// The format the cached canvas surface was configured with; a change
+    /// rebuilds the scene renderer.
+    canvas_format: Option<wgpu::TextureFormat>,
+    /// Whether this worker already reported the canvas's granted target.
+    reported_target: bool,
     stats: RenderStats,
     window: DiagnosticWindow,
 }
@@ -866,6 +958,8 @@ impl<S: WebScene> WorkerState<S> {
             outlet,
             device: None,
             queue: None,
+            instance: None,
+            adapter: None,
             options,
             generation: 0,
             renderer: None,
@@ -879,6 +973,9 @@ impl<S: WebScene> WorkerState<S> {
             pending_picks: Vec::new(),
             pending_readbacks: Vec::new(),
             next_readback_token: 1,
+            canvas: None,
+            canvas_format: None,
+            reported_target: false,
             stats: RenderStats {
                 present_mode: nsh_render_core::PresentMode::Readback,
                 generation: 0,
@@ -898,18 +995,26 @@ impl<S: WebScene> WorkerState<S> {
     /// generation on the outlet, so a frame from the dead device can never
     /// reach the presenter.
     fn sync_device(&mut self, domain: &WebDomain<S>) -> bool {
-        let (device, queue, generation) = {
+        let (instance, adapter, device, queue, generation) = {
             let state = domain.lock_state();
             match &*state {
                 DeviceState::Ready { device, generation }
                     if *generation != self.generation || self.device.is_none() =>
                 {
-                    (device.device.clone(), device.queue.clone(), *generation)
+                    (
+                        device.instance.clone(),
+                        device.adapter.clone(),
+                        device.device.clone(),
+                        device.queue.clone(),
+                        *generation,
+                    )
                 }
                 DeviceState::Ready { .. } => return true,
                 _ => return false,
             }
         };
+        self.instance = Some(instance);
+        self.adapter = Some(adapter);
         self.device = Some(device);
         self.queue = Some(queue);
         self.generation = generation;
@@ -923,6 +1028,11 @@ impl<S: WebScene> WorkerState<S> {
         self.pick_staging.clear();
         self.pending_picks.clear();
         self.pending_readbacks.clear();
+        // A surface configured on the old device is rebuilt on the new one
+        // from the still-registered canvas.
+        self.canvas = None;
+        self.canvas_format = None;
+        self.reported_target = false;
         self.outlet.set_generation(generation);
         self.stats.generation = generation;
         true
@@ -989,6 +1099,12 @@ impl<S: WebScene> WorkerState<S> {
                 return;
             }
         }
+        // Stage 2: a host-owned canvas target. The presenter attached it
+        // before the source started, so it is this view's presentation path.
+        if let Some(targets) = shared.targets.clone() {
+            self.render_canvas(shared, domain, view_weak, now, &targets);
+            return;
+        }
         if self.slots.iter().filter(|slot| slot.in_flight).count() >= self.options.slots() {
             // Every slot is mapped: the frame is owed and retried on the
             // next tick, so a slow display side defers frames instead of
@@ -1012,7 +1128,7 @@ impl<S: WebScene> WorkerState<S> {
         let dt = self
             .last_render_now
             .map_or(0.0, |last| ((now - last) as f32).min(0.1));
-        self.scene.advance(dt);
+        WebScene::advance(&mut self.scene, dt);
         let view = View::new(size, scale);
         let mut frame = DrawFrame::new();
         // The frame assigns the pick ids, from this view's own counter.
@@ -1025,8 +1141,9 @@ impl<S: WebScene> WorkerState<S> {
         self.next_pick_id += frame.picks().len() as u64;
         self.drain_events(shared);
         self.ensure_target(&device, size);
-        if self.renderer_generation != self.generation || self.renderer.is_none() {
-            self.renderer = Some(SceneRenderer::new(&device, TARGET_FORMAT, 1));
+        if self.renderer_generation != self.generation {
+            // A device rebuild invalidates the renderer's resources.
+            self.renderer = None;
             self.renderer_generation = self.generation;
         }
         let Some(slot_index) = self.slots.iter().position(|slot| !slot.in_flight) else {
@@ -1039,168 +1156,49 @@ impl<S: WebScene> WorkerState<S> {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("nsh-render web frame"),
         });
-        let renderer = self.renderer.as_mut().expect("created above");
-        let (_, target_view, _) = self.target.as_ref().expect("created above");
-        renderer.render(
-            &device,
-            &queue,
-            &mut encoder,
-            target_view,
-            None,
-            size,
-            &frame,
-        );
+        {
+            let Some((_, target_view, _)) = self.target.as_ref() else {
+                // `ensure_target` guarantees both; returning keeps the frame
+                // owed and drops the unsubmitted encoder.
+                self.stats.skipped_busy += 1;
+                return;
+            };
+            let renderer = self
+                .renderer
+                .get_or_insert_with(|| SceneRenderer::new(&device, TARGET_FORMAT, 1));
+            renderer.render(
+                &device,
+                &queue,
+                &mut encoder,
+                target_view,
+                None,
+                size,
+                &frame,
+            );
+        }
         // The id pass and every auxiliary channel the picks requested are in
         // the encoder now. Copy each requested texel into a pooled staging
         // buffer in the same submission, then map it once the frame is
         // submitted; the answer arrives on the browser's map callback.
-        let mut immediate: Vec<PickResult> = Vec::new();
-        let mut new_readbacks: Vec<WebPendingReadback> = Vec::new();
-        let mut issued: Vec<WebPendingPick> = Vec::new();
-        if !frame.picks().is_empty() {
-            let generation = self.generation;
-            let mut next_token = self.next_readback_token;
-            let id_target = renderer.id_target();
-            let depth_target = renderer.pick_depth_target();
-            let normal_target = renderer.normal_target();
-            let uv_target = renderer.uv_target();
-            for pick in frame.picks() {
-                if let PickKind::Box { min, max } = pick.kind {
-                    let Some(rect) = rect_for_pick_box(size, scale, min, max) else {
-                        immediate.push(PickResult::for_pick(pick));
-                        continue;
-                    };
-                    let Some(id_target) = id_target else {
-                        immediate.push(PickResult::for_pick(pick));
-                        continue;
-                    };
-                    let token = next_token;
-                    next_token += 1;
-                    if let Some((buffer, padded_bytes_per_row)) = record_pick_copy(
-                        &mut encoder,
-                        &device,
-                        &mut self.pick_staging,
-                        id_target,
-                        rect.origin,
-                        rect.size,
-                        4,
-                    ) {
-                        new_readbacks.push(WebPendingReadback {
-                            token,
-                            pick: pick.id,
-                            channel: PickChannel::Box,
-                            generation,
-                            buffer,
-                            size: rect.size,
-                            padded_bytes_per_row,
-                            bytes_per_texel: 4,
-                        });
-                        issued.push(WebPendingPick {
-                            pick: *pick,
-                            generation,
-                            outstanding: 1,
-                            surface: None,
-                            draws: Vec::new(),
-                            depth: None,
-                            normal: None,
-                            uv: None,
-                        });
-                    } else {
-                        immediate.push(PickResult::for_pick(pick));
-                    }
-                    continue;
-                }
-
-                let Some(origin) = texel_for_pick(size, scale, pick.position) else {
-                    immediate.push(PickResult::for_pick(pick));
-                    continue;
-                };
-                if !pick.channels.any() {
-                    immediate.push(PickResult::for_pick(pick));
-                    continue;
-                }
-                let Some(id_target) = id_target else {
-                    immediate.push(PickResult::for_pick(pick));
-                    continue;
-                };
-                let texel = PhysicalSize::new(1, 1);
-                let mut pending = WebPendingPick {
-                    pick: *pick,
-                    generation,
-                    outstanding: 0,
-                    surface: None,
-                    draws: Vec::new(),
-                    depth: None,
-                    normal: None,
-                    uv: None,
-                };
-                // The id texel gates the auxiliary channels and answers the
-                // id channel.
-                macro_rules! copy_pick {
-                    ($channel:expr, $texture:expr) => {{
-                        let token = next_token;
-                        next_token += 1;
-                        let bytes_per_texel = if $channel == PickChannel::Uv { 8 } else { 4 };
-                        if let Some((staging, padded_bytes_per_row)) = record_pick_copy(
-                            &mut encoder,
-                            &device,
-                            &mut self.pick_staging,
-                            $texture,
-                            origin,
-                            texel,
-                            bytes_per_texel,
-                        ) {
-                            new_readbacks.push(WebPendingReadback {
-                                token,
-                                pick: pick.id,
-                                channel: $channel,
-                                generation,
-                                buffer: staging,
-                                size: texel,
-                                padded_bytes_per_row,
-                                bytes_per_texel,
-                            });
-                            pending.outstanding += 1;
-                        }
-                    }};
-                }
-                copy_pick!(PickChannel::Id, id_target);
-                if pick.channels.depth
-                    && let Some(texture) = depth_target
-                {
-                    copy_pick!(PickChannel::Depth, texture);
-                }
-                if pick.channels.normal
-                    && let Some(texture) = normal_target
-                {
-                    copy_pick!(PickChannel::Normal, texture);
-                }
-                if pick.channels.uv
-                    && let Some(texture) = uv_target
-                {
-                    copy_pick!(PickChannel::Uv, texture);
-                }
-                if pending.outstanding == 0 {
-                    immediate.push(PickResult::for_pick(pick));
-                } else {
-                    issued.push(pending);
-                }
-            }
-            self.next_readback_token = next_token;
-        }
-        let slot = &mut self.slots[slot_index];
+        let (immediate, new_readbacks) =
+            self.record_picks(&mut encoder, &device, &frame, size, scale);
+        let padded_bytes_per_row = self.slots[slot_index].padded_bytes_per_row;
+        let Some((target_texture, _, _)) = self.target.as_ref() else {
+            self.stats.skipped_busy += 1;
+            return;
+        };
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.target.as_ref().expect("created above").0,
+                texture: target_texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &slot.buffer,
+                buffer: &self.slots[slot_index].buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(slot.padded_bytes_per_row),
+                    bytes_per_row: Some(padded_bytes_per_row),
                     rows_per_image: Some(size.height),
                 },
             },
@@ -1213,27 +1211,7 @@ impl<S: WebScene> WorkerState<S> {
         queue.submit([encoder.finish()]);
         // The copies are on the queue: a buffer may only be mapped after the
         // submission that uses it, so every pick buffer is registered here.
-        for readback in new_readbacks {
-            let token = readback.token;
-            let generation = readback.generation;
-            let pick_view = view_weak.clone();
-            let domain = DomainHandle(Arc::downgrade(domain));
-            readback
-                .buffer
-                .slice(..)
-                .map_async(wgpu::MapMode::Read, move |result| {
-                    let Some(view) = pick_view.upgrade() else {
-                        return;
-                    };
-                    let Some(domain) = domain.upgrade() else {
-                        return;
-                    };
-                    let mut worker = view.worker.lock().unwrap_or_else(|e| e.into_inner());
-                    worker.complete_pick_readback(&view.shared, &domain, token, generation, result);
-                });
-            self.pending_readbacks.push(readback);
-        }
-        self.pending_picks.extend(issued);
+        self.arm_pick_readbacks(new_readbacks, &view_weak, domain);
         let submitted_ms = now_ms();
         self.window.encode.record(submitted_ms - encode_start);
         self.stats.submitted += 1;
@@ -1242,11 +1220,10 @@ impl<S: WebScene> WorkerState<S> {
         self.stats.target = size;
         let texel = u64::from(TARGET_FORMAT.block_copy_size(None).unwrap_or(4).max(1));
         self.stats.target_bytes = u64::from(size.width) * u64::from(size.height) * texel;
-        self.stats.readback_bytes = u64::from(slot.padded_bytes_per_row) * u64::from(size.height);
+        self.stats.readback_bytes = u64::from(padded_bytes_per_row) * u64::from(size.height);
         self.last_render_now = Some(now);
-        slot.in_flight = true;
-        let buffer = slot.buffer.clone();
-        let padded_bytes_per_row = slot.padded_bytes_per_row;
+        self.slots[slot_index].in_flight = true;
+        let buffer = self.slots[slot_index].buffer.clone();
         let slots_generation = self.slots_generation;
         let device_generation = self.generation;
         if !immediate.is_empty() {
@@ -1283,6 +1260,435 @@ impl<S: WebScene> WorkerState<S> {
                     result,
                 );
             });
+    }
+
+    /// Draws one frame straight into the host's `<canvas>` surface.
+    ///
+    /// The pool's granted extent is the authority: its resize landed before
+    /// the source's, so the size read here is the one the canvas shows. The
+    /// frame renders through the domain's shared device and queue into this
+    /// viewport's own surface, presents in place, and reports
+    /// `readbackBytes = 0`.
+    fn render_canvas(
+        &mut self,
+        shared: &WebViewShared,
+        domain: &Arc<WebDomain<S>>,
+        view_weak: Weak<WebView<S>>,
+        now: f64,
+        targets: &Arc<dyn Targets>,
+    ) {
+        let Some(mut target) = targets.acquire() else {
+            // The host is rebuilding its extent: the frame stays owed.
+            self.stats.skipped_busy += 1;
+            return;
+        };
+        let size = target.size();
+        if size.is_empty() {
+            drop(target);
+            self.stats.skipped_invisible += 1;
+            return;
+        }
+        let surface_id = match target.handle() {
+            TargetHandle::WebCanvas { surface_id } => Some(surface_id),
+            _ => None,
+        };
+        let Some(surface_id) = surface_id else {
+            // A pool of another backing cannot carry the GPU frame; return
+            // the target and leave the frame owed.
+            drop(target);
+            self.stats.skipped_busy += 1;
+            return;
+        };
+        let (Some(instance), Some(adapter), Some(device), Some(queue)) = (
+            self.instance.clone(),
+            self.adapter.clone(),
+            self.device.clone(),
+            self.queue.clone(),
+        ) else {
+            drop(target);
+            return;
+        };
+        shared.dirty.store(false, Ordering::Release);
+        let scale = shared.control.scale_factor();
+        let dt = self
+            .last_render_now
+            .map_or(0.0, |last| ((now - last) as f32).min(0.1));
+        WebScene::advance(&mut self.scene, dt);
+        let view = View::new(size, scale);
+        let mut frame = DrawFrame::new();
+        frame.seed_pick_ids(self.next_pick_id);
+        if let Err(error) = self.scene.frame(&view, &mut frame) {
+            (shared.events)(RenderEvent::Error(error));
+            shared.dirty.store(true, Ordering::Release);
+            drop(target);
+            return;
+        }
+        self.next_pick_id += frame.picks().len() as u64;
+        self.drain_events(shared);
+        // Configure the surface once, then reconfigure it in place when the
+        // extent moves; a device change dropped it in `sync_device`.
+        let rebuild = self.canvas.is_none();
+        if rebuild {
+            match CanvasSurface::new(
+                &instance,
+                &adapter,
+                &device,
+                surface_id,
+                size,
+                targets.description().alpha,
+            ) {
+                Ok(canvas) => self.canvas = Some(canvas),
+                Err(error) => {
+                    (shared.events)(RenderEvent::Error(error));
+                    self.stats.skipped_busy += 1;
+                    shared.dirty.store(true, Ordering::Release);
+                    drop(target);
+                    return;
+                }
+            }
+        } else if let Some(canvas) = self.canvas.as_mut() {
+            canvas.resize(&device, size);
+        }
+        let Some(canvas) = self.canvas.as_ref() else {
+            shared.dirty.store(true, Ordering::Release);
+            drop(target);
+            return;
+        };
+        let format = canvas.format();
+        let sample_count = canvas.sample_count();
+        let copy_source = canvas.copy_source();
+        let alpha = canvas.alpha();
+        if self.canvas_format != Some(format) {
+            self.canvas_format = Some(format);
+            self.renderer = None;
+            self.renderer_generation = 0;
+        }
+        if self.renderer_generation != self.generation {
+            // A device rebuild invalidates the renderer's resources.
+            self.renderer = None;
+            self.renderer_generation = self.generation;
+        }
+        let Some(frame_state) = self
+            .canvas
+            .as_mut()
+            .and_then(|canvas| canvas.acquire(&device))
+        else {
+            self.stats.skipped_busy += 1;
+            shared.dirty.store(true, Ordering::Release);
+            drop(target);
+            return;
+        };
+        let encode_start = now_ms();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("nsh-render web canvas frame"),
+        });
+        {
+            let renderer = self
+                .renderer
+                .get_or_insert_with(|| SceneRenderer::new(&device, format, sample_count));
+            renderer.render(
+                &device,
+                &queue,
+                &mut encoder,
+                &frame_state.attachment,
+                frame_state.resolve.as_ref(),
+                size,
+                &frame,
+            );
+        }
+        let (immediate, new_readbacks) =
+            self.record_picks(&mut encoder, &device, &frame, size, scale);
+        // A capture copies the swap-chain texture before it is presented;
+        // normal frames pay nothing.
+        let capture = {
+            let commands = take_captures(surface_id);
+            if commands.is_empty() {
+                None
+            } else if !copy_source {
+                (shared.events)(RenderEvent::Error(RenderError::new(
+                    codes::FEATURE_UNAVAILABLE,
+                    "the canvas grants no COPY_SRC usage, so a capture cannot copy its frame",
+                )));
+                None
+            } else {
+                Some(record_capture_copy(
+                    &mut encoder,
+                    &device,
+                    &frame_state.texture.texture,
+                    size,
+                    format,
+                    alpha,
+                    commands,
+                    Arc::clone(&shared.events),
+                ))
+            }
+        };
+        let submitted_ms = now_ms();
+        queue.submit([encoder.finish()]);
+        frame_state.texture.present();
+        if let Err(error) = target.submit(TargetCompletion::ready(self.generation)) {
+            (shared.events)(RenderEvent::Error(error));
+        }
+        self.arm_pick_readbacks(new_readbacks, &view_weak, domain);
+        if let Some(capture) = capture {
+            arm_capture(capture);
+        }
+        let presented_ms = now_ms();
+        self.window.encode.record(submitted_ms - encode_start);
+        self.window.present.record(presented_ms - submitted_ms);
+        self.stats.submitted += 1;
+        self.stats.rendered += 1;
+        self.stats.displayed += 1;
+        self.window.renders += 1;
+        self.stats.target = size;
+        self.stats.target_bytes = u64::from(size.width) * u64::from(size.height) * 4;
+        self.stats.present_mode = nsh_render_core::PresentMode::WebGpuCanvas;
+        self.stats.readback_bytes = 0;
+        self.stats.pool_slots = 1;
+        self.stats.pool_in_flight = 0;
+        self.last_render_now = Some(now);
+        if !immediate.is_empty() {
+            for result in immediate {
+                self.scene.picked(result);
+            }
+            self.drain_events(shared);
+            // An answered pick may have changed what the scene draws.
+            shared.dirty.store(true, Ordering::Release);
+        }
+        self.report_canvas_target(shared, format, sample_count, copy_source, &device);
+        self.emit_stats(shared);
+    }
+
+    /// Reports the canvas's granted target once per surface: the actual
+    /// swap-chain format, the 4× MSAA the pass renders at, and that captures
+    /// may copy the texture back.
+    fn report_canvas_target(
+        &mut self,
+        shared: &WebViewShared,
+        format: wgpu::TextureFormat,
+        sample_count: u32,
+        copy_source: bool,
+        device: &wgpu::Device,
+    ) {
+        if self.reported_target {
+            return;
+        }
+        self.reported_target = true;
+        let format = match format {
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => "bgra8",
+            wgpu::TextureFormat::Rgba16Float => "rgba16f",
+            _ => "rgba8",
+        };
+        (shared.events)(RenderEvent::Business {
+            name: events::TARGET_CHANGED.into(),
+            data: json!({
+                "requested": {
+                    "colorSpace": "srgb",
+                    "alpha": "opaque",
+                    "sampleCount": crate::canvas_surface::SAMPLE_COUNT,
+                },
+                "granted": {
+                    "format": format,
+                    "colorSpace": "srgb",
+                    "alpha": "opaque",
+                    "sampleCount": sample_count,
+                    "maxSize": device.limits().max_texture_dimension_2d,
+                    "copySource": copy_source,
+                },
+                "reasons": [],
+            }),
+        });
+    }
+
+    /// Records every pick copy `frame` owes into `encoder`, taking pooled
+    /// staging buffers.
+    ///
+    /// Returns the picks answered immediately (no copy could be recorded) and
+    /// the copies to map after the frame is submitted; the pending pick
+    /// bookkeeping is extended here. The colour pass's id and auxiliary
+    /// targets are the renderer's, valid after its `render` call.
+    fn record_picks(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        device: &wgpu::Device,
+        frame: &DrawFrame,
+        size: PhysicalSize,
+        scale: f32,
+    ) -> (Vec<PickResult>, Vec<WebPendingReadback>) {
+        let mut immediate: Vec<PickResult> = Vec::new();
+        let mut new_readbacks: Vec<WebPendingReadback> = Vec::new();
+        let mut issued: Vec<WebPendingPick> = Vec::new();
+        if frame.picks().is_empty() {
+            return (immediate, new_readbacks);
+        }
+        let generation = self.generation;
+        let mut next_token = self.next_readback_token;
+        let Some(renderer) = self.renderer.as_ref() else {
+            for pick in frame.picks() {
+                immediate.push(PickResult::for_pick(pick));
+            }
+            return (immediate, new_readbacks);
+        };
+        let id_target = renderer.id_target();
+        let depth_target = renderer.pick_depth_target();
+        let normal_target = renderer.normal_target();
+        let uv_target = renderer.uv_target();
+        for pick in frame.picks() {
+            if let PickKind::Box { min, max } = pick.kind {
+                let Some(rect) = rect_for_pick_box(size, scale, min, max) else {
+                    immediate.push(PickResult::for_pick(pick));
+                    continue;
+                };
+                let Some(id_target) = id_target else {
+                    immediate.push(PickResult::for_pick(pick));
+                    continue;
+                };
+                let token = next_token;
+                next_token += 1;
+                if let Some((buffer, padded_bytes_per_row)) = record_pick_copy(
+                    encoder,
+                    device,
+                    &mut self.pick_staging,
+                    id_target,
+                    rect.origin,
+                    rect.size,
+                    4,
+                ) {
+                    new_readbacks.push(WebPendingReadback {
+                        token,
+                        pick: pick.id,
+                        channel: PickChannel::Box,
+                        generation,
+                        buffer,
+                        size: rect.size,
+                        padded_bytes_per_row,
+                        bytes_per_texel: 4,
+                    });
+                    issued.push(WebPendingPick {
+                        pick: *pick,
+                        generation,
+                        outstanding: 1,
+                        surface: None,
+                        draws: Vec::new(),
+                        depth: None,
+                        normal: None,
+                        uv: None,
+                    });
+                } else {
+                    immediate.push(PickResult::for_pick(pick));
+                }
+                continue;
+            }
+
+            let Some(origin) = texel_for_pick(size, scale, pick.position) else {
+                immediate.push(PickResult::for_pick(pick));
+                continue;
+            };
+            if !pick.channels.any() {
+                immediate.push(PickResult::for_pick(pick));
+                continue;
+            }
+            let Some(id_target) = id_target else {
+                immediate.push(PickResult::for_pick(pick));
+                continue;
+            };
+            let texel = PhysicalSize::new(1, 1);
+            let mut pending = WebPendingPick {
+                pick: *pick,
+                generation,
+                outstanding: 0,
+                surface: None,
+                draws: Vec::new(),
+                depth: None,
+                normal: None,
+                uv: None,
+            };
+            // The id texel gates the auxiliary channels and answers the id
+            // channel.
+            macro_rules! copy_pick {
+                ($channel:expr, $texture:expr) => {{
+                    let token = next_token;
+                    next_token += 1;
+                    let bytes_per_texel = if $channel == PickChannel::Uv { 8 } else { 4 };
+                    if let Some((staging, padded_bytes_per_row)) = record_pick_copy(
+                        encoder,
+                        device,
+                        &mut self.pick_staging,
+                        $texture,
+                        origin,
+                        texel,
+                        bytes_per_texel,
+                    ) {
+                        new_readbacks.push(WebPendingReadback {
+                            token,
+                            pick: pick.id,
+                            channel: $channel,
+                            generation,
+                            buffer: staging,
+                            size: texel,
+                            padded_bytes_per_row,
+                            bytes_per_texel,
+                        });
+                        pending.outstanding += 1;
+                    }
+                }};
+            }
+            copy_pick!(PickChannel::Id, id_target);
+            if pick.channels.depth
+                && let Some(texture) = depth_target
+            {
+                copy_pick!(PickChannel::Depth, texture);
+            }
+            if pick.channels.normal
+                && let Some(texture) = normal_target
+            {
+                copy_pick!(PickChannel::Normal, texture);
+            }
+            if pick.channels.uv
+                && let Some(texture) = uv_target
+            {
+                copy_pick!(PickChannel::Uv, texture);
+            }
+            if pending.outstanding == 0 {
+                immediate.push(PickResult::for_pick(pick));
+            } else {
+                issued.push(pending);
+            }
+        }
+        self.next_readback_token = next_token;
+        self.pending_picks.extend(issued);
+        (immediate, new_readbacks)
+    }
+
+    /// Arms the `mapAsync` callbacks of the pick copies recorded for the
+    /// frame just submitted. A buffer may only be mapped after the submission
+    /// that uses it, so this runs after `queue.submit`.
+    fn arm_pick_readbacks(
+        &mut self,
+        new_readbacks: Vec<WebPendingReadback>,
+        view_weak: &Weak<WebView<S>>,
+        domain: &Arc<WebDomain<S>>,
+    ) {
+        for readback in new_readbacks {
+            let token = readback.token;
+            let generation = readback.generation;
+            let pick_view = view_weak.clone();
+            let domain = DomainHandle(Arc::downgrade(domain));
+            readback
+                .buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    let Some(view) = pick_view.upgrade() else {
+                        return;
+                    };
+                    let Some(domain) = domain.upgrade() else {
+                        return;
+                    };
+                    let mut worker = view.worker.lock().unwrap_or_else(|e| e.into_inner());
+                    worker.complete_pick_readback(&view.shared, &domain, token, generation, result);
+                });
+            self.pending_readbacks.push(readback);
+        }
     }
 
     /// Asks the scene for one frame a non-drawable view cannot render and
@@ -1693,25 +2099,19 @@ impl<S: WebScene + Send + 'static> Runtime for WebSceneRuntime<S> {
     type Handle = WebHandle<S>;
 
     fn spawn(&self, scene: S, outlet: FrameOutlet, events: EventSink) -> WebHandle<S> {
-        let view = Arc::new(WebView {
-            shared: WebViewShared {
-                control: ViewControl::new(),
-                shutdown: AtomicBool::new(false),
-                dirty: AtomicBool::new(true),
-                updates: Mutex::new(UpdateQueue::new(UPDATE_CAPACITY)),
-                coalesced: AtomicU64::new(0),
-                overloaded: AtomicBool::new(false),
-                events: events.clone(),
-            },
-            worker: Mutex::new(WorkerState::new(scene, outlet, self.inner.options)),
-        });
-        self.inner.register(&view);
-        self.inner.ensure_started();
-        self.inner.greet(&view);
-        WebHandle {
-            view,
-            domain: self.inner.clone(),
-        }
+        self.spawn_view(scene, outlet, events, None)
+    }
+
+    /// Stage 2: a source attached to the host's canvas pool renders into it
+    /// instead of presenting readback frames through the outlet.
+    fn spawn_with_targets(
+        &self,
+        scene: S,
+        outlet: FrameOutlet,
+        events: EventSink,
+        targets: Option<Arc<dyn Targets>>,
+    ) -> WebHandle<S> {
+        self.spawn_view(scene, outlet, events, targets)
     }
 
     fn id(&self) -> u64 {
@@ -1735,6 +2135,12 @@ impl<S: WebScene + Send + 'static> Runtime for WebSceneRuntime<S> {
         // The host builds the view's `FrameOutlet` credits from this, so a
         // pushing source's backpressure matches the pool it draws into.
         self.inner.options.slots()
+    }
+
+    fn reports_frame_stats(&self) -> bool {
+        // Every worker emits one authoritative snapshot per presented
+        // frame; the presenter must not add a second.
+        true
     }
 
     fn max_frame_rate(&self) -> Option<u32> {
@@ -1791,8 +2197,8 @@ impl<S: 'static> WebDomain<S> {
             match &*state {
                 DeviceState::Ready { device, generation } => Ok((
                     *generation,
-                    device.adapter.backend.to_str().to_owned(),
-                    device.adapter.name.clone(),
+                    device.adapter_info.backend.to_str().to_owned(),
+                    device.adapter_info.name.clone(),
                 )),
                 // A view spawned after the acquisition failed terminally
                 // inherits that failure: without it the application would
@@ -1810,7 +2216,13 @@ impl<S: 'static> WebDomain<S> {
         };
         (view.shared.events)(RenderEvent::Business {
             name: events::DEVICE_READY.into(),
-            data: device_ready_json(self.id, &backend, &adapter, generation),
+            data: device_ready_json(
+                self.id,
+                &backend,
+                &adapter,
+                generation,
+                view.shared.targets.is_some(),
+            ),
         });
         view.shared.dirty.store(true, Ordering::Release);
     }

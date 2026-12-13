@@ -163,20 +163,30 @@ nsh-render-web   ──> nsh-render-core and nsh-render-component (the
   non-empty, forwards visibility (the page's and the element's), resize,
   `devicePixelRatio` as the scale factor, the frame-rate cap and shutdown to
   the `SourceView`, reports statistics and events through the same
-  `EventSink` the native hosts use, and presents each `Frame::Readback` as a
-  PNG bytes shown through a Blob URL. `Components` is the web counterpart of the native platform
-  registries: the app's `components!` body fills it, `finish` installs the
-  `RenderHost` class in the crate's `#[native_module]` UI set and publishes
+  `EventSink` the native hosts use, and presents each `Frame::Readback` as
+  PNG bytes shown through a Blob URL. When `nsh.json` names a `web.host`, the
+  page registers an `nsh-render.surface` component (`ts/web-host.js` or the
+  app's copy) that creates a host-owned `<canvas>`; the presenter then attaches
+  a `WebTargetPool` on `ViewBinding::targets` and a source draws into it
+  instead — a GPU source resolves `TargetHandle::WebCanvas { surface_id }` with
+  `nsh_render_web::canvas_for_surface` and presents through a `wgpu::Surface`
+  on the domain's shared `GPUDevice` (`PresentMode::WebGpuCanvas`, 4× MSAA
+  resolve, `readbackBytes` 0), while a CPU source writes a reusable RGBA8
+  buffer that the pool puts on a 2D canvas with one `putImageData`
+  (`PresentMode::Upload`). `Components` is the web counterpart of the native
+  platform registries: the app's `components!` body fills it, `finish` installs
+  the `RenderHost` class in the crate's `#[native_module]` UI set and publishes
   the sources to it, and TSX's `renderComponent` mounts one `RenderHost`
   per view. The class reuses `nsh-render-component`'s `HostProp`,
   `PointerAdapter`, `PreSpawnQueue` and `forward_event`, so the host rules
   keep one owner. The default `renderer` feature is the built-in renderer on
   web: a `WebSceneRuntime` (`Runtime`) that renders the neutral
-  `scene::Scene` with the same `SceneRenderer` as the native backend, reads
-  the offscreen target back as RGBA8 and presents through the outlet —
-  attached through `RuntimeSource` exactly as on macOS and Windows. Built
-  with no default features the crate is the presenter alone: the web host
-  compiles with no built-in renderer in the picture.
+  `scene::Scene` with the same `SceneRenderer` as the native backend, either
+  presents into the host canvas or reads an offscreen target back as RGBA8 and
+  presents through the outlet — attached through `RuntimeSource` exactly as on
+  macOS and Windows. Built with no default features the crate is the presenter
+  alone: the web host compiles with no built-in renderer in the picture, and
+  `canvas_for_surface` stays exported for bring-your-own-renderer sources.
 
 The dependency direction is checked by `scripts/verify.sh`:
 `nsh-render-core` depends only on `serde_json`; `nsh-render-runtime` and
@@ -445,6 +455,17 @@ stays as the stage 1 compatibility path.
   signals `consumed`), or pre-allocated RGBA8 `CpuPixels` slots for a CPU
   source (it writes the rows directly and the host uploads the slot with one
   synchronous `UpdateSubresource`).
+- **Web pool.** `nsh-render-web`'s `WebTargetPool` backs the page's
+  `nsh-render.surface` canvas, which NSH 0.9's `player.registerComponent`
+  creates and a browser `IntersectionObserver` makes visible/hidden. A GPU
+  source receives `TargetHandle::WebCanvas { surface_id }`, resolves it with
+  the public `nsh_render_web::canvas_for_surface` and presents through a
+  `wgpu::Surface` on the domain's shared `GPUDevice` — 4× MSAA resolved into
+  the swap-chain texture, `readbackBytes` 0, `PresentMode::WebGpuCanvas`, and
+  a capture copies the texture only when a command asks. A CPU source writes a
+  reusable RGBA8 buffer that the pool puts on a 2D canvas with one
+  `putImageData` (`PresentMode::Upload`). Without a `web.host` module the
+  stage 1 `<Image>` + PNG `Blob` URL path is unchanged.
 - **Worker adapter.** `nsh-render-wgpu` wraps the host's pool in `HostTargets`
   inside `PresentationPool::Host`. It caches one import per slot keyed by
   `(size, format, sample_count)`, drops the cache when `pool_generation`
@@ -622,11 +643,12 @@ The web host keeps the same shape on one thread. Its presenter arms the
 reported intersecting and the physical size is non-empty, and applies the
 frame-rate cap by skipping too-early ticks — a rAF callback cannot be
 re-paced, so there is no rate-listener wiring. Page visibility is observed
-inside the crate (`document.visibilitychange`); the element's intersection
-is reported by the application, because the NSH JS realm has no
-`IntersectionObserver` and the element is not DOM-addressable from wasm —
-the demo polls `ViewRef.measure` against `windowSize` and calls
-`set_intersecting`. The whole crate runs on the browser's main thread, so
+inside the crate (`document.visibilitychange`). With a `web.host`, the page's
+`nsh-render.surface` component (`ts/web-host.js`) drives element visibility
+with a browser `IntersectionObserver` and the presenter uses the host-owned
+canvas; without one, the helper polls `ViewRef.measure` against `windowSize`
+and calls `set_intersecting`, and the stage 1 `<Image>` + PNG `Blob` URL
+fallback presents the frames. The whole crate runs on the browser's main thread, so
 its `Send`/`Sync` impls are unsafe declarations over wgpu's web handles,
 which are `!Send` (the same justification as the macOS main-thread
 presenter). `WebSceneRuntime` serves its views from one device per runtime
@@ -651,15 +673,16 @@ Registration on the web follows the same seam. The app's `components!` body
 fills `nsh_render_web::Components`, the crate's `#[native_module]` calls the
 macro's web entry (which installs `RenderHost` in the UI set and publishes
 the sources), and `ts/render-component.ts` constructs one class per mounted
-view. The helper spreads the view props onto an `<Image>`, pushes the
-declared props through `setProp` (the class interprets `paused` and
-`frameRate` and forwards the rest), reports CSS size and reactive
-`pixelRatio()` through `resize`, polls intersection with `measure` against
-`windowSize`, and forwards pointer, wheel, key, text, focus and pinch
-commands through the same component rules the Windows host takes. A source
-that returned no update channel has the input dropped, as on the native
-hosts; the class replays its bounded pre-start queue once `start` attaches
-the source.
+view. The helper mounts an outer `<View>` whose child is the page's
+`nsh-render.surface` canvas when a `web.host` registered it, and the stage 1
+`<Image>` otherwise. It pushes the declared props through `setProp` (the class
+interprets `paused` and `frameRate` and forwards the rest), reports CSS size
+and reactive `pixelRatio()` through `resize`, polls intersection with `measure`
+against `windowSize` when the surface component is absent, and forwards
+pointer, wheel, key, text, focus and pinch commands through the same component
+rules the Windows host takes. A source that returned no update channel has the
+input dropped, as on the native hosts; the class replays its bounded pre-start
+queue once `start` attaches the source.
 
 ## Scene vocabulary
 
@@ -1053,8 +1076,9 @@ and the component registry alone, proving the host builds with no built-in
 renderer — and `scripts/smoke-web.sh` drives the demo in headless Chrome
 over CDP and captures the page to `target/verify/smoke-web.png`. The
 bare-source path packages with `nsh package --target web
-examples/minimal-source`; the packaged page's `<Image>` presents the
-source's PNG frames.
+examples/minimal-source`; its `web-host.js` provides the
+`nsh-render.surface` canvas, so the packaged page presents the source through
+that canvas, with the `<Image>` PNG path as the no-`web.host` fallback.
 
 ## Example crates
 

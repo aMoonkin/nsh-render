@@ -4,10 +4,14 @@
 //! against `nsh-render-core` alone: frames in, screen out. It attaches one
 //! [`Renderer`] per view, owns the driven clock on
 //! `requestAnimationFrame` (armed only while the view is visible and
-//! non-empty), presents [`Frame::Readback`] frames as PNG bytes on the
-//! component's surface, forwards visibility, size, scale, the frame-rate
-//! cap and shutdown to the source's [`SourceView`], and reports statistics
-//! and events through the same [`EventSink`] the native hosts use.
+//! non-empty), forwards visibility, size, scale, the frame-rate cap and
+//! shutdown to the source's [`SourceView`], and reports statistics and
+//! events through the same [`EventSink`] the native hosts use.
+//!
+//! With a page `<canvas>` attached before start, the presenter builds a
+//! [`WebTargetPool`](crate::targets::WebTargetPool) and puts it in the
+//! binding: the source draws into the canvas itself. Without one it presents
+//! [`Frame::Readback`] frames as PNG bytes on the component's surface.
 //!
 //! The browser's page visibility is read here through `document`; the
 //! element's intersection with the page is the caller's to report
@@ -33,6 +37,7 @@ use nsh_render_core::{
 use wasm_bindgen::{JsCast, closure::Closure};
 
 use crate::png::png_bytes_with_alpha;
+use crate::targets::{WebTargetPool, queue_capture};
 
 /// One frame the presenter encoded for the component's surface.
 pub struct PresentedFrame {
@@ -92,6 +97,9 @@ struct Attach {
     alive: Arc<AtomicBool>,
     /// Whether the host ticks this source (only a driven source is armed).
     driven: bool,
+    /// The host-owned canvas pool a stage 2 source draws into. Absent when
+    /// no canvas was attached: the presenter keeps the stage 1 PNG path.
+    pool: Option<WebTargetPool>,
 }
 
 /// The presenter's mutable state. WebAssembly here is single-threaded; the
@@ -237,6 +245,12 @@ impl PresenterState {
         }
         self.physical = physical;
         if let Some(attach) = &self.attach {
+            // The host's pool follows the extent *before* the source hears
+            // about it, so the next acquire reports the new size (the same
+            // ordering the macOS and Windows hosts keep).
+            if let Some(pool) = &attach.pool {
+                pool.resize(physical);
+            }
             attach.attached.view.resize(physical);
         }
         self.update_clock();
@@ -254,6 +268,10 @@ pub struct WebPresenter {
     state: Rc<RefCell<PresenterState>>,
     surface: WebSurface,
     events: EventSink,
+    /// The host's `<canvas>`, when the page registered one. A source attached
+    /// with it renders into the canvas (stage 2); without one the presenter
+    /// keeps the stage 1 PNG path.
+    canvas: Option<web_sys::HtmlCanvasElement>,
     /// The newest presented frame's PNG bytes, for a capture.
     latest: Arc<Mutex<Option<LatestPng>>>,
     /// Captures asked for before the first frame was presented (a pre-start
@@ -267,7 +285,13 @@ impl WebPresenter {
     /// primes the scale factor from `window.devicePixelRatio`. `surface`
     /// receives the frames ready for the component; `events` is the same
     /// sink the native hosts forward statistics and errors through.
-    pub fn new(surface: WebSurface, events: EventSink) -> Self {
+    /// `canvas` is the page's `<canvas>` when one was attached before start;
+    /// with it the source draws into the canvas and no frame is encoded.
+    pub fn new(
+        surface: WebSurface,
+        events: EventSink,
+        canvas: Option<web_sys::HtmlCanvasElement>,
+    ) -> Self {
         let state = Rc::new(RefCell::new(PresenterState {
             attach: None,
             raf_handle: None,
@@ -332,6 +356,7 @@ impl WebPresenter {
             state,
             surface,
             events,
+            canvas,
             latest: Arc::new(Mutex::new(None)),
             pending_captures: Arc::new(Mutex::new(Vec::new())),
         }
@@ -407,6 +432,23 @@ impl WebPresenter {
             previous.alive.store(false, Ordering::Release);
             previous.attached.view.shutdown();
         }
+        // Stage 2: with a canvas the host owns the target the source draws
+        // into. The pool picks its backing from the source's capabilities —
+        // a WebGPU canvas for a GPU source, a 2D canvas for a CPU source —
+        // and reports `frameStats` only for a source that does not.
+        let pool = self.canvas.as_ref().and_then(|canvas| {
+            WebTargetPool::new(
+                canvas.clone(),
+                source.capabilities(),
+                state.physical,
+                Arc::clone(&self.events),
+                !source.reports_frame_stats(),
+                state.render_scale as f32,
+            )
+        });
+        let targets: Option<Arc<dyn nsh_render_core::Targets>> = pool
+            .as_ref()
+            .map(|pool| Arc::new(pool.clone()) as Arc<dyn nsh_render_core::Targets>);
         let binding = ViewBinding {
             // The outlet's credits are the depth of the pool the runtime
             // builds, so a pushing source's backpressure matches it.
@@ -414,7 +456,7 @@ impl WebPresenter {
             events: Arc::clone(&self.events),
             size: state.physical,
             scale: state.effective_scale(),
-            targets: None,
+            targets,
         };
         let attached = source.attach(binding);
         // The binding carries the effective factor; the raw render scale is
@@ -430,6 +472,7 @@ impl WebPresenter {
             attached,
             alive,
             driven,
+            pool,
         });
         state.update_clock();
     }
@@ -479,6 +522,9 @@ impl WebPresenter {
         state.apply_size();
         let effective = state.effective_scale();
         if let Some(attach) = &state.attach {
+            if let Some(pool) = &attach.pool {
+                pool.set_render_scale(render_scale as f32);
+            }
             attach.attached.view.set_scale_factor(effective);
             attach.attached.view.set_render_scale(render_scale as f32);
         }
@@ -537,6 +583,21 @@ impl WebPresenter {
     /// presented a frame yet queues the request: the next presented frame
     /// answers it, so a capture replayed during `start()` is not lost.
     pub fn capture(&self, command: CaptureCommand) {
+        // Stage 2: the canvas holds the pixels, so a capture waits for the
+        // surface's next frame. A GPU canvas copies its swap-chain texture
+        // in the runtime; a CPU canvas encodes the buffer it is about to
+        // write. Either way, request a frame so a paused or on-demand
+        // viewport still produces one.
+        {
+            let state = self.state.borrow();
+            if let Some(attach) = &state.attach
+                && let Some(pool) = &attach.pool
+            {
+                queue_capture(pool.surface_id(), command);
+                attach.attached.view.request_frame();
+                return;
+            }
+        }
         let latest = self
             .latest
             .lock()

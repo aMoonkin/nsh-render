@@ -159,7 +159,7 @@ impl FrameKinds {
     /// A Windows shared D3D12 texture behind the pool handshake.
     pub const SHARED_TEXTURE: Self = Self(1 << 2);
     /// A Linux DMA-BUF. Declared for the contract's users; no `Frame`
-    /// variant carries one until the Linux presenter lands.
+    /// variant carries one until the Linux DMA-BUF presenter lands.
     pub const DMA_BUF: Self = Self(1 << 3);
     /// A browser `<canvas>` the host owns and the source draws into
     /// directly, with no frame crossing the WebAssembly boundary.
@@ -239,9 +239,11 @@ impl SourceCapabilities {
     /// Declares what a source can deliver, exactly as given.
     ///
     /// A CPU source passes [`FrameKinds::READBACK`]; a native GPU source
-    /// passes its platform's zero-copy kind. The native presenters accept
-    /// only the platform's zero-copy frame, so a readback declaration on a
-    /// native build describes no frame that build can carry.
+    /// passes its platform's zero-copy kind (Linux's portable GTK path uses
+    /// [`FrameKinds::READBACK`] until the DMA-BUF path lands). Apple and
+    /// Windows presenters accept only the platform's zero-copy frame, so a
+    /// readback declaration there describes no frame that build can carry;
+    /// Linux's GTK presenter accepts readback frames.
     pub fn new(
         kinds: FrameKinds,
         preferred: PresentMode,

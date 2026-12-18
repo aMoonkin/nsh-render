@@ -2,10 +2,11 @@
 //! Windows shared-texture handshake.
 //!
 //! A renderer never hands a platform its GPU objects directly: a frame is an
-//! opaque Apple IOSurface valid for the present call or a Windows shared
-//! D3D12 texture the presenter opens through the pool's NT handles. CPU
-//! pixels are a frame only on the web, which has no zero-copy transport, or
-//! under the test-only `readback-frames` feature.
+//! opaque Apple IOSurface valid for the present call, a Windows shared D3D12
+//! texture the presenter opens through the pool's NT handles, or CPU pixels
+//! on Linux's portable GTK path and the web (which have no shared device
+//! transport). CPU pixels are also a frame under the test-only
+//! `readback-frames` feature.
 //!
 //! A frame never travels alone: the [`FrameOutlet`] a host hands a source
 //! wraps every [`Frame`] in a [`FrameDelivery`] carrying the [`FrameLease`]
@@ -324,21 +325,24 @@ pub struct SharedFrame {
 
 /// One frame handed to a platform presenter.
 ///
-/// A native build has exactly one representation per platform: an Apple
-/// surface or a Windows shared texture. CPU pixels (`Frame::Readback`)
-/// exist only on the web, which has no zero-copy transport, or under the
-/// `readback-frames` feature, which is for tests and the software backend —
-/// never for a native application. A GPU source that cannot export reports
-/// an error instead of falling back to a readback.
+/// A native build has one representation per platform: an Apple surface,
+/// a Windows shared texture, or on Linux CPU pixels through the GTK
+/// presenter's portable path (and, later, a DMA-BUF once the zero-copy path
+/// lands). CPU pixels (`Frame::Readback`) exist on the web, which has no
+/// zero-copy transport, on Linux, whose GTK presenter displays them without
+/// requiring a shared graphics device, or under the `readback-frames`
+/// feature, which is for tests and the software backend. Native Apple and
+/// Windows builds drop it unless `readback-frames` is enabled for tests; a
+/// GPU source there that cannot export reports an error instead of falling
+/// back to a readback.
 #[non_exhaustive]
 pub enum Frame {
-    /// Pixels copied out of the GPU.
+    /// Pixels copied out of the GPU, or produced by a CPU source.
     ///
-    /// Present on the web, where the browser is the only thing that can take
-    /// pixels, and on Linux, which has no zero-copy presenter yet — so CPU
-    /// frames are the only kind a Linux source can hand over. Native Apple
-    /// and Windows builds drop it unless `readback-frames` is enabled for
-    /// tests.
+    /// On Linux the GTK presenter shows these through a `GdkMemoryTexture`
+    /// (`PresentMode::Readback`, or `Upload` for a CPU source's frame).
+    /// Present on the web too, and in every build under the
+    /// `readback-frames` feature.
     #[cfg(any(
         target_os = "linux",
         target_arch = "wasm32",

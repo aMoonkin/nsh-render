@@ -51,8 +51,8 @@ nsh-render-scene-wgpu ──> nsh-render-core, nsh-render-scene
 nsh-render-wgpu  ──> nsh-render-core, nsh-render-runtime,
                      nsh-render-scene, nsh-render-scene-wgpu
 nsh-render-cpu   ──> nsh-render-core, nsh-render-runtime, nsh-render-scene
-nsh-render-component / nsh-render-macos / nsh-render-windows
-                 ──> nsh-render-core only
+nsh-render-component / nsh-render-linux / nsh-render-macos / nsh-render-windows
+                 ──> nsh-render-core (and nsh-platform-linux for Linux)
 nsh-render-web   ──> nsh-render-core and nsh-render-component (the
                      presenter and the component registry, always);
                      its renderer feature adds nsh-render-runtime,
@@ -152,10 +152,16 @@ nsh-render-web   ──> nsh-render-core and nsh-render-component (the
   contract, has no vendor, backend or platform dependency, so its logic is
   testable on any machine, and it compiles on WebAssembly — only the
   capture environment variables are native-only.
-- **`nsh-render-macos` / `nsh-render-windows`** own the NSH component, the
-  native view/window, the display side of the presenter, the platform clock
-  and input mapping. Both are generic over `S: Renderer` and register
-  any renderer; they depend on the contract only, never on a backend.
+- **`nsh-render-linux` / `nsh-render-macos` / `nsh-render-windows`** own the
+  NSH component, the native view/window, the display side of the presenter,
+  the platform clock and input mapping. All are generic over `S: Renderer`
+  and register any renderer; they depend on the contract and (through their
+  platform crate) the host toolkit, never on a backend or scene vocabulary.
+  The Linux presenter is the portable GTK 4 path: a leaf `RenderWidget`
+  snapshots a `GdkMemoryTexture`, a coalescing mailbox hops worker frames to
+  the GTK main context, a frame-clock tick callback drives driven sources,
+  and GTK event controllers map pointer, scroll, key and focus input (input
+  coverage there is partial: touch, pen and IME await follow-up work).
 - **`nsh-render-web`** is the web host, gated to `target_arch = "wasm32"`.
   Its presenter is the host side of the renderer interface written
   against the contract alone: it attaches one `Renderer` per view, arms a
@@ -299,6 +305,8 @@ crates/nsh-render-component/src/
                       portable key names -> Key + Modifiers
   pending.rs          PreSpawnQueue (bounded pre-spawn messages)
 
+crates/nsh-render-linux/src/    lib.rs, host.rs, widget.rs, presenter.rs,
+                                input.rs, mailbox.rs, capture.rs, cpu.rs
 crates/nsh-render-macos/src/    lib.rs, host.rs, view.rs, presenter.rs, targets.rs,
                                 mailbox.rs, capture.rs, input.rs, clock.rs
 crates/nsh-render-windows/src/  lib.rs, host.rs, targets.rs, presenter/{mod,stages,shared,readback}.rs,
@@ -392,7 +400,7 @@ not implement demand tracking keeps ticking exactly as before.
 A source declares which frame kinds it can produce on this platform and
 view — `FrameKinds::READBACK`, `IOSURFACE`, `SHARED_TEXTURE` and
 `DMA_BUF` (declared for the contract's users; no `Frame` variant carries
-one until the Linux presenter lands) — plus its preferred `PresentMode`,
+one until the Linux DMA-BUF presenter lands) — plus its preferred `PresentMode`,
 the preferred representation's `FrameFormat` and the frames' `ColorSpace`.
 `SourceCapabilities::new` stores the set as given: a native GPU source
 declares its platform's zero-copy kind, a CPU source declares `READBACK`,
@@ -502,23 +510,26 @@ order — the same stream the built-in renderer's scenes receive — and a
 source that returns none (`AttachedView::new(view)`) has the host drop
 them.
 
-`Frame` has exactly one variant on a native platform: an opaque Apple
-`SharedSurface` valid for the present call, or a Windows `SharedFrame`
-carrying the pool, slot and produced-fence value. The CPU-pixel variant
-(`Readback`) exists only on the web and under the `readback-frames`
-feature (tests and the software backend), so a native presenter can never
-receive a frame it would have to copy. A GPU source that cannot export
-reports `FEATURE_UNAVAILABLE` instead of falling back.
+`Frame` is one variant per native presenter target: an opaque Apple
+`SharedSurface` valid for the present call, a Windows `SharedFrame`
+carrying the pool, slot and produced-fence value, or on Linux its portable
+`Frame::Readback` path (shown through `GdkMemoryTexture`, with
+`presentMode` reported as `Readback` or `Upload`). The CPU-pixel variant (`Readback`)
+exists on the web, on Linux, and under the `readback-frames` feature
+(tests and the software backend); Apple and Windows production builds
+drop it unless that test feature is enabled, and a GPU source there that
+cannot export reports `FEATURE_UNAVAILABLE` instead of falling back.
 
 A stage 1 CPU source does not construct a platform frame itself: it calls the
 framework's helper — `nsh_render::cpu::surface` on Apple,
-`nsh_render::cpu::shared` on Windows — which writes the pixels into
-presentation memory once and returns the zero-copy frame. The presenter
+`nsh_render::cpu::shared` on Windows, `nsh_render::cpu::frame` on Linux —
+which uploads the pixels once and returns the frame. The presenter
 reports that copy as `PresentMode::Upload` with `readbackBytes` set to the
 frame's bytes; a GPU source's frame reports `iosurface`/`sharedTexture`
-with `readbackBytes` 0. A CPU source attached to a stage 2 host pool skips the
-helper and writes `TargetHandle::CpuPixels` directly (see *Host-owned targets*
-above), so no upload happens at all.
+with `readbackBytes` 0 (or `Readback` on Linux's GTK path). A CPU source
+attached to a stage 2 host pool skips the helper and writes
+`TargetHandle::CpuPixels` directly (see *Host-owned targets* above), so no
+upload happens at all.
 
 ### Bringing your own renderer
 
@@ -622,7 +633,8 @@ generation-keyed import cache. Both are the GPU shape with no CPU copy.
 
 Deliberately not in version 1: a `Frame` variant for Linux external
 memory (the `DMA_BUF` kind is declared; the variant arrives with the
-Linux presenter), wide-gamut color spaces beyond extended linear sRGB,
+Linux DMA-BUF presenter, after the portable GTK readback presenter that
+has landed), wide-gamut color spaces beyond extended linear sRGB,
 and per-view capability renegotiation after attach. HDR
 (`Rgba16Float`, extended linear sRGB), MSAA, premultiplied alpha and
 `renderScale` are supported where the presenter and adapter carry them.
@@ -637,6 +649,17 @@ display link only for a driven one. The Windows host attaches on the
 first `draw` — the first moment the host adapter's LUID is knowable —
 queues control messages and updates in the bounded pre-attach queue until
 then, and runs its clock thread only for a driven source.
+
+The Linux host (`nsh-render-linux`) is the GTK 4 native component: its
+`RenderWidget` is a leaf GTK widget placed by `NshView` at the view's frame,
+its presenter hops worker frames to the GTK main context through a
+coalescing mailbox, wraps each `RenderFrame` in a `GdkMemoryTexture` and
+snapshots it, and reports `PresentMode::Readback` for a GPU readback or
+`Upload` for a CPU source's `cpu::frame`. A driven source is ticked from the
+widget's frame clock while mapped and visible; GTK event controllers forward
+pointer, scroll, key and focus input. The Linux wgpu target pool is the
+portable CPU-readback pool (with `readbackBytes` reporting the copy); the
+DMA-BUF zero-copy path and Stage 2 Linux targets remain future work.
 
 The web host keeps the same shape on one thread. Its presenter arms the
 `requestAnimationFrame` loop only while the page is visible, the element is
@@ -990,6 +1013,12 @@ BGRA8/RGBA8 for SDR and `Rgba16Float` (8 bytes per texel) for HDR.
   input method's committed and marked text all become contract input.
   AppKit's indirect trackpad touches arrive as touch pointers with one
   `PointerId` per contact.
+- **Linux**: GTK 4 (through `nsh-platform-linux`) is the host toolkit; the
+  presenter is the portable `Frame::Readback` → `GdkMemoryTexture` path and
+  reports `Readback` (GPU source) or `Upload` (CPU source). The CI Linux job
+  installs the GTK 4 / graphics development packages and runs the portable
+  verification suite under `xvfb-run -a`, including `nsh-render-linux`'s
+  tests. DMA-BUF zero-copy and Stage 2 Linux targets are future work.
 - **Windows**: the host gives a component no visibility callback. One clock
   thread per device domain paces on `DwmFlush` and ticks while any viewport
   of the domain painted within the last 500 ms. Visibility is therefore a
@@ -1090,7 +1119,7 @@ examples (`dcc-demo`, `minimal-source`, `vello-source`, `vulkan-source`),
 and `scripts/verify.sh` calls it, so an app that would not start fails
 before a push rather than at run time.
 
-`components!` emits its registration entries for macOS, Windows and the web.
+`components!` emits its registration entries for macOS, Windows, Linux and the web.
 On any other target nothing uses the application's own items, and `clippy -D
 warnings` reports them as dead code. An example whose contents are only
 reachable through those entries gates the whole crate,

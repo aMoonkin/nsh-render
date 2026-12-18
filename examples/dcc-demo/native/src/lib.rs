@@ -2,10 +2,11 @@
 //! `App.tsx`; this crate owns the neutral scene.
 
 // The scene and its protocol are reachable only through the presenter
-// entries (macOS, Windows, wasm) or the scene's unit tests. A target with
-// no presenter — the Linux host build — has neither use, so compiling them
-// there would leave every item dead; gate the modules to exactly those.
+// entries (macOS, Windows, Linux, wasm) or the scene's unit tests. A target
+// with no presenter has neither use, so compiling them there would leave
+// every item dead; gate the modules to exactly those.
 #[cfg(any(
+    target_os = "linux",
     target_os = "macos",
     target_os = "windows",
     target_arch = "wasm32",
@@ -13,6 +14,7 @@
 ))]
 mod protocol;
 #[cfg(any(
+    target_os = "linux",
     target_os = "macos",
     target_os = "windows",
     target_arch = "wasm32",
@@ -21,7 +23,12 @@ mod protocol;
 mod scene;
 
 use nsh_core::prelude::*;
-#[cfg(any(target_os = "macos", target_os = "windows", target_arch = "wasm32"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_arch = "wasm32"
+))]
 use nsh_render::RenderOptions;
 
 /// The crate's UI set, which `App.tsx` imports as `dcc-demo/native`. On the
@@ -33,18 +40,18 @@ fn native(registry: &mut Registry) {
     __nsh_render_components_web(registry);
 }
 
-// One registration body for macOS, Windows and the web: the macro stamps
-// the per-platform entries the generated hosts call, so this crate names no
-// `nsh-platform-*` crate. Both viewport elements share this domain's
-// Device/Queue, and the facade wraps the neutral scene in the wgpu
+// One registration body for macOS, Windows, Linux and the web: the macro
+// stamps the per-platform entries the generated hosts call, so this crate
+// names no `nsh-platform-*` crate. Both viewport elements share this
+// domain's Device/Queue, and the facade wraps the neutral scene in the wgpu
 // backend's `NeutralScene`. On Windows the scene is presented as Direct2D
 // bitmaps; the backend's Windows policy pins the device to D3D12, which
 // is what the composition presenter can share textures with.
 //
-// The same body registers the scene on every presenter target: on macOS and
-// Windows behind the platform hosts, and on wasm through the web runtime
-// (`register_scene` wraps the neutral scene in `PlainWebScene`), which draws
-// into the page's `<canvas>` when its host registered one.
+// The same body registers the scene on every presenter target: on macOS,
+// Windows and Linux behind the platform hosts, and on wasm through the web
+// runtime (`register_scene` wraps the neutral scene in `PlainWebScene`),
+// which draws into the page's `<canvas>` when its host registered one.
 //
 // Requesting 4x MSAA exercises the negotiation path in a real app: the
 // native backends and the web canvas all render into a multisampled

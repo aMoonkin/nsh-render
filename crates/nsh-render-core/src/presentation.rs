@@ -14,7 +14,7 @@ pub enum PresentMode {
     IoSurface,
     /// A shared texture handed to the compositor (Windows, later).
     SharedTexture,
-    /// A DMA-BUF handed to the compositor (Linux, later).
+    /// A DMA-BUF handed to the compositor (Linux zero-copy path, planned).
     DmaBuf,
     /// A full-frame copy to the CPU, then a CGImage/bitmap.
     Readback,

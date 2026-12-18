@@ -42,10 +42,12 @@ a source renders into a target the host can show:
   imported from the host's produced fence on Windows (submitting
   `TargetCompletion::fence`), from a generation-keyed import cache.
 
-Remaining for later phases: the Linux `Frame::DmaBuf` presenter (Phase 2),
-Windows per-view visibility / per-window DPI (upstream), mobile presenters
-(Phase 4), and removal of the stage 1 source-owned compatibility path once
-migration completes (Phase 4).
+The Linux GTK readback presenter (`crates/nsh-render-linux`) has landed as
+the portable Linux path; remaining for later phases: Linux Stage 2 DMA-BUF
+targets and `Frame::DmaBuf` zero-copy presentation (Phase 2), Windows
+per-view visibility / per-window DPI (upstream), mobile presenters (Phase 4),
+and removal of the stage 1 source-owned compatibility path once migration
+completes (Phase 4).
 
 ## 1. Why
 

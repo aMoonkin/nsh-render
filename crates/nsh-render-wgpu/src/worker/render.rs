@@ -8,11 +8,12 @@ use std::sync::atomic::Ordering;
 #[cfg(any(
     target_vendor = "apple",
     target_os = "windows",
+    target_os = "linux",
     feature = "readback-frames",
     test
 ))]
 use nsh_render_core::Frame;
-#[cfg(any(feature = "readback-frames", test))]
+#[cfg(any(target_os = "linux", feature = "readback-frames", test))]
 use nsh_render_core::RenderFrame;
 #[cfg(target_os = "windows")]
 use nsh_render_core::SharedFrame;
@@ -43,14 +44,15 @@ impl<S: WgpuScene> Worker<S> {
     /// Delivers completed frames of the current generation and returns the
     /// restart cause when a frame completion failed.
     ///
-    /// A target with no frame representation (Linux, until its presenter
-    /// lands) builds no pool — `build_slots` fails there — so the delivery
-    /// below never runs; the `allow` covers the code that exists only to
-    /// keep this function total on such a build.
+    /// A platform whose presenter only reads frames back (Linux's GTK
+    /// path) builds its readback pool here too, so this function is total
+    /// on every native target; the `allow` keeps any build without a
+    /// target pool covered.
     #[cfg_attr(
         not(any(
             target_vendor = "apple",
             target_os = "windows",
+            target_os = "linux",
             feature = "readback-frames",
             test
         )),
@@ -112,7 +114,11 @@ impl<S: WgpuScene> Worker<S> {
                             buffer,
                             padded_bytes_per_row,
                         } => {
-                            #[cfg(not(any(feature = "readback-frames", test)))]
+                            #[cfg(not(any(
+                                target_os = "linux",
+                                feature = "readback-frames",
+                                test
+                            )))]
                             {
                                 // No readback pool exists in this build: the
                                 // presenter has no CPU-pixel frame to show,
@@ -123,7 +129,7 @@ impl<S: WgpuScene> Worker<S> {
                                      the readback-frames feature"
                                 )
                             }
-                            #[cfg(any(feature = "readback-frames", test))]
+                            #[cfg(any(target_os = "linux", feature = "readback-frames", test))]
                             {
                                 let format = generation.cx.target_format();
                                 let texel = format.block_copy_size(None).unwrap_or(4).max(1);

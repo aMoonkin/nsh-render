@@ -8,12 +8,13 @@ Thank you for your interest in contributing to `nsh-render`!
 - **Submodule**: clone with `--recursive` (or run `git submodule update --init --recursive`) to populate `vendor/nsh`.
 - **Node.js**: required when running `nsh check` / `nsh package` or the web smoke script.
 - **macOS wasm32 builds**: building the web runtime on macOS requires LLVM `clang`/`llvm-ar` (e.g. Homebrew `llvm`).
+- **Linux builds/tests**: GTK 4.14+ and graphics development packages (`libgtk-4-dev`, `libpango1.0-dev`, `libcairo2-dev`, `libgdk-pixbuf-2.0-dev`, `libglib2.0-dev`, `libgraphene-1.0-dev`, `libepoxy-dev`, `libvulkan-dev`, `libegl-dev`, `libwayland-dev`, `libx11-dev`, `libxkbcommon-dev`, `libxcb1-dev`) plus `xvfb` / `xauth` for the GTK widget test (run the suite under `xvfb-run -a`).
 
 ## Workspace Rules
 
 1. **Keep `vendor/nsh/` read-only.** Changes to upstream Native Shell belong in [`longbridge/nsh`](https://github.com/longbridge/nsh), not in this repository.
-2. **Respect crate dependency direction.** `nsh-render-core` stays backend-neutral and free of scene/engine vocabulary; platform crates (`nsh-render-macos`, `nsh-render-windows`, `nsh-render-web`) depend only on the bridge contract (never on a specific renderer backend unless behind an optional feature). `scripts/verify.sh` enforces these boundaries automatically.
-3. **Zero-copy native contract.** Native production builds must never enable `readback-frames` or silently fall back to CPU readback for GPU sources.
+2. **Respect crate dependency direction.** `nsh-render-core` stays backend-neutral and free of scene/engine vocabulary; platform crates (`nsh-render-linux`, `nsh-render-macos`, `nsh-render-windows`, `nsh-render-web`) depend only on the bridge contract and their host toolkit (never on a specific renderer backend unless behind an optional feature). `scripts/verify.sh` enforces these boundaries automatically.
+3. **Zero-copy native contract.** Native production builds on Apple and Windows must never enable `readback-frames` or silently fall back to CPU readback for GPU sources. Linux's portable GTK presenter reports its readback path explicitly as `Readback` / `Upload`; DMA-BUF zero-copy remains future work.
 4. **Code quality.**
    - Avoid `.unwrap()` / `.expect()` in production code paths; handle errors explicitly and use poison-tolerant mutex locks.
    - Document every `unsafe` block with a concise `// SAFETY:` comment stating the exact invariants.

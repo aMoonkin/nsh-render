@@ -16,7 +16,7 @@ use std::{
     time::Instant,
 };
 
-#[cfg(not(any(feature = "readback-frames", test)))]
+#[cfg(not(any(target_os = "linux", feature = "readback-frames", test)))]
 use nsh_render_core::protocol::codes;
 use nsh_render_core::{MAX_TARGET_SLOTS, MIN_TARGET_SLOTS, PhysicalSize, PresentMode, RenderError};
 
@@ -36,9 +36,10 @@ pub(crate) mod shared_texture;
 /// One target's storage: the GPU texture rendered into, or the adapter
 /// texture it is copied into on presentation.
 pub(crate) enum TargetBacking {
-    /// CPU pixels copied out of a staging buffer. Only a
-    /// `readback-frames` build has this backing; a production native
-    /// presenter shows zero-copy frames only.
+    /// CPU pixels copied out of a staging buffer. Linux's portable GTK
+    /// presenter uses it in production, as do every build under the test
+    /// `readback-frames` feature; Apple and Windows production builds show
+    /// zero-copy frames only.
     #[cfg_attr(not(any(feature = "readback-frames", test)), allow(dead_code))]
     Readback {
         buffer: wgpu::Buffer,
@@ -341,9 +342,11 @@ impl TargetPool {
             );
             return Ok((slots, PoolPlan::IoSurface));
         }
-        // Tests and the capture diagnostic opt into the CPU-readback pool;
-        // no application build does.
-        #[cfg(any(feature = "readback-frames", test))]
+        // Linux's GTK presenter has no shared graphics device to import:
+        // its portable path is an explicit, capability-negotiated CPU
+        // readback. Tests and the capture diagnostic opt into the same pool
+        // elsewhere; Apple and Windows production builds stay zero-copy.
+        #[cfg(any(target_os = "linux", feature = "readback-frames", test))]
         {
             log::info!(
                 "render target presentation: asynchronous CPU readback ({:?})",
@@ -354,7 +357,7 @@ impl TargetPool {
                 PoolPlan::Readback,
             ))
         }
-        #[cfg(not(any(feature = "readback-frames", test)))]
+        #[cfg(not(any(target_os = "linux", feature = "readback-frames", test)))]
         {
             let reason = if !matches!(
                 capabilities.format,

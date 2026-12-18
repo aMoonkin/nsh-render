@@ -112,7 +112,7 @@ verified against the code: **done**, **partial**, **not started** or
 | 5 | Backpressure and overload recovery | P0 | **done** | P0 |
 | 6 | Windows presenter (D3D12 shared texture + DirectComposition) | P1 | **done** (per-window DPI **deferred (upstream)**) | P1 / Phase 1 / Phase 3 |
 | 6b | Zero-copy frame contract (`Frame::Surface` / `Frame::Shared`) | P1 | **done** (web Route C **landed** via Stage 2 `TargetHandle::WebCanvas`) | P1 / Phase 2 / Phase 3 |
-| 7 | Linux presenter and capability negotiation (`Frame::DmaBuf`) | P1 | **partial** (GTK readback presenter landed; `Frame::DmaBuf`/DMA-BUF zero-copy remain) | Phase 2 |
+| 7 | Linux presenter and capability negotiation (`Frame::DmaBuf`) | P1 | **partial** (GTK presenter, DMA-BUF import and pen/touch landed; DMA-BUF producer, sync-fd and Stage 2 remain) | Phase 2 |
 | 8 | Render target capability protocol (MSAA, HDR, alpha, `renderScale`) | P1 | **done** (Stage 2 convergence in Phase 2) | Phase 1 / Phase 2 |
 | 9 | Picking and asynchronous queries (point/hover/box/aux + web) | P1 | **done** | Phase 1 |
 | 10 | Complete input model (pointer/chords/touch/IME/keymap) | P1 | **done** | Phase 1 |
@@ -516,7 +516,10 @@ that snapshots a `GdkMemoryTexture`, a coalescing mailbox hands worker frames
 to the GTK main context, a frame-clock tick callback drives driven sources,
 and GTK event controllers forward pointer, scroll, key, focus and text/IME
 input (`IMMulticontext` commit/preedit/cancel, with printable key presses
-committing text when no chord is held). The
+committing text when no chord is held). Pen input reports pressure, tilt and
+side buttons on pointer id 1, and each active touchscreen sequence is a
+contact with its own pointer id from 2; focus and visibility loss cancel
+held buttons and touch contacts and release the capture. The
 wgpu backend builds its portable CPU-readback target pool on Linux and reports
 `PresentMode::Readback` (a CPU source through `nsh_render::cpu::frame` reports
 `Upload`); a stage 2 `LinuxTargetPool` also hands CPU sources host-owned RGBA8
@@ -535,8 +538,8 @@ listener schedules an idle callback that re-arms it.
 
 **Remaining.** A DMA-BUF producer in the wgpu backend, explicit sync-fd
 handoff, Vulkan external memory export, Linux Stage 2 host-owned DMA-BUF
-targets, `vulkan-source`'s Linux import, pen/touch input and a live Linux
-smoke script/hardware validation remain to complete desktop BYOR coverage.
+targets, `vulkan-source`'s Linux import and a live Linux smoke
+script/hardware validation remain to complete desktop BYOR coverage.
 
 ### 8. Render target capability protocol — implemented (Phase 1)
 

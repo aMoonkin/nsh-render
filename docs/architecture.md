@@ -161,7 +161,7 @@ nsh-render-web   ──> nsh-render-core and nsh-render-component (the
   snapshots a `GdkMemoryTexture`, a coalescing mailbox hops worker frames to
   the GTK main context, a frame-clock tick callback drives driven sources,
   and GTK event controllers plus `IMMulticontext` map pointer, scroll, key,
-  focus and text/IME input (pen and touch await follow-up work).
+  focus, text/IME, pen pressure/tilt and multi-touch input.
 - **`nsh-render-web`** is the web host, gated to `target_arch = "wasm32"`.
   Its presenter is the host side of the renderer interface written
   against the contract alone: it attaches one `Renderer` per view, arms a

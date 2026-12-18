@@ -386,8 +386,10 @@ every run are in [nsh-bench](https://github.com/aMoonkin/nsh-bench).
   worker-backed paths. A GTK frame-clock tick callback drives driven sources;
   a visible but clean source pauses that callback and resumes it when the
   source's wake listeners fire. GTK event controllers forward pointer, scroll,
-  key, focus and text/IME input (`IMMulticontext` commit/preedit/cancel),
-  and the feature matrix, examples and capture follow the shared host rules.
+  key, focus and text/IME input (`IMMulticontext` commit/preedit/cancel), pen
+  pressure/tilt and side buttons, and multi-touch contacts (each active
+  sequence gets its own pointer id), and the feature matrix, examples and
+  capture follow the shared host rules.
   A DMA-BUF producer in the wgpu backend and Stage 2 DMA-BUF targets remain
   future work.
 - **Web.** With an `nsh.json` `web.host`, the page creates a host-owned
@@ -411,7 +413,8 @@ pressure/tilt and multi-touch), modifiers, portable keyboard mapping, scroll,
 pinch/rotation, focus, text/IME (`NSTextInputClient` on macOS, command payloads
 on Windows and web) and camera-generation tags. The Linux GTK host forwards
 pointer, scroll, key, focus and text/IME input through GTK event controllers
-and `IMMulticontext`; pen and touch remain partial there. Runtime
+and `IMMulticontext`, with pen pressure/tilt on pointer id 1 and each touch
+contact on its own id from 2. Runtime
 picking (point, hover, box select, on-demand depth/normal/UV), `frameStats`
 (including opportunistic GPU timestamps and p95 percentiles), revisioned shared
 resource caching with memory budgets, device-loss recovery and zero-copy-safe

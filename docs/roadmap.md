@@ -541,7 +541,11 @@ frames through `GdkDmabufTexture` after checking the GSK renderer and
 imports report `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` and leave the previous
 frame on screen. Pause-when-clean clocking has landed: a driven source whose
 `needs_tick()` turns false stops the GTK frame-clock callback until a wake
-listener schedules an idle callback that re-arms it.
+listener schedules an idle callback that re-arms it. The GTK `GdkDmabufTexture`
+success path is covered by a `/dev/udmabuf`-backed RGBA8 frame test under
+Xvfb (GSK GL renderer) that checks the `dmaBuf` statistics and the pixels
+captured from the imported texture; validation against a real GPU compositor
+remains.
 
 **Remaining.** Explicit sync-fd handoff, DRM format-modifier/optimal-tiling
 Vulkan export (current producer exports the linear modifier), Linux Stage 2

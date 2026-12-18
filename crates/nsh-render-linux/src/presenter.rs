@@ -368,9 +368,11 @@ unsafe impl Sync for MainThreadPresenter {}
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
     use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
+    use nsh_platform_linux::gtk4::{self as gtk, glib};
     use nsh_render_component::forward_event;
     use nsh_render_core::{
         ColorSpace, DmaBufFrame, DmaBufPlane, FrameFormat, FrameOutlet, PhysicalSize, RenderFrame,
@@ -382,6 +384,120 @@ mod tests {
     fn test_fd() -> OwnedFd {
         let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
         stream.as_fd().try_clone_to_owned().unwrap()
+    }
+
+    /// `_IOW('u', 0x42, struct udmabuf_create)` from linux/udmabuf.h.
+    const UDMABUF_CREATE: libc::c_ulong = 0x4018_7542;
+    /// `UDMABUF_FLAGS_CLOEXEC` from linux/udmabuf.h.
+    const UDMABUF_FLAGS_CLOEXEC: u32 = 0x01;
+
+    #[repr(C)]
+    struct UdmabufCreate {
+        memfd: u32,
+        flags: u32,
+        offset: u64,
+        size: u64,
+    }
+
+    /// Builds a real DMA-BUF frame backed by udmabuf with `pixels` copied
+    /// into its memfd. Returns `Ok(None)` when `/dev/udmabuf` is not
+    /// available in this environment.
+    fn udmabuf_frame(size: PhysicalSize, pixels: &[u8]) -> Result<Option<Frame>, String> {
+        let stride = size.width.checked_mul(4).ok_or("too wide")?;
+        let len = (stride as usize)
+            .checked_mul(size.height as usize)
+            .ok_or("too tall")?;
+        if pixels.len() != len || len % 4096 != 0 {
+            return Err(format!("udmabuf needs page-sized storage for {len} bytes"));
+        }
+        let udmabuf = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/udmabuf")
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
+            Err(error) => return Err(format!("open /dev/udmabuf: {error}")),
+        };
+        // SAFETY: the C string is static and valid; memfd_create returns a
+        // new descriptor or -1.
+        let memfd = unsafe {
+            libc::memfd_create(
+                c"nsh-render-dmabuf-test".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if memfd < 0 {
+            return Err(format!("memfd_create: {}", std::io::Error::last_os_error()));
+        }
+        // SAFETY: `memfd` is a freshly created descriptor owned here.
+        let memfd = unsafe { OwnedFd::from_raw_fd(memfd) };
+        // SAFETY: `memfd` is live; ftruncate sizes the file.
+        if unsafe { libc::ftruncate(memfd.as_raw_fd(), len as libc::off_t) } != 0 {
+            return Err(format!(
+                "ftruncate memfd: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut written = 0;
+        while written < len {
+            // SAFETY: `memfd` is live and the remaining slice is readable.
+            let count = unsafe {
+                libc::pwrite(
+                    memfd.as_raw_fd(),
+                    pixels[written..].as_ptr().cast(),
+                    len - written,
+                    written as libc::off_t,
+                )
+            };
+            if count <= 0 {
+                return Err(format!("pwrite memfd: {}", std::io::Error::last_os_error()));
+            }
+            written += count as usize;
+        }
+        // SAFETY: `memfd` is live; sealing shrink pins the file size for
+        // udmabuf, which rejects an unsealed memfd with EINVAL.
+        if unsafe { libc::fcntl(memfd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) } < 0 {
+            return Err(format!("seal memfd: {}", std::io::Error::last_os_error()));
+        }
+        let create = UdmabufCreate {
+            memfd: memfd.as_raw_fd() as u32,
+            flags: UDMABUF_FLAGS_CLOEXEC,
+            offset: 0,
+            size: len as u64,
+        };
+        // SAFETY: the ioctl is UDMABUF_CREATE on the udmabuf device with a
+        // valid create request; it returns a new DMA-BUF descriptor.
+        let dmabuf = unsafe { libc::ioctl(udmabuf.as_raw_fd(), UDMABUF_CREATE, &create) };
+        if dmabuf < 0 {
+            return Err(format!(
+                "UDMABUF_CREATE: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: the ioctl returned a new descriptor owned here.
+        let dmabuf = unsafe { OwnedFd::from_raw_fd(dmabuf) };
+        let frame = DmaBufFrame::new(
+            size,
+            FrameFormat::Rgba8,
+            ColorSpace::Srgb,
+            AlphaMode::Opaque,
+            0,
+            vec![DmaBufPlane::new(dmabuf, 0, stride)],
+        )
+        .map_err(|error| format!("DmaBufFrame::new: {error}"))?;
+        Ok(Some(Frame::DmaBuf(frame)))
+    }
+
+    fn pixel_at(png: &[u8], x: usize, y: usize, width: usize) -> [u8; 4] {
+        let decoder = png::Decoder::new(std::io::Cursor::new(png));
+        let mut reader = decoder.read_info().expect("a readable PNG");
+        let mut pixels = vec![0; reader.output_buffer_size().expect("a known size")];
+        let info = reader.next_frame(&mut pixels).expect("one frame");
+        assert_eq!(info.width as usize, width);
+        let start = (y * width + x) * 4;
+        pixels[start..start + 4].try_into().expect("one RGBA pixel")
     }
 
     #[test]
@@ -550,5 +666,140 @@ mod tests {
         let stats = frame_stats(&frame, 1, 0, size, 4, 1.0);
         assert_eq!(stats.present_mode, PresentMode::Upload);
         assert_eq!(stats.readback_bytes, 32);
+    }
+
+    #[test]
+    fn a_valid_dmabuf_frame_is_imported_and_captures_its_pixels() {
+        crate::test_support::run(|| {
+            let widget = RenderWidget::new();
+            let window = gtk::Window::new();
+            window.set_default_size(64, 64);
+            window.set_child(Some(&widget));
+            window.present();
+            let context = glib::MainContext::default();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let _ = context.iteration(false);
+                if widget.is_mapped()
+                    && widget
+                        .native()
+                        .and_then(|native| native.renderer())
+                        .is_some()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if !widget.is_mapped()
+                || widget
+                    .native()
+                    .and_then(|native| native.renderer())
+                    .is_none()
+            {
+                eprintln!("skipping GTK DMA-BUF import test: no realized GTK renderer");
+                window.close();
+                return;
+            }
+            let fourcc = capabilities::fourcc_for_format(FrameFormat::Rgba8).expect("RGBA8 fourcc");
+            if !capabilities::renderer_supports_dmabuf(&widget)
+                || !capabilities::dmabuf_format_supported(&widget.display(), fourcc, 0)
+            {
+                eprintln!(
+                    "skipping GTK DMA-BUF import test: the active renderer/display cannot \
+                     import linear ABGR8888"
+                );
+                window.close();
+                return;
+            }
+            let (width, height) = (64_usize, 64_usize);
+            let mut pixels = vec![0_u8; width * height * 4];
+            let colors = [
+                [10_u8, 20, 30, 255],
+                [40, 50, 60, 255],
+                [70, 80, 90, 255],
+                [200, 100, 50, 255],
+            ];
+            for y in 0..height {
+                for x in 0..width {
+                    let quadrant =
+                        (usize::from(y >= height / 2) << 1) | usize::from(x >= width / 2);
+                    let start = (y * width + x) * 4;
+                    pixels[start..start + 4].copy_from_slice(&colors[quadrant]);
+                }
+            }
+            let size = PhysicalSize::new(width as u32, height as u32);
+            let Some(frame) = udmabuf_frame(size, &pixels).expect("udmabuf frame") else {
+                eprintln!("skipping GTK DMA-BUF import test: /dev/udmabuf is unavailable");
+                window.close();
+                return;
+            };
+
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let event_sink = forward_event({
+                let events = events.clone();
+                move |name, data: JsonValue| {
+                    events
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((name.to_owned(), data));
+                }
+            });
+            let core = Rc::new(RefCell::new(PresenterCore::new(
+                widget.clone(),
+                event_sink,
+                true,
+                AlphaMode::Opaque,
+                4,
+                None,
+            )));
+            let delivery: Arc<Mutex<Option<FrameDelivery>>> = Arc::new(Mutex::new(None));
+            let outlet = FrameOutlet::new({
+                let delivery = delivery.clone();
+                Arc::new(move |incoming: FrameDelivery| {
+                    *delivery.lock().unwrap_or_else(|e| e.into_inner()) = Some(incoming);
+                })
+            });
+            outlet.present(frame);
+            let queued = delivery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .expect("a DMA-BUF delivery");
+            core.borrow_mut().present(queued);
+
+            let events = events.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !events.iter().any(|(name, _)| name == events::ERROR),
+                "the DMA-BUF import succeeded: {events:?}"
+            );
+            let (_, stats) = events
+                .iter()
+                .rev()
+                .find(|(name, _)| name == events::FRAME_STATS)
+                .expect("frameStats was emitted");
+            assert_eq!(stats["presentMode"], "dmaBuf");
+            assert_eq!(stats["readbackBytes"], 0);
+            drop(events);
+            assert!(widget.has_texture(), "the imported texture is shown");
+            let texture = widget.texture().expect("the presented DMA-BUF texture");
+            let captured = capture::capture_texture(&texture, AlphaMode::Opaque)
+                .expect("download the imported DMA-BUF texture");
+            assert_eq!((captured.width, captured.height), (64, 64));
+            for (x, y, expected) in [
+                (0, 0, colors[0]),
+                (63, 0, colors[1]),
+                (0, 63, colors[2]),
+                (63, 63, colors[3]),
+            ] {
+                let actual = pixel_at(&captured.png, x, y, 64);
+                for (actual, expected) in actual.into_iter().zip(expected) {
+                    assert!(
+                        actual.abs_diff(expected) <= 2,
+                        "pixel ({x},{y}) is {actual} instead of {expected}"
+                    );
+                }
+            }
+            window.close();
+        });
     }
 }

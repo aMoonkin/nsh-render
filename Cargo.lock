@@ -1916,6 +1916,7 @@ dependencies = [
 name = "nsh-render-linux"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "log",
  "nsh-platform-linux",
  "nsh-render-component",

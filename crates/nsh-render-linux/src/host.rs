@@ -2,6 +2,7 @@
 //! presentation, the frame clock and input wiring.
 
 use std::cell::RefCell;
+use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::{
     Arc,
@@ -42,6 +43,11 @@ struct Shared<S: Renderer> {
     input: Rc<RefCell<InputState>>,
     /// The host-owned CPU-pixel pool for a stage 2 CPU source.
     targets: Option<LinuxTargetPool>,
+    /// Shared with LinuxHost: false once teardown started, so queued
+    /// main-context wake-ups never dereference the freed state.
+    alive: Arc<AtomicBool>,
+    /// The source's wake-listener token for this view's host.
+    wake_listener: Option<u64>,
     driven: bool,
     render_scale: f32,
     logical_size: (f64, f64),
@@ -107,11 +113,15 @@ impl<S: Renderer> Shared<S> {
     }
 
     /// One GTK frame-clock tick. Driven sources are ticked while the widget
-    /// is visible; a clean source (`needs_tick() == false`) is skipped until
-    /// its next wake makes it dirty.
+    /// is visible; a clean source (`needs_tick() == false`) stops the tick
+    /// callback until a wake listener re-arms it.
     fn on_tick(&mut self, widget: &RenderWidget, clock: &gdk::FrameClock) -> ControlFlow {
         if !self.reported_visible || !widget.is_mapped() || !widget.is_visible() {
             return ControlFlow::Continue;
+        }
+        if !self.source.needs_tick() {
+            self.last_tick = 0.0;
+            return ControlFlow::Break;
         }
         let frame_time = clock.frame_time();
         let now = frame_time.max(0) as f64 / 1_000_000.0;
@@ -121,31 +131,96 @@ impl<S: Renderer> Shared<S> {
             1.0 / 60.0
         };
         self.last_tick = now;
-        if self.source.needs_tick() {
-            self.source.tick(now, interval);
-        }
+        self.source.tick(now, interval);
         ControlFlow::Continue
+    }
+
+    /// Arms the frame clock's tick callback while a driven source's widget
+    /// is mapped and visible. Idempotent; a no-op while paused or hidden.
+    fn arm_tick(&mut self, wake: &MainThreadWake<S>) {
+        if !self.driven
+            || self.tick.is_some()
+            || !self.widget.is_mapped()
+            || !self.widget.is_visible()
+        {
+            return;
+        }
+        let wake = wake.clone();
+        let id = self.widget.add_tick_callback(move |widget, clock| {
+            if !wake.alive.load(Ordering::Acquire) {
+                return ControlFlow::Break;
+            }
+            // SAFETY: the tick callback runs on the GTK main context. The
+            // host owns the shared state and removes this callback and the
+            // wake listeners before dropping it; the alive check above also
+            // rejects a callback raced by teardown.
+            let shared = unsafe { &*(wake.shared as *const RefCell<Shared<S>>) };
+            let mut state = shared.borrow_mut();
+            let flow = state.on_tick(widget, clock);
+            if matches!(flow, ControlFlow::Break) {
+                // GTK removes a tick callback that returns Break; drop the
+                // stale id so a wake can arm a fresh callback.
+                state.tick = None;
+            }
+            flow
+        });
+        self.tick = Some(id);
     }
 }
 
-/// Lazily arms the frame clock's tick callback while a driven source's
-/// widget is mapped and visible.
-fn ensure_tick<S: Renderer>(shared: &Rc<RefCell<Shared<S>>>, widget: &RenderWidget) {
-    let should_arm = {
-        let state = shared.borrow();
-        state.driven && state.tick.is_none() && widget.is_mapped() && widget.is_visible()
-    };
-    if !should_arm {
-        return;
+/// A sendable handle that schedules a wake-up on the GTK main context for one
+/// host's [`Shared`] state.
+///
+/// Wake listeners are registered on the renderer and may run on any thread
+/// (an update, resize, readback completion or device restart made the source
+/// dirty again). They schedule an idle callback with `glib::idle_add_once`,
+/// which never runs immediately even when called on the GTK thread, so a
+/// wake cannot re-enter the host while it is ticking the source.
+struct MainThreadWake<S: Renderer> {
+    shared: usize,
+    alive: Arc<AtomicBool>,
+    marker: PhantomData<fn() -> S>,
+}
+
+impl<S: Renderer> Clone for MainThreadWake<S> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: self.shared,
+            alive: self.alive.clone(),
+            marker: PhantomData,
+        }
     }
-    let weak = Rc::downgrade(shared);
-    let id = widget.add_tick_callback(move |widget, clock| {
-        let Some(shared) = weak.upgrade() else {
-            return ControlFlow::Break;
-        };
-        shared.borrow_mut().on_tick(widget, clock)
-    });
-    shared.borrow_mut().tick = Some(id);
+}
+
+impl<S: Renderer> MainThreadWake<S> {
+    fn new(shared: &Rc<RefCell<Shared<S>>>, alive: Arc<AtomicBool>) -> Self {
+        Self {
+            shared: Rc::as_ptr(shared) as usize,
+            alive,
+            marker: PhantomData,
+        }
+    }
+
+    /// Schedules the host to re-check visibility and re-arm the frame clock.
+    fn wake(&self) {
+        if !self.alive.load(Ordering::Acquire) {
+            return;
+        }
+        let this = self.clone();
+        let _ = glib::idle_add_once(move || {
+            if !this.alive.load(Ordering::Acquire) {
+                return;
+            }
+            // SAFETY: the idle callback runs on the GTK main context. The
+            // host clears `alive` and removes its wake listener before
+            // dropping the shared state; the check above rejects a callback
+            // that was already queued at teardown.
+            let shared = unsafe { &*(this.shared as *const RefCell<Shared<S>>) };
+            let mut state = shared.borrow_mut();
+            state.update_visibility();
+            state.arm_tick(&this);
+        });
+    }
 }
 
 pub(crate) struct LinuxHost<S: Renderer> {
@@ -223,6 +298,8 @@ impl<S: Renderer> LinuxHost<S> {
             core,
             input,
             targets,
+            alive: alive.clone(),
+            wake_listener: None,
             driven,
             render_scale: DEFAULT_RENDER_SCALE,
             logical_size: (0.0, 0.0),
@@ -232,6 +309,12 @@ impl<S: Renderer> LinuxHost<S> {
             tick: None,
             last_tick: 0.0,
         }));
+        if driven {
+            let wake = MainThreadWake::new(&shared, alive.clone());
+            let listener: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake.wake());
+            let id = shared.borrow().source.add_wake_listener(listener);
+            shared.borrow_mut().wake_listener = Some(id);
+        }
 
         {
             let weak = Rc::downgrade(&shared);
@@ -243,10 +326,13 @@ impl<S: Renderer> LinuxHost<S> {
         }
         {
             let weak = Rc::downgrade(&shared);
-            widget.connect_map(move |widget| {
+            widget.connect_map(move |_widget| {
                 if let Some(shared) = weak.upgrade() {
-                    shared.borrow_mut().update_visibility();
-                    ensure_tick(&shared, widget);
+                    let alive = shared.borrow().alive.clone();
+                    let wake = MainThreadWake::new(&shared, alive);
+                    let mut state = shared.borrow_mut();
+                    state.update_visibility();
+                    state.arm_tick(&wake);
                 }
             });
         }
@@ -268,9 +354,12 @@ impl<S: Renderer> LinuxHost<S> {
             let weak = Rc::downgrade(&shared);
             widget.connect_visible_notify(move |widget| {
                 if let Some(shared) = weak.upgrade() {
-                    shared.borrow_mut().update_visibility();
+                    let alive = shared.borrow().alive.clone();
+                    let wake = MainThreadWake::new(&shared, alive);
+                    let mut state = shared.borrow_mut();
+                    state.update_visibility();
                     if widget.is_visible() {
-                        ensure_tick(&shared, widget);
+                        state.arm_tick(&wake);
                     }
                 }
             });
@@ -296,6 +385,9 @@ impl<S: Renderer> Drop for LinuxHost<S> {
         self.mailbox.shutdown();
         let shared = self.shared.clone();
         let mut state = shared.borrow_mut();
+        if let Some(id) = state.wake_listener.take() {
+            state.source.remove_wake_listener(id);
+        }
         if let Some(tick) = state.tick.take() {
             tick.remove();
         }
@@ -382,7 +474,7 @@ impl<S: Renderer> NativeComponent for LinuxHost<S> {
 mod tests {
     use std::sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     };
     use std::time::{Duration, Instant};
 
@@ -393,10 +485,45 @@ mod tests {
 
     use super::*;
 
-    #[derive(Default)]
+    type WakeListener = Arc<dyn Fn() + Send + Sync>;
+    type ListenerList = Mutex<Vec<(u64, WakeListener)>>;
+
     struct CpuSource {
         targets: Mutex<Option<Arc<dyn Targets>>>,
         ticks: AtomicUsize,
+        needs_tick: AtomicBool,
+        clean_after_tick: bool,
+        listeners: ListenerList,
+        next_listener: AtomicU64,
+    }
+
+    impl CpuSource {
+        fn new(clean_after_tick: bool) -> Self {
+            Self {
+                targets: Mutex::new(None),
+                ticks: AtomicUsize::new(0),
+                needs_tick: AtomicBool::new(true),
+                clean_after_tick,
+                listeners: Mutex::new(Vec::new()),
+                next_listener: AtomicU64::new(1),
+            }
+        }
+
+        /// Marks the source dirty again and notifies its wake listeners, as
+        /// an input update or a frame completion would.
+        fn request_wake(&self) {
+            self.needs_tick.store(true, Ordering::Release);
+            let listeners: Vec<WakeListener> = self
+                .listeners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(_, listener)| listener.clone())
+                .collect();
+            for listener in listeners {
+                listener();
+            }
+        }
     }
 
     struct CpuView;
@@ -419,6 +546,26 @@ mod tests {
         fn attach(&self, binding: ViewBinding) -> AttachedView {
             *self.targets.lock().unwrap_or_else(|e| e.into_inner()) = binding.targets.clone();
             AttachedView::new(Arc::new(CpuView))
+        }
+
+        fn needs_tick(&self) -> bool {
+            self.needs_tick.load(Ordering::Acquire)
+        }
+
+        fn add_wake_listener(&self, listener: Arc<dyn Fn() + Send + Sync>) -> u64 {
+            let id = self.next_listener.fetch_add(1, Ordering::Relaxed);
+            self.listeners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((id, listener));
+            id
+        }
+
+        fn remove_wake_listener(&self, id: u64) {
+            self.listeners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(listener_id, _)| *listener_id != id);
         }
 
         fn tick(&self, _now: f64, _interval: f64) {
@@ -461,6 +608,31 @@ mod tests {
                 let _ = target.submit(TargetCompletion::ready(1));
             }
             self.ticks.fetch_add(1, Ordering::Relaxed);
+            if self.clean_after_tick {
+                self.needs_tick.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    /// Pumps the GTK main loop until `done` holds or five seconds pass.
+    fn pump_until(context: &glib::MainContext, mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let _ = context.iteration(false);
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// Pumps the GTK main loop for `duration` without asserting progress.
+    fn pump_for(context: &glib::MainContext, duration: Duration) {
+        let deadline = Instant::now() + duration;
+        while Instant::now() < deadline {
+            let _ = context.iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -468,7 +640,7 @@ mod tests {
     fn the_host_attaches_a_cpu_target_pool_and_presents_its_frames() {
         crate::test_support::run(|| {
             let events = Arc::new(Mutex::new(Vec::<(String, JsonValue)>::new()));
-            let source = Arc::new(CpuSource::default());
+            let source = Arc::new(CpuSource::new(false));
             let host = LinuxHost::with_emitter(
                 {
                     let events = events.clone();
@@ -496,22 +668,18 @@ mod tests {
             window.present();
 
             let context = glib::MainContext::default();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                let _ = context.iteration(false);
-                let done =
+            assert!(
+                pump_until(&context, || {
                     events
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .iter()
                         .any(|(name, data)| {
                             name == events::FRAME_STATS && data["presentMode"] == "upload"
-                        });
-                if done {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
+                        })
+                }),
+                "the host presented a frame"
+            );
             let events = events.lock().unwrap_or_else(|e| e.into_inner());
             let (_, stats) = events
                 .iter()
@@ -527,6 +695,65 @@ mod tests {
                 "the GTK frame clock ticked the driven source"
             );
             drop(events);
+            drop(host);
+            window.close();
+        });
+    }
+
+    #[test]
+    fn a_clean_source_pauses_the_frame_clock_and_wakes_on_demand() {
+        crate::test_support::run(|| {
+            let events = Arc::new(Mutex::new(Vec::<(String, JsonValue)>::new()));
+            let source = Arc::new(CpuSource::new(true));
+            let host = LinuxHost::with_emitter(
+                {
+                    let events = events.clone();
+                    move |name: &str, data: JsonValue| {
+                        events
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((name.to_owned(), data));
+                    }
+                },
+                source.clone(),
+            );
+            let widget = host.widget();
+            let window = gtk::Window::new();
+            window.set_default_size(64, 48);
+            window.set_child(Some(&widget));
+            window.present();
+
+            let context = glib::MainContext::default();
+            assert!(
+                pump_until(&context, || {
+                    events
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .any(|(name, data)| {
+                            name == events::FRAME_STATS && data["presentMode"] == "upload"
+                        })
+                }),
+                "the first frame was presented"
+            );
+            // Let the callback return Break, then confirm the source stops
+            // consuming ticks instead of keeping the frame clock awake.
+            pump_for(&context, Duration::from_millis(150));
+            let paused = source.ticks.load(Ordering::Relaxed);
+            pump_for(&context, Duration::from_millis(150));
+            assert_eq!(
+                source.ticks.load(Ordering::Relaxed),
+                paused,
+                "a clean source stops the paused GTK frame clock"
+            );
+
+            source.request_wake();
+            assert!(
+                pump_until(&context, || {
+                    source.ticks.load(Ordering::Relaxed) > paused
+                }),
+                "a wake listener resumes the parked frame clock"
+            );
             drop(host);
             window.close();
         });

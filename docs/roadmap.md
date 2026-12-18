@@ -527,13 +527,14 @@ frames through `GdkDmabufTexture` after checking the GSK renderer and
 `GdkDmabufFormats` fourcc/modifier support, reporting `DmaBuf` with
 `readbackBytes` 0 and capturing via `GdkTexture::download`; unsupported
 imports report `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` and leave the previous
-frame on screen.
+frame on screen. Pause-when-clean clocking has landed: a driven source whose
+`needs_tick()` turns false stops the GTK frame-clock callback until a wake
+listener schedules an idle callback that re-arms it.
 
 **Remaining.** A DMA-BUF producer in the wgpu backend, explicit sync-fd
 handoff, Vulkan external memory export, Linux Stage 2 host-owned DMA-BUF
-targets, `vulkan-source`'s Linux import, touch/pen/IME input, pause-when-clean
-clocking and a live Linux smoke script/hardware validation remain to complete
-desktop BYOR coverage.
+targets, `vulkan-source`'s Linux import, touch/pen/IME input and a live Linux
+smoke script/hardware validation remain to complete desktop BYOR coverage.
 
 ### 8. Render target capability protocol — implemented (Phase 1)
 

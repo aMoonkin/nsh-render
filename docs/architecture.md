@@ -668,7 +668,9 @@ the descriptors alive beside the texture, reports `DmaBuf` with
 `readbackBytes` 0, and captures via `GdkTexture::download`. An unsupported
 import reports a capability error and leaves the previous frame displayed. A
 driven source is ticked from the widget's frame clock while mapped and
-visible; GTK event controllers forward pointer, scroll, key and focus input.
+visible; a clean source (`needs_tick() == false`) stops that callback and a
+wake listener schedules an idle callback to re-arm it. GTK event controllers
+forward pointer, scroll, key and focus input.
 The Linux wgpu target pool is the portable CPU-readback pool (with
 `readbackBytes` reporting the copy); the wgpu DMA-BUF producer, sync-fd
 handoff and Stage 2 Linux DMA-BUF targets remain future work;

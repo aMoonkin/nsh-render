@@ -53,8 +53,9 @@ promise:
 ## Bring your own renderer (`Renderer`)
 
 A `Renderer` produces `Frame` values for a view: an IOSurface (`Frame::Surface`)
-on Apple platforms, a shared D3D12 texture (`Frame::Shared`) on Windows, CPU
-pixels (`Frame::Readback`) on Linux's portable GTK presenter and the web. A CPU
+on Apple platforms, a shared D3D12 texture (`Frame::Shared`) on Windows, a
+Vulkan-exported DMA-BUF (`Frame::DmaBuf`) or portable CPU pixels
+(`Frame::Readback`) on Linux's GTK presenter, and CPU pixels on the web. A CPU
 renderer goes through the framework's one upload —
 `nsh_render::cpu::surface`, `cpu::shared` on Windows, or `cpu::frame` on Linux —
 so its frames present the same way as a GPU engine's.
@@ -139,7 +140,7 @@ let Some(lease) = outlet.acquire() else { continue }; // backpressure
 let pixels = engine.render(size);
 // A CPU engine uses the framework's one upload; a GPU engine hands over its
 // own Frame::Surface (macOS), Frame::Shared over its TexturePool (Windows),
-// or Frame::Readback on Linux's portable GTK path.
+// or Frame::DmaBuf on Linux (falling back to Frame::Readback).
 let frame = nsh_render::cpu::shared(size, &pixels)?; // macOS: cpu::surface; Linux: cpu::frame
 outlet.deliver(lease, frame);
 ```
@@ -147,8 +148,9 @@ outlet.deliver(lease, frame);
 A native build has one frame representation per presenter target. On Apple
 and Windows `Frame::Readback` exists under the test-only `readback-frames`
 feature and a GPU source that cannot export reports an error instead of
-quietly reading the frame back; on Linux it is the portable GTK presenter's
-path (reported as `readback`, or `upload` for a CPU source).
+quietly reading the frame back; on Linux `Frame::DmaBuf` is the preferred
+zero-copy frame when Vulkan can export it, and `Frame::Readback` is the
+portable fallback (reported as `readback`, or `upload` for a CPU source).
 
 ### The contract in detail
 
@@ -378,20 +380,23 @@ every run are in [nsh-bench](https://github.com/aMoonkin/nsh-bench).
   `GdkDmabufFormats` support the format/modifier (reported as
   `PresentMode::DmaBuf`, `readbackBytes` 0, capture downloads the texture on
   demand). Portable RGBA8 `Frame::Readback` frames are shown in a
-  `GdkMemoryTexture` drawn by the view's widget; the wgpu backend uses its
-  CPU-readback target pool on Linux and reports `PresentMode::Readback` (a
-  CPU source through `nsh_render::cpu::frame` reports `Upload`), with
-  `readbackBytes` reporting the real copy. A stage 2 CPU source renders into
-  host-owned RGBA8 `CpuPixels` slots (`LinuxTargetPool`), skipped by the
-  worker-backed paths. A GTK frame-clock tick callback drives driven sources;
+  `GdkMemoryTexture` drawn by the view's widget. The wgpu backend prefers a
+  Vulkan-exported linear DMA-BUF target (`Frame::DmaBuf`, `PresentMode::DmaBuf`,
+  `readbackBytes` 0) when the device supports `VK_EXT_external_memory_dma_buf`
+  and `VK_KHR_external_memory_fd`; otherwise it falls back to its CPU-readback
+  target pool (`PresentMode::Readback`, a CPU source through
+  `nsh_render::cpu::frame` reports `Upload`) and reports the real copy. A
+  stage 2 CPU source renders into host-owned RGBA8 `CpuPixels` slots
+  (`LinuxTargetPool`), skipped by the worker-backed paths. A GTK frame-clock
+  tick callback drives driven sources;
   a visible but clean source pauses that callback and resumes it when the
   source's wake listeners fire. GTK event controllers forward pointer, scroll,
   key, focus and text/IME input (`IMMulticontext` commit/preedit/cancel), pen
   pressure/tilt and side buttons, and multi-touch contacts (each active
   sequence gets its own pointer id), and the feature matrix, examples and
   capture follow the shared host rules.
-  A DMA-BUF producer in the wgpu backend and Stage 2 DMA-BUF targets remain
-  future work.
+  Stage 2 DMA-BUF targets, explicit sync-fd handoff and the Vulkan example's
+  Linux import remain future work.
 - **Web.** With an `nsh.json` `web.host`, the page creates a host-owned
   `<canvas>` (`nsh-render.surface`, NSH 0.9 `player.registerComponent`) whose
   visibility is driven by a browser `IntersectionObserver`. The scene
@@ -422,16 +427,18 @@ PNG capture work across macOS, Windows, Linux and the web.
 
 ## Limitations
 
-- **Linux**: the `Frame::DmaBuf` contract and GTK `GdkDmabufTexture` import
-  path have landed; a DMA-BUF *producer* and Stage 2 DMA-BUF targets have not
-  (Phase 2). `crates/nsh-render-linux` presents `Frame::Readback` through GTK
-  4 (`readback` for a GPU source, `upload` for a CPU source via
-  `nsh_render::cpu::frame`), imports `Frame::DmaBuf` when GSK/display
-  capability allows (`dmaBuf`, `readbackBytes` 0), and offers a stage 2
-  `LinuxTargetPool` of host-owned `CpuPixels` slots for CPU sources. The wgpu
-  backend still presents through CPU readback on Linux, the Linux Stage 2
-  DMA-BUF target pool, sync-fd handoff and the Vulkan example's Linux import
-  remain future work.
+- **Linux**: the `Frame::DmaBuf` contract, GTK `GdkDmabufTexture` import path
+  and wgpu backend's Vulkan DMA-BUF producer have landed. `crates/nsh-render-linux`
+  presents `Frame::Readback` through GTK 4 (`readback` for a GPU source,
+  `upload` for a CPU source via `nsh_render::cpu::frame`), imports
+  `Frame::DmaBuf` when GSK/display capability allows (`dmaBuf`,
+  `readbackBytes` 0), and offers a stage 2 `LinuxTargetPool` of host-owned
+  `CpuPixels` slots for CPU sources. The wgpu backend exports linear-tiling
+  DMA-BUF targets through Vulkan external memory when the device supports it
+  and otherwise falls back to CPU readback; the Linux Stage 2 DMA-BUF target
+  pool, explicit sync-fd handoff and the Vulkan example's Linux import remain
+  future work, and DMA-BUF compositor import still needs validation on real
+  Linux GPU/compositor hardware.
 - **No mobile targets yet** (planned for Phase 4: iOS via IOSurface/Metal, then
   Android via `AHardwareBuffer`).
 - **Zero-copy presentation on macOS and Windows is strict:** Apple platforms

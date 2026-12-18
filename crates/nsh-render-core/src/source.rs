@@ -289,9 +289,13 @@ impl SourceCapabilities {
     }
 
     /// The Linux DMA-BUF standard: a DMA-BUF preferred, RGBA8, sRGB.
+    ///
+    /// The CPU-readback kind stays in the set: the GTK presenter accepts
+    /// `Frame::Readback`, and a Vulkan device that cannot export DMA-BUF
+    /// images falls back to the same portable path.
     pub fn dma_buf() -> Self {
         Self::new(
-            FrameKinds::DMA_BUF,
+            FrameKinds::DMA_BUF.union(FrameKinds::READBACK),
             PresentMode::DmaBuf,
             FrameFormat::Rgba8,
             ColorSpace::Srgb,

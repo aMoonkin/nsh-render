@@ -35,7 +35,7 @@
 
 ## 接入方式一：自带渲染器（`Renderer`）
 
-`Renderer` 负责为指定视图产出 `Frame`：Apple 平台为 `IOSurface`（`Frame::Surface`），Windows 平台为共享 D3D12 纹理（`Frame::Shared`）；Linux 的可移植 GTK presenter 与 web 平台使用 CPU 像素缓冲（`Frame::Readback`；web 配置 `web.host` 时通过宿主 `<canvas>` 的 `TargetHandle::WebCanvas` 零拷贝呈现）。CPU 渲染器可通过框架提供的单次上传接口（macOS 使用 `nsh_render::cpu::surface`，Windows 使用 `cpu::shared`，Linux 使用 `cpu::frame`）接入，与 GPU 引擎共享同一条呈现通路。
+`Renderer` 负责为指定视图产出 `Frame`：Apple 平台为 `IOSurface`（`Frame::Surface`），Windows 平台为共享 D3D12 纹理（`Frame::Shared`）；Linux 的 GTK presenter 优先接受 Vulkan 导出的 DMA-BUF（`Frame::DmaBuf`），不可导出时回退 CPU 像素缓冲（`Frame::Readback`）；web 平台使用 CPU 像素缓冲（web 配置 `web.host` 时通过宿主 `<canvas>` 的 `TargetHandle::WebCanvas` 零拷贝呈现）。CPU 渲染器可通过框架提供的单次上传接口（macOS 使用 `nsh_render::cpu::surface`，Windows 使用 `cpu::shared`，Linux 使用 `cpu::frame`）接入，与 GPU 引擎共享同一条呈现通路。
 
 宿主也可以反向持有渲染目标（Stage 2）：当 presenter 提供目标池时，`ViewBinding::targets` 会向渲染源交付一个 `AcquiredTarget`，源可直接渲染至 `IOSurface`、共享 D3D12 纹理、映射后的 CPU 像素或 web `TargetHandle::WebCanvas` 表面，并以 `TargetCompletion` 提交，而不再交付 `Frame`。Windows 目标池会按渲染源首选的呈现模式选择后备：GPU 源使用共享 D3D12 纹理，CPU 源使用预分配的 RGBA8 槽位（宿主以一次 `UpdateSubresource` 采纳）。web 端通过 `nsh.json` 的 `web.host` 注册 `nsh-render.surface` 组件（NSH 0.9 `player.registerComponent`）：`WebTargetPool` 让 GPU 源经宿主 `<canvas>` 在共享 `GPUDevice` 上呈现（`PresentMode::WebGpuCanvas`、4× MSAA resolve、`readbackBytes` 为 0），CPU 源则以一次 `putImageData` 呈现（`PresentMode::Upload`）；未配置 `web.host` 时自动回退到 Stage 1 的 `<Image>` + PNG `Blob` URL 通路。`examples/minimal-source` 与 `examples/vello-source` 使用 CPU 槽位，`examples/vulkan-source` 则把宿主目标导入自有 Vulkan 设备；当宿主未提供目标池时，三者都会自动回退到 `Frame` 通路。`examples/dcc-demo` 在 macOS、Windows 与 web 上复用同一个统一的 `<Viewport>`。
 
@@ -90,12 +90,12 @@ fn native(registry: &mut Registry) {
 let Some(lease) = outlet.acquire() else { continue }; // 背压控制
 let pixels = engine.render(size);
 // CPU 引擎走框架的单次上传通道；GPU 引擎则直接提交自有的 Frame::Surface（macOS）、
-// 通过自有的 TexturePool 提交 Frame::Shared（Windows），或在 Linux 可移植 GTK 路径提交 Frame::Readback。
+// 通过自有的 TexturePool 提交 Frame::Shared（Windows），或在 Linux 提交 Frame::DmaBuf（回退 Frame::Readback）。
 let frame = nsh_render::cpu::shared(size, &pixels)?; // macOS：cpu::surface；Linux：cpu::frame
 outlet.deliver(lease, frame);
 ```
 
-原生构建下每个 presenter 目标仅支持一种底层帧表示：Apple/Windows 上 `Frame::Readback` 仅在测试 feature `readback-frames` 下可用，无法导出的 GPU 渲染源会直接报错；Linux 上 `Frame::Readback` 是可移植 GTK presenter 的正式路径（GPU 源报告 `readback`，CPU 源报告 `upload`）。
+原生构建下 Apple/Windows 仅接受各自平台的零拷贝帧表示，`Frame::Readback` 仅在测试 feature `readback-frames` 下可用，无法导出的 GPU 渲染源会直接报错；Linux 上 `Frame::DmaBuf` 是 Vulkan 可导出时的首选零拷贝帧，`Frame::Readback` 是可移植 GTK presenter 的正式回退路径（GPU 源报告 `readback`，CPU 源报告 `upload`）。
 
 ### 核心机制与设计细节
 
@@ -219,7 +219,7 @@ const Viewport = renderComponent("app.viewport", {
 
 - **macOS**：wgpu 后端使用 Metal 渲染至复用的 `IOSurface`（支持 SDR BGRA8 或 HDR `Rgba16Float`、4× MSAA resolve 与预乘透明），经非阻塞合并邮箱交由图层 `contents` 显示。每个视图拥有独立的 `CADisplayLink`，支持可见性调度、空闲自动暂停（pause-when-clean）与帧率上限控制。无法导出为 `IOSurface` 的渲染目标会直接报错；CPU 源像素由框架单次上传（`upload`）。
 - **Windows**：wgpu 后端使用 D3D12 渲染至共享纹理（支持 SDR 或 HDR `R16G16B16A16_FLOAT` scRGB、4× MSAA resolve 与预乘透明），经 DirectComposition visual 合成并支持合成模式设备丢失有界恢复。渲染 worker 由 paint gate 时钟驱动。无法导出为共享纹理的 GPU 目标会直接报错；Stage 1 的 CPU 源像素由框架单次上传（`upload`），而 Stage 2 的 CPU 源直接写入宿主映射的 `CpuPixels` 槽位，由宿主以一次 `UpdateSubresource` 采纳（仍报告为 `upload`）。
-- **Linux**：presenter（`crates/nsh-render-linux`）通过上游 `nsh-platform-linux` 使用 GTK 4。`Frame::DmaBuf` 帧在 GTK GSK renderer 与显示 `GdkDmabufFormats` 支持对应格式/modifier 时导入为 `GdkDmabufTexture`（报告 `PresentMode::DmaBuf`、`readbackBytes` 为 0，捕获按需下载纹理）。可移植的 RGBA8 `Frame::Readback` 帧包装为 `GdkMemoryTexture` 由视图 widget 绘制；wgpu 后端在 Linux 使用 CPU 回读目标池并报告 `PresentMode::Readback`（CPU 源经 `nsh_render::cpu::frame` 报告 `Upload`），`readbackBytes` 如实记录拷贝。Stage 2 CPU 源写入宿主托管的 `CpuPixels` 槽位（`LinuxTargetPool`）。GTK 帧时钟 tick 回调驱动 driven 源；可见但空闲的源会暂停该回调，并在源的 wake listener 触发时恢复。GTK 事件控制器转发指针、滚轮、按键、焦点与文本/IME 输入（`IMMulticontext` 的 commit/preedit/cancel），并支持压感笔压力/倾角与侧键以及多点触控（每个活动触点分配独立 pointer id），示例、捕获与能力矩阵沿用共享宿主规则。wgpu 后端的 DMA-BUF 生产者与 Stage 2 DMA-BUF 目标仍属后续工作。
+- **Linux**：presenter（`crates/nsh-render-linux`）通过上游 `nsh-platform-linux` 使用 GTK 4。`Frame::DmaBuf` 帧在 GTK GSK renderer 与显示 `GdkDmabufFormats` 支持对应格式/modifier 时导入为 `GdkDmabufTexture`（报告 `PresentMode::DmaBuf`、`readbackBytes` 为 0，捕获按需下载纹理）。可移植的 RGBA8 `Frame::Readback` 帧包装为 `GdkMemoryTexture` 由视图 widget 绘制；wgpu 后端在 Linux 优先通过 Vulkan external memory 导出线性 DMA-BUF 目标（报告 `PresentMode::DmaBuf`、`readbackBytes` 为 0），设备不支持 `VK_EXT_external_memory_dma_buf`/`VK_KHR_external_memory_fd` 时回退到 CPU 回读目标池并如实报告 `PresentMode::Readback`（CPU 源经 `nsh_render::cpu::frame` 报告 `Upload`）。Stage 2 CPU 源写入宿主托管的 `CpuPixels` 槽位（`LinuxTargetPool`）。GTK 帧时钟 tick 回调驱动 driven 源；可见但空闲的源会暂停该回调，并在源的 wake listener 触发时恢复。GTK 事件控制器转发指针、滚轮、按键、焦点与文本/IME 输入（`IMMulticontext` 的 commit/preedit/cancel），并支持压感笔压力/倾角与侧键以及多点触控（每个活动触点分配独立 pointer id），示例、捕获与能力矩阵沿用共享宿主规则。Stage 2 DMA-BUF 目标、显式 sync-fd 交接与 `vulkan-source` 的 Linux 导入仍属后续工作。
 - **web**：配置 `nsh.json` 的 `web.host` 后，页面通过 `nsh-render.surface`（NSH 0.9 `player.registerComponent`）创建宿主 `<canvas>`，并由浏览器 `IntersectionObserver` 驱动可见性。场景词汇随后通过 WebGPU 直接渲染至该 canvas（共享设备、4× MSAA resolve 至交换链、`PresentMode::WebGpuCanvas`、`readbackBytes` 为 0），并支持 `register_scene` 延迟初始化、`device.lost` 自动恢复与真实 WebGPU 拾取/辅助缓冲查询。CPU 源写入宿主复用的 RGBA8 缓冲，由目标池以一次 `putImageData` 呈现（`upload`）。未配置 `web.host` 时保留 Stage 1 的 `<Image>` + PNG `Blob` URL 通路。内置场景与裸 `Renderer` 均接入由 `requestAnimationFrame` 驱动的核心 presenter，`renderComponent` 通过 `RenderHost` 挂载各个视图。
 - **测试后端**：`nsh-render-cpu` 软件光栅化器在无头环境下确定性地完成绘制与拾取回归测试。
 
@@ -227,7 +227,7 @@ const Viewport = renderComponent("app.viewport", {
 
 ## 当前限制
 
-- **Linux**：`Frame::DmaBuf` 契约与 GTK `GdkDmabufTexture` 导入路径已落地，但 DMA-BUF 生产者与 Stage 2 DMA-BUF 目标尚未实现（Phase 2）。`crates/nsh-render-linux` 通过 GTK 4 呈现 `Frame::Readback`（GPU 源报告 `readback`，CPU 源经 `nsh_render::cpu::frame` 报告 `upload`），在 GSK/显示能力允许时导入 `Frame::DmaBuf`（报告 `dmaBuf`、`readbackBytes` 为 0），并为 CPU 源提供 Stage 2 `LinuxTargetPool`（宿主托管的 `CpuPixels` 槽位）。wgpu 后端在 Linux 仍走 CPU 回读；Linux Stage 2 DMA-BUF 目标、sync-fd 交接与 `vulkan-source` 的 Linux 导入仍待实现。
+- **Linux**：`Frame::DmaBuf` 契约、GTK `GdkDmabufTexture` 导入路径与 wgpu 后端的 Vulkan DMA-BUF 生产者已落地。`crates/nsh-render-linux` 通过 GTK 4 呈现 `Frame::Readback`（GPU 源报告 `readback`，CPU 源经 `nsh_render::cpu::frame` 报告 `upload`），在 GSK/显示能力允许时导入 `Frame::DmaBuf`（报告 `dmaBuf`、`readbackBytes` 为 0），并为 CPU 源提供 Stage 2 `LinuxTargetPool`（宿主托管的 `CpuPixels` 槽位）。wgpu 后端在设备支持时导出线性 DMA-BUF 目标，否则回退 CPU 回读；Linux Stage 2 DMA-BUF 目标、显式 sync-fd 交接与 `vulkan-source` 的 Linux 导入仍待实现，DMA-BUF 在真实 Linux GPU/合成器上的导入验证也尚未完成。
 - **暂不支持移动端**（规划在 Phase 4：先复用 IOSurface/Metal 落地 iOS，再基于 `AHardwareBuffer` 推进 Android）。
 - **macOS 与 Windows 保持严格零拷贝呈现**：Apple 平台仅接受 `Frame::Surface`（`IOSurface`），Windows 仅接受 `Frame::Shared`（共享 D3D12 纹理与 `TexturePool`）；`examples/vulkan-source` 展示两者，并在 macOS 与 Windows 上支持 Stage 2 宿主目标导入。CPU 源在 macOS / Windows 使用 `nsh_render::cpu::surface` / `cpu::shared`，Linux 使用 `cpu::frame`（均报告为 `upload`），或在 Stage 2 宿主目标池下直接写入宿主映射的 `CpuPixels` 槽位（由宿主以一次 `UpdateSubresource` 采纳）。`Frame::Readback` 是 Linux GTK 与 web 的可移植路径，在 Apple/Windows 上仅限 `readback-frames` 测试 feature 使用；不支持导出的目标会直接报错，绝不静默回读。
 - **起步场景词汇边界**：内置 `Scene` 已支持 flat/Lambert 网格、实例化绘制、线段、4× MSAA、HDR、预乘透明及拾取/辅助缓冲查询，但刻意不包含纹理贴图、alpha 混合、自定义多 pass 及自定义着色器。需要完整 GPU 能力时，请使用 `register_wgpu_scene` 搭配 `WgpuScene` 逃生舱。

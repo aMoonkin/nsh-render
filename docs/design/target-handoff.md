@@ -44,9 +44,11 @@ a source renders into a target the host can show:
 
 The Linux GTK readback presenter (`crates/nsh-render-linux`) has landed as
 the portable Linux path, together with a stage 2 `LinuxTargetPool` of
-host-owned `CpuPixels` slots for CPU sources and the `Frame::DmaBuf` contract
-with GTK `GdkDmabufTexture` import; remaining for later phases: Linux Stage 2
-DMA-BUF targets, a wgpu DMA-BUF producer and sync-fd handoff (Phase 2),
+host-owned `CpuPixels` slots for CPU sources, the `Frame::DmaBuf` contract
+with GTK `GdkDmabufTexture` import and the wgpu backend's Vulkan linear
+DMA-BUF producer (falling back to CPU readback when export is unavailable);
+remaining for later phases: Linux Stage 2 DMA-BUF targets, explicit sync-fd
+handoff and the Vulkan example's Linux import (Phase 2),
 Windows per-view visibility / per-window DPI (upstream), mobile presenters
 (Phase 4), and removal of the stage 1 source-owned compatibility path once
 migration completes (Phase 4).

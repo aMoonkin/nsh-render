@@ -78,11 +78,13 @@ verified against the code: **done**, **partial**, **not started** or
     them. The Windows shared-texture and CPU backings, and the Vulkan
     example's Stage 2 import on macOS and Windows, have run on real Windows
     hardware (RTX 5070 + AMD Radeon, multi-GPU) with a live `dcc-demo`
-    capture. The Linux DMA-BUF presenter is the remaining Phase 2 BYOR piece.
+    capture. The Linux presenter is the remaining Phase 2 BYOR piece.
   - Build the Linux presenter (`crates/nsh-render-linux`, item 7): the
-    portable GTK/`GdkMemoryTexture` readback path, facade wiring, examples and
-    Linux CI are **landed**; `Frame::DmaBuf` with Vulkan external memory and
-    sync fds for full three-desktop zero-copy remains.
+    portable GTK presenter, `Frame::DmaBuf` contract with GTK import, pen/touch
+    input, Stage 2 `CpuPixels` pool and wgpu Vulkan DMA-BUF producer are
+    **landed**; explicit sync-fd handoff, Linux Stage 2 DMA-BUF targets,
+    `vulkan-source`'s Linux import and live compositor/hardware validation
+    remain.
 - **Phase 3 — Post-public: Upstream-coupled improvements.**
   - Web zero-copy Route C has **landed** via NSH 0.9 (`nsh.json` `web.host` →
     `player.registerComponent("nsh-render.surface")` + Stage 2
@@ -112,7 +114,7 @@ verified against the code: **done**, **partial**, **not started** or
 | 5 | Backpressure and overload recovery | P0 | **done** | P0 |
 | 6 | Windows presenter (D3D12 shared texture + DirectComposition) | P1 | **done** (per-window DPI **deferred (upstream)**) | P1 / Phase 1 / Phase 3 |
 | 6b | Zero-copy frame contract (`Frame::Surface` / `Frame::Shared`) | P1 | **done** (web Route C **landed** via Stage 2 `TargetHandle::WebCanvas`) | P1 / Phase 2 / Phase 3 |
-| 7 | Linux presenter and capability negotiation (`Frame::DmaBuf`) | P1 | **partial** (GTK presenter, DMA-BUF import and pen/touch landed; DMA-BUF producer, sync-fd and Stage 2 remain) | Phase 2 |
+| 7 | Linux presenter and capability negotiation (`Frame::DmaBuf`) | P1 | **partial** (GTK presenter, DMA-BUF import, wgpu DMA-BUF producer and pen/touch landed; sync-fd, Stage 2 DMA-BUF and compositor/hardware validation remain) | Phase 2 |
 | 8 | Render target capability protocol (MSAA, HDR, alpha, `renderScale`) | P1 | **done** (Stage 2 convergence in Phase 2) | Phase 1 / Phase 2 |
 | 9 | Picking and asynchronous queries (point/hover/box/aux + web) | P1 | **done** | Phase 1 |
 | 10 | Complete input model (pointer/chords/touch/IME/keymap) | P1 | **done** | Phase 1 |
@@ -520,10 +522,15 @@ committing text when no chord is held). Pen input reports pressure, tilt and
 side buttons on pointer id 1, and each active touchscreen sequence is a
 contact with its own pointer id from 2; focus and visibility loss cancel
 held buttons and touch contacts and release the capture. The
-wgpu backend builds its portable CPU-readback target pool on Linux and reports
-`PresentMode::Readback` (a CPU source through `nsh_render::cpu::frame` reports
-`Upload`); a stage 2 `LinuxTargetPool` also hands CPU sources host-owned RGBA8
-`CpuPixels` slots. `nsh-render` wires the Linux platform crate into
+wgpu backend builds a Vulkan-exported linear DMA-BUF target pool on Linux when
+the device enables `VK_EXT_external_memory_dma_buf`/`VK_KHR_external_memory_fd`
+and the format is exportable (raw `VkImage`/dedicated allocation exported via
+`vkGetMemoryFdKHR`, wrapped back with `wgpu-hal`; `PresentMode::DmaBuf`,
+`readbackBytes` 0) and falls back to its portable CPU-readback target pool
+otherwise (`PresentMode::Readback`; a CPU source through
+`nsh_render::cpu::frame` reports `Upload`). `SourceCapabilities::dma_buf()`
+declares both DMA-BUF and the readback fallback. A stage 2 `LinuxTargetPool`
+also hands CPU sources host-owned RGBA8 `CpuPixels` slots. `nsh-render` wires the Linux platform crate into
 `components!`, `register_scene`, `register_wgpu_scene` and `register_renderer`;
 `dcc-demo`, `minimal-source` and `vello-source` compile and run on Linux.
 `FrameKinds::DMA_BUF` / `PresentMode::DmaBuf` now have the `Frame::DmaBuf`
@@ -536,10 +543,10 @@ frame on screen. Pause-when-clean clocking has landed: a driven source whose
 `needs_tick()` turns false stops the GTK frame-clock callback until a wake
 listener schedules an idle callback that re-arms it.
 
-**Remaining.** A DMA-BUF producer in the wgpu backend, explicit sync-fd
-handoff, Vulkan external memory export, Linux Stage 2 host-owned DMA-BUF
-targets, `vulkan-source`'s Linux import and a live Linux smoke
-script/hardware validation remain to complete desktop BYOR coverage.
+**Remaining.** Explicit sync-fd handoff, DRM format-modifier/optimal-tiling
+Vulkan export (current producer exports the linear modifier), Linux Stage 2
+host-owned DMA-BUF targets, `vulkan-source`'s Linux import and live Linux
+compositor/hardware validation remain to complete desktop BYOR coverage.
 
 ### 8. Render target capability protocol — implemented (Phase 1)
 
@@ -952,9 +959,11 @@ web:
   (`scripts/smoke-windows.ps1`).
 
 **Remaining.**
-- **Phase 2 (Linux BYOR):** the GTK readback presenter (`crates/nsh-render-linux`)
-  has landed; `Frame::DmaBuf` over Vulkan external memory and sync fds, Linux
-  Stage 2 DMA-BUF targets and the Vulkan example's Linux import remain (item 7).
+- **Phase 2 (Linux BYOR):** the GTK presenter (`crates/nsh-render-linux`),
+  `Frame::DmaBuf` with GTK import and the wgpu Vulkan DMA-BUF producer have
+  landed; explicit sync-fd handoff, Linux Stage 2 DMA-BUF targets,
+  `vulkan-source`'s Linux import and compositor/hardware validation remain
+  (item 7).
 - **Phase 3 (upstream gaps):** web zero-copy Route C is **landed**; the
   remaining upstream work is Windows per-view visibility and per-window DPI
   (`nsh-platform-windows`, items 4 and 6).
@@ -1025,7 +1034,8 @@ multi-viewport storm/soak/regression coverage. Stage 2 host-owned render
 targets have since landed on macOS, Windows (shared textures and CPU
 `CpuPixels`), the CPU backend and the web (zero-copy `TargetHandle::WebCanvas`
 over NSH 0.9's `web.host` component), and were verified on real Windows
-hardware, so the path forward is the **medium-term** Linux DMA-BUF presenter,
-the remaining Windows upstream visibility/DPI gaps, and the **long-term**
+hardware, so the path forward is the **medium-term** Linux DMA-BUF presenter
+finish (sync-fd, Stage 2 DMA-BUF, Vulkan example import and live compositor
+validation), the remaining Windows upstream visibility/DPI gaps, and the **long-term**
 double-down on `nsh-render`'s real moat — a host-owned, zero-copy BYOR
 presentation bridge spanning macOS, Windows, Linux, web and mobile.

@@ -1991,8 +1991,10 @@ dependencies = [
 name = "nsh-render-wgpu"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "block2",
  "crossbeam-channel",
+ "libc",
  "log",
  "nsh-render-core",
  "nsh-render-cpu",

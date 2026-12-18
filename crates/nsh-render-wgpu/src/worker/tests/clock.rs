@@ -221,11 +221,23 @@ fn stats_report_the_presenter_and_the_pool() {
         .copied()
         .find(|stats| stats.pool_in_flight > 0)
         .expect("the display snapshot reports its slot in flight");
-    // On Apple the Metal device presents IOSurfaces; anything else is
-    // the CPU readback — never mistaken for zero-copy either way.
+    // On Apple the Metal device presents IOSurfaces; Linux presents a
+    // Vulkan DMA-BUF when the device can export one, else CPU readback;
+    // the other targets are the CPU readback — never mistaken for
+    // zero-copy either way.
     #[cfg(target_vendor = "apple")]
     assert_eq!(stats.present_mode, PresentMode::IoSurface);
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(target_os = "linux")]
+    {
+        assert!(matches!(
+            stats.present_mode,
+            PresentMode::DmaBuf | PresentMode::Readback
+        ));
+        if stats.present_mode == PresentMode::DmaBuf {
+            assert_eq!(stats.readback_bytes, 0);
+        }
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
     assert_eq!(stats.present_mode, PresentMode::Readback);
     assert_eq!(stats.generation, 1);
     assert_eq!(stats.pool_slots, 3);

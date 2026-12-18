@@ -401,8 +401,7 @@ not implement demand tracking keeps ticking exactly as before.
 
 A source declares which frame kinds it can produce on this platform and
 view — `FrameKinds::READBACK`, `IOSURFACE`, `SHARED_TEXTURE` and
-`DMA_BUF` (declared for the contract's users; no `Frame` variant carries
-one until the Linux DMA-BUF presenter lands) — plus its preferred `PresentMode`,
+`DMA_BUF` (carried by `Frame::DmaBuf` on Linux) — plus its preferred `PresentMode`,
 the preferred representation's `FrameFormat` and the frames' `ColorSpace`.
 `SourceCapabilities::new` stores the set as given: a native GPU source
 declares its platform's zero-copy kind, a CPU source declares `READBACK`,
@@ -517,9 +516,13 @@ them.
 carrying the pool, slot and produced-fence value, or on Linux `Frame::DmaBuf`
 (a validated `DmaBufFrame` of DMA-BUF plane descriptors/modifier/format) or
 its portable `Frame::Readback` path (shown through `GdkMemoryTexture`, with
-`presentMode` reported as `Readback` or `Upload`). The Linux presenter imports
-a `Frame::DmaBuf` as a `GdkDmabufTexture` when the GSK renderer and display
-formats support it (`presentMode` `DmaBuf`, `readbackBytes` 0). The CPU-pixel
+`presentMode` reported as `Readback` or `Upload`). The wgpu backend on Linux
+produces `Frame::DmaBuf` by exporting a linear-tiling Vulkan image through
+`VK_EXT_external_memory_dma_buf`/`VK_KHR_external_memory_fd` wrapped back with
+`wgpu-hal`, and falls back to its CPU-readback pool when the device cannot
+export; the Linux presenter imports a `Frame::DmaBuf` as a
+`GdkDmabufTexture` when the GSK renderer and display formats support it
+(`presentMode` `DmaBuf`, `readbackBytes` 0). The CPU-pixel
 variant (`Readback`) exists on the web, on Linux, and under the
 `readback-frames` feature (tests and the software backend); Apple and Windows
 production builds drop it unless that test feature is enabled, and a GPU
@@ -531,8 +534,9 @@ framework's helper — `nsh_render::cpu::surface` on Apple,
 `nsh_render::cpu::shared` on Windows, `nsh_render::cpu::frame` on Linux —
 which uploads the pixels once and returns the frame. The presenter
 reports that copy as `PresentMode::Upload` with `readbackBytes` set to the
-frame's bytes; a GPU source's frame reports `iosurface`/`sharedTexture`
-with `readbackBytes` 0 (or `Readback` on Linux's GTK path). A CPU source
+frame's bytes; a GPU source's frame reports `iosurface`/`sharedTexture`/`dmaBuf`
+with `readbackBytes` 0 (or `Readback` when the Linux wgpu backend falls back
+to CPU readback). A CPU source
 attached to a stage 2 host pool skips the helper and writes
 `TargetHandle::CpuPixels` directly (see *Host-owned targets* above), so no
 upload happens at all.
@@ -638,9 +642,10 @@ produced fence on Windows (reporting `TargetCompletion::fence`), from a
 generation-keyed import cache. Both are the GPU shape with no CPU copy.
 
 Deliberately not in version 1: explicit sync-fd handoff for Linux DMA-BUF
-frames (the `Frame::DmaBuf` contract and GTK import path have landed, while
-the wgpu producer, Stage 2 DMA-BUF targets and Vulkan export remain future
-work), wide-gamut color spaces beyond extended linear sRGB,
+frames (the `Frame::DmaBuf` contract, GTK import path and wgpu producer have
+landed, while sync-fd handoff, Stage 2 DMA-BUF targets and the Vulkan
+example's Linux import remain future work), wide-gamut color spaces beyond
+extended linear sRGB,
 and per-view capability renegotiation after attach. HDR
 (`Rgba16Float`, extended linear sRGB), MSAA, premultiplied alpha and
 `renderScale` are supported where the presenter and adapter carry them.
@@ -670,14 +675,15 @@ import reports a capability error and leaves the previous frame displayed. A
 driven source is ticked from the widget's frame clock while mapped and
 visible; a clean source (`needs_tick() == false`) stops that callback and a
 wake listener schedules an idle callback to re-arm it. GTK event controllers
-forward pointer, scroll, key, focus and text/IME input; the key controller
-feeds events through an `IMMulticontext`, and printable non-chord key presses
-also commit text.
-The Linux wgpu target pool is the portable CPU-readback pool (with
-`readbackBytes` reporting the copy); the wgpu DMA-BUF producer, sync-fd
-handoff and Stage 2 Linux DMA-BUF targets remain future work;
-`LinuxTargetPool` already provides the stage 2 `CpuPixels` backing for CPU
-sources.
+forward pointer, scroll, key, focus, text/IME, pen pressure/tilt and
+multi-touch input; the key controller feeds events through an
+`IMMulticontext`, and printable non-chord key presses also commit text.
+The Linux wgpu target pool prefers a Vulkan-exported linear DMA-BUF
+(`Frame::DmaBuf`, `readbackBytes` 0) when the device supports external memory
+export, and otherwise uses the portable CPU-readback pool (with
+`readbackBytes` reporting the copy); sync-fd handoff and Stage 2 Linux
+DMA-BUF targets remain future work; `LinuxTargetPool` already provides the
+stage 2 `CpuPixels` backing for CPU sources.
 
 The web host keeps the same shape on one thread. Its presenter arms the
 `requestAnimationFrame` loop only while the page is visible, the element is
@@ -1037,9 +1043,10 @@ BGRA8/RGBA8 for SDR and `Rgba16Float` (8 bytes per texel) for HDR.
   `GdkDmabufTexture` (`DmaBuf`) after checking the GSK renderer and
   `GdkDmabufFormats`. The CI Linux job installs the GTK 4 / graphics
   development packages and runs the portable verification suite under
-  `xvfb-run -a`, including `nsh-render-linux`'s tests. A wgpu DMA-BUF producer,
-  sync-fd handoff and Stage 2 Linux DMA-BUF targets are future work; the
-  stage 2 `CpuPixels` target pool has landed.
+  `xvfb-run -a`, including `nsh-render-linux`'s tests. The wgpu backend exports
+  linear DMA-BUF targets through Vulkan external memory and falls back to CPU
+  readback; sync-fd handoff and Stage 2 Linux DMA-BUF targets are future work,
+  while the stage 2 `CpuPixels` target pool has landed.
 - **Windows**: the host gives a component no visibility callback. One clock
   thread per device domain paces on `DwmFlush` and ticks while any viewport
   of the domain painted within the last 500 ms. Visibility is therefore a

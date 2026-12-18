@@ -166,8 +166,72 @@ fn read_pixels(delivery: nsh_render_core::FrameDelivery) -> Result<Vec<u8>, Stri
         nsh_render_core::Frame::Readback(frame) => Ok(frame.pixels),
         #[cfg(target_vendor = "apple")]
         nsh_render_core::Frame::Surface(surface) => Ok(copy_iosurface(&surface)),
+        #[cfg(target_os = "linux")]
+        nsh_render_core::Frame::DmaBuf(frame) => copy_dmabuf(&frame),
         _ => Err("the worker delivered a frame without CPU-readable pixels".to_owned()),
     }
+}
+
+/// Copies a presented linear DMA-BUF frame into tightly packed RGBA8 by
+/// mapping its exported plane.
+#[cfg(target_os = "linux")]
+fn copy_dmabuf(frame: &nsh_render_core::DmaBufFrame) -> Result<Vec<u8>, String> {
+    use std::os::fd::AsRawFd;
+
+    let plane = frame
+        .planes()
+        .first()
+        .ok_or("a DMA-BUF frame carries at least one plane")?;
+    let size = frame.size();
+    let width = size.width as usize;
+    let height = size.height as usize;
+    let stride = plane.stride() as usize;
+    let offset = plane.offset() as usize;
+    let length = offset + stride * (height - 1) + width * 4;
+    // SAFETY: the frame owns its exported plane descriptor for the
+    // duration of the sink call and the linear image covers `length` bytes.
+    let mapped = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            length,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            plane.fd().as_raw_fd(),
+            0,
+        )
+    };
+    if mapped == libc::MAP_FAILED {
+        return Err(format!(
+            "cannot map the DMA-BUF plane: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `mmap` returned a valid readable mapping of `length` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), length) };
+    let mut pixels = vec![0_u8; width * height * 4];
+    for y in 0..height {
+        let source = &bytes[offset + y * stride..offset + y * stride + width * 4];
+        let target = &mut pixels[y * width * 4..(y + 1) * width * 4];
+        match frame.format() {
+            nsh_render_core::FrameFormat::Bgra8 => {
+                for (source, target) in source
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(target.as_chunks_mut::<4>().0)
+                {
+                    target[0] = source[2];
+                    target[1] = source[1];
+                    target[2] = source[0];
+                    target[3] = source[3];
+                }
+            }
+            _ => target.copy_from_slice(source),
+        }
+    }
+    // SAFETY: unmaps the mapping created above with the same pointer and length.
+    unsafe { libc::munmap(mapped, length) };
+    Ok(pixels)
 }
 
 /// Copies a presented IOSurface frame into RGBA8. The frame is only alive

@@ -25,6 +25,8 @@ mod input;
 mod mailbox;
 mod presenter;
 mod targets;
+#[cfg(test)]
+mod test_support;
 mod widget;
 
 /// Registers a renderer as an NSH native component: every mounted view

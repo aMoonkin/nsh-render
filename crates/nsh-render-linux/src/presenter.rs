@@ -253,7 +253,6 @@ unsafe impl Sync for MainThreadPresenter {}
 mod tests {
     use std::sync::Mutex;
 
-    use nsh_platform_linux::gtk4 as gtk;
     use nsh_render_component::forward_event;
     use nsh_render_core::{FrameOutlet, PhysicalSize, RenderFrame};
     use serde_json::Value as JsonValue;
@@ -262,52 +261,50 @@ mod tests {
 
     #[test]
     fn a_presented_frame_becomes_a_memory_texture_and_reports_its_mode() {
-        // GTK needs a display; the CI runner runs the suite under Xvfb.
-        if gtk::init().is_err() {
-            return;
-        }
-        let widget = RenderWidget::new();
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let event_sink = forward_event({
-            let events = events.clone();
-            move |name, data: JsonValue| {
-                events
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push((name.to_owned(), data));
-            }
+        crate::test_support::run(|| {
+            let widget = RenderWidget::new();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let event_sink = forward_event({
+                let events = events.clone();
+                move |name, data: JsonValue| {
+                    events
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((name.to_owned(), data));
+                }
+            });
+            let core = Rc::new(RefCell::new(PresenterCore::new(
+                widget.clone(),
+                event_sink,
+                true,
+                AlphaMode::Opaque,
+                4,
+                None,
+            )));
+            let delivery: Arc<Mutex<Option<FrameDelivery>>> = Arc::new(Mutex::new(None));
+            let outlet = FrameOutlet::new({
+                let delivery = delivery.clone();
+                Arc::new(move |incoming: FrameDelivery| {
+                    *delivery.lock().unwrap_or_else(|e| e.into_inner()) = Some(incoming);
+                })
+            });
+            let size = PhysicalSize::new(2, 2);
+            outlet.present(Frame::Readback(RenderFrame::new(vec![0x7F; 16], size)));
+            let queued = delivery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .expect("the outlet delivered a frame");
+            core.borrow_mut().present(queued);
+            assert!(widget.has_texture(), "presenting sets the widget texture");
+            let events = events.lock().unwrap_or_else(|e| e.into_inner());
+            let (_, stats) = events
+                .iter()
+                .find(|(name, _)| name == events::FRAME_STATS)
+                .expect("frameStats was emitted");
+            assert_eq!(stats["presentMode"], "readback");
+            assert_eq!(stats["readbackBytes"], 16);
         });
-        let core = Rc::new(RefCell::new(PresenterCore::new(
-            widget.clone(),
-            event_sink,
-            true,
-            AlphaMode::Opaque,
-            4,
-            None,
-        )));
-        let delivery: Arc<Mutex<Option<FrameDelivery>>> = Arc::new(Mutex::new(None));
-        let outlet = FrameOutlet::new({
-            let delivery = delivery.clone();
-            Arc::new(move |incoming: FrameDelivery| {
-                *delivery.lock().unwrap_or_else(|e| e.into_inner()) = Some(incoming);
-            })
-        });
-        let size = PhysicalSize::new(2, 2);
-        outlet.present(Frame::Readback(RenderFrame::new(vec![0x7F; 16], size)));
-        let queued = delivery
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .expect("the outlet delivered a frame");
-        core.borrow_mut().present(queued);
-        assert!(widget.has_texture(), "presenting sets the widget texture");
-        let events = events.lock().unwrap_or_else(|e| e.into_inner());
-        let (_, stats) = events
-            .iter()
-            .find(|(name, _)| name == events::FRAME_STATS)
-            .expect("frameStats was emitted");
-        assert_eq!(stats["presentMode"], "readback");
-        assert_eq!(stats["readbackBytes"], 16);
     }
 
     #[test]

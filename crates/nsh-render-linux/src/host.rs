@@ -156,13 +156,17 @@ pub(crate) struct LinuxHost<S: Renderer> {
 
 impl<S: Renderer> LinuxHost<S> {
     pub(crate) fn new(context: ComponentContext, source: Arc<S>) -> Self {
+        Self::with_emitter(move |name, data| context.emit(name, data), source)
+    }
+
+    fn with_emitter(
+        emit: impl Fn(&str, JsonValue) + Send + Sync + 'static,
+        source: Arc<S>,
+    ) -> Self {
         let widget = RenderWidget::new();
         let capabilities = source.capabilities();
         let alive = Arc::new(AtomicBool::new(true));
-        let event_sink = forward_event({
-            let context = context.clone();
-            move |name, data| context.emit(name, data)
-        });
+        let event_sink = forward_event(emit);
         let reporter = source.reports_frame_stats();
         let core = Rc::new(RefCell::new(PresenterCore::new(
             widget.clone(),
@@ -370,6 +374,161 @@ impl<S: Renderer> NativeComponent for LinuxHost<S> {
         self.update(RenderUpdate::AnimatedColor {
             name: name.into(),
             value,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    use nsh_platform_linux::gtk4::{self as gtk, glib};
+    use nsh_render_core::{
+        SourceCapabilities, SourceView, TargetCompletion, TargetHandle, protocol::events,
+    };
+
+    use super::*;
+
+    #[derive(Default)]
+    struct CpuSource {
+        targets: Mutex<Option<Arc<dyn Targets>>>,
+        ticks: AtomicUsize,
+    }
+
+    struct CpuView;
+
+    impl SourceView for CpuView {
+        fn set_visible(&self, _visible: bool) {}
+        fn resize(&self, _size: PhysicalSize) {}
+        fn shutdown(&self) {}
+    }
+
+    impl Renderer for CpuSource {
+        fn capabilities(&self) -> SourceCapabilities {
+            SourceCapabilities::default()
+        }
+
+        fn clock(&self) -> FrameClock {
+            FrameClock::Driven
+        }
+
+        fn attach(&self, binding: ViewBinding) -> AttachedView {
+            *self.targets.lock().unwrap_or_else(|e| e.into_inner()) = binding.targets.clone();
+            AttachedView::new(Arc::new(CpuView))
+        }
+
+        fn tick(&self, _now: f64, _interval: f64) {
+            let Some(targets) = self
+                .targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            else {
+                return;
+            };
+            let Some(mut target) = targets.acquire() else {
+                return;
+            };
+            let size = target.size();
+            let written = match target.handle() {
+                TargetHandle::CpuPixels {
+                    bytes,
+                    padded_bytes_per_row,
+                } => {
+                    let width = size.width as usize;
+                    let height = size.height as usize;
+                    let tight = width.saturating_mul(4);
+                    let stride = padded_bytes_per_row as usize;
+                    if size.is_empty() || stride < tight || bytes.len() < stride * height {
+                        false
+                    } else {
+                        for y in 0..height {
+                            let row = &mut bytes[y * stride..y * stride + tight];
+                            for pixel in row.as_chunks_mut::<4>().0 {
+                                pixel.copy_from_slice(&[10, 20, 30, 255]);
+                            }
+                        }
+                        true
+                    }
+                }
+                _ => false,
+            };
+            if written {
+                let _ = target.submit(TargetCompletion::ready(1));
+            }
+            self.ticks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn the_host_attaches_a_cpu_target_pool_and_presents_its_frames() {
+        crate::test_support::run(|| {
+            let events = Arc::new(Mutex::new(Vec::<(String, JsonValue)>::new()));
+            let source = Arc::new(CpuSource::default());
+            let host = LinuxHost::with_emitter(
+                {
+                    let events = events.clone();
+                    move |name: &str, data: JsonValue| {
+                        events
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((name.to_owned(), data));
+                    }
+                },
+                source.clone(),
+            );
+            assert!(
+                source
+                    .targets
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some(),
+                "a CPU source receives the host-owned target pool"
+            );
+            let widget = host.widget();
+            let window = gtk::Window::new();
+            window.set_default_size(64, 48);
+            window.set_child(Some(&widget));
+            window.present();
+
+            let context = glib::MainContext::default();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let _ = context.iteration(false);
+                let done =
+                    events
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .any(|(name, data)| {
+                            name == events::FRAME_STATS && data["presentMode"] == "upload"
+                        });
+                if done {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let events = events.lock().unwrap_or_else(|e| e.into_inner());
+            let (_, stats) = events
+                .iter()
+                .rev()
+                .find(|(name, _)| name == events::FRAME_STATS)
+                .expect("the host presented a frame");
+            assert_eq!(stats["presentMode"], "upload");
+            assert_eq!(stats["targetWidth"], 64);
+            assert_eq!(stats["targetHeight"], 48);
+            assert_eq!(stats["readbackBytes"], 64 * 48 * 4);
+            assert!(
+                source.ticks.load(Ordering::Relaxed) > 0,
+                "the GTK frame clock ticked the driven source"
+            );
+            drop(events);
+            drop(host);
+            window.close();
         });
     }
 }

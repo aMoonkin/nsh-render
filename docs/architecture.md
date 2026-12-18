@@ -306,7 +306,8 @@ crates/nsh-render-component/src/
   pending.rs          PreSpawnQueue (bounded pre-spawn messages)
 
 crates/nsh-render-linux/src/    lib.rs, host.rs, widget.rs, presenter.rs,
-                                input.rs, mailbox.rs, capture.rs, cpu.rs
+                                input.rs, mailbox.rs, capture.rs, cpu.rs,
+                                targets.rs (stage 2 CpuPixels pool)
 crates/nsh-render-macos/src/    lib.rs, host.rs, view.rs, presenter.rs, targets.rs,
                                 mailbox.rs, capture.rs, input.rs, clock.rs
 crates/nsh-render-windows/src/  lib.rs, host.rs, targets.rs, presenter/{mod,stages,shared,readback}.rs,
@@ -659,7 +660,9 @@ snapshots it, and reports `PresentMode::Readback` for a GPU readback or
 widget's frame clock while mapped and visible; GTK event controllers forward
 pointer, scroll, key and focus input. The Linux wgpu target pool is the
 portable CPU-readback pool (with `readbackBytes` reporting the copy); the
-DMA-BUF zero-copy path and Stage 2 Linux targets remain future work.
+DMA-BUF zero-copy path and Stage 2 Linux DMA-BUF targets remain future work;
+`LinuxTargetPool` already provides the stage 2 `CpuPixels` backing for CPU
+sources.
 
 The web host keeps the same shape on one thread. Its presenter arms the
 `requestAnimationFrame` loop only while the page is visible, the element is
@@ -1018,7 +1021,8 @@ BGRA8/RGBA8 for SDR and `Rgba16Float` (8 bytes per texel) for HDR.
   reports `Readback` (GPU source) or `Upload` (CPU source). The CI Linux job
   installs the GTK 4 / graphics development packages and runs the portable
   verification suite under `xvfb-run -a`, including `nsh-render-linux`'s
-  tests. DMA-BUF zero-copy and Stage 2 Linux targets are future work.
+  tests. DMA-BUF zero-copy and Stage 2 Linux DMA-BUF targets are future work;
+  the stage 2 `CpuPixels` target pool has landed.
 - **Windows**: the host gives a component no visibility callback. One clock
   thread per device domain paces on `DwmFlush` and ticks while any viewport
   of the domain painted within the last 500 ms. Visibility is therefore a

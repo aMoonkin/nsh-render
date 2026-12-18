@@ -227,7 +227,7 @@ const Viewport = renderComponent("app.viewport", {
 
 ## 当前限制
 
-- **Linux 已通过可移植 GTK 回读路径落地；DMA-BUF 零拷贝尚未实现**（Phase 2）：`crates/nsh-render-linux` 通过 GTK 4 呈现 `Frame::Readback`（GPU 源报告 `readback`，CPU 源经 `nsh_render::cpu::frame` 报告 `upload`）；`FrameKinds::DMA_BUF` / `PresentMode::DmaBuf` 已声明，但 `Frame::DmaBuf`、Linux Stage 2 DMA-BUF 目标与 Vulkan external-memory/sync-fd 路径仍待实现。
+- **Linux 已通过可移植 GTK 回读路径落地；DMA-BUF 零拷贝尚未实现**（Phase 2）：`crates/nsh-render-linux` 通过 GTK 4 呈现 `Frame::Readback`（GPU 源报告 `readback`，CPU 源经 `nsh_render::cpu::frame` 报告 `upload`），并为 CPU 源提供 Stage 2 `LinuxTargetPool`（宿主托管的 `CpuPixels` 槽位）；`FrameKinds::DMA_BUF` / `PresentMode::DmaBuf` 已声明，但 `Frame::DmaBuf`、Linux Stage 2 DMA-BUF 目标与 Vulkan external-memory/sync-fd 路径仍待实现。
 - **暂不支持移动端**（规划在 Phase 4：先复用 IOSurface/Metal 落地 iOS，再基于 `AHardwareBuffer` 推进 Android）。
 - **macOS 与 Windows 保持严格零拷贝呈现**：Apple 平台仅接受 `Frame::Surface`（`IOSurface`），Windows 仅接受 `Frame::Shared`（共享 D3D12 纹理与 `TexturePool`）；`examples/vulkan-source` 展示两者，并在 macOS 与 Windows 上支持 Stage 2 宿主目标导入。CPU 源在 macOS / Windows 使用 `nsh_render::cpu::surface` / `cpu::shared`，Linux 使用 `cpu::frame`（均报告为 `upload`），或在 Stage 2 宿主目标池下直接写入宿主映射的 `CpuPixels` 槽位（由宿主以一次 `UpdateSubresource` 采纳）。`Frame::Readback` 是 Linux GTK 与 web 的可移植路径，在 Apple/Windows 上仅限 `readback-frames` 测试 feature 使用；不支持导出的目标会直接报错，绝不静默回读。
 - **起步场景词汇边界**：内置 `Scene` 已支持 flat/Lambert 网格、实例化绘制、线段、4× MSAA、HDR、预乘透明及拾取/辅助缓冲查询，但刻意不包含纹理贴图、alpha 混合、自定义多 pass 及自定义着色器。需要完整 GPU 能力时，请使用 `register_wgpu_scene` 搭配 `WgpuScene` 逃生舱。

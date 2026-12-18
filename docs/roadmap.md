@@ -517,11 +517,13 @@ to the GTK main context, a frame-clock tick callback drives driven sources,
 and GTK event controllers forward pointer, scroll, key and focus input. The
 wgpu backend builds its portable CPU-readback target pool on Linux and reports
 `PresentMode::Readback` (a CPU source through `nsh_render::cpu::frame` reports
-`Upload`), and `nsh-render` wires the Linux platform crate into `components!`,
-`register_scene`, `register_wgpu_scene` and `register_renderer`; `dcc-demo`,
-`minimal-source` and `vello-source` compile and run on Linux. `FrameKinds::DMA_BUF`
-and `PresentMode::DmaBuf` are declared, but `Frame::DmaBuf`, Linux Stage 2
-targets and GSK/renderer capability detection are still absent.
+`Upload`); a stage 2 `LinuxTargetPool` also hands CPU sources host-owned RGBA8
+`CpuPixels` slots. `nsh-render` wires the Linux platform crate into
+`components!`, `register_scene`, `register_wgpu_scene` and `register_renderer`;
+`dcc-demo`, `minimal-source` and `vello-source` compile and run on Linux.
+`FrameKinds::DMA_BUF` and `PresentMode::DmaBuf` are declared, but
+`Frame::DmaBuf`, Linux Stage 2 DMA-BUF targets and GSK/renderer capability
+detection are still absent.
 
 **Remaining.** The `Frame::DmaBuf` variant, GTK/GSK renderer and DMA-BUF
 modifier capability detection, Vulkan external memory + sync-fd zero-copy

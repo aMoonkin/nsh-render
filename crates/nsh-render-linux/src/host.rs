@@ -20,8 +20,8 @@ use nsh_render_component::{
     forward_event, gated_frame_sink,
 };
 use nsh_render_core::{
-    AttachedView, FrameClock, FrameDelivery, FrameOutlet, PhysicalSize, RenderEvent, RenderUpdate,
-    Renderer, ViewBinding,
+    AttachedView, FrameClock, FrameDelivery, FrameOutlet, PhysicalSize, PresentMode, RenderEvent,
+    RenderUpdate, Renderer, Targets, ViewBinding,
     protocol::{CaptureCommand, commands},
 };
 use serde_json::Value as JsonValue;
@@ -29,6 +29,7 @@ use serde_json::Value as JsonValue;
 use crate::input::{self, InputState};
 use crate::mailbox::Mailbox;
 use crate::presenter::{MainThreadPresenter, PresenterCore};
+use crate::targets::LinuxTargetPool;
 use crate::widget::RenderWidget;
 
 /// Everything the widget's signals, the frame clock and the native-component
@@ -39,6 +40,8 @@ struct Shared<S: Renderer> {
     attached: AttachedView,
     core: Rc<RefCell<PresenterCore>>,
     input: Rc<RefCell<InputState>>,
+    /// The host-owned CPU-pixel pool for a stage 2 CPU source.
+    targets: Option<LinuxTargetPool>,
     driven: bool,
     render_scale: f32,
     logical_size: (f64, f64),
@@ -77,6 +80,11 @@ impl<S: Renderer> Shared<S> {
             return;
         }
         self.last_resize = Some(key);
+        // Rebuild the host-owned pool before the source hears the new size,
+        // so its next acquire reports the new extent.
+        if let Some(targets) = &self.targets {
+            targets.resize(physical);
+        }
         self.attached.view.set_scale_factor(effective);
         self.attached.view.resize(physical);
         self.update_visibility();
@@ -155,10 +163,11 @@ impl<S: Renderer> LinuxHost<S> {
             let context = context.clone();
             move |name, data| context.emit(name, data)
         });
+        let reporter = source.reports_frame_stats();
         let core = Rc::new(RefCell::new(PresenterCore::new(
             widget.clone(),
             event_sink.clone(),
-            !source.reports_frame_stats(),
+            !reporter,
             capabilities.alpha,
             capabilities.format.bytes_per_texel(),
             CaptureRequest::from_env(),
@@ -176,6 +185,21 @@ impl<S: Renderer> LinuxHost<S> {
             move |delivery: FrameDelivery| mailbox.post(delivery)
         });
         let outlet = FrameOutlet::with_credits(frame_sink, source.outlet_credits());
+        // A CPU source (its portable readback declaration and no worker
+        // statistics of its own) renders straight into the host's CPU-pixel
+        // slots; the wgpu worker keeps its own readback pool until a GPU
+        // target backing (DMA-BUF) exists.
+        let targets = (capabilities.preferred == PresentMode::Readback && !reporter).then(|| {
+            LinuxTargetPool::new(
+                source.target_hint(),
+                capabilities,
+                outlet.clone(),
+                alive.clone(),
+            )
+        });
+        let binding_targets: Option<Arc<dyn Targets>> = targets
+            .clone()
+            .map(|pool| Arc::new(pool) as Arc<dyn Targets>);
         let attached = source.attach(ViewBinding {
             outlet,
             events: event_sink,
@@ -184,9 +208,7 @@ impl<S: Renderer> LinuxHost<S> {
             // host's pre-attach binding.
             size: PhysicalSize::new(1, 1),
             scale: 1.0,
-            // The GTK presenter displays stage 1 frames; a host-owned Linux
-            // target pool arrives with the DMA-BUF path.
-            targets: None,
+            targets: binding_targets,
         });
         let input = input::attach(&widget, attached.updates.clone());
         let driven = matches!(source.clock(), FrameClock::Driven);
@@ -196,6 +218,7 @@ impl<S: Renderer> LinuxHost<S> {
             attached,
             core,
             input,
+            targets,
             driven,
             render_scale: DEFAULT_RENDER_SCALE,
             logical_size: (0.0, 0.0),
@@ -274,6 +297,9 @@ impl<S: Renderer> Drop for LinuxHost<S> {
         }
         state.input.borrow_mut().cancel_all();
         state.core.borrow_mut().clear();
+        if let Some(targets) = &state.targets {
+            targets.shutdown();
+        }
         state.attached.view.shutdown();
     }
 }

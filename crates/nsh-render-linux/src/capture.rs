@@ -1,5 +1,6 @@
 //! PNG capture of a presented readback frame.
 
+use nsh_platform_linux::gtk4::{gdk, prelude::*};
 use nsh_render_core::{AlphaMode, Frame, RenderError};
 
 /// One captured frame: its extent and PNG bytes.
@@ -46,6 +47,46 @@ pub(crate) fn capture_frame(frame: &Frame, alpha: AlphaMode) -> Result<CapturedP
     Ok(CapturedPng { width, height, png })
 }
 
+/// Downloads a presented GDK texture (a DMA-BUF frame included) and encodes
+/// it as PNG.
+///
+/// `GdkTexture::download` returns Cairo ARGB32 — premultiplied BGRA on
+/// little-endian hosts — so the rows are swizzled to RGBA before the alpha
+/// mode is applied and the image is encoded.
+pub(crate) fn capture_texture(
+    texture: &gdk::Texture,
+    alpha: AlphaMode,
+) -> Result<CapturedPng, RenderError> {
+    let width = u32::try_from(texture.width()).unwrap_or(0);
+    let height = u32::try_from(texture.height()).unwrap_or(0);
+    if width == 0 || height == 0 {
+        return Err(RenderError::invalid("capture: the texture has no pixels"));
+    }
+    let stride = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| RenderError::invalid("capture: the texture is too wide"))?;
+    let len = stride
+        .checked_mul(height as usize)
+        .ok_or_else(|| RenderError::invalid("capture: the texture is too large"))?;
+    let mut downloaded = vec![0_u8; len];
+    texture.download(&mut downloaded, stride);
+    let mut rgba = Vec::with_capacity(len);
+    for pixel in downloaded.as_chunks::<4>().0 {
+        rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+    }
+    match alpha {
+        AlphaMode::Premultiplied => unpremultiply(&mut rgba),
+        AlphaMode::Opaque => {
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                pixel[3] = 255;
+            }
+        }
+        _ => {}
+    }
+    let png = encode_png(width, height, &rgba)?;
+    Ok(CapturedPng { width, height, png })
+}
+
 /// Encodes tightly packed RGBA8 pixels as PNG.
 pub(crate) fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, RenderError> {
     let expected = (width as usize)
@@ -89,9 +130,28 @@ fn unpremultiply(pixels: &mut [u8]) {
 
 #[cfg(test)]
 mod tests {
+    use nsh_platform_linux::gtk4::{gdk, glib};
     use nsh_render_core::RenderFrame;
 
     use super::*;
+
+    #[test]
+    fn a_presented_texture_downloads_to_rgba_png() {
+        crate::test_support::run(|| {
+            let pixels = [10, 20, 30, 255, 40, 50, 60, 255];
+            let bytes = glib::Bytes::from(&pixels[..]);
+            let texture: gdk::Texture =
+                gdk::MemoryTexture::new(2, 1, gdk::MemoryFormat::R8g8b8a8, &bytes, 8).upcast();
+            let captured =
+                capture_texture(&texture, AlphaMode::Opaque).expect("a captured texture");
+            assert_eq!((captured.width, captured.height), (2, 1));
+            let decoder = png::Decoder::new(std::io::Cursor::new(&captured.png));
+            let mut reader = decoder.read_info().expect("a readable PNG");
+            let mut decoded = vec![0; reader.output_buffer_size().expect("a known size")];
+            let info = reader.next_frame(&mut decoded).expect("one frame");
+            assert_eq!(&decoded[..info.buffer_size()], &pixels[..]);
+        });
+    }
 
     #[test]
     fn premultiplied_pixels_are_un_premultiplied() {

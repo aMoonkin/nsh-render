@@ -307,6 +307,7 @@ crates/nsh-render-component/src/
 
 crates/nsh-render-linux/src/    lib.rs, host.rs, widget.rs, presenter.rs,
                                 input.rs, mailbox.rs, capture.rs, cpu.rs,
+                                capabilities.rs (GSK/GDK DMA-BUF checks),
                                 targets.rs (stage 2 CpuPixels pool)
 crates/nsh-render-macos/src/    lib.rs, host.rs, view.rs, presenter.rs, targets.rs,
                                 mailbox.rs, capture.rs, input.rs, clock.rs
@@ -513,13 +514,17 @@ them.
 
 `Frame` is one variant per native presenter target: an opaque Apple
 `SharedSurface` valid for the present call, a Windows `SharedFrame`
-carrying the pool, slot and produced-fence value, or on Linux its portable
-`Frame::Readback` path (shown through `GdkMemoryTexture`, with
-`presentMode` reported as `Readback` or `Upload`). The CPU-pixel variant (`Readback`)
-exists on the web, on Linux, and under the `readback-frames` feature
-(tests and the software backend); Apple and Windows production builds
-drop it unless that test feature is enabled, and a GPU source there that
-cannot export reports `FEATURE_UNAVAILABLE` instead of falling back.
+carrying the pool, slot and produced-fence value, or on Linux `Frame::DmaBuf`
+(a validated `DmaBufFrame` of DMA-BUF plane descriptors/modifier/format) or
+its portable `Frame::Readback` path (shown through `GdkMemoryTexture`, with
+`presentMode` reported as `Readback` or `Upload`). The Linux presenter imports
+a `Frame::DmaBuf` as a `GdkDmabufTexture` when the GSK renderer and display
+formats support it (`presentMode` `DmaBuf`, `readbackBytes` 0). The CPU-pixel
+variant (`Readback`) exists on the web, on Linux, and under the
+`readback-frames` feature (tests and the software backend); Apple and Windows
+production builds drop it unless that test feature is enabled, and a GPU
+source there that cannot export reports `FEATURE_UNAVAILABLE` instead of
+falling back.
 
 A stage 1 CPU source does not construct a platform frame itself: it calls the
 framework's helper — `nsh_render::cpu::surface` on Apple,
@@ -632,10 +637,10 @@ or shared D3D12 texture plus a timeline semaphore imported from the host's
 produced fence on Windows (reporting `TargetCompletion::fence`), from a
 generation-keyed import cache. Both are the GPU shape with no CPU copy.
 
-Deliberately not in version 1: a `Frame` variant for Linux external
-memory (the `DMA_BUF` kind is declared; the variant arrives with the
-Linux DMA-BUF presenter, after the portable GTK readback presenter that
-has landed), wide-gamut color spaces beyond extended linear sRGB,
+Deliberately not in version 1: explicit sync-fd handoff for Linux DMA-BUF
+frames (the `Frame::DmaBuf` contract and GTK import path have landed, while
+the wgpu producer, Stage 2 DMA-BUF targets and Vulkan export remain future
+work), wide-gamut color spaces beyond extended linear sRGB,
 and per-view capability renegotiation after attach. HDR
 (`Rgba16Float`, extended linear sRGB), MSAA, premultiplied alpha and
 `renderScale` are supported where the presenter and adapter carry them.
@@ -656,11 +661,17 @@ The Linux host (`nsh-render-linux`) is the GTK 4 native component: its
 its presenter hops worker frames to the GTK main context through a
 coalescing mailbox, wraps each `RenderFrame` in a `GdkMemoryTexture` and
 snapshots it, and reports `PresentMode::Readback` for a GPU readback or
-`Upload` for a CPU source's `cpu::frame`. A driven source is ticked from the
-widget's frame clock while mapped and visible; GTK event controllers forward
-pointer, scroll, key and focus input. The Linux wgpu target pool is the
-portable CPU-readback pool (with `readbackBytes` reporting the copy); the
-DMA-BUF zero-copy path and Stage 2 Linux DMA-BUF targets remain future work;
+`Upload` for a CPU source's `cpu::frame`. A `Frame::DmaBuf` is imported as a
+`GdkDmabufTexture` when the GSK renderer supports DMA-BUF compositing and the
+display advertises its fourcc/modifier; the presenter duplicates and keeps
+the descriptors alive beside the texture, reports `DmaBuf` with
+`readbackBytes` 0, and captures via `GdkTexture::download`. An unsupported
+import reports a capability error and leaves the previous frame displayed. A
+driven source is ticked from the widget's frame clock while mapped and
+visible; GTK event controllers forward pointer, scroll, key and focus input.
+The Linux wgpu target pool is the portable CPU-readback pool (with
+`readbackBytes` reporting the copy); the wgpu DMA-BUF producer, sync-fd
+handoff and Stage 2 Linux DMA-BUF targets remain future work;
 `LinuxTargetPool` already provides the stage 2 `CpuPixels` backing for CPU
 sources.
 
@@ -1017,12 +1028,14 @@ BGRA8/RGBA8 for SDR and `Rgba16Float` (8 bytes per texel) for HDR.
   AppKit's indirect trackpad touches arrive as touch pointers with one
   `PointerId` per contact.
 - **Linux**: GTK 4 (through `nsh-platform-linux`) is the host toolkit; the
-  presenter is the portable `Frame::Readback` → `GdkMemoryTexture` path and
-  reports `Readback` (GPU source) or `Upload` (CPU source). The CI Linux job
-  installs the GTK 4 / graphics development packages and runs the portable
-  verification suite under `xvfb-run -a`, including `nsh-render-linux`'s
-  tests. DMA-BUF zero-copy and Stage 2 Linux DMA-BUF targets are future work;
-  the stage 2 `CpuPixels` target pool has landed.
+  presenter shows `Frame::Readback` through `GdkMemoryTexture` (`Readback` for
+  a GPU source, `Upload` for a CPU source) and imports `Frame::DmaBuf` through
+  `GdkDmabufTexture` (`DmaBuf`) after checking the GSK renderer and
+  `GdkDmabufFormats`. The CI Linux job installs the GTK 4 / graphics
+  development packages and runs the portable verification suite under
+  `xvfb-run -a`, including `nsh-render-linux`'s tests. A wgpu DMA-BUF producer,
+  sync-fd handoff and Stage 2 Linux DMA-BUF targets are future work; the
+  stage 2 `CpuPixels` target pool has landed.
 - **Windows**: the host gives a component no visibility callback. One clock
   thread per device domain paces on `DwmFlush` and ticks while any viewport
   of the domain painted within the last 500 ms. Visibility is therefore a

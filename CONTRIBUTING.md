@@ -14,7 +14,7 @@ Thank you for your interest in contributing to `nsh-render`!
 
 1. **Keep `vendor/nsh/` read-only.** Changes to upstream Native Shell belong in [`longbridge/nsh`](https://github.com/longbridge/nsh), not in this repository.
 2. **Respect crate dependency direction.** `nsh-render-core` stays backend-neutral and free of scene/engine vocabulary; platform crates (`nsh-render-linux`, `nsh-render-macos`, `nsh-render-windows`, `nsh-render-web`) depend only on the bridge contract and their host toolkit (never on a specific renderer backend unless behind an optional feature). `scripts/verify.sh` enforces these boundaries automatically.
-3. **Zero-copy native contract.** Native production builds on Apple and Windows must never enable `readback-frames` or silently fall back to CPU readback for GPU sources. Linux's portable GTK presenter reports its readback path explicitly as `Readback` / `Upload`; DMA-BUF zero-copy remains future work.
+3. **Zero-copy native contract.** Native production builds on Apple and Windows must never enable `readback-frames` or silently fall back to CPU readback for GPU sources. Linux's portable GTK presenter reports its readback path explicitly as `Readback` / `Upload`; its `Frame::DmaBuf` path reports `DmaBuf` only when the GTK renderer and display actually import the DMA-BUF.
 4. **Code quality.**
    - Avoid `.unwrap()` / `.expect()` in production code paths; handle errors explicitly and use poison-tolerant mutex locks.
    - Document every `unsafe` block with a concise `// SAFETY:` comment stating the exact invariants.

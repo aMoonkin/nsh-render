@@ -521,15 +521,19 @@ wgpu backend builds its portable CPU-readback target pool on Linux and reports
 `CpuPixels` slots. `nsh-render` wires the Linux platform crate into
 `components!`, `register_scene`, `register_wgpu_scene` and `register_renderer`;
 `dcc-demo`, `minimal-source` and `vello-source` compile and run on Linux.
-`FrameKinds::DMA_BUF` and `PresentMode::DmaBuf` are declared, but
-`Frame::DmaBuf`, Linux Stage 2 DMA-BUF targets and GSK/renderer capability
-detection are still absent.
+`FrameKinds::DMA_BUF` / `PresentMode::DmaBuf` now have the `Frame::DmaBuf`
+variant (`DmaBufFrame` / `DmaBufPlane`), and the GTK presenter imports such
+frames through `GdkDmabufTexture` after checking the GSK renderer and
+`GdkDmabufFormats` fourcc/modifier support, reporting `DmaBuf` with
+`readbackBytes` 0 and capturing via `GdkTexture::download`; unsupported
+imports report `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` and leave the previous
+frame on screen.
 
-**Remaining.** The `Frame::DmaBuf` variant, GTK/GSK renderer and DMA-BUF
-modifier capability detection, Vulkan external memory + sync-fd zero-copy
-presentation, Linux Stage 2 host-owned DMA-BUF targets, `vulkan-source`'s
-Linux import, touch/pen/IME input, pause-when-clean clocking and a live Linux
-smoke script/hardware validation remain to complete desktop BYOR coverage.
+**Remaining.** A DMA-BUF producer in the wgpu backend, explicit sync-fd
+handoff, Vulkan external memory export, Linux Stage 2 host-owned DMA-BUF
+targets, `vulkan-source`'s Linux import, touch/pen/IME input, pause-when-clean
+clocking and a live Linux smoke script/hardware validation remain to complete
+desktop BYOR coverage.
 
 ### 8. Render target capability protocol — implemented (Phase 1)
 

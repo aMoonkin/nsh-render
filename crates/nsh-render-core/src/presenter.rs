@@ -3,10 +3,10 @@
 //!
 //! A renderer never hands a platform its GPU objects directly: a frame is an
 //! opaque Apple IOSurface valid for the present call, a Windows shared D3D12
-//! texture the presenter opens through the pool's NT handles, or CPU pixels
-//! on Linux's portable GTK path and the web (which have no shared device
-//! transport). CPU pixels are also a frame under the test-only
-//! `readback-frames` feature.
+//! texture the presenter opens through the pool's NT handles, a Linux
+//! DMA-BUF, or CPU pixels on Linux's portable GTK path and the web (which
+//! have no shared device transport). CPU pixels are also a frame under the
+//! test-only `readback-frames` feature.
 //!
 //! A frame never travels alone: the [`FrameOutlet`] a host hands a source
 //! wraps every [`Frame`] in a [`FrameDelivery`] carrying the [`FrameLease`]
@@ -31,16 +31,18 @@ use std::sync::{
 
 #[cfg(any(target_vendor = "apple", target_os = "windows"))]
 use std::ffi::c_void;
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
 #[cfg(target_vendor = "apple")]
 use std::ptr::NonNull;
 
-use crate::PhysicalSize;
 #[cfg(any(
     target_os = "linux",
     target_arch = "wasm32",
     feature = "readback-frames"
 ))]
 use crate::RenderFrame;
+use crate::{AlphaMode, ColorSpace, FrameFormat, PhysicalSize, RenderError};
 
 /// The default number of target slots in a presenter's pool: enough frames
 /// in flight to cover a display side that holds the last one shown.
@@ -323,18 +325,166 @@ pub struct SharedFrame {
     pub size: PhysicalSize,
 }
 
+/// One plane of a Linux DMA-BUF frame.
+///
+/// The plane owns its file descriptor: dropping the plane (or the frame that
+/// carries it) closes it. A presenter that hands the descriptor to another
+/// component must keep its own duplicate alive for as long as that component
+/// reads it.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct DmaBufPlane {
+    fd: OwnedFd,
+    offset: u32,
+    stride: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl DmaBufPlane {
+    /// Wraps one plane's descriptor, byte offset and row stride.
+    pub fn new(fd: OwnedFd, offset: u32, stride: u32) -> Self {
+        Self { fd, offset, stride }
+    }
+
+    /// The plane's DMA-BUF file descriptor.
+    pub fn fd(&self) -> &OwnedFd {
+        &self.fd
+    }
+
+    /// The byte offset of the plane's first row.
+    pub fn offset(&self) -> u32 {
+        self.offset
+    }
+
+    /// The byte stride between consecutive rows.
+    pub fn stride(&self) -> u32 {
+        self.stride
+    }
+}
+
+/// A Linux DMA-BUF frame: one or more DMA-BUF planes the presenter imports
+/// into the display compositor without a CPU copy.
+///
+/// The constructor validates the extent, format, plane count and row
+/// strides, so a constructed frame is always internally consistent. The
+/// presenter owns the shape the display accepts; a format or modifier the
+/// host cannot import is reported as a capability error.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct DmaBufFrame {
+    size: PhysicalSize,
+    format: FrameFormat,
+    color_space: ColorSpace,
+    alpha: AlphaMode,
+    modifier: u64,
+    planes: Vec<DmaBufPlane>,
+}
+
+#[cfg(target_os = "linux")]
+impl DmaBufFrame {
+    /// Builds a validated DMA-BUF frame.
+    ///
+    /// # Errors
+    ///
+    /// When the extent is empty, the format is HDR (`Rgba16Float`), the
+    /// plane count is outside `1..=4`, or a plane's stride is shorter than
+    /// one row of `planesz`.
+    pub fn new(
+        size: PhysicalSize,
+        format: FrameFormat,
+        color_space: ColorSpace,
+        alpha: AlphaMode,
+        modifier: u64,
+        planes: Vec<DmaBufPlane>,
+    ) -> Result<Self, RenderError> {
+        let frame = Self {
+            size,
+            format,
+            color_space,
+            alpha,
+            modifier,
+            planes,
+        };
+        frame.validate()?;
+        Ok(frame)
+    }
+
+    /// Validates the frame's extent, format, plane count and row strides.
+    pub fn validate(&self) -> Result<(), RenderError> {
+        if self.size.is_empty() {
+            return Err(RenderError::invalid(
+                "a DMA-BUF frame needs a non-empty extent",
+            ));
+        }
+        if self.format == FrameFormat::Rgba16Float {
+            return Err(RenderError::unavailable(
+                "DMA-BUF frames support RGBA8/BGRA8 only; Rgba16Float is not supported yet",
+            ));
+        }
+        if self.planes.is_empty() || self.planes.len() > 4 {
+            return Err(RenderError::invalid(format!(
+                "a DMA-BUF frame must carry between 1 and 4 planes, not {}",
+                self.planes.len()
+            )));
+        }
+        let row_bytes = self
+            .size
+            .width
+            .checked_mul(self.format.bytes_per_texel())
+            .ok_or_else(|| RenderError::invalid("the DMA-BUF row size overflows"))?;
+        for (index, plane) in self.planes.iter().enumerate() {
+            if plane.stride < row_bytes {
+                return Err(RenderError::invalid(format!(
+                    "DMA-BUF plane {index} stride {} is shorter than {row_bytes} bytes per row",
+                    plane.stride
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The frame's physical extent.
+    pub fn size(&self) -> PhysicalSize {
+        self.size
+    }
+
+    /// The frame's texel layout.
+    pub fn format(&self) -> FrameFormat {
+        self.format
+    }
+
+    /// The frame's color space.
+    pub fn color_space(&self) -> ColorSpace {
+        self.color_space
+    }
+
+    /// How the frame's alpha composites.
+    pub fn alpha(&self) -> AlphaMode {
+        self.alpha
+    }
+
+    /// The DRM format modifier describing the buffer's memory layout.
+    pub fn modifier(&self) -> u64 {
+        self.modifier
+    }
+
+    /// The frame's DMA-BUF planes.
+    pub fn planes(&self) -> &[DmaBufPlane] {
+        &self.planes
+    }
+}
+
 /// One frame handed to a platform presenter.
 ///
-/// A native build has one representation per platform: an Apple surface,
-/// a Windows shared texture, or on Linux CPU pixels through the GTK
-/// presenter's portable path (and, later, a DMA-BUF once the zero-copy path
-/// lands). CPU pixels (`Frame::Readback`) exist on the web, which has no
-/// zero-copy transport, on Linux, whose GTK presenter displays them without
-/// requiring a shared graphics device, or under the `readback-frames`
-/// feature, which is for tests and the software backend. Native Apple and
-/// Windows builds drop it unless `readback-frames` is enabled for tests; a
-/// GPU source there that cannot export reports an error instead of falling
-/// back to a readback.
+/// A native build has one representation per platform: an Apple surface, a
+/// Windows shared texture, or on Linux a DMA-BUF (zero-copy) or CPU pixels
+/// through the GTK presenter's portable path. CPU pixels (`Frame::Readback`)
+/// exist on the web, which has no zero-copy transport, on Linux, whose GTK
+/// presenter displays them without requiring a shared graphics device, or
+/// under the `readback-frames` feature, which is for tests and the software
+/// backend. Native Apple and Windows builds drop it unless `readback-frames`
+/// is enabled for tests; a GPU source there that cannot export reports an
+/// error instead of falling back to a readback.
 #[non_exhaustive]
 pub enum Frame {
     /// Pixels copied out of the GPU, or produced by a CPU source.
@@ -349,6 +499,9 @@ pub enum Frame {
         feature = "readback-frames"
     ))]
     Readback(RenderFrame),
+    /// A Linux DMA-BUF the GTK compositor imports without a CPU copy.
+    #[cfg(target_os = "linux")]
+    DmaBuf(DmaBufFrame),
     /// A Metal-rendered surface, valid for the duration of the call.
     #[cfg(target_vendor = "apple")]
     Surface(SharedSurface),
@@ -367,6 +520,8 @@ impl Frame {
                 feature = "readback-frames"
             ))]
             Self::Readback(frame) => frame.size,
+            #[cfg(target_os = "linux")]
+            Self::DmaBuf(frame) => frame.size(),
             #[cfg(target_vendor = "apple")]
             Self::Surface(surface) => surface.size(),
             #[cfg(target_os = "windows")]
@@ -701,11 +856,98 @@ mod tests {
     #[cfg(target_vendor = "apple")]
     use std::{ffi::c_void, ptr::NonNull};
 
-    #[cfg(any(target_arch = "wasm32", feature = "readback-frames"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_arch = "wasm32",
+        feature = "readback-frames"
+    ))]
     #[test]
     fn a_readback_frame_reports_its_extent() {
         let frame = Frame::Readback(RenderFrame::new(vec![0; 16], PhysicalSize::new(2, 2)));
         assert_eq!(frame.size(), PhysicalSize::new(2, 2));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn test_fd() -> OwnedFd {
+        use std::os::fd::AsFd;
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        stream.as_fd().try_clone_to_owned().unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dma_buf_frame_validates_and_reports_its_extent() {
+        let size = PhysicalSize::new(4, 2);
+        let frame = DmaBufFrame::new(
+            size,
+            FrameFormat::Rgba8,
+            ColorSpace::Srgb,
+            AlphaMode::Premultiplied,
+            0,
+            vec![DmaBufPlane::new(test_fd(), 0, 16)],
+        )
+        .expect("a valid DMA-BUF frame");
+        assert_eq!(frame.size(), size);
+        assert_eq!(frame.format(), FrameFormat::Rgba8);
+        assert_eq!(frame.alpha(), AlphaMode::Premultiplied);
+        assert_eq!(frame.modifier(), 0);
+        assert_eq!(frame.planes().len(), 1);
+        assert_eq!(frame.planes()[0].stride(), 16);
+        assert_eq!(Frame::DmaBuf(frame).size(), size);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_malformed_dma_buf_frame_is_rejected() {
+        let plane = || DmaBufPlane::new(test_fd(), 0, 16);
+        let invalid = DmaBufFrame::new(
+            PhysicalSize::default(),
+            FrameFormat::Rgba8,
+            ColorSpace::Srgb,
+            AlphaMode::Opaque,
+            0,
+            vec![plane()],
+        );
+        assert_eq!(
+            invalid.expect_err("empty extent").code,
+            crate::protocol::codes::INVALID_OPERATION
+        );
+        let short_stride = DmaBufFrame::new(
+            PhysicalSize::new(4, 2),
+            FrameFormat::Rgba8,
+            ColorSpace::Srgb,
+            AlphaMode::Opaque,
+            0,
+            vec![DmaBufPlane::new(test_fd(), 0, 8)],
+        );
+        assert_eq!(
+            short_stride.expect_err("short stride").code,
+            crate::protocol::codes::INVALID_OPERATION
+        );
+        let no_planes = DmaBufFrame::new(
+            PhysicalSize::new(4, 2),
+            FrameFormat::Rgba8,
+            ColorSpace::Srgb,
+            AlphaMode::Opaque,
+            0,
+            Vec::new(),
+        );
+        assert_eq!(
+            no_planes.expect_err("no planes").code,
+            crate::protocol::codes::INVALID_OPERATION
+        );
+        let hdr = DmaBufFrame::new(
+            PhysicalSize::new(4, 2),
+            FrameFormat::Rgba16Float,
+            ColorSpace::Hdr,
+            AlphaMode::Opaque,
+            0,
+            vec![DmaBufPlane::new(test_fd(), 0, 32)],
+        );
+        assert_eq!(
+            hdr.expect_err("HDR DMA-BUF").code,
+            crate::protocol::codes::FEATURE_UNAVAILABLE
+        );
     }
 
     #[cfg(target_vendor = "apple")]
@@ -721,14 +963,22 @@ mod tests {
     /// A one-pixel frame in whatever representation this build has: a
     /// readback frame where the variant exists, otherwise the platform's
     /// zero-copy frame. The outlet tests only read its extent.
-    #[cfg(any(target_arch = "wasm32", feature = "readback-frames"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_arch = "wasm32",
+        feature = "readback-frames"
+    ))]
     fn frame() -> Frame {
         Frame::Readback(RenderFrame::new(vec![0; 4], PhysicalSize::new(1, 1)))
     }
 
     #[cfg(all(
         target_vendor = "apple",
-        not(any(target_arch = "wasm32", feature = "readback-frames"))
+        not(any(
+            target_os = "linux",
+            target_arch = "wasm32",
+            feature = "readback-frames"
+        ))
     ))]
     fn frame() -> Frame {
         let ptr = NonNull::new(0x1000 as *mut c_void).unwrap();
@@ -737,7 +987,11 @@ mod tests {
 
     #[cfg(all(
         target_os = "windows",
-        not(any(target_arch = "wasm32", feature = "readback-frames"))
+        not(any(
+            target_os = "linux",
+            target_arch = "wasm32",
+            feature = "readback-frames"
+        ))
     ))]
     fn frame() -> Frame {
         struct Pool;

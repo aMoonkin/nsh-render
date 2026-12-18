@@ -19,7 +19,8 @@
 //! Each role lives in its own module: `update` (ordered updates and their
 //! queue), `input` (native input), `frame` (CPU frames and the presenter
 //! gate), `presenter` (the frames a platform presenter receives, their
-//! delivery channel and the Windows shared-texture handshake), `source`
+//! delivery channel, the Linux DMA-BUF contract and the Windows
+//! shared-texture handshake), `source`
 //! (the renderer interface the platform hosts are written against), `event`
 //! (the channel every attached view reports through), `presentation` (how
 //! frames reach the screen and what their texels mean), `stats` (what a
@@ -58,6 +59,8 @@ pub use presenter::{
     AdapterLuid, Frame, FrameDelivery, FrameLease, FrameOutlet, FrameSink, MAX_TARGET_SLOTS,
     MIN_TARGET_SLOTS, TARGET_SLOTS,
 };
+#[cfg(target_os = "linux")]
+pub use presenter::{DmaBufFrame, DmaBufPlane};
 #[cfg(target_os = "windows")]
 pub use presenter::{SharedFrame, SharedHandles, TexturePool};
 pub use source::{

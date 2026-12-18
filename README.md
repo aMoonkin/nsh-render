@@ -373,8 +373,11 @@ every run are in [nsh-bench](https://github.com/aMoonkin/nsh-bench).
   `CpuPixels` slot directly and the host adopts it with one
   `UpdateSubresource` (still reported as `upload`).
 - **Linux.** The presenter (`crates/nsh-render-linux`) is built on GTK 4
-  through upstream `nsh-platform-linux`. Frames arrive as RGBA8
-  `Frame::Readback` through the portable path and are shown in a
+  through upstream `nsh-platform-linux`. `Frame::DmaBuf` frames are imported
+  as `GdkDmabufTexture`s when GTK's GSK renderer and the display's
+  `GdkDmabufFormats` support the format/modifier (reported as
+  `PresentMode::DmaBuf`, `readbackBytes` 0, capture downloads the texture on
+  demand). Portable RGBA8 `Frame::Readback` frames are shown in a
   `GdkMemoryTexture` drawn by the view's widget; the wgpu backend uses its
   CPU-readback target pool on Linux and reports `PresentMode::Readback` (a
   CPU source through `nsh_render::cpu::frame` reports `Upload`), with
@@ -382,8 +385,9 @@ every run are in [nsh-bench](https://github.com/aMoonkin/nsh-bench).
   host-owned RGBA8 `CpuPixels` slots (`LinuxTargetPool`), skipped by the
   worker-backed paths. A GTK frame-clock tick callback drives driven sources,
   GTK event controllers forward pointer, scroll, key and focus input, and the
-  feature matrix, examples and capture follow the shared host rules. DMA-BUF
-  zero-copy presentation remains future work.
+  feature matrix, examples and capture follow the shared host rules. A
+  DMA-BUF producer in the wgpu backend and Stage 2 DMA-BUF targets remain
+  future work.
 - **Web.** With an `nsh.json` `web.host`, the page creates a host-owned
   `<canvas>` (`nsh-render.surface`, NSH 0.9 `player.registerComponent`) whose
   visibility is driven by a browser `IntersectionObserver`. The scene
@@ -413,14 +417,16 @@ PNG capture work across macOS, Windows, Linux and the web.
 
 ## Limitations
 
-- **Linux is present through the portable GTK readback path; DMA-BUF
-  zero-copy is not implemented yet** (Phase 2). `crates/nsh-render-linux`
-  presents `Frame::Readback` through GTK 4 (`readback` for a GPU source,
-  `upload` for a CPU source via `nsh_render::cpu::frame`) and offers a
-  stage 2 `LinuxTargetPool` of host-owned `CpuPixels` slots for CPU sources,
-  while `FrameKinds::DMA_BUF` / `PresentMode::DmaBuf` are declared but
-  `Frame::DmaBuf`, Linux Stage 2 DMA-BUF targets and the Vulkan
-  external-memory/sync-fd path remain future work.
+- **Linux**: the `Frame::DmaBuf` contract and GTK `GdkDmabufTexture` import
+  path have landed; a DMA-BUF *producer* and Stage 2 DMA-BUF targets have not
+  (Phase 2). `crates/nsh-render-linux` presents `Frame::Readback` through GTK
+  4 (`readback` for a GPU source, `upload` for a CPU source via
+  `nsh_render::cpu::frame`), imports `Frame::DmaBuf` when GSK/display
+  capability allows (`dmaBuf`, `readbackBytes` 0), and offers a stage 2
+  `LinuxTargetPool` of host-owned `CpuPixels` slots for CPU sources. The wgpu
+  backend still presents through CPU readback on Linux, the Linux Stage 2
+  DMA-BUF target pool, sync-fd handoff and the Vulkan example's Linux import
+  remain future work.
 - **No mobile targets yet** (planned for Phase 4: iOS via IOSurface/Metal, then
   Android via `AHardwareBuffer`).
 - **Zero-copy presentation on macOS and Windows is strict:** Apple platforms

@@ -18,6 +18,7 @@ use std::sync::Arc;
 pub use nsh_platform_linux::Components;
 use nsh_render_core::Renderer;
 
+mod capabilities;
 mod capture;
 pub mod cpu;
 mod host;

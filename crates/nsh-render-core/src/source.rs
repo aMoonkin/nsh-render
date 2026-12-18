@@ -158,8 +158,7 @@ impl FrameKinds {
     pub const IOSURFACE: Self = Self(1 << 1);
     /// A Windows shared D3D12 texture behind the pool handshake.
     pub const SHARED_TEXTURE: Self = Self(1 << 2);
-    /// A Linux DMA-BUF. Declared for the contract's users; no `Frame`
-    /// variant carries one until the Linux DMA-BUF presenter lands.
+    /// A Linux DMA-BUF carried by `Frame::DmaBuf`.
     pub const DMA_BUF: Self = Self(1 << 3);
     /// A browser `<canvas>` the host owns and the source draws into
     /// directly, with no frame crossing the WebAssembly boundary.
@@ -210,7 +209,7 @@ impl FrameKinds {
 /// possibility, not a claim about one delivered frame.
 ///
 /// The standard platforms have constructors — [`Self::readback`],
-/// [`Self::iosurface`], [`Self::shared_texture`] and
+/// [`Self::iosurface`], [`Self::shared_texture`], [`Self::dma_buf`] and
 /// [`Self::webgpu_canvas`] — and [`Self::with_format`]
 /// and [`Self::with_color_space`] carry deviations from them, so a
 /// capability stays a truthful statement. The constructors are plain values,
@@ -284,6 +283,16 @@ impl SourceCapabilities {
         Self::new(
             FrameKinds::SHARED_TEXTURE,
             PresentMode::SharedTexture,
+            FrameFormat::Rgba8,
+            ColorSpace::Srgb,
+        )
+    }
+
+    /// The Linux DMA-BUF standard: a DMA-BUF preferred, RGBA8, sRGB.
+    pub fn dma_buf() -> Self {
+        Self::new(
+            FrameKinds::DMA_BUF,
+            PresentMode::DmaBuf,
             FrameFormat::Rgba8,
             ColorSpace::Srgb,
         )

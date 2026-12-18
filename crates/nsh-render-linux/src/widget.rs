@@ -108,6 +108,11 @@ impl RenderWidget {
         self.queue_draw();
     }
 
+    /// The texture currently displayed, if any.
+    pub(crate) fn texture(&self) -> Option<gdk::Texture> {
+        self.imp().texture.borrow().clone()
+    }
+
     /// Registers the callback for each allocation or scale change.
     pub(crate) fn set_on_resize(&self, f: impl Fn(i32, i32, i32) + 'static) {
         self.imp().on_resize.replace(Some(Box::new(f)));
@@ -115,6 +120,6 @@ impl RenderWidget {
 
     #[cfg(test)]
     pub(crate) fn has_texture(&self) -> bool {
-        self.imp().texture.borrow().is_some()
+        self.texture().is_some()
     }
 }

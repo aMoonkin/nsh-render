@@ -6,7 +6,7 @@
 //! instead of failing it. The format conversion is pure CPU work and always
 //! runs.
 
-#![cfg(any(target_os = "macos", target_os = "windows"))]
+#![cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 
 use ash::vk;
 use nsh_render::PhysicalSize;
@@ -993,4 +993,133 @@ mod stage2_windows {
         drop(renderer);
         drop(targets);
     }
+}
+
+/// Copies a DMA-BUF frame's pixels back through the exported descriptor,
+/// mapping its single linear plane.
+#[cfg(target_os = "linux")]
+fn dmabuf_pixels(frame: &nsh_render::Frame) -> Vec<u8> {
+    use std::os::fd::AsRawFd;
+
+    let nsh_render::Frame::DmaBuf(frame) = frame else {
+        panic!("expected a DMA-BUF frame");
+    };
+    assert_eq!(frame.format(), nsh_render::FrameFormat::Rgba8);
+    let plane = &frame.planes()[0];
+    let size = frame.size();
+    let width = size.width as usize;
+    let height = size.height as usize;
+    let stride = plane.stride() as usize;
+    let offset = plane.offset() as usize;
+    let length = offset + stride * (height - 1) + width * 4;
+    // SAFETY: the frame owns its descriptor for the duration of this call
+    // and the linear plane covers `length` bytes.
+    let mapped = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            length,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            plane.fd().as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(
+        mapped,
+        libc::MAP_FAILED,
+        "mapping the DMA-BUF plane: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `mmap` returned a readable mapping of `length` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), length) };
+    let mut pixels = vec![0_u8; width * height * 4];
+    for y in 0..height {
+        let start = offset + y * stride;
+        pixels[y * width * 4..(y + 1) * width * 4]
+            .copy_from_slice(&bytes[start..start + width * 4]);
+    }
+    // SAFETY: unmaps the mapping created above with the same pointer/length.
+    assert_eq!(unsafe { libc::munmap(mapped, length) }, 0);
+    pixels
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_dmabuf_frame_is_exported_linear_and_holds_the_triangle() {
+    if !vulkan_available() {
+        println!("skipped: no Vulkan loader");
+        return;
+    }
+    let size = PhysicalSize::new(96, 64);
+    let mut renderer = match VulkanRenderer::new_dmabuf(size) {
+        Ok(renderer) => renderer,
+        Err(error) => {
+            println!("skipped: no exportable DMA-BUF Vulkan device ({error})");
+            return;
+        }
+    };
+    assert_eq!(renderer.size(), size);
+    let handoff = renderer
+        .render_dmabuf(std::f32::consts::FRAC_PI_6)
+        .expect("one DMA-BUF frame")
+        .expect("a free DMA-BUF slot");
+    let (frame, release, presented) = handoff.into_hooks();
+    let nsh_render::Frame::DmaBuf(dmabuf) = &frame else {
+        panic!("the handoff carries a DMA-BUF frame");
+    };
+    assert_eq!(dmabuf.modifier(), 0, "the exported plane is DRM linear");
+    assert_eq!(dmabuf.format(), nsh_render::FrameFormat::Rgba8);
+
+    let pixels = dmabuf_pixels(&frame);
+    assert_eq!(pixels.len(), 96 * 64 * 4, "tightly packed RGBA8");
+    let background: [u8; 4] = pixels[..4].try_into().expect("one RGBA pixel");
+    let centre = (32 * 96 + 48) * 4;
+    assert_ne!(
+        pixels[centre..centre + 4],
+        background,
+        "the triangle is drawn over the clear colour"
+    );
+    let painted = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| **pixel != background)
+        .count();
+    assert!(
+        painted > (96 * 64) / 20,
+        "the triangle covers a visible share of the frame ({painted} px)"
+    );
+    presented();
+    release();
+    drop(frame);
+
+    // The confirmed slot is protected while another free slot serves the
+    // next frame.
+    let second = renderer
+        .render_dmabuf(std::f32::consts::FRAC_PI_3)
+        .expect("a second DMA-BUF frame")
+        .expect("a free slot after the first delivery");
+    let (frame, release, presented) = second.into_hooks();
+    presented();
+    release();
+    drop(frame);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_source_declares_dmabuf_frames() {
+    use nsh_render::{FrameKinds, PresentMode, Renderer};
+
+    let capabilities = nsh_vulkan_source_native::Vulkan.capabilities();
+    assert!(
+        capabilities.kinds.contains(FrameKinds::DMA_BUF),
+        "the source offers DMA-BUF frames: {:?}",
+        capabilities.kinds
+    );
+    assert!(
+        capabilities.kinds.contains(FrameKinds::READBACK),
+        "the source keeps the portable readback fallback: {:?}",
+        capabilities.kinds
+    );
+    assert_eq!(capabilities.preferred, PresentMode::DmaBuf);
 }

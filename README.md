@@ -75,8 +75,9 @@ source with one `putImageData` (`PresentMode::Upload`); without a `web.host` the
 presenter keeps the stage 1 `<Image>` + PNG `Blob` URL fallback.
 `examples/minimal-source` and `examples/vello-source` use the CPU slot;
 `examples/vulkan-source` imports the host's IOSurface (macOS) or shared D3D12
-texture (Windows) into its own Vulkan device; and all three fall back to the
-`Frame` path when a host offers no pool. `examples/dcc-demo` mounts one unified
+texture (Windows) into its own Vulkan device, and on Linux exports a linear
+DMA-BUF as `Frame::DmaBuf`; and all three fall back to the `Frame` path when a
+host offers no pool. `examples/dcc-demo` mounts one unified
 `<Viewport>` across macOS, Windows and the web.
 
 The host owns the view and the presenter; the source owns the device, its
@@ -168,9 +169,12 @@ portable fallback (reported as `readback`, or `upload` for a CPU source).
   own loop: on macOS it renders into an `IOSurface` imported through
   `VK_EXT_metal_objects` and hands the host a Metal-backed `Frame::Surface`; on
   Windows it exports its image as a shared D3D12 resource and delivers
-  `Frame::Shared` with its own `TexturePool`. Either way the compositor shows
-  the frame with no CPU copy, and the device stays the application's. When the
-  host attaches a stage 2 pool it renders into the host's target instead — an
+  `Frame::Shared` with its own `TexturePool`; on Linux it exports a linear
+  Vulkan image through `VK_EXT_external_memory_dma_buf` /
+  `VK_KHR_external_memory_fd` and delivers `Frame::DmaBuf` with slot
+  release/presentation hooks. Either way the compositor shows the frame with
+  no CPU copy, and the device stays the application's. When the host attaches
+  a stage 2 pool it renders into the host's target instead — an
   `IOSurface` on macOS, a shared D3D12 texture ordered by a timeline semaphore
   on Windows — and keeps the same zero-copy shape.
 - **Two clocks.** `FrameClock::Driven` means the host calls
@@ -395,8 +399,8 @@ every run are in [nsh-bench](https://github.com/aMoonkin/nsh-bench).
   pressure/tilt and side buttons, and multi-touch contacts (each active
   sequence gets its own pointer id), and the feature matrix, examples and
   capture follow the shared host rules.
-  Stage 2 DMA-BUF targets, explicit sync-fd handoff and the Vulkan example's
-  Linux import remain future work.
+  `examples/vulkan-source` now also runs on Linux and delivers `Frame::DmaBuf`.
+  Stage 2 DMA-BUF targets and explicit sync-fd handoff remain future work.
 - **Web.** With an `nsh.json` `web.host`, the page creates a host-owned
   `<canvas>` (`nsh-render.surface`, NSH 0.9 `player.registerComponent`) whose
   visibility is driven by a browser `IntersectionObserver`. The scene
@@ -636,7 +640,7 @@ entirely on GitHub-hosted runners:
 | `examples/dcc-demo` | Full DCC demo: two viewports sharing a scene, TSX controls and live diagnostics |
 | `examples/minimal-source` | Bridge-only app: one viewport, a driven CPU source on macOS, Windows, Linux and the web |
 | `examples/vello-source` | Bring-your-own CPU vector renderer using `vello_cpu` |
-| `examples/vulkan-source` | Bring-your-own Vulkan engine delivering zero-copy IOSurface (macOS) and shared D3D12 (Windows) frames, including stage 2 host-target imports |
+| `examples/vulkan-source` | Bring-your-own Vulkan engine delivering zero-copy IOSurface (macOS), shared D3D12 (Windows) and linear DMA-BUF (Linux) frames, including stage 2 host-target imports |
 | `ts/render-component.ts` | Shared viewport protocol (verified against `protocol.rs`) and web mount helper, as one module |
 
 ## Documentation

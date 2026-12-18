@@ -787,6 +787,28 @@ impl FrameOutlet {
         self.deliver_with_release(lease, frame, None, None);
     }
 
+    /// Hands `frame` to the presenter under `lease`, running `release` when
+    /// the host drops the delivery and `presented` only when the host
+    /// actually shows the frame.
+    ///
+    /// A pushing source that owns several presentation slots uses this to
+    /// keep the slot on screen protected while a newer frame is queued and
+    /// to reclaim a slot exactly when its delivery drops.
+    pub fn deliver_with_hooks(
+        &self,
+        lease: FrameLease,
+        frame: Frame,
+        release: impl FnOnce() + Send + 'static,
+        presented: impl FnOnce() + Send + 'static,
+    ) {
+        self.deliver_with_release(
+            lease,
+            frame,
+            Some(Box::new(release)),
+            Some(Box::new(presented)),
+        );
+    }
+
     fn deliver_with_release(
         &self,
         lease: FrameLease,
@@ -1181,5 +1203,43 @@ mod tests {
             1,
             "the confirmation runs exactly once"
         );
+    }
+
+    #[test]
+    fn a_delivered_frame_runs_its_release_and_present_hooks() {
+        let (sink, held) = holding_sink();
+        let outlet = FrameOutlet::new(sink);
+        let released = Arc::new(AtomicUsize::new(0));
+        let presented = Arc::new(AtomicUsize::new(0));
+        let lease = outlet.acquire().expect("a credit");
+        outlet.deliver_with_hooks(
+            lease,
+            frame(),
+            {
+                let released = released.clone();
+                move || {
+                    released.fetch_add(1, Ordering::AcqRel);
+                }
+            },
+            {
+                let presented = presented.clone();
+                move || {
+                    presented.fetch_add(1, Ordering::AcqRel);
+                }
+            },
+        );
+        assert_eq!(outlet.in_flight(), 1);
+        let mut delivery = held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .expect("the delivery is held");
+        assert_eq!(released.load(Ordering::Acquire), 0);
+        delivery.confirm_presented();
+        assert_eq!(presented.load(Ordering::Acquire), 1);
+        assert_eq!(released.load(Ordering::Acquire), 0);
+        drop(delivery);
+        assert_eq!(released.load(Ordering::Acquire), 1);
+        assert_eq!(outlet.in_flight(), 0);
     }
 }

@@ -2041,6 +2041,7 @@ name = "nsh-vulkan-source-native"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "libc",
  "nsh-core",
  "nsh-render",
  "objc2-core-foundation",

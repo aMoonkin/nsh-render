@@ -634,17 +634,21 @@ and `examples/vulkan-source` owns a Vulkan instance and device and draws an
 offscreen image. On macOS it renders into an `IOSurface` imported through
 `VK_EXT_metal_objects` and delivers `Frame::Surface`; on Windows it exports
 the image as a shared D3D12 resource and delivers `Frame::Shared` over its
-own `TexturePool`, with exported D3D12 fences ordering the two devices. When
-the host attaches a Stage 2 pool it instead imports the host's target:
-`IOSurface` on macOS (`VK_EXT_metal_objects`, reporting `TargetSync::Ready`)
-or shared D3D12 texture plus a timeline semaphore imported from the host's
-produced fence on Windows (reporting `TargetCompletion::fence`), from a
-generation-keyed import cache. Both are the GPU shape with no CPU copy.
+own `TexturePool`, with exported D3D12 fences ordering the two devices; on
+Linux it exports a linear image through `VK_EXT_external_memory_dma_buf` /
+`VK_KHR_external_memory_fd` and delivers `Frame::DmaBuf`, using the slot
+release/present hooks of `FrameOutlet::deliver_with_hooks` to keep the
+confirmed slot protected while a frame is in flight. When the host attaches a
+Stage 2 pool it instead imports the host's target: `IOSurface` on macOS
+(`VK_EXT_metal_objects`, reporting `TargetSync::Ready`) or shared D3D12
+texture plus a timeline semaphore imported from the host's produced fence on
+Windows (reporting `TargetCompletion::fence`), from a generation-keyed
+import cache. Those are the GPU shapes with no CPU copy.
 
 Deliberately not in version 1: explicit sync-fd handoff for Linux DMA-BUF
-frames (the `Frame::DmaBuf` contract, GTK import path and wgpu producer have
-landed, while sync-fd handoff, Stage 2 DMA-BUF targets and the Vulkan
-example's Linux import remain future work), wide-gamut color spaces beyond
+frames (the `Frame::DmaBuf` contract, GTK import path, wgpu producer and
+`vulkan-source` Linux export have landed, while sync-fd handoff and Linux
+Stage 2 DMA-BUF targets remain future work), wide-gamut color spaces beyond
 extended linear sRGB,
 and per-view capability renegotiation after attach. HDR
 (`Rgba16Float`, extended linear sRGB), MSAA, premultiplied alpha and

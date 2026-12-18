@@ -12,9 +12,11 @@
 //!   (imported with `VK_EXT_metal_objects`), or — on Windows — a shared D3D12
 //!   resource the host opens through its NT handle
 //!   (`VK_KHR_external_memory_win32`), ordered by exported D3D12 fences
-//!   (`VK_KHR_external_semaphore_win32`).
+//!   (`VK_KHR_external_semaphore_win32`); on Linux a linear image exported
+//!   through `VK_EXT_external_memory_dma_buf` / `VK_KHR_external_memory_fd`
+//!   and handed over as `Frame::DmaBuf`.
 //! - **Stage 2** — the host owns the target pool. [`VulkanRenderer::new_for_targets`]
-//!   imports the platform object behind each acquired [`TargetHandle`] and
+//!   imports the platform object behind each acquired [`nsh_render::TargetHandle`] and
 //!   [`VulkanRenderer::render_host_target`] draws into it; the cache that
 //!   makes those imports cheap lives in the private `host_targets` module.
 //!
@@ -28,10 +30,14 @@
 use std::fmt;
 
 use ash::vk;
-use nsh_render::{
-    AcquiredTarget, AdapterLuid, FrameFormat, PhysicalSize, TargetCompletion, TargetHandle,
-};
+#[cfg(any(target_vendor = "apple", target_os = "windows"))]
+use nsh_render::TargetHandle;
+use nsh_render::{AcquiredTarget, AdapterLuid, FrameFormat, PhysicalSize, TargetCompletion};
 
+// Linux stage 2 host-target import is not wired yet; the cache stays
+// compiled so the Apple/Windows helpers and the future Linux import share
+// one shape.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 mod host_targets;
 
 use host_targets::HostTargetsCache;
@@ -58,6 +64,20 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+
+#[cfg(target_os = "linux")]
+use nsh_render::{AlphaMode, ColorSpace, DmaBufFrame, DmaBufPlane, Frame, TARGET_SLOTS};
+#[cfg(target_os = "linux")]
+use std::os::fd::{FromRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+/// The DRM format modifier for row-major (linear) memory.
+#[cfg(target_os = "linux")]
+const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
 /// SPIR-V for the two stages, compiled from the GLSL beside them
 /// (`--target-env vulkan1.2`). Committed so the crate needs no shader
@@ -90,6 +110,63 @@ pub enum Delivery {
     /// A shared D3D12 texture the presenter opens through NT handles.
     #[cfg(target_os = "windows")]
     Shared,
+    /// A linear Vulkan image exported as a DMA-BUF the GTK presenter imports.
+    #[cfg(target_os = "linux")]
+    DmaBuf,
+}
+
+/// One DMA-BUF target slot: the exported linear image, its attachments and
+/// the slot state shared with the presentation hooks.
+#[cfg(target_os = "linux")]
+struct DmaBufSlot {
+    image: vk::Image,
+    image_memory: vk::DeviceMemory,
+    image_view: vk::ImageView,
+    framebuffer: vk::Framebuffer,
+    /// The exported DMA-BUF descriptor, kept open while the slot exists.
+    fd: OwnedFd,
+    offset: u32,
+    stride: u32,
+    /// Whether a delivered frame still holds this slot.
+    held: Arc<AtomicBool>,
+}
+
+/// One DMA-BUF frame plus the source-side slot state its delivery hooks
+/// update. The hooks let the renderer reclaim a slot exactly when the host
+/// drops the delivery and keep the confirmed on-screen slot out of reuse.
+#[cfg(target_os = "linux")]
+pub struct DmaBufHandoff {
+    frame: Frame,
+    slot: usize,
+    held: Arc<AtomicBool>,
+    shown: Arc<AtomicUsize>,
+}
+
+#[cfg(target_os = "linux")]
+impl DmaBufHandoff {
+    /// Splits the handoff into the frame and the `(release, presented)`
+    /// hooks for [`nsh_render::FrameOutlet::deliver_with_hooks`].
+    pub fn into_hooks(
+        self,
+    ) -> (
+        Frame,
+        impl FnOnce() + Send + 'static,
+        impl FnOnce() + Send + 'static,
+    ) {
+        let Self {
+            frame,
+            slot,
+            held,
+            shown,
+        } = self;
+        let release = move || {
+            held.store(false, Ordering::Release);
+        };
+        let presented = move || {
+            shown.fetch_max(slot + 1, Ordering::AcqRel);
+        };
+        (frame, release, presented)
+    }
 }
 
 /// One surface-backed frame ready for the host: the live `IOSurfaceRef` and
@@ -304,13 +381,20 @@ enum TargetKind {
         /// The value the next submitted frame signals.
         next_value: u64,
     },
+    /// Three linear DMA-BUF images; the shared `shown` counter is the
+    /// `slot + 1` the presenter confirmed on screen.
+    #[cfg(target_os = "linux")]
+    DmaBuf {
+        slots: Vec<DmaBufSlot>,
+        shown: Arc<AtomicUsize>,
+    },
 }
 
 impl Target {
     /// The framebuffer a frame records into: the readback image, or the
     /// surface slot named by `surface`.
     fn framebuffer(&self, surface: Option<usize>) -> Result<vk::Framebuffer, RendererError> {
-        #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
+        #[cfg(not(any(target_vendor = "apple", target_os = "windows", target_os = "linux")))]
         let _ = surface;
         match &self.kind {
             TargetKind::Readback { framebuffer, .. } => Ok(*framebuffer),
@@ -324,6 +408,11 @@ impl Target {
                 .and_then(|index| slots.get(index))
                 .map(|slot| slot.framebuffer)
                 .ok_or_else(|| RendererError("no shared slot was selected".to_owned())),
+            #[cfg(target_os = "linux")]
+            TargetKind::DmaBuf { slots, .. } => surface
+                .and_then(|index| slots.get(index))
+                .map(|slot| slot.framebuffer)
+                .ok_or_else(|| RendererError("no DMA-BUF slot was selected".to_owned())),
         }
     }
 
@@ -338,6 +427,8 @@ impl Target {
             TargetKind::Surface { .. } => None,
             #[cfg(target_os = "windows")]
             TargetKind::Shared { .. } => None,
+            #[cfg(target_os = "linux")]
+            TargetKind::DmaBuf { .. } => None,
         }
     }
 }
@@ -417,6 +508,14 @@ impl VulkanRenderer {
         Self::new_with(size, Delivery::Shared)
     }
 
+    /// Brings up an instance, a device and a DMA-BUF target of `size`: frames
+    /// are handed to the GTK presenter as exported linear Vulkan images with
+    /// no CPU copy.
+    #[cfg(target_os = "linux")]
+    pub fn new_dmabuf(size: PhysicalSize) -> Result<Self, RendererError> {
+        Self::new_with(size, Delivery::DmaBuf)
+    }
+
     fn new_with(size: PhysicalSize, delivery: Delivery) -> Result<Self, RendererError> {
         if size.is_empty() {
             return Err(RendererError("a zero-sized target has no image".to_owned()));
@@ -450,11 +549,16 @@ impl VulkanRenderer {
         let need_windows_external = delivery == Delivery::Shared;
         #[cfg(not(target_os = "windows"))]
         let need_windows_external = false;
+        #[cfg(target_os = "linux")]
+        let need_linux_external = delivery == Delivery::DmaBuf;
+        #[cfg(not(target_os = "linux"))]
+        let need_linux_external = false;
         let enabled_extensions = collect_device_extensions(
             &instance,
             physical_device,
             need_apple_metal,
             need_windows_external,
+            need_linux_external,
         )?;
         // SAFETY: the create info names one queue family of the physical
         // device and extensions it advertises.
@@ -536,6 +640,7 @@ impl VulkanRenderer {
             physical_device,
             cfg!(target_vendor = "apple"),
             cfg!(target_os = "windows"),
+            false,
         )?;
         #[cfg(target_os = "windows")]
         verify_timeline_semaphore(&instance, physical_device)?;
@@ -875,6 +980,68 @@ impl VulkanRenderer {
         }))
     }
 
+    /// Draws one triangle at `angle` into a free DMA-BUF slot and returns the
+    /// frame plus the delivery hooks that free and confirm the slot.
+    ///
+    /// A slot held by an undelivered frame or confirmed as the one on screen
+    /// is never rendered into; when every slot is busy the frame is refused
+    /// (`Ok(None)`).
+    #[cfg(target_os = "linux")]
+    pub fn render_dmabuf(&mut self, angle: f32) -> Result<Option<DmaBufHandoff>, RendererError> {
+        let TargetMode::Owned {
+            delivery, target, ..
+        } = &self.target_mode
+        else {
+            return Err(RendererError(
+                "this renderer draws into host-owned targets".to_owned(),
+            ));
+        };
+        if *delivery != Delivery::DmaBuf {
+            return Err(RendererError(
+                "this renderer does not deliver DMA-BUF frames".to_owned(),
+            ));
+        }
+        let Some(index) = ({
+            let TargetKind::DmaBuf { slots, shown } = &target.kind else {
+                return Err(RendererError(
+                    "the target is not a DMA-BUF target".to_owned(),
+                ));
+            };
+            let shown = shown.load(Ordering::Acquire);
+            slots
+                .iter()
+                .enumerate()
+                .position(|(index, slot)| !slot.held.load(Ordering::Acquire) && shown != index + 1)
+        }) else {
+            return Ok(None);
+        };
+        self.record(angle, Some(index))?;
+        self.submit()?;
+        let TargetKind::DmaBuf { slots, shown } = &target.kind else {
+            unreachable!("the target was checked as DMA-BUF above");
+        };
+        let slot = &slots[index];
+        let fd = slot.fd.try_clone().map_err(|error| {
+            RendererError(format!("cannot duplicate the DMA-BUF descriptor: {error}"))
+        })?;
+        let frame = DmaBufFrame::new(
+            target.size,
+            FrameFormat::Rgba8,
+            ColorSpace::Srgb,
+            AlphaMode::Opaque,
+            DRM_FORMAT_MOD_LINEAR,
+            vec![DmaBufPlane::new(fd, slot.offset, slot.stride)],
+        )
+        .map_err(|error| RendererError(format!("invalid DMA-BUF frame: {error}")))?;
+        slot.held.store(true, Ordering::Release);
+        Ok(Some(DmaBufHandoff {
+            frame: Frame::DmaBuf(frame),
+            slot: index,
+            held: slot.held.clone(),
+            shown: shown.clone(),
+        }))
+    }
+
     /// Whether the host refused the shared pool for good (another adapter):
     /// the source reports the failure rather than falling back to readback.
     #[cfg(target_os = "windows")]
@@ -1061,6 +1228,7 @@ impl VulkanRenderer {
     /// the submission is waited on here and reported ready; on Windows the
     /// host's produced fence is signalled and its value reported, so the
     /// presentation side waits on the GPU.
+    #[cfg_attr(target_os = "linux", allow(unreachable_code, unused_variables))]
     pub fn render_host_target(
         &mut self,
         target: &mut AcquiredTarget,
@@ -1299,6 +1467,16 @@ impl Target {
                 format,
                 size,
             )?,
+            #[cfg(target_os = "linux")]
+            Delivery::DmaBuf => create_dmabuf_target(
+                instance,
+                physical_device,
+                device,
+                render_pass,
+                extent,
+                format,
+                size,
+            )?,
         };
 
         Ok(Self {
@@ -1491,7 +1669,41 @@ fn target_format(
         // A shared D3D12 texture is RGBA8 and D2D reads it directly.
         #[cfg(target_os = "windows")]
         Delivery::Shared => graphics_format(instance, physical_device),
+        #[cfg(target_os = "linux")]
+        Delivery::DmaBuf => dmabuf_format(instance, physical_device),
     }
+}
+
+/// The DMA-BUF presentation format: RGBA8, linear tiling, exportable through
+/// `VK_EXT_external_memory_dma_buf`.
+#[cfg(target_os = "linux")]
+fn dmabuf_format(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+) -> Option<vk::Format> {
+    let format = vk::Format::R8G8B8A8_UNORM;
+    let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default()
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let info = vk::PhysicalDeviceImageFormatInfo2::default()
+        .format(format)
+        .ty(vk::ImageType::TYPE_2D)
+        .tiling(vk::ImageTiling::LINEAR)
+        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        .push_next(&mut external);
+    let mut properties = vk::ExternalImageFormatProperties::default();
+    let mut out = vk::ImageFormatProperties2::default().push_next(&mut properties);
+    // SAFETY: `physical_device` belongs to `instance` and both chained
+    // structures are fully initialised.
+    let supported = unsafe {
+        instance.get_physical_device_image_format_properties2(physical_device, &info, &mut out)
+    }
+    .is_ok();
+    (supported
+        && properties
+            .external_memory_properties
+            .external_memory_features
+            .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE))
+    .then_some(format)
 }
 
 /// The IOSurface presentation format: BGRA8, the layout Core Animation
@@ -1804,6 +2016,270 @@ fn create_shared_image(
     Ok((image, memory))
 }
 
+#[cfg(target_os = "linux")]
+impl DmaBufSlot {
+    /// Creates one linear external-memory image, exports its DMA-BUF
+    /// descriptor and builds its framebuffer. A failure frees whatever this
+    /// slot created.
+    fn new(
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        device: &ash::Device,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent3D,
+        format: vk::Format,
+        size: PhysicalSize,
+    ) -> Result<Self, RendererError> {
+        let (image, image_memory, fd, offset, stride) =
+            create_dmabuf_image(instance, physical_device, device, extent, format)?;
+        let subresource = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .base_mip_level(0)
+            .level_count(1)
+            .base_array_layer(0)
+            .layer_count(1);
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(subresource);
+        // SAFETY: the image is live and was created for this view type.
+        let image_view = match unsafe { device.create_image_view(&view_info, None) } {
+            Ok(view) => view,
+            Err(error) => {
+                // SAFETY: both objects were created here and are unused.
+                unsafe {
+                    device.destroy_image(image, None);
+                    device.free_memory(image_memory, None);
+                }
+                return Err(RendererError::from(error));
+            }
+        };
+        let attachments = [image_view];
+        let framebuffer_info = vk::FramebufferCreateInfo::default()
+            .render_pass(render_pass)
+            .attachments(&attachments)
+            .width(size.width)
+            .height(size.height)
+            .layers(1);
+        // SAFETY: the attachment matches the render pass's only attachment.
+        let framebuffer = match unsafe { device.create_framebuffer(&framebuffer_info, None) } {
+            Ok(framebuffer) => framebuffer,
+            Err(error) => {
+                // SAFETY: created here and unused.
+                unsafe {
+                    device.destroy_image_view(image_view, None);
+                    device.destroy_image(image, None);
+                    device.free_memory(image_memory, None);
+                }
+                return Err(RendererError::from(error));
+            }
+        };
+        Ok(Self {
+            image,
+            image_memory,
+            image_view,
+            framebuffer,
+            fd,
+            offset,
+            stride,
+            held: Arc::new(AtomicBool::new(false)),
+        })
+    }
+}
+
+/// Creates one RGBA8 linear-tiled image whose dedicated memory is exportable
+/// as a DMA-BUF descriptor, and returns the descriptor and plane layout.
+#[cfg(target_os = "linux")]
+fn create_dmabuf_image(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    extent: vk::Extent3D,
+    format: vk::Format,
+) -> Result<(vk::Image, vk::DeviceMemory, OwnedFd, u32, u32), RendererError> {
+    let mut external = vk::ExternalMemoryImageCreateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let create_info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(extent)
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::LINEAR)
+        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .push_next(&mut external);
+    // SAFETY: the create info is fully initialised and names the DMA-BUF
+    // external memory handle type.
+    let image = unsafe { device.create_image(&create_info, None) }.map_err(RendererError::from)?;
+    // SAFETY: the image was just created by this device.
+    let requirements = unsafe { device.get_image_memory_requirements(image) };
+    let memory_type = match find_memory_type(
+        instance,
+        physical_device,
+        requirements.memory_type_bits,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )
+    .or_else(|_| {
+        find_memory_type(
+            instance,
+            physical_device,
+            requirements.memory_type_bits,
+            vk::MemoryPropertyFlags::empty(),
+        )
+    }) {
+        Ok(memory_type) => memory_type,
+        Err(error) => {
+            // SAFETY: the image was created here and owns no memory.
+            unsafe { device.destroy_image(image, None) };
+            return Err(error);
+        }
+    };
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    let mut export = vk::ExportMemoryAllocateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let allocate_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements.size)
+        .memory_type_index(memory_type)
+        .push_next(&mut dedicated)
+        .push_next(&mut export);
+    // SAFETY: the requirements came from this image, the type from the
+    // device, and the allocation is dedicated and exportable.
+    let memory = match unsafe { device.allocate_memory(&allocate_info, None) } {
+        Ok(memory) => memory,
+        Err(error) => {
+            // SAFETY: the image was created here and owns no memory.
+            unsafe { device.destroy_image(image, None) };
+            return Err(RendererError::from(error));
+        }
+    };
+    // SAFETY: the allocation satisfies the image's requirements.
+    if let Err(error) = unsafe { device.bind_image_memory(image, memory, 0) } {
+        // SAFETY: both objects were created here and are not in use.
+        unsafe {
+            device.free_memory(memory, None);
+            device.destroy_image(image, None);
+        }
+        return Err(RendererError::from(error));
+    }
+    let external_memory_fd = ash::khr::external_memory_fd::Device::new(instance, device);
+    let fd_info = vk::MemoryGetFdInfoKHR::default()
+        .memory(memory)
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    // SAFETY: a live, exportable, dedicated allocation this slot owns.
+    let raw_fd = match unsafe { external_memory_fd.get_memory_fd(&fd_info) } {
+        Ok(fd) => fd,
+        Err(error) => {
+            // SAFETY: the objects were created here and are unused.
+            unsafe {
+                device.free_memory(memory, None);
+                device.destroy_image(image, None);
+            }
+            return Err(RendererError::from(error));
+        }
+    };
+    // SAFETY: vkGetMemoryFdKHR returned a new descriptor owned here on success.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let subresource = vk::ImageSubresource {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        mip_level: 0,
+        array_layer: 0,
+    };
+    // SAFETY: the image is live, linear and has one color subresource.
+    let plane = unsafe { device.get_image_subresource_layout(image, subresource) };
+    let offset = match u32::try_from(plane.offset) {
+        Ok(offset) => offset,
+        Err(_) => {
+            // SAFETY: the objects were created here and are unused.
+            unsafe {
+                device.free_memory(memory, None);
+                device.destroy_image(image, None);
+            }
+            return Err(RendererError(
+                "the DMA-BUF plane offset exceeds 32 bits".to_owned(),
+            ));
+        }
+    };
+    let stride = match u32::try_from(plane.row_pitch) {
+        Ok(stride) => stride,
+        Err(_) => {
+            // SAFETY: the objects were created here and are unused.
+            unsafe {
+                device.free_memory(memory, None);
+                device.destroy_image(image, None);
+            }
+            return Err(RendererError(
+                "the DMA-BUF row pitch exceeds 32 bits".to_owned(),
+            ));
+        }
+    };
+    let min_stride = extent.width.saturating_mul(4);
+    if stride < min_stride {
+        // SAFETY: the objects were created here and are unused.
+        unsafe {
+            device.free_memory(memory, None);
+            device.destroy_image(image, None);
+        }
+        return Err(RendererError(format!(
+            "the DMA-BUF row pitch {stride} is shorter than {min_stride}"
+        )));
+    }
+    Ok((image, memory, fd, offset, stride))
+}
+
+/// Builds the DMA-BUF target: a ring of exported linear images and the
+/// shared counter naming the slot confirmed on screen.
+#[cfg(target_os = "linux")]
+fn create_dmabuf_target(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    render_pass: vk::RenderPass,
+    extent: vk::Extent3D,
+    format: vk::Format,
+    size: PhysicalSize,
+) -> Result<TargetKind, RendererError> {
+    let mut slots = Vec::with_capacity(TARGET_SLOTS);
+    for _ in 0..TARGET_SLOTS {
+        match DmaBufSlot::new(
+            instance,
+            physical_device,
+            device,
+            render_pass,
+            extent,
+            format,
+            size,
+        ) {
+            Ok(slot) => slots.push(slot),
+            Err(error) => {
+                destroy_dmabuf_slots(device, &slots);
+                return Err(error);
+            }
+        }
+    }
+    Ok(TargetKind::DmaBuf {
+        slots,
+        shown: Arc::new(AtomicUsize::new(0)),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn destroy_dmabuf_slots(device: &ash::Device, slots: &[DmaBufSlot]) {
+    // SAFETY: the caller guarantees no submission references them and the
+    // device owns every handle.
+    unsafe {
+        for slot in slots {
+            device.destroy_framebuffer(slot.framebuffer, None);
+            device.destroy_image_view(slot.image_view, None);
+            device.destroy_image(slot.image, None);
+            device.free_memory(slot.image_memory, None);
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 impl SharedSlot {
     /// Creates one shared image and its framebuffer, returning the NT handle
@@ -2106,6 +2582,7 @@ fn collect_device_extensions(
     physical_device: vk::PhysicalDevice,
     need_apple_metal: bool,
     need_windows_external: bool,
+    need_linux_external: bool,
 ) -> Result<Vec<*const std::ffi::c_char>, RendererError> {
     // SAFETY: `physical_device` came from this instance; the returned
     // extension list belongs to it.
@@ -2152,10 +2629,28 @@ fn collect_device_extensions(
             enabled.push(name.as_ptr());
         }
     }
+    #[cfg(target_os = "linux")]
+    if need_linux_external {
+        for name in [
+            ash::khr::external_memory_fd::NAME,
+            ash::ext::external_memory_dma_buf::NAME,
+        ] {
+            if !has(name) {
+                return Err(RendererError(format!(
+                    "the Vulkan device does not support {}: a DMA-BUF frame cannot be \
+                     exported, and this source does not fall back to a CPU readback",
+                    name.to_string_lossy()
+                )));
+            }
+            enabled.push(name.as_ptr());
+        }
+    }
     #[cfg(not(target_vendor = "apple"))]
     let _ = need_apple_metal;
     #[cfg(not(target_os = "windows"))]
     let _ = need_windows_external;
+    #[cfg(not(target_os = "linux"))]
+    let _ = need_linux_external;
     Ok(enabled)
 }
 
@@ -2648,6 +3143,8 @@ unsafe fn destroy_target(device: &ash::Device, command_pool: vk::CommandPool, ta
                 device.destroy_semaphore(*produced, None);
                 device.destroy_semaphore(*consumed, None);
             }
+            #[cfg(target_os = "linux")]
+            TargetKind::DmaBuf { slots, .. } => destroy_dmabuf_slots(device, slots),
         }
         device.free_command_buffers(command_pool, &[target.command]);
     }

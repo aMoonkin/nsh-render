@@ -48,7 +48,8 @@ host-owned `CpuPixels` slots for CPU sources, the `Frame::DmaBuf` contract
 with GTK `GdkDmabufTexture` import and the wgpu backend's Vulkan linear
 DMA-BUF producer (falling back to CPU readback when export is unavailable);
 remaining for later phases: Linux Stage 2 DMA-BUF targets, explicit sync-fd
-handoff and the Vulkan example's Linux import (Phase 2),
+handoff and the Vulkan example's Linux host-target import (its stage 1 Linux
+DMA-BUF export has landed) (Phase 2),
 Windows per-view visibility / per-window DPI (upstream), mobile presenters
 (Phase 4), and removal of the stage 1 source-owned compatibility path once
 migration completes (Phase 4).

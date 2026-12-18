@@ -17,11 +17,11 @@ path = "src/lib.rs"
 nsh-core.workspace = true
 nsh-render = { path = "../../../crates/nsh-render", default-features = false }
 
-# Vulkan exists on the two native platforms only; gating the dependency
-# keeps `ash` out of a wasm or Linux build of this crate, which compiles
-# empty there. `ash` also does not build for wasm, so the gate is what
-# lets `cargo doc --target wasm32-unknown-unknown` check the empty crate.
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+# Vulkan exists on the desktop platforms only; gating the dependency keeps
+# `ash` out of a wasm build of this crate, which compiles empty there. `ash`
+# also does not build for wasm, so the gate is what lets
+# `cargo doc --target wasm32-unknown-unknown` check the empty crate.
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 ash = { workspace = true }
 
 # The macOS zero-copy path creates an IOSurface and imports it into a
@@ -30,6 +30,10 @@ ash = { workspace = true }
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFDictionary", "CFNumber", "CFString"] }
 objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-core-foundation", "IOSurfaceRef", "IOSurfaceTypes", "libc"] }
+
+# Reading the exported DMA-BUF pixels back in the Linux headless test.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
 
 # The Windows stage 2 integration test builds a real D3D11 shared-texture and
 # shared-fence pool to prove a Vulkan-rendered frame crosses the API boundary

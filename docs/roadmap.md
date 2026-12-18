@@ -514,7 +514,9 @@ the readback path stays as an explicit capability-negotiated path alongside
 native component (`Components` / `NativeComponent`) hosts a leaf `RenderWidget`
 that snapshots a `GdkMemoryTexture`, a coalescing mailbox hands worker frames
 to the GTK main context, a frame-clock tick callback drives driven sources,
-and GTK event controllers forward pointer, scroll, key and focus input. The
+and GTK event controllers forward pointer, scroll, key, focus and text/IME
+input (`IMMulticontext` commit/preedit/cancel, with printable key presses
+committing text when no chord is held). The
 wgpu backend builds its portable CPU-readback target pool on Linux and reports
 `PresentMode::Readback` (a CPU source through `nsh_render::cpu::frame` reports
 `Upload`); a stage 2 `LinuxTargetPool` also hands CPU sources host-owned RGBA8
@@ -533,7 +535,7 @@ listener schedules an idle callback that re-arms it.
 
 **Remaining.** A DMA-BUF producer in the wgpu backend, explicit sync-fd
 handoff, Vulkan external memory export, Linux Stage 2 host-owned DMA-BUF
-targets, `vulkan-source`'s Linux import, touch/pen/IME input and a live Linux
+targets, `vulkan-source`'s Linux import, pen/touch input and a live Linux
 smoke script/hardware validation remain to complete desktop BYOR coverage.
 
 ### 8. Render target capability protocol — implemented (Phase 1)

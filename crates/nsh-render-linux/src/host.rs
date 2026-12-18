@@ -27,7 +27,7 @@ use nsh_render_core::{
 };
 use serde_json::Value as JsonValue;
 
-use crate::input::{self, InputState};
+use crate::input::{self, InputHandle};
 use crate::mailbox::Mailbox;
 use crate::presenter::{MainThreadPresenter, PresenterCore};
 use crate::targets::LinuxTargetPool;
@@ -40,7 +40,7 @@ struct Shared<S: Renderer> {
     source: Arc<S>,
     attached: AttachedView,
     core: Rc<RefCell<PresenterCore>>,
-    input: Rc<RefCell<InputState>>,
+    input: InputHandle,
     /// The host-owned CPU-pixel pool for a stage 2 CPU source.
     targets: Option<LinuxTargetPool>,
     /// Shared with LinuxHost: false once teardown started, so queued
@@ -108,7 +108,7 @@ impl<S: Renderer> Shared<S> {
         self.reported_visible = visible;
         self.attached.view.set_visible(visible);
         if !visible {
-            self.input.borrow_mut().cancel_all();
+            self.input.cancel_all();
         }
     }
 
@@ -345,7 +345,7 @@ impl<S: Renderer> LinuxHost<S> {
                         tick.remove();
                     }
                     state.last_tick = 0.0;
-                    state.input.borrow_mut().cancel_all();
+                    state.input.cancel_all();
                     state.update_visibility();
                 }
             });
@@ -391,7 +391,7 @@ impl<S: Renderer> Drop for LinuxHost<S> {
         if let Some(tick) = state.tick.take() {
             tick.remove();
         }
-        state.input.borrow_mut().cancel_all();
+        state.input.cancel_all();
         state.core.borrow_mut().clear();
         if let Some(targets) = &state.targets {
             targets.shutdown();

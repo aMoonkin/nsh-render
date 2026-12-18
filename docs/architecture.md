@@ -160,8 +160,8 @@ nsh-render-web   ──> nsh-render-core and nsh-render-component (the
   The Linux presenter is the portable GTK 4 path: a leaf `RenderWidget`
   snapshots a `GdkMemoryTexture`, a coalescing mailbox hops worker frames to
   the GTK main context, a frame-clock tick callback drives driven sources,
-  and GTK event controllers map pointer, scroll, key and focus input (input
-  coverage there is partial: touch, pen and IME await follow-up work).
+  and GTK event controllers plus `IMMulticontext` map pointer, scroll, key,
+  focus and text/IME input (pen and touch await follow-up work).
 - **`nsh-render-web`** is the web host, gated to `target_arch = "wasm32"`.
   Its presenter is the host side of the renderer interface written
   against the contract alone: it attaches one `Renderer` per view, arms a
@@ -670,7 +670,9 @@ import reports a capability error and leaves the previous frame displayed. A
 driven source is ticked from the widget's frame clock while mapped and
 visible; a clean source (`needs_tick() == false`) stops that callback and a
 wake listener schedules an idle callback to re-arm it. GTK event controllers
-forward pointer, scroll, key and focus input.
+forward pointer, scroll, key, focus and text/IME input; the key controller
+feeds events through an `IMMulticontext`, and printable non-chord key presses
+also commit text.
 The Linux wgpu target pool is the portable CPU-readback pool (with
 `readbackBytes` reporting the copy); the wgpu DMA-BUF producer, sync-fd
 handoff and Stage 2 Linux DMA-BUF targets remain future work;

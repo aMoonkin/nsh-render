@@ -16,16 +16,38 @@ use nsh_platform_linux::gtk4::{
 use nsh_render_component::keymap;
 use nsh_render_core::{
     ButtonMask, Key, KeyPhase, Modifiers, PointerButton, PointerDevice, PointerId, PointerInput,
-    PointerPhase, RenderInput, RenderUpdate, UpdateSink,
+    PointerPhase, RenderInput, RenderUpdate, TextPhase, UpdateSink,
 };
 
 use crate::widget::RenderWidget;
+
+/// The wired controllers plus the input-method context the host can reset
+/// when the viewport is hidden or loses focus.
+pub(crate) struct InputHandle {
+    state: Rc<RefCell<InputState>>,
+    im: gtk::IMContext,
+}
+
+impl InputHandle {
+    /// Cancels held pointer buttons and any active input-method composition.
+    pub(crate) fn cancel_all(&self) {
+        // Reset the IM context first, outside the state borrow: its
+        // preedit-changed signal runs synchronously and reports the
+        // cancelled composition itself.
+        self.im.reset();
+        let mut state = self.state.borrow_mut();
+        state.cancel_composition();
+        state.cancel_all();
+    }
+}
 
 /// One viewport's pointer state and the update channel input is sent to.
 pub(crate) struct InputState {
     updates: Option<UpdateSink>,
     last_position: Option<[f32; 2]>,
     held_buttons: Vec<PointerButton>,
+    /// The current input-method composition's preedit text, if any.
+    marked: Option<String>,
 }
 
 impl InputState {
@@ -91,18 +113,49 @@ impl InputState {
             self.send(RenderInput::Pointer(input));
         }
     }
+
+    /// Forwards an input method's committed text.
+    fn commit_text(&mut self, text: &str) {
+        self.marked = None;
+        self.send(RenderInput::Text {
+            text: text.to_owned(),
+            composition: TextPhase::Commit,
+        });
+    }
+
+    /// Forwards a composition update: non-empty text is the current preedit;
+    /// an empty preedit ends (cancels) a previous composition.
+    fn preedit_changed(&mut self, text: &str, cursor: Option<usize>) {
+        if text.is_empty() {
+            self.cancel_composition();
+            return;
+        }
+        self.marked = Some(text.to_owned());
+        self.send(RenderInput::Text {
+            text: text.to_owned(),
+            composition: TextPhase::Preedit { cursor },
+        });
+    }
+
+    /// Reports an abandoned composition once, if one was active.
+    fn cancel_composition(&mut self) {
+        if let Some(previous) = self.marked.take() {
+            self.send(RenderInput::Text {
+                text: previous,
+                composition: TextPhase::Cancel,
+            });
+        }
+    }
 }
 
-/// Attaches the controllers to `widget` and returns the input state so the
-/// host can cancel held buttons on visibility or focus loss.
-pub(crate) fn attach(
-    widget: &RenderWidget,
-    updates: Option<UpdateSink>,
-) -> Rc<RefCell<InputState>> {
+/// Attaches the controllers to `widget` and returns the input handle so the
+/// host can cancel held buttons and compositions on visibility or focus loss.
+pub(crate) fn attach(widget: &RenderWidget, updates: Option<UpdateSink>) -> InputHandle {
     let state = Rc::new(RefCell::new(InputState {
         updates,
         last_position: None,
         held_buttons: Vec::new(),
+        marked: None,
     }));
 
     // Pointer buttons.
@@ -204,16 +257,47 @@ pub(crate) fn attach(
     });
     widget.add_controller(scroll);
 
+    // Input method: GTK feeds key events to the IM context before the key
+    // controller emits them, so a consumed key never reaches the Key path;
+    // committed and preedit text arrive on the context's own signals.
+    let im: gtk::IMContext = gtk::IMMulticontext::new().upcast();
+    im.set_client_widget(Some(widget));
+    im.set_use_preedit(true);
+    im.connect_commit({
+        let state = state.clone();
+        move |_im, text| {
+            state.borrow_mut().commit_text(text);
+        }
+    });
+    im.connect_preedit_changed({
+        let state = state.clone();
+        move |im| {
+            let (text, _attributes, cursor) = im.preedit_string();
+            state
+                .borrow_mut()
+                .preedit_changed(&text, usize::try_from(cursor).ok());
+        }
+    });
+
     // Keyboard.
     let key = gtk::EventControllerKey::new();
+    key.set_im_context(Some(&im));
     key.connect_key_pressed({
         let state = state.clone();
         move |_controller, keyval, _keycode, modifier_state| {
-            state.borrow().send(RenderInput::Key {
+            let modifiers = modifiers_from_state(modifier_state);
+            let input = state.borrow();
+            input.send(RenderInput::Key {
                 phase: KeyPhase::Down,
                 key: key_from_keyval(keyval),
-                modifiers: modifiers_from_state(modifier_state),
+                modifiers,
             });
+            if let Some(text) = printable_text(keyval, modifiers) {
+                input.send(RenderInput::Text {
+                    text,
+                    composition: TextPhase::Commit,
+                });
+            }
             glib::Propagation::Proceed
         }
     });
@@ -233,21 +317,27 @@ pub(crate) fn attach(
     let focus = gtk::EventControllerFocus::new();
     focus.connect_enter({
         let state = state.clone();
+        let im = im.clone();
         move |_controller| {
+            im.focus_in();
             state.borrow().send(RenderInput::Focus { focused: true });
         }
     });
     focus.connect_leave({
         let state = state.clone();
+        let im = im.clone();
         move |_controller| {
+            im.focus_out();
+            im.reset();
             let mut input = state.borrow_mut();
+            input.cancel_composition();
             input.cancel_all();
             input.send(RenderInput::Focus { focused: false });
         }
     });
     widget.add_controller(focus);
 
-    state
+    InputHandle { state, im }
 }
 
 /// GDK modifiers → the portable [`Modifiers`].
@@ -269,6 +359,19 @@ pub(crate) fn pointer_button(button: u32) -> PointerButton {
         3 => PointerButton::Right,
         other => PointerButton::Other(other.min(u16::MAX as u32) as u16),
     }
+}
+
+/// The text a plain key press commits, or `None` for control shortcuts and
+/// non-printing keys. Shift is allowed; Control, Alt and Meta are chords.
+fn printable_text(keyval: gdk::Key, modifiers: Modifiers) -> Option<String> {
+    if modifiers.control || modifiers.alt || modifiers.meta {
+        return None;
+    }
+    let character = keyval.to_unicode()?;
+    if character.is_control() {
+        return None;
+    }
+    Some(character.to_string())
 }
 
 /// A GDK keyval → the portable [`Key`], or [`Key::Other`] with the raw
@@ -331,7 +434,116 @@ fn named_key(name: &str) -> Option<Key> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
+
+    fn recording_state() -> (InputState, Arc<Mutex<Vec<RenderInput>>>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink: UpdateSink = {
+            let events = events.clone();
+            Arc::new(move |update| {
+                if let RenderUpdate::Input(input) = update {
+                    events.lock().unwrap_or_else(|e| e.into_inner()).push(input);
+                }
+            })
+        };
+        (
+            InputState {
+                updates: Some(sink),
+                last_position: None,
+                held_buttons: Vec::new(),
+                marked: None,
+            },
+            events,
+        )
+    }
+
+    #[test]
+    fn preedit_updates_and_commits_track_the_composition() {
+        let (mut input, events) = recording_state();
+        input.preedit_changed("ni", Some(2));
+        input.preedit_changed("你", Some(1));
+        input.commit_text("你");
+        // A composition that already committed must not cancel afterwards.
+        input.preedit_changed("", None);
+        input.preedit_changed("x", None);
+        input.preedit_changed("", None);
+        let events = events.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            *events,
+            vec![
+                RenderInput::Text {
+                    text: "ni".into(),
+                    composition: TextPhase::Preedit { cursor: Some(2) },
+                },
+                RenderInput::Text {
+                    text: "你".into(),
+                    composition: TextPhase::Preedit { cursor: Some(1) },
+                },
+                RenderInput::Text {
+                    text: "你".into(),
+                    composition: TextPhase::Commit,
+                },
+                RenderInput::Text {
+                    text: "x".into(),
+                    composition: TextPhase::Preedit { cursor: None },
+                },
+                RenderInput::Text {
+                    text: "x".into(),
+                    composition: TextPhase::Cancel,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_keys_commit_printable_text_only_without_chords() {
+        let plain = Modifiers::default();
+        let shifted = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(printable_text(gdk::Key::a, plain), Some("a".into()));
+        assert_eq!(printable_text(gdk::Key::A, shifted), Some("A".into()));
+        assert_eq!(printable_text(gdk::Key::Escape, plain), None);
+        assert_eq!(
+            printable_text(
+                gdk::Key::a,
+                Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn the_ime_commit_signal_forwards_committed_text() {
+        crate::test_support::run(|| {
+            let widget = RenderWidget::new();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink: UpdateSink = {
+                let events = events.clone();
+                Arc::new(move |update| {
+                    if let RenderUpdate::Input(input) = update {
+                        events.lock().unwrap_or_else(|e| e.into_inner()).push(input);
+                    }
+                })
+            };
+            let handle = attach(&widget, Some(sink));
+            handle.im.emit_by_name::<()>("commit", &[&"你好"]);
+            let events = events.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                *events,
+                vec![RenderInput::Text {
+                    text: "你好".into(),
+                    composition: TextPhase::Commit,
+                }]
+            );
+        });
+    }
 
     #[test]
     fn modifier_flags_map_to_the_portable_bits() {

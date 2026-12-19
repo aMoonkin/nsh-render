@@ -16,7 +16,7 @@ use std::{
     time::Instant,
 };
 
-#[cfg(not(any(feature = "readback-frames", test)))]
+#[cfg(not(any(target_os = "linux", feature = "readback-frames", test)))]
 use nsh_render_core::protocol::codes;
 use nsh_render_core::{MAX_TARGET_SLOTS, MIN_TARGET_SLOTS, PhysicalSize, PresentMode, RenderError};
 
@@ -28,6 +28,8 @@ pub(crate) use shared_texture::Handshake;
 #[cfg_attr(not(any(feature = "readback-frames", test)), allow(dead_code))]
 pub(crate) mod readback;
 
+#[cfg(target_os = "linux")]
+pub(crate) mod dmabuf;
 pub(crate) mod host;
 #[cfg(target_vendor = "apple")]
 pub(crate) mod iosurface;
@@ -36,9 +38,10 @@ pub(crate) mod shared_texture;
 /// One target's storage: the GPU texture rendered into, or the adapter
 /// texture it is copied into on presentation.
 pub(crate) enum TargetBacking {
-    /// CPU pixels copied out of a staging buffer. Only a
-    /// `readback-frames` build has this backing; a production native
-    /// presenter shows zero-copy frames only.
+    /// CPU pixels copied out of a staging buffer. Linux's portable GTK
+    /// presenter uses it in production, as do every build under the test
+    /// `readback-frames` feature; Apple and Windows production builds show
+    /// zero-copy frames only.
     #[cfg_attr(not(any(feature = "readback-frames", test)), allow(dead_code))]
     Readback {
         buffer: wgpu::Buffer,
@@ -48,6 +51,8 @@ pub(crate) enum TargetBacking {
     IoSurface {
         surface: objc2_core_foundation::CFRetained<objc2_io_surface::IOSurfaceRef>,
     },
+    #[cfg(target_os = "linux")]
+    DmaBuf { export: dmabuf::DmaBufExport },
     #[cfg(target_os = "windows")]
     SharedTexture {
         /// The pool this target belongs to.
@@ -67,25 +72,30 @@ impl TargetBacking {
             Self::Readback { .. } => PresentMode::Readback,
             #[cfg(target_vendor = "apple")]
             Self::IoSurface { .. } => PresentMode::IoSurface,
+            #[cfg(target_os = "linux")]
+            Self::DmaBuf { .. } => PresentMode::DmaBuf,
             #[cfg(target_os = "windows")]
             Self::SharedTexture { .. } => PresentMode::SharedTexture,
         }
     }
 
     /// Whether frames on this backing reach the presenter without a CPU
-    /// copy (an Apple IOSurface or a Windows shared D3D12 texture).
+    /// copy (an Apple IOSurface, a Linux DMA-BUF or a Windows shared D3D12
+    /// texture).
     pub(crate) fn zero_copy(&self) -> bool {
         match self {
             Self::Readback { .. } => false,
             #[cfg(target_vendor = "apple")]
             Self::IoSurface { .. } => true,
+            #[cfg(target_os = "linux")]
+            Self::DmaBuf { .. } => true,
             #[cfg(target_os = "windows")]
             Self::SharedTexture { .. } => true,
         }
     }
 
     /// The bytes one presented frame copies from the GPU to the CPU: the
-    /// whole padded target on the readback path, nothing on a shared one.
+    /// whole padded target on the readback path, nothing on a zero-copy one.
     pub(crate) fn readback_bytes(&self, height: u32) -> u64 {
         match self {
             Self::Readback {
@@ -94,6 +104,8 @@ impl TargetBacking {
             } => u64::from(*padded_bytes_per_row) * u64::from(height),
             #[cfg(target_vendor = "apple")]
             Self::IoSurface { .. } => 0,
+            #[cfg(target_os = "linux")]
+            Self::DmaBuf { .. } => 0,
             #[cfg(target_os = "windows")]
             Self::SharedTexture { .. } => 0,
         }
@@ -140,7 +152,10 @@ pub(crate) struct TargetSlot {
 /// lifetime follows the delivery, not the hand-off call: a presenter that
 /// coalesces frames on the main queue (macOS) keeps the slot held until it
 /// actually presented or dropped the frame.
-#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_vendor = "apple", target_os = "linux")),
+    allow(dead_code)
+)]
 pub(crate) struct SlotHold {
     held: Arc<AtomicUsize>,
 }
@@ -153,7 +168,10 @@ impl Drop for SlotHold {
 
 impl TargetSlot {
     /// Claims the slot until the returned hold drops.
-    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux")),
+        allow(dead_code)
+    )]
     pub(crate) fn hold(&self) -> SlotHold {
         self.presenter_held.fetch_add(1, Ordering::AcqRel);
         SlotHold {
@@ -187,6 +205,9 @@ pub(crate) enum PoolPlan {
     /// Apple's IOSurface path; never selected off Apple.
     #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
     IoSurface,
+    /// Linux's Vulkan-exported DMA-BUF path; never selected off Linux.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    DmaBuf,
     /// Windows' shared D3D12 texture path; never selected off Windows.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     SharedTexture,
@@ -301,7 +322,10 @@ impl TargetPool {
     /// It is independent of the pool borrow, so a frame in flight can carry
     /// it past the worker's turn; a pool rebuilt in the meantime has its own
     /// counter, so a stale confirmation can never mark a new pool's slot.
-    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux")),
+        allow(dead_code)
+    )]
     pub(crate) fn commit_handle(&self) -> Arc<AtomicUsize> {
         self.committed.clone()
     }
@@ -341,9 +365,20 @@ impl TargetPool {
             );
             return Ok((slots, PoolPlan::IoSurface));
         }
-        // Tests and the capture diagnostic opt into the CPU-readback pool;
-        // no application build does.
-        #[cfg(any(feature = "readback-frames", test))]
+        // Linux prefers a Vulkan-exported DMA-BUF the GTK compositor can
+        // import without a CPU copy. Without the Vulkan external-memory
+        // extensions (or for a format without a DMA-BUF layout), the
+        // portable GTK presenter falls back to CPU readback; tests and the
+        // capture diagnostic opt into the same readback pool elsewhere.
+        #[cfg(target_os = "linux")]
+        if let Some(slots) = dmabuf::slots(device, size, capabilities.format, slots) {
+            log::info!(
+                "render target presentation: Vulkan DMA-BUF (Linear, {:?})",
+                capabilities.format
+            );
+            return Ok((slots, PoolPlan::DmaBuf));
+        }
+        #[cfg(any(target_os = "linux", feature = "readback-frames", test))]
         {
             log::info!(
                 "render target presentation: asynchronous CPU readback ({:?})",
@@ -354,7 +389,7 @@ impl TargetPool {
                 PoolPlan::Readback,
             ))
         }
-        #[cfg(not(any(feature = "readback-frames", test)))]
+        #[cfg(not(any(target_os = "linux", feature = "readback-frames", test)))]
         {
             let reason = if !matches!(
                 capabilities.format,
@@ -505,6 +540,8 @@ fn slot_available(backing: &TargetBacking, shown: Option<usize>, index: usize) -
         TargetBacking::IoSurface { surface } => {
             surface_slot_free(shown, index, surface.is_in_use())
         }
+        #[cfg(target_os = "linux")]
+        TargetBacking::DmaBuf { .. } => true,
         #[cfg(target_os = "windows")]
         TargetBacking::SharedTexture {
             pool, slot: shared, ..

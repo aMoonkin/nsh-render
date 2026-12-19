@@ -38,13 +38,22 @@ jobs:
           toolchain: ${{ steps.rust.outputs.channel }}
           components: clippy, rustfmt
 
+      - name: Install GTK 4 and graphics development packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libpango1.0-dev libcairo2-dev libgdk-pixbuf-2.0-dev \
+            libglib2.0-dev libgraphene-1.0-dev libepoxy-dev \
+            libvulkan-dev libegl-dev libwayland-dev libx11-dev \
+            libxkbcommon-dev libxcb1-dev xvfb xauth
+
       - name: Cache cargo and the target directory
         uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
 
       - name: Verify
-        run: scripts/verify.sh --quick --portable
+        run: xvfb-run -a scripts/verify.sh --quick --portable
 
   # Native Windows test and compile verification across the Windows presenter,
   # shared-texture/CPU target pools, and wgpu readback worker suite.

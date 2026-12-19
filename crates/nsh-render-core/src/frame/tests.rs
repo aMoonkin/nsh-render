@@ -1,6 +1,15 @@
 use super::*;
 
 #[test]
+fn a_gpu_readback_frame_is_not_uploaded_and_a_cpu_frame_is() {
+    let size = PhysicalSize::new(1, 1);
+    let readback = RenderFrame::new(vec![0; 4], size);
+    assert!(!readback.is_uploaded());
+    let uploaded = RenderFrame::uploaded(vec![0; 4], size);
+    assert!(uploaded.is_uploaded());
+}
+
+#[test]
 fn frame_gate_drops_stale_serials_and_generations() {
     let mut gate = FrameGate::default();
     assert!(gate.accept(1, 1));

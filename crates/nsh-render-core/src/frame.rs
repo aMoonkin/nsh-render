@@ -31,12 +31,41 @@ pub struct RenderFrame {
     pub pixels: Vec<u8>,
     /// The frame's physical extent.
     pub size: PhysicalSize,
+    /// Whether a CPU source produced these pixels directly, rather than
+    /// the presenter reading them back from the GPU.
+    ///
+    /// A presenter reports an uploaded CPU frame as
+    /// [`crate::PresentMode::Upload`] and a GPU readback as
+    /// [`crate::PresentMode::Readback`], so the two copies are never
+    /// confused in the statistics.
+    pub uploaded: bool,
 }
 
 impl RenderFrame {
-    /// A frame of `pixels`, tightly packed, with the physical extent `size`.
+    /// A frame of `pixels` read back from the GPU, tightly packed, with the
+    /// physical extent `size`.
     pub fn new(pixels: Vec<u8>, size: PhysicalSize) -> Self {
-        Self { pixels, size }
+        Self {
+            pixels,
+            size,
+            uploaded: false,
+        }
+    }
+
+    /// A frame of `pixels` produced by a CPU source, tightly packed, with
+    /// the physical extent `size`.
+    pub fn uploaded(pixels: Vec<u8>, size: PhysicalSize) -> Self {
+        Self {
+            pixels,
+            size,
+            uploaded: true,
+        }
+    }
+
+    /// Whether a CPU source produced this frame (the framework's one upload
+    /// path) rather than a GPU readback.
+    pub fn is_uploaded(&self) -> bool {
+        self.uploaded
     }
 }
 

@@ -125,7 +125,7 @@ deps_of() {
 # on the hosting contract, the scene vocabulary or any backend (I3).
 check_platform_contract_only() {
     local package dep violations=0
-    for package in nsh-render-component nsh-render-macos nsh-render-windows; do
+    for package in nsh-render-component nsh-render-linux nsh-render-macos nsh-render-windows; do
         for dep in nsh-render-runtime nsh-render-scene nsh-render-wgpu nsh-render-cpu; do
             if printf '%s\n' "$(deps_of "$package")" | grep -qx "$dep"; then
                 echo "$package depends on $dep"
@@ -250,7 +250,8 @@ check_dependency_direction() {
     # the contract and never on the facade.
     local package deps
     for package in nsh-render-scene-wgpu nsh-render-wgpu nsh-render-cpu \
-        nsh-render-component nsh-render-macos nsh-render-windows nsh-render-web; do
+        nsh-render-component nsh-render-linux nsh-render-macos nsh-render-windows \
+        nsh-render-web; do
         deps=$(deps_of "$package")
         if ! printf '%s\n' "$deps" | grep -qx nsh-render-core; then
             echo "$package does not depend on nsh-render-core"
@@ -313,7 +314,8 @@ check_dependency_direction() {
     local facade_deps
     facade_deps=$(deps_of nsh-render)
     for dep in nsh-render-core nsh-render-runtime nsh-render-scene nsh-render-wgpu \
-        nsh-render-component nsh-render-macos nsh-render-windows nsh-render-web; do
+        nsh-render-component nsh-render-linux nsh-render-macos nsh-render-windows \
+        nsh-render-web; do
         if ! printf '%s\n' "$facade_deps" | grep -qx "$dep"; then
             echo "nsh-render does not depend on $dep"
             violations=1
@@ -330,17 +332,17 @@ check_dependency_direction() {
 # committed files are not ours to reformat.
 step "format" cargo fmt -p nsh-render -p nsh-render-core -p nsh-render-cpu \
     -p nsh-render-runtime -p nsh-render-scene -p nsh-render-scene-wgpu \
-    -p nsh-render-wgpu -p nsh-render-component -p nsh-render-macos \
-    -p nsh-render-windows -p nsh-render-web -p nsh-dcc-demo-native \
-    -p nsh-minimal-source-native -p nsh-vello-source-native \
-    -p nsh-vulkan-source-native -- --check
+    -p nsh-render-wgpu -p nsh-render-component -p nsh-render-linux \
+    -p nsh-render-macos -p nsh-render-windows -p nsh-render-web \
+    -p nsh-dcc-demo-native -p nsh-minimal-source-native \
+    -p nsh-vello-source-native -p nsh-vulkan-source-native -- --check
 step "clippy" cargo clippy --workspace --all-targets -- -D warnings
 if [ "$PORTABLE" = 1 ]; then
     # A hosted runner has no Metal or DX12 device, so the crates that
     # create one keep their tests on a developer machine.
     step "tests (portable)" cargo test -p nsh-render-core \
         -p nsh-render-runtime -p nsh-render-scene -p nsh-render-cpu \
-        -p nsh-render-component
+        -p nsh-render-component -p nsh-render-linux
 else
     step "tests" cargo test --workspace
 fi

@@ -84,7 +84,9 @@ fn frame_capabilities_match_the_platforms_standard_constructor() {
     let standard = SourceCapabilities::iosurface();
     #[cfg(target_os = "windows")]
     let standard = SourceCapabilities::shared_texture();
-    #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    let standard = SourceCapabilities::dma_buf();
+    #[cfg(not(any(target_vendor = "apple", target_os = "windows", target_os = "linux")))]
     let standard = SourceCapabilities::readback();
     assert_eq!(domain.frame_capabilities(), standard);
 }

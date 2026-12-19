@@ -2,17 +2,18 @@
 
 use std::time::Instant;
 
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
 use std::sync::atomic::Ordering;
 
 #[cfg(any(
     target_vendor = "apple",
     target_os = "windows",
+    target_os = "linux",
     feature = "readback-frames",
     test
 ))]
 use nsh_render_core::Frame;
-#[cfg(any(feature = "readback-frames", test))]
+#[cfg(any(target_os = "linux", feature = "readback-frames", test))]
 use nsh_render_core::RenderFrame;
 #[cfg(target_os = "windows")]
 use nsh_render_core::SharedFrame;
@@ -43,14 +44,15 @@ impl<S: WgpuScene> Worker<S> {
     /// Delivers completed frames of the current generation and returns the
     /// restart cause when a frame completion failed.
     ///
-    /// A target with no frame representation (Linux, until its presenter
-    /// lands) builds no pool — `build_slots` fails there — so the delivery
-    /// below never runs; the `allow` covers the code that exists only to
-    /// keep this function total on such a build.
+    /// A platform whose presenter only reads frames back (Linux's GTK
+    /// path) builds its readback pool here too, so this function is total
+    /// on every native target; the `allow` keeps any build without a
+    /// target pool covered.
     #[cfg_attr(
         not(any(
             target_vendor = "apple",
             target_os = "windows",
+            target_os = "linux",
             feature = "readback-frames",
             test
         )),
@@ -80,7 +82,7 @@ impl<S: WgpuScene> Worker<S> {
             let PresentationPool::Owned(pool) = &mut generation.pool else {
                 continue;
             };
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(target_vendor = "apple", target_os = "linux"))]
             let commit = pool.commit_handle();
             let Some(slot) = pool.slots.get_mut(index) else {
                 continue;
@@ -97,13 +99,16 @@ impl<S: WgpuScene> Worker<S> {
             }
             match result {
                 Ok(()) => {
-                    // An Apple surface stays held until the host's delivery
-                    // drops: the presenter may hop the frame to the main
-                    // queue, and the worker must not render into the same
-                    // surface before the layer took it.
+                    // An Apple surface or a Linux DMA-BUF stays held until
+                    // the host's delivery drops: the presenter may hop the
+                    // frame to the main queue, and the worker must not render
+                    // into the same surface before the layer took it.
                     #[cfg(target_vendor = "apple")]
                     let hold = matches!(slot.backing, TargetBacking::IoSurface { .. })
                         .then(|| slot.hold());
+                    #[cfg(target_os = "linux")]
+                    let hold =
+                        matches!(slot.backing, TargetBacking::DmaBuf { .. }).then(|| slot.hold());
                     // Build this completion's frame from its backing, then
                     // deliver it on the one path all presenters share.
                     let frame = match &slot.backing {
@@ -112,7 +117,11 @@ impl<S: WgpuScene> Worker<S> {
                             buffer,
                             padded_bytes_per_row,
                         } => {
-                            #[cfg(not(any(feature = "readback-frames", test)))]
+                            #[cfg(not(any(
+                                target_os = "linux",
+                                feature = "readback-frames",
+                                test
+                            )))]
                             {
                                 // No readback pool exists in this build: the
                                 // presenter has no CPU-pixel frame to show,
@@ -123,7 +132,7 @@ impl<S: WgpuScene> Worker<S> {
                                      the readback-frames feature"
                                 )
                             }
-                            #[cfg(any(feature = "readback-frames", test))]
+                            #[cfg(any(target_os = "linux", feature = "readback-frames", test))]
                             {
                                 let format = generation.cx.target_format();
                                 let texel = format.block_copy_size(None).unwrap_or(4).max(1);
@@ -185,6 +194,23 @@ impl<S: WgpuScene> Worker<S> {
                             .expect("an IOSurface pointer is never null");
                             Frame::Surface(unsafe { SharedSurface::from_raw(ptr, slot.size) })
                         }
+                        #[cfg(target_os = "linux")]
+                        TargetBacking::DmaBuf { export } => {
+                            let capabilities = generation.cx.capabilities();
+                            match export.frame(
+                                slot.size,
+                                capabilities.color_space,
+                                capabilities.alpha,
+                            ) {
+                                Ok(frame) => Frame::DmaBuf(frame),
+                                Err(error) => {
+                                    if cause.is_none() {
+                                        cause = Some(error);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         #[cfg(target_os = "windows")]
                         TargetBacking::SharedTexture {
                             pool, slot: shared, ..
@@ -206,7 +232,7 @@ impl<S: WgpuScene> Worker<S> {
                     // lease still reports the host's hold. The outlet stamps
                     // the serial; the generation is the one the recovery
                     // path last reported.
-                    #[cfg(target_vendor = "apple")]
+                    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
                     if let Some(hold) = hold {
                         // The slot is reclaimed exactly when the host drops
                         // the delivery, never when `present` merely queued
@@ -222,7 +248,7 @@ impl<S: WgpuScene> Worker<S> {
                     } else {
                         self.outlet.present(frame);
                     }
-                    #[cfg(not(target_vendor = "apple"))]
+                    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
                     self.outlet.present(frame);
                     let presented_at = Instant::now();
                     if let Some(submitted_at) = submitted_at {
@@ -688,6 +714,14 @@ impl<S: WgpuScene> Worker<S> {
             }
             #[cfg(target_vendor = "apple")]
             TargetBacking::IoSurface { .. } => {
+                let wake = wake.clone();
+                generation.cx.queue.on_submitted_work_done(move || {
+                    let _ = mapped.send((index, Instant::now(), Ok(())));
+                    let _ = wake.try_send(super::WorkerMessage::Wake);
+                });
+            }
+            #[cfg(target_os = "linux")]
+            TargetBacking::DmaBuf { .. } => {
                 let wake = wake.clone();
                 generation.cx.queue.on_submitted_work_done(move || {
                     let _ = mapped.send((index, Instant::now(), Ok(())));

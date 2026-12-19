@@ -55,6 +55,8 @@ pub use wgpu;
 #[cfg(feature = "component")]
 pub use nsh_render_component as component;
 
+#[cfg(target_os = "linux")]
+pub use nsh_render_linux as native;
 #[cfg(target_os = "macos")]
 pub use nsh_render_macos as native;
 #[cfg(target_os = "windows")]
@@ -63,13 +65,18 @@ pub use nsh_render_windows as native;
 /// The framework's one copy for a CPU source.
 ///
 /// A source that renders on the CPU hands tightly packed RGBA8 pixels to
-/// `cpu::surface` (macOS) or `cpu::shared` (Windows) and presents the
-/// returned zero-copy frame. The framework writes the pixels into
+/// `cpu::surface` (macOS), `cpu::shared` (Windows) or `cpu::frame` (Linux)
+/// and presents the returned frame. The framework writes the pixels into
 /// presentation memory once; [`nsh_render_core::PresentMode::Upload`] and
 /// `readbackBytes` report that copy.
 #[cfg(target_vendor = "apple")]
 pub mod cpu {
     pub use nsh_render_macos::cpu::*;
+}
+/// The framework's one copy for a CPU source; see the Apple `cpu` module.
+#[cfg(target_os = "linux")]
+pub mod cpu {
+    pub use nsh_render_linux::cpu::*;
 }
 /// The framework's one copy for a CPU source; see the Apple `cpu` module.
 #[cfg(target_os = "windows")]
@@ -85,6 +92,9 @@ pub use nsh_render_web as web;
 /// The macOS and Windows registries come from their platform crates; on the
 /// web it is `nsh_render_web::Components`, the source table behind the
 /// `RenderHost` class the app's `#[native_module]` exports.
+/// The platform's component registry: what a [`components!`] body fills.
+#[cfg(target_os = "linux")]
+pub use nsh_render_linux::Components;
 #[cfg(target_os = "macos")]
 pub use nsh_render_macos::Components;
 /// The platform's component registry: what a [`components!`] body fills.
@@ -95,7 +105,7 @@ pub use nsh_render_web::Components;
 pub use nsh_render_windows::Components;
 
 /// Registers the application's render components with one body on every
-/// platform that has a presenter: macOS, Windows and the web.
+/// platform that has a presenter: macOS, Windows, Linux and the web.
 ///
 /// ```rust,ignore
 /// nsh_render::components!(fn register(components: &nsh_render::Components) {
@@ -103,10 +113,11 @@ pub use nsh_render_windows::Components;
 /// });
 /// ```
 ///
-/// The body is the whole registration. The macro stamps the two
+/// The body is the whole registration. The macro stamps the three
 /// per-platform entries NSH's generated native hosts call on every view —
-/// `#[native_components(macos)]` and `#[native_components(windows)]`, one
-/// on `nsh_render::native::Components` each — and one
+/// `#[native_components(macos)]`, `#[native_components(windows)]` and
+/// `#[native_components(linux)]`, one on `nsh_render::native::Components`
+/// each — and one
 /// `__nsh_render_components_web` entry the crate's `#[native_module]`
 /// calls with its `Registry`; that entry fills
 /// `nsh_render::web::Components`, installs the host class and publishes
@@ -131,10 +142,20 @@ pub use nsh_render_windows::Components;
 #[macro_export]
 macro_rules! components {
     (fn $name:ident($arg:ident : & nsh_render::Components) $body:block) => {
-        #[cfg(any(target_os = "macos", target_os = "windows", target_arch = "wasm32"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows",
+            target_arch = "wasm32"
+        ))]
         fn $name($arg: &$crate::Components) {
             let _ = $arg;
             $body
+        }
+
+        #[nsh_core::element::native_components(linux)]
+        fn __nsh_render_components_linux(c: &$crate::native::Components) {
+            $name(c)
         }
 
         #[nsh_core::element::native_components(macos)]
@@ -186,9 +207,12 @@ macro_rules! components {
 /// table: the scene is wrapped in `nsh_render_web::PlainWebScene` and
 /// driven by a `nsh_render_web::WebSceneRuntime::lazy`, which requests the
 /// browser's WebGPU device on the first attach and recovers it after a loss.
-/// An application therefore registers one scene on macOS, Windows and the
-/// web without an `#[cfg]`.
-#[cfg(all(feature = "wgpu", any(target_os = "macos", target_os = "windows")))]
+/// An application therefore registers one scene on macOS, Windows, Linux
+/// and the web without an `#[cfg]`.
+#[cfg(all(
+    feature = "wgpu",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 pub fn register_scene<S, F>(
     components: &native::Components,
     name: &'static str,
@@ -251,7 +275,10 @@ pub fn register_scene<S, F>(
 /// [`RenderOptions`] (the backend's limits, its target preference or its
 /// frame-rate fallback); [`register_scene`] is the application-facing
 /// name and builds the domain from backend-neutral options.
-#[cfg(all(feature = "wgpu", any(target_os = "macos", target_os = "windows")))]
+#[cfg(all(
+    feature = "wgpu",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 pub fn register_wgpu_scene<S, F>(
     components: &native::Components,
     name: &'static str,
@@ -283,7 +310,7 @@ pub fn register_wgpu_scene<S, F>(
 /// On the native platforms the registration lands in the platform's
 /// component registry; on the web it lands in the UI set's `Components`,
 /// which the `RenderHost` class mounts.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub fn register_renderer<S: Renderer>(
     components: &native::Components,
     name: &'static str,

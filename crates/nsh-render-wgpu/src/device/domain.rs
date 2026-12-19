@@ -402,7 +402,11 @@ fn platform_capabilities() -> SourceCapabilities {
     {
         SourceCapabilities::shared_texture()
     }
-    #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        SourceCapabilities::dma_buf()
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "windows", target_os = "linux")))]
     {
         SourceCapabilities::readback()
     }

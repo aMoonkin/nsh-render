@@ -36,13 +36,15 @@ use std::os::fd::OwnedFd;
 #[cfg(target_vendor = "apple")]
 use std::ptr::NonNull;
 
+use crate::PhysicalSize;
 #[cfg(any(
     target_os = "linux",
     target_arch = "wasm32",
     feature = "readback-frames"
 ))]
 use crate::RenderFrame;
-use crate::{AlphaMode, ColorSpace, FrameFormat, PhysicalSize, RenderError};
+#[cfg(target_os = "linux")]
+use crate::{AlphaMode, ColorSpace, FrameFormat, RenderError};
 
 /// The default number of target slots in a presenter's pool: enough frames
 /// in flight to cover a display side that holds the last one shown.

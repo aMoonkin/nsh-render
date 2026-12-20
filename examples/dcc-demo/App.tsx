@@ -248,13 +248,17 @@ function App() {
                     ? "IOSurface"
                     : presentMode === "sharedTexture"
                       ? "Shared texture"
-                      : presentMode === "webgpuCanvas"
-                        ? "WebGPU canvas"
-                        : presentMode === "upload"
-                          ? "2D canvas upload"
-                          : presentMode === "readback"
-                            ? "CPU readback"
-                            : presentMode;
+                      : presentMode === "dmaBuf"
+                        ? "DMA-BUF"
+                        : presentMode === "webgpuCanvas"
+                          ? "WebGPU canvas"
+                          : presentMode === "upload"
+                            ? web
+                              ? "2D canvas upload"
+                              : "CPU upload"
+                            : presentMode === "readback"
+                              ? "CPU readback"
+                              : presentMode;
                 presentation.set(mode);
                 presenter.set(
                   `Present · ${mode} · ${targetWidth}×${targetHeight} · gen ${generation}`,

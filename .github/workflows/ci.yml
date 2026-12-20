@@ -45,7 +45,7 @@ jobs:
             libgtk-4-dev libpango1.0-dev libcairo2-dev libgdk-pixbuf-2.0-dev \
             libglib2.0-dev libgraphene-1.0-dev libepoxy-dev \
             libvulkan-dev libegl-dev libwayland-dev libx11-dev \
-            libxkbcommon-dev libxcb1-dev xvfb xauth
+            libxkbcommon-dev libxcb1-dev xvfb xauth mesa-vulkan-drivers
 
       - name: Cache cargo and the target directory
         uses: Swatinem/rust-cache@v2
@@ -54,6 +54,12 @@ jobs:
 
       - name: Verify
         run: xvfb-run -a scripts/verify.sh --quick --portable
+
+      - name: Test wgpu and Vulkan GPU paths under lavapipe
+        run: >-
+          xvfb-run -a cargo test -p nsh-render-wgpu
+          -p nsh-dcc-demo-native
+          -p nsh-vulkan-source-native
 
   # Native Windows test and compile verification across the Windows presenter,
   # shared-texture/CPU target pools, and wgpu readback worker suite.

@@ -1,4 +1,11 @@
 //! Adapter identity, selection and device creation.
+//!
+//! A software (CPU) adapter is refused by default: production hosts must not
+//! silently land on one. The diagnostic environment opt-in
+//! `NSH_RENDER_ALLOW_SOFTWARE=1` (or `true`, case-insensitive) enables
+//! software adapters for the process when a headless host or GPU CI run has
+//! no hardware adapter, logging one warning. It never changes
+//! [`WgpuOptions::default`]'s strict default.
 
 use nsh_render_core::RenderError;
 
@@ -8,11 +15,40 @@ use crate::device::options::WgpuOptions;
 
 pub use nsh_render_core::AdapterLuid;
 
+/// The environment variable that opts a process into software adapters.
+const ALLOW_SOFTWARE_ENV: &str = "NSH_RENDER_ALLOW_SOFTWARE";
+
+/// Whether `NSH_RENDER_ALLOW_SOFTWARE` enables software adapters. Read once
+/// per process; `"1"` or `"true"` (case-insensitive) enables it and logs a
+/// single warning.
+fn allow_software_from_env() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let value = std::env::var_os(ALLOW_SOFTWARE_ENV);
+        let enabled = parse_allow_software(value.as_deref().and_then(|value| value.to_str()));
+        if enabled {
+            log::warn!(
+                "{ALLOW_SOFTWARE_ENV} is set: allowing a software wgpu adapter for this process"
+            );
+        }
+        enabled
+    })
+}
+
+/// Parses the software-adapter opt-in: `"1"` or `"true"`, case-insensitive.
+fn parse_allow_software(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.eq_ignore_ascii_case("1") || value.eq_ignore_ascii_case("true"))
+}
+
 /// Creates the domain's next device on `pin`, if any.
 pub(super) fn create_device(
     options: &WgpuOptions,
     pin: Option<AdapterLuid>,
 ) -> Result<SharedDevice, RenderError> {
+    let allow_software_adapter = options.allow_software_adapter || allow_software_from_env();
+    let mut effective = options.clone();
+    effective.allow_software_adapter = allow_software_adapter;
+    let options = &effective;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: options.backends,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -78,11 +114,28 @@ fn request_adapter(
     instance: &wgpu::Instance,
     options: &WgpuOptions,
 ) -> Result<wgpu::Adapter, RenderError> {
-    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let primary = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: options.power_preference,
         ..Default::default()
-    }))
-    .map_err(|error| RenderError::unavailable(format!("no wgpu adapter: {error}")))
+    }));
+    match primary {
+        Ok(adapter) => Ok(adapter),
+        Err(error) if options.allow_software_adapter => {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: options.power_preference,
+                force_fallback_adapter: true,
+                compatible_surface: None,
+            }))
+            .map_err(|fallback| {
+                RenderError::unavailable(format!(
+                    "no wgpu adapter: {error}; software fallback failed: {fallback}"
+                ))
+            })
+        }
+        Err(error) => Err(RenderError::unavailable(format!(
+            "no wgpu adapter: {error}"
+        ))),
+    }
 }
 
 /// Picks the adapter for a new device. Without a pin this is wgpu's usual
@@ -190,4 +243,32 @@ fn verify_device_adapter(
     _pin: Option<AdapterLuid>,
 ) -> Result<Option<AdapterLuid>, RenderError> {
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_allow_software;
+
+    #[test]
+    fn the_software_adapter_opt_in_accepts_one_or_true_case_insensitively() {
+        for value in ["1", "true", "TRUE", "True", "tRuE"] {
+            assert!(
+                parse_allow_software(Some(value)),
+                "{value:?} enables software adapters"
+            );
+        }
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("yes"),
+            Some("1 "),
+        ] {
+            assert!(
+                !parse_allow_software(value),
+                "{value:?} keeps the strict default"
+            );
+        }
+    }
 }

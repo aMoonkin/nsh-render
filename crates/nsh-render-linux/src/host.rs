@@ -27,6 +27,7 @@ use nsh_render_core::{
 };
 use serde_json::Value as JsonValue;
 
+use crate::capabilities;
 use crate::input::{self, InputHandle};
 use crate::mailbox::Mailbox;
 use crate::presenter::{self, MainThreadPresenter, PresenterCore};
@@ -297,6 +298,18 @@ impl<S: Renderer> LinuxHost<S> {
         } else {
             capabilities.alpha
         };
+        // Hint the source before attach: the display's preferred format and
+        // modifier list let a zero-copy source render something GTK can
+        // import without a format negotiation round-trip.
+        let display = widget.display();
+        let dmabuf_format = capabilities::preferred_dmabuf_format(&display, alpha);
+        let dmabuf_modifiers = dmabuf_format
+            .map(|format| capabilities::supported_dmabuf_modifiers(&display, format, alpha))
+            .unwrap_or_default();
+        if let Some(format) = dmabuf_format {
+            source.prefer_target_format(format);
+            source.prefer_dmabuf_modifiers(format, &dmabuf_modifiers);
+        }
         let core = Rc::new(RefCell::new(PresenterCore::new(
             widget.clone(),
             event_sink.clone(),
@@ -326,10 +339,22 @@ impl<S: Renderer> LinuxHost<S> {
         let outlet = FrameOutlet::with_credits(frame_sink, credits);
         // A CPU source (its portable readback declaration and no worker
         // statistics of its own) renders straight into the host's CPU-pixel
-        // slots; the wgpu worker keeps its own readback pool until a GPU
-        // target backing (DMA-BUF) exists.
-        let targets =
-            uses_target_pool.then(|| LinuxTargetPool::new(hint, outlet.clone(), alive.clone()));
+        // slots. A GPU source that offers DMA-BUF renders into host-owned
+        // DMA-BUF slots when the display advertises a format and an allocator
+        // is available; otherwise it stays on stage 1 (its own pool).
+        let targets = if capabilities.kinds.contains(FrameKinds::DMA_BUF) {
+            dmabuf_format.and_then(|format| {
+                LinuxTargetPool::try_new_dmabuf(
+                    hint,
+                    format,
+                    &dmabuf_modifiers,
+                    outlet.clone(),
+                    alive.clone(),
+                )
+            })
+        } else {
+            uses_target_pool.then(|| LinuxTargetPool::new(hint, outlet.clone(), alive.clone()))
+        };
         let binding_targets: Option<Arc<dyn Targets>> = targets
             .clone()
             .map(|pool| Arc::new(pool) as Arc<dyn Targets>);

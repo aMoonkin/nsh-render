@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::rc::{Rc, Weak};
 use std::sync::{
     Arc, Mutex,
@@ -13,8 +13,8 @@ use std::sync::{
 use nsh_platform_linux::gtk4::{gdk, glib, prelude::*};
 use nsh_render_component::CaptureRequest;
 use nsh_render_core::{
-    AlphaMode, EventSink, Frame, FrameDelivery, PhysicalSize, PresentMode, RenderError,
-    RenderEvent, RenderStats, SourceView,
+    AlphaMode, EventSink, Frame, FrameDelivery, FrameFormat, PhysicalSize, PresentMode,
+    RenderError, RenderEvent, RenderStats, SourceView,
     protocol::{CaptureCommand, capture_ready_json, events},
 };
 
@@ -45,6 +45,11 @@ pub(crate) struct PresenterCore {
     present_skipped: u64,
     /// Whether the source has been told this host cannot import DMA-BUF.
     dmabuf_rejected: bool,
+    /// The DMA-BUF formats whose import has already failed.
+    tried_rgba8: bool,
+    tried_bgra8: bool,
+    /// A format fallback the source accepted, awaiting frames in that format.
+    fallback_requested: Option<FrameFormat>,
     /// The one-shot `NSH_RENDER_CAPTURE` request, taken by its first frame.
     capture_env: Option<CaptureRequest>,
     /// `capture` commands waiting for the next presented frame.
@@ -68,6 +73,9 @@ impl PresenterCore {
             source_view: None,
             present_skipped: 0,
             dmabuf_rejected: false,
+            tried_rgba8: false,
+            tried_bgra8: false,
+            fallback_requested: None,
             capture_env,
             captures: Vec::new(),
         }
@@ -99,7 +107,7 @@ impl PresenterCore {
     /// Presents one delivered frame on the GTK main thread and returns any
     /// replaced texture so the caller drops it outside its `RefCell` borrow
     /// (a GTK texture finalizer may run the frame's release hook).
-    pub(crate) fn present(&mut self, delivery: FrameDelivery) -> Option<gdk::Texture> {
+    pub(crate) fn present(&mut self, mut delivery: FrameDelivery) -> Option<gdk::Texture> {
         let serial = delivery.serial();
         let generation = delivery.generation();
         let frame_size = delivery.frame.size();
@@ -115,10 +123,8 @@ impl PresenterCore {
         let mut presented = false;
         let mut previous = None;
         let mut capture_source = None;
-        let mut delivery = Some(delivery);
-        let is_dmabuf = matches!(delivery.as_ref(), Some(delivery) if matches!(delivery.frame, Frame::DmaBuf(_)));
+        let is_dmabuf = matches!(delivery.frame, Frame::DmaBuf(_));
         if is_dmabuf {
-            let delivery = delivery.take().expect("the DMA-BUF delivery");
             match capabilities::renderer_dmabuf_support(&self.widget) {
                 capabilities::RendererSupport::Unrealized => {
                     log::debug!(
@@ -136,9 +142,13 @@ impl PresenterCore {
                     self.reject_dmabuf(serial, error);
                 }
                 capabilities::RendererSupport::Supported => {
-                    let alpha = match &delivery.frame {
-                        Frame::DmaBuf(frame) => frame.alpha(),
-                        _ => unreachable!("the delivery was matched as a DMA-BUF frame"),
+                    let Some((alpha, format)) = (match &delivery.frame {
+                        Frame::DmaBuf(frame) => Some((frame.alpha(), frame.format())),
+                        _ => None,
+                    }) else {
+                        log::warn!("nsh-render-linux: unsupported frame variant");
+                        self.present_skipped += 1;
+                        return None;
                     };
                     match self.dmabuf_texture(delivery) {
                         Ok(texture) => {
@@ -146,12 +156,27 @@ impl PresenterCore {
                             presented = true;
                             capture_source = Some(CaptureSource::DmaBuf(alpha));
                         }
-                        Err(error) => self.reject_dmabuf(serial, error),
+                        Err(error) => {
+                            let alternate_supported =
+                                alternate_dmabuf_format(format).is_some_and(|alternate| {
+                                    capabilities::display_supports_dmabuf_format(
+                                        &self.widget.display(),
+                                        alternate,
+                                        alpha,
+                                    )
+                                });
+                            self.handle_dmabuf_format_failure(
+                                serial,
+                                error,
+                                format,
+                                alpha,
+                                alternate_supported,
+                            );
+                        }
                     }
                 }
             }
         } else {
-            let delivery = delivery.as_mut().expect("a non-DMA-BUF delivery");
             match &mut delivery.frame {
                 Frame::Readback(readback) => {
                     let expected = (readback.size.width as usize)
@@ -199,21 +224,18 @@ impl PresenterCore {
                     self.present_skipped += 1;
                 }
             }
+            if presented {
+                capture_source = Some(CaptureSource::Frame(&delivery.frame));
+            }
         }
         if presented {
             if let Some(mut stats) = stats {
                 stats.present_skipped = self.present_skipped;
                 (self.events)(RenderEvent::Stats(stats));
             }
-            let source = capture_source.unwrap_or_else(|| {
-                CaptureSource::Frame(
-                    &delivery
-                        .as_ref()
-                        .expect("a non-DMA-BUF delivery stays present")
-                        .frame,
-                )
-            });
-            self.answer_captures(source, serial);
+            if let Some(source) = capture_source {
+                self.answer_captures(source, serial);
+            }
         }
         previous
     }
@@ -221,12 +243,62 @@ impl PresenterCore {
     fn reject_dmabuf(&mut self, serial: u64, error: RenderError) {
         log::warn!("nsh-render-linux: cannot present frame {serial}: {error}");
         self.present_skipped += 1;
-        if !self.dmabuf_rejected {
-            self.dmabuf_rejected = true;
-            (self.events)(RenderEvent::Error(error));
-            if let Some(view) = &self.source_view {
-                view.dmabuf_unsupported();
+        self.finalize_dmabuf_rejection(error);
+    }
+
+    /// Records a failed DMA-BUF frame and, when the alternate SDR format is
+    /// advertised by the display and has not been tried, asks the source to
+    /// switch to it before rejecting DMA-BUF entirely.
+    fn handle_dmabuf_format_failure(
+        &mut self,
+        serial: u64,
+        error: RenderError,
+        format: FrameFormat,
+        _alpha: AlphaMode,
+        alternate_supported: bool,
+    ) {
+        log::warn!("nsh-render-linux: cannot present frame {serial}: {error}");
+        self.present_skipped += 1;
+        if self.dmabuf_rejected {
+            return;
+        }
+        match format {
+            FrameFormat::Rgba8 => self.tried_rgba8 = true,
+            FrameFormat::Bgra8 => self.tried_bgra8 = true,
+            _ => {}
+        }
+        if let Some(alternate) = alternate_dmabuf_format(format) {
+            if self.fallback_requested == Some(alternate) {
+                // A fallback is already in progress; wait for its frames.
+                return;
             }
+            let alternate_tried = match alternate {
+                FrameFormat::Rgba8 => self.tried_rgba8,
+                FrameFormat::Bgra8 => self.tried_bgra8,
+                _ => true,
+            };
+            if !alternate_tried
+                && alternate_supported
+                && self
+                    .source_view
+                    .as_ref()
+                    .is_some_and(|view| view.fallback_dmabuf_format(alternate))
+            {
+                self.fallback_requested = Some(alternate);
+                return;
+            }
+        }
+        self.finalize_dmabuf_rejection(error);
+    }
+
+    fn finalize_dmabuf_rejection(&mut self, error: RenderError) {
+        if self.dmabuf_rejected {
+            return;
+        }
+        self.dmabuf_rejected = true;
+        (self.events)(RenderEvent::Error(error));
+        if let Some(view) = &self.source_view {
+            view.dmabuf_unsupported();
         }
     }
 
@@ -268,14 +340,15 @@ impl PresenterCore {
     /// until GTK finalizes the texture, so its plane descriptors stay open
     /// while GSK reads them, the worker's slot hold lasts until the layer is
     /// done, and no duplicate descriptors are retained.
-    fn dmabuf_texture(&self, delivery: FrameDelivery) -> Result<gdk::Texture, RenderError> {
+    fn dmabuf_texture(&self, mut delivery: FrameDelivery) -> Result<gdk::Texture, RenderError> {
         let display = self.widget.display();
         let builder = {
-            let Frame::DmaBuf(frame) = &delivery.frame else {
+            let Frame::DmaBuf(frame) = &mut delivery.frame else {
                 return Err(RenderError::invalid(
                     "dmabuf_texture requires a DMA-BUF frame",
                 ));
             };
+            let sync_fd = frame.take_sync_fd();
             let mut fourcc = capabilities::fourcc_for_format(frame.format()).ok_or_else(|| {
                 RenderError::unavailable(format!(
                     "DMA-BUF presentation does not support {:?} frames",
@@ -313,6 +386,24 @@ impl PresenterCore {
                 // into the texture's release callback below, keeping it open
                 // until GTK is done with the texture.
                 builder = unsafe { builder.set_fd(plane_index, plane.fd().as_raw_fd()) };
+            }
+            if let Some(sync_fd) = sync_fd {
+                let plane_fds: Vec<RawFd> =
+                    planes.iter().map(|plane| plane.fd().as_raw_fd()).collect();
+                if !attach_sync_file(&plane_fds, sync_fd.as_raw_fd()) {
+                    match poll_sync_fd(sync_fd.as_raw_fd(), SYNC_FD_POLL_TIMEOUT_MS) {
+                        Ok(true) => {}
+                        Ok(false) => log::debug!(
+                            "nsh-render-linux: explicit sync fd timed out after \
+                             {SYNC_FD_POLL_TIMEOUT_MS} ms; importing the DMA-BUF anyway"
+                        ),
+                        Err(error) => log::debug!(
+                            "nsh-render-linux: waiting for the explicit sync fd failed: {error}"
+                        ),
+                    }
+                }
+                // `sync_fd` closes here; the kernel keeps its own reference
+                // from the successful import ioctl.
             }
             builder
         };
@@ -429,6 +520,95 @@ impl Drop for PresenterCore {
         // callback later releases its descriptors and held delivery.
         let previous = self.widget.clear_texture();
         drop(previous);
+    }
+}
+
+/// The alternate SDR DMA-BUF format to try after a format/build rejection.
+fn alternate_dmabuf_format(format: FrameFormat) -> Option<FrameFormat> {
+    match format {
+        FrameFormat::Rgba8 => Some(FrameFormat::Bgra8),
+        FrameFormat::Bgra8 => Some(FrameFormat::Rgba8),
+        _ => None,
+    }
+}
+
+#[repr(C)]
+struct DmaBufImportSyncFile {
+    flags: u32,
+    fd: i32,
+}
+
+/// `DMA_BUF_SYNC_WRITE` from linux/dma-buf.h.
+const DMA_BUF_SYNC_WRITE: u32 = 1 << 1;
+/// `DMA_BUF_IOCTL_IMPORT_SYNC_FILE`
+/// (`_IOW('b', 3, struct dma_buf_import_sync_file)`).
+const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: libc::Ioctl = 0x4008_6203 as libc::Ioctl;
+/// How long the fallback poll waits for an unsupported DMA-BUF sync import.
+const SYNC_FD_POLL_TIMEOUT_MS: i32 = 1000;
+
+fn import_sync_file(plane_fd: RawFd, sync_fd: RawFd) -> std::io::Result<()> {
+    let request = DmaBufImportSyncFile {
+        flags: DMA_BUF_SYNC_WRITE,
+        fd: sync_fd,
+    };
+    loop {
+        // SAFETY: `plane_fd` is a live DMA-BUF descriptor and `request` is a
+        // fully initialised `dma_buf_import_sync_file`.
+        let result = unsafe { libc::ioctl(plane_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &request) };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(error);
+    }
+}
+
+/// Attaches `sync_fd` to each plane through `DMA_BUF_IOCTL_IMPORT_SYNC_FILE`.
+/// Returns `false` when the kernel or buffer does not support the import and
+/// the caller must fall back to polling `sync_fd`.
+fn attach_sync_file(plane_fds: &[RawFd], sync_fd: RawFd) -> bool {
+    for &plane_fd in plane_fds {
+        match import_sync_file(plane_fd, sync_fd) {
+            Ok(()) => {}
+            Err(error) => {
+                if !matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOTTY | libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+                ) {
+                    log::debug!("nsh-render-linux: DMA_BUF_IOCTL_IMPORT_SYNC_FILE failed: {error}");
+                }
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Polls `sync_fd` for readability, retrying on `EINTR`. Returns `Ok(true)`
+/// when signalled and `Ok(false)` on timeout.
+fn poll_sync_fd(sync_fd: RawFd, timeout_ms: i32) -> std::io::Result<bool> {
+    let mut pollfd = libc::pollfd {
+        fd: sync_fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `pollfd` is a valid one-element poll array.
+        let result = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+        if result > 0 {
+            return Ok(true);
+        }
+        if result == 0 {
+            return Ok(false);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(error);
     }
 }
 
@@ -550,7 +730,7 @@ mod tests {
     }
 
     /// `_IOW('u', 0x42, struct udmabuf_create)` from linux/udmabuf.h.
-    const UDMABUF_CREATE: libc::c_ulong = 0x4018_7542;
+    const UDMABUF_CREATE: libc::Ioctl = 0x4018_7542 as libc::Ioctl;
     /// `UDMABUF_FLAGS_CLOEXEC` from linux/udmabuf.h.
     const UDMABUF_FLAGS_CLOEXEC: u32 = 0x01;
 
@@ -710,6 +890,172 @@ mod tests {
             assert_eq!(stats["presentMode"], "readback");
             assert_eq!(stats["readbackBytes"], 16);
         });
+    }
+
+    #[test]
+    fn a_dma_buf_format_fallback_runs_once_before_dmabuf_unsupported() {
+        crate::test_support::run(|| {
+            struct NegotiatingView {
+                fallbacks: Mutex<Vec<FrameFormat>>,
+                unsupported: std::sync::atomic::AtomicUsize,
+                accept: bool,
+            }
+            impl SourceView for NegotiatingView {
+                fn set_visible(&self, _visible: bool) {}
+                fn resize(&self, _size: PhysicalSize) {}
+                fn shutdown(&self) {}
+                fn dmabuf_unsupported(&self) {
+                    self.unsupported
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
+                fn fallback_dmabuf_format(&self, alternate: FrameFormat) -> bool {
+                    self.fallbacks
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(alternate);
+                    self.accept
+                }
+            }
+            let widget = RenderWidget::new();
+            let errors = Arc::new(Mutex::new(0_usize));
+            let event_sink = forward_event({
+                let errors = errors.clone();
+                move |name, _data: JsonValue| {
+                    if name == events::ERROR {
+                        *errors.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+                    }
+                }
+            });
+            let mut core = PresenterCore::new(widget, event_sink, true, AlphaMode::Opaque, None);
+            let view = Arc::new(NegotiatingView {
+                fallbacks: Mutex::new(Vec::new()),
+                unsupported: std::sync::atomic::AtomicUsize::new(0),
+                accept: true,
+            });
+            core.set_source_view(view.clone());
+            let failure = || RenderError::unavailable("realized renderer rejected the format");
+
+            core.handle_dmabuf_format_failure(
+                1,
+                failure(),
+                FrameFormat::Rgba8,
+                AlphaMode::Opaque,
+                true,
+            );
+            assert_eq!(
+                *view.fallbacks.lock().unwrap_or_else(|e| e.into_inner()),
+                vec![FrameFormat::Bgra8]
+            );
+            assert_eq!(
+                view.unsupported.load(std::sync::atomic::Ordering::Acquire),
+                0
+            );
+            assert!(!core.dmabuf_rejected);
+
+            // Another frame of the same rejected format while the fallback
+            // is pending neither re-asks nor rejects DMA-BUF.
+            core.handle_dmabuf_format_failure(
+                2,
+                failure(),
+                FrameFormat::Rgba8,
+                AlphaMode::Opaque,
+                true,
+            );
+            assert_eq!(
+                *view.fallbacks.lock().unwrap_or_else(|e| e.into_inner()),
+                vec![FrameFormat::Bgra8]
+            );
+            assert_eq!(
+                view.unsupported.load(std::sync::atomic::Ordering::Acquire),
+                0
+            );
+
+            // The alternate format also fails: both formats are tried, so
+            // the source is finally told DMA-BUF is unsupported.
+            core.handle_dmabuf_format_failure(
+                3,
+                failure(),
+                FrameFormat::Bgra8,
+                AlphaMode::Opaque,
+                true,
+            );
+            assert_eq!(
+                *view.fallbacks.lock().unwrap_or_else(|e| e.into_inner()),
+                vec![FrameFormat::Bgra8]
+            );
+            assert_eq!(
+                view.unsupported.load(std::sync::atomic::Ordering::Acquire),
+                1
+            );
+            assert!(core.dmabuf_rejected);
+            assert_eq!(*errors.lock().unwrap_or_else(|e| e.into_inner()), 1);
+        });
+    }
+
+    #[test]
+    fn a_refused_format_fallback_rejects_dmabuf_immediately() {
+        crate::test_support::run(|| {
+            struct RefusingView {
+                fallbacks: Mutex<Vec<FrameFormat>>,
+                unsupported: std::sync::atomic::AtomicUsize,
+            }
+            impl SourceView for RefusingView {
+                fn set_visible(&self, _visible: bool) {}
+                fn resize(&self, _size: PhysicalSize) {}
+                fn shutdown(&self) {}
+                fn dmabuf_unsupported(&self) {
+                    self.unsupported
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
+                fn fallback_dmabuf_format(&self, alternate: FrameFormat) -> bool {
+                    self.fallbacks
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(alternate);
+                    false
+                }
+            }
+            let widget = RenderWidget::new();
+            let event_sink = forward_event(|_, _: JsonValue| {});
+            let mut core = PresenterCore::new(widget, event_sink, true, AlphaMode::Opaque, None);
+            let view = Arc::new(RefusingView {
+                fallbacks: Mutex::new(Vec::new()),
+                unsupported: std::sync::atomic::AtomicUsize::new(0),
+            });
+            core.set_source_view(view.clone());
+            core.handle_dmabuf_format_failure(
+                1,
+                RenderError::unavailable("rejected"),
+                FrameFormat::Rgba8,
+                AlphaMode::Opaque,
+                true,
+            );
+            assert_eq!(
+                *view.fallbacks.lock().unwrap_or_else(|e| e.into_inner()),
+                vec![FrameFormat::Bgra8]
+            );
+            assert_eq!(
+                view.unsupported.load(std::sync::atomic::Ordering::Acquire),
+                1
+            );
+            assert!(core.dmabuf_rejected);
+        });
+    }
+
+    #[test]
+    fn sync_file_import_falls_back_to_polling() {
+        use std::io::Write;
+        // The ioctl encoding matches `_IOW('b', 3, struct dma_buf_import_sync_file)`.
+        assert_eq!(DMA_BUF_IOCTL_IMPORT_SYNC_FILE as i64, 0x4008_6203_i64);
+        let (stream, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        // A socket is not a DMA-BUF: the import ioctl fails with unsupported
+        // and the caller falls back to polling the sync fd.
+        assert!(!attach_sync_file(&[stream.as_raw_fd()], peer.as_raw_fd()));
+        // An empty socket times out quickly; writing makes it readable.
+        assert!(!poll_sync_fd(stream.as_raw_fd(), 0).unwrap());
+        peer.write_all(b"x").unwrap();
+        assert!(poll_sync_fd(stream.as_raw_fd(), 100).unwrap());
     }
 
     #[test]

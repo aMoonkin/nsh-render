@@ -8,16 +8,14 @@ license.workspace = true
 repository.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Dynamic GBM loading, udmabuf target allocation and DMA-BUF sync ioctls.
+libc = "0.2"
 log.workspace = true
 nsh-platform-linux.workspace = true
 nsh-render-component.workspace = true
 nsh-render-core.workspace = true
 png.workspace = true
 serde_json.workspace = true
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-# Creating UDMABUF-backed frames for the GTK DMA-BUF import test.
-libc = "0.2"
 
 [features]
 # Test-only: the presenter can report a CPU-readback frame's statistics.

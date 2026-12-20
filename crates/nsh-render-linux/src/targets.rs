@@ -1120,10 +1120,14 @@ mod tests {
     use std::sync::Mutex;
 
     use nsh_render_core::{
-        FrameDelivery, FrameSink, PhysicalSize, TargetCompletion, TargetHandle, Targets,
+        AcquiredTarget, FrameDelivery, FrameSink, PhysicalSize, TargetCompletion, TargetHandle,
+        Targets,
     };
 
     use super::*;
+
+    /// The slot depth the concurrent stress tests exercise.
+    const SLOTS: usize = 3;
 
     fn pool(slots: usize) -> (LinuxTargetPool, Arc<Mutex<Option<FrameDelivery>>>) {
         let delivery: Arc<Mutex<Option<FrameDelivery>>> = Arc::new(Mutex::new(None));
@@ -1359,5 +1363,269 @@ mod tests {
         drop(queued);
         assert!(pool.acquire().is_some());
         pool.shutdown();
+    }
+
+    /// A frame outlet whose presenter drops each delivery at once, so a
+    /// submitted lease's slot returns before the submission returns.
+    fn dropping_outlet() -> FrameOutlet {
+        let sink: FrameSink = Arc::new(|_delivery: FrameDelivery| {});
+        FrameOutlet::new(sink)
+    }
+
+    /// Exercises `target` as a source would: validates its handle shape,
+    /// then drops it unsubmitted or submits it ready / with a sync fd.
+    fn exercise_target(
+        mut target: AcquiredTarget,
+        worker: usize,
+        iteration: usize,
+        slots: usize,
+        sizes: &[PhysicalSize],
+        dmabuf: bool,
+    ) {
+        let generation = target.pool_generation();
+        let slot = target.slot_index();
+        let size = target.size();
+        assert!(
+            generation >= 1,
+            "target generation {generation} starts at 1"
+        );
+        assert!(
+            slot < slots,
+            "slot {slot} is outside the pool depth {slots}"
+        );
+        assert!(
+            !size.is_empty(),
+            "an acquired target has a non-empty extent"
+        );
+        assert!(
+            sizes.contains(&size),
+            "target extent {size:?} is not one the pool was resized to"
+        );
+        {
+            let handle = target.handle();
+            match handle {
+                TargetHandle::CpuPixels {
+                    bytes,
+                    padded_bytes_per_row,
+                } => {
+                    assert!(!dmabuf, "a CPU pool handed out CpuPixels");
+                    assert!(padded_bytes_per_row >= size.width * 4);
+                    let expected = padded_bytes_per_row as usize * size.height as usize;
+                    assert_eq!(bytes.len(), expected, "the CPU slot layout disagrees");
+                    if let Some(first) = bytes.first_mut() {
+                        *first = worker as u8;
+                    }
+                }
+                TargetHandle::DmaBuf {
+                    planes,
+                    plane_count,
+                    ..
+                } => {
+                    assert!(dmabuf, "a DMA-BUF pool handed out DmaBuf");
+                    assert!(
+                        (1..=4).contains(&plane_count),
+                        "a DMA-BUF target has 1..=4 planes, not {plane_count}"
+                    );
+                    for plane in planes.iter().take(plane_count) {
+                        let Some(plane) = plane else {
+                            panic!("a live DMA-BUF plane is missing");
+                        };
+                        assert!(plane.stride > 0, "a DMA-BUF plane has a zero stride");
+                    }
+                }
+                _ => panic!("a Linux target pool handed out an unexpected handle"),
+            }
+        }
+        match (worker + iteration) % 3 {
+            // Drop the lease without submitting: the slot must return.
+            0 => drop(target),
+            1 => {
+                let result = target.submit(TargetCompletion::ready(1));
+                assert!(
+                    result.is_ok(),
+                    "a ready target submission failed: {result:?}"
+                );
+            }
+            _ => {
+                if dmabuf {
+                    let (stream, _peer) = UnixStream::pair().expect("socket pair");
+                    let sync_fd = stream
+                        .as_fd()
+                        .try_clone_to_owned()
+                        .expect("duplicate the sync fd");
+                    let result = target.submit(TargetCompletion::sync_fd(1, sync_fd));
+                    assert!(
+                        result.is_ok(),
+                        "a sync-fd target submission failed: {result:?}"
+                    );
+                } else {
+                    let result = target.submit(TargetCompletion::ready(1));
+                    assert!(
+                        result.is_ok(),
+                        "a ready CPU target submission failed: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Runs concurrent acquires, submissions and drops against rapid
+    /// resizes, asserting no worker is starved, every resize installs a
+    /// monotonically bumped generation and shutdown closes cleanly.
+    fn exercise_concurrent_resizes(
+        pool: LinuxTargetPool,
+        sizes: &[PhysicalSize],
+        workers: usize,
+        resizes: usize,
+        dmabuf: bool,
+    ) {
+        use std::{
+            sync::{Barrier, atomic::AtomicUsize},
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let pool = &pool;
+        let done = AtomicBool::new(false);
+        let operations = AtomicUsize::new(0);
+        let barrier = Barrier::new(workers + 1);
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for worker in 0..workers {
+                let done = &done;
+                let operations = &operations;
+                let barrier = &barrier;
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    let mut iteration = 0usize;
+                    loop {
+                        let finished = done.load(Ordering::Acquire);
+                        let target = loop {
+                            match pool.acquire() {
+                                Some(target) => break target,
+                                None => {
+                                    assert!(
+                                        Instant::now() < deadline,
+                                        "worker {worker} was starved of a free slot"
+                                    );
+                                    thread::sleep(Duration::from_micros(100));
+                                }
+                            }
+                        };
+                        exercise_target(target, worker, iteration, SLOTS, sizes, dmabuf);
+                        operations.fetch_add(1, Ordering::SeqCst);
+                        iteration += 1;
+                        // Every worker takes one more lease after the resizer
+                        // finished, proving the final generation still serves.
+                        if finished {
+                            break;
+                        }
+                        thread::sleep(Duration::from_micros(100));
+                    }
+                }));
+            }
+
+            barrier.wait();
+            assert_eq!(pool.description().size, sizes[0]);
+            for index in 0..resizes {
+                let size = sizes[index % sizes.len()];
+                let before = pool.description();
+                assert_ne!(
+                    size, before.size,
+                    "the resize sequence must change the extent every call"
+                );
+                let result = pool.resize(size);
+                assert!(result.is_ok(), "resize {index} failed: {result:?}");
+                let after = pool.description();
+                assert_eq!(after.size, size, "resize {index} installed its extent");
+                assert_eq!(
+                    after.pool_generation,
+                    before.pool_generation + 1,
+                    "resize {index} must bump the pool generation by one"
+                );
+                assert_eq!(after.slot_count, SLOTS, "the slot count is unchanged");
+                thread::sleep(Duration::from_millis(1));
+            }
+            done.store(true, Ordering::Release);
+            for handle in handles {
+                assert!(
+                    handle.join().is_ok(),
+                    "a concurrent resize stress worker panicked"
+                );
+            }
+        });
+
+        assert!(
+            operations.load(Ordering::SeqCst) >= workers,
+            "every worker must complete at least one acquire"
+        );
+        pool.shutdown();
+        assert!(
+            pool.acquire().is_none(),
+            "shutdown rejects further acquires"
+        );
+        let result = pool.resize(sizes[0]);
+        assert!(result.is_ok(), "resize after shutdown failed: {result:?}");
+        assert!(pool.acquire().is_none());
+    }
+
+    #[test]
+    fn cpu_pool_concurrent_resize_wraparound_and_release_stress() {
+        let sizes = [
+            PhysicalSize::new(8, 6),
+            PhysicalSize::new(12, 10),
+            PhysicalSize::new(6, 14),
+            PhysicalSize::new(16, 8),
+        ];
+        let hint = TargetHint::new(
+            FrameFormat::Rgba8,
+            ColorSpace::Srgb,
+            AlphaMode::Opaque,
+            SLOTS,
+        );
+        let pool = LinuxTargetPool::new(hint, dropping_outlet());
+        let result = pool.resize(sizes[0]);
+        assert!(
+            result.is_ok(),
+            "a CPU stress pool resize failed: {result:?}"
+        );
+        exercise_concurrent_resizes(pool, &sizes, 4, 32, false);
+    }
+
+    #[test]
+    fn dmabuf_pool_concurrent_resize_wraparound_and_release_stress() {
+        let sizes = [
+            PhysicalSize::new(32, 24),
+            PhysicalSize::new(40, 32),
+            PhysicalSize::new(24, 40),
+            PhysicalSize::new(48, 28),
+        ];
+        let hint = TargetHint::new(
+            FrameFormat::Rgba8,
+            ColorSpace::Srgb,
+            AlphaMode::Opaque,
+            SLOTS,
+        );
+        let Some(fourcc) = crate::capabilities::fourcc_for_format(FrameFormat::Rgba8) else {
+            eprintln!("skipping DMA-BUF stress test: RGBA8 has no DMA-BUF fourcc");
+            return;
+        };
+        let Some(pool) = LinuxTargetPool::try_new_dmabuf(
+            hint,
+            FrameFormat::Rgba8,
+            AlphaMode::Opaque,
+            fourcc,
+            &[],
+            dropping_outlet(),
+        ) else {
+            eprintln!("skipping DMA-BUF stress test: neither GBM nor /dev/udmabuf is available");
+            return;
+        };
+        if let Err(error) = pool.resize(sizes[0]) {
+            eprintln!("skipping DMA-BUF stress test: initial resize failed: {error}");
+            return;
+        }
+        exercise_concurrent_resizes(pool, &sizes, 4, 16, true);
     }
 }

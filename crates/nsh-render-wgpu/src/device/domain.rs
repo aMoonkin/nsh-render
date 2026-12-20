@@ -311,7 +311,14 @@ impl WgpuDeviceDomain {
     }
 
     /// The generation of the domain's current device (0 before the first).
-    pub(crate) fn current_generation(&self) -> u64 {
+    ///
+    /// The generation names the shared device the domain's workers render
+    /// on: it advances only when a new device is created, never when one
+    /// worker rebuilds its presentation pool or switches formats on the
+    /// existing device. It is exposed for diagnostics and integration
+    /// tests that assert a worker-local recovery did not destroy the
+    /// device its siblings share.
+    pub fn current_generation(&self) -> u64 {
         self.inner.generation.load(Ordering::Acquire)
     }
 

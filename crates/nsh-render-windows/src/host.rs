@@ -88,6 +88,12 @@ pub(crate) struct WindowsHost<S: Renderer> {
     /// `logical × display_scale × render_scale` and the scene sees the
     /// effective product.
     render_scale: Cell<f32>,
+    /// The viewport's visibility as last reported to its attached source.
+    /// A view starts visible (the source's default), and the composed
+    /// presenter is visible while placed: a `placed(None)` — the window
+    /// minimizing or hiding, which clears its composition placements —
+    /// forwards one `set_visible(false)` to the source.
+    reported_visible: Cell<bool>,
     /// The granted alpha mode, for the Direct2D bitmaps the presenter makes.
     alpha: AlphaMode,
     /// Whether the granted target is HDR (an extended-linear-sRGB
@@ -227,6 +233,7 @@ impl<S: Renderer> WindowsHost<S> {
             }),
             source,
             render_scale: Cell::new(nsh_render_component::control::DEFAULT_RENDER_SCALE),
+            reported_visible: Cell::new(true),
             alpha: capabilities.alpha,
             hdr: capabilities.color_space == ColorSpace::Hdr,
             reports_stats,
@@ -332,6 +339,10 @@ impl<S: Renderer> WindowsHost<S> {
                 data: json!({ "dropped": dropped }),
             });
         }
+        // A view attached after the host learned the window was hidden
+        // starts hidden; the common visible case needs no notification
+        // because a fresh source view is visible by default.
+        sync_visibility(&self.reported_visible, &attached);
         *self.attached.borrow_mut() = Some(attached);
     }
 
@@ -1113,6 +1124,27 @@ impl<S: Renderer> WindowsHost<S> {
     }
 }
 
+/// Records `visible` for the viewport and forwards only a transition to the
+/// attached view. A fresh source view starts visible, so the first
+/// `placed(Some(..))` is not a redundant show, and a hidden window that
+/// stays hidden is not told again on every paint.
+fn report_visibility(reported: &Cell<bool>, attached: Option<&AttachedView>, visible: bool) {
+    if reported.replace(visible) == visible {
+        return;
+    }
+    if let Some(attached) = attached {
+        attached.view.set_visible(visible);
+    }
+}
+
+/// Brings a freshly attached view in line with visibility the host already
+/// knows: views start visible, so only an earlier hide is sent.
+fn sync_visibility(reported: &Cell<bool>, attached: &AttachedView) {
+    if !reported.get() {
+        attached.view.set_visible(false);
+    }
+}
+
 /// Delivers one source-bound message to an attached view: control
 /// messages go to the view's control channel, business updates to the
 /// view's update channel when the source has one.
@@ -1170,10 +1202,19 @@ impl<S: Renderer> NativeComponent for WindowsHost<S> {
     }
 
     fn placed(&mut self, at: Option<Placement>) {
-        // The window is presenting this viewport: the clock keeps ticking.
-        if let Some(clock) = &self.clock {
+        let visible = at.is_some();
+        // Only a placed viewport is on screen: an unplaced (hidden or
+        // minimized) composed viewport stops keeping the clock alive.
+        if visible && let Some(clock) = &self.clock {
             *clock.last_draw.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         }
+        // Forward only transitions: repeated `Some`/`None` placements are
+        // idempotent, and hiding the window tells the source to pause.
+        report_visibility(
+            &self.reported_visible,
+            self.attached.borrow().as_ref(),
+            visible,
+        );
         let mut slot = self.composed.borrow_mut();
         let Some(composed) = slot.as_mut() else {
             return;
@@ -1188,7 +1229,7 @@ impl<S: Renderer> NativeComponent for WindowsHost<S> {
         // viewport would show one frame and then freeze. Keep one paint in
         // flight while the viewport is on screen, the way the display link
         // does on macOS.
-        if at.is_some() && self.clock.is_some() {
+        if visible && self.clock.is_some() {
             self.context.redraw();
         }
     }
@@ -1427,7 +1468,79 @@ pub(crate) fn frame_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nsh_render_core::AdapterLuid;
+    use nsh_render_core::{AdapterLuid, SourceView};
+
+    /// A source view that records every `set_visible` notification.
+    struct RecordingView {
+        visibility: Mutex<Vec<bool>>,
+    }
+
+    impl RecordingView {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                visibility: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn calls(&self) -> Vec<bool> {
+            self.visibility
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+        }
+    }
+
+    impl SourceView for RecordingView {
+        fn set_visible(&self, visible: bool) {
+            self.visibility
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(visible);
+        }
+
+        fn resize(&self, _size: PhysicalSize) {}
+
+        fn shutdown(&self) {}
+    }
+
+    #[test]
+    fn placed_visibility_transitions_notify_the_attached_view_once() {
+        let reported = Cell::new(true);
+        let view = RecordingView::new();
+        let attached = AttachedView::new(view.clone());
+        // A fresh view starts visible: repeated placed(Some) calls are
+        // idempotent and never send a redundant show.
+        report_visibility(&reported, Some(&attached), true);
+        report_visibility(&reported, Some(&attached), true);
+        assert!(view.calls().is_empty());
+        // A hide notifies once; repeated placed(None) calls stay silent.
+        report_visibility(&reported, Some(&attached), false);
+        report_visibility(&reported, Some(&attached), false);
+        assert_eq!(view.calls(), vec![false]);
+        // Showing again notifies once, and a repeated Some stays silent.
+        report_visibility(&reported, Some(&attached), true);
+        report_visibility(&reported, Some(&attached), true);
+        assert_eq!(view.calls(), vec![false, true]);
+    }
+
+    #[test]
+    fn a_view_attached_after_a_hide_starts_hidden_without_a_redundant_show() {
+        let reported = Cell::new(true);
+        // A hide before attach updates the host's state without touching a
+        // view that does not exist yet.
+        report_visibility(&reported, None, false);
+        let view = RecordingView::new();
+        let attached = AttachedView::new(view.clone());
+        sync_visibility(&reported, &attached);
+        assert_eq!(view.calls(), vec![false]);
+
+        // The common visible attach stays silent: the view starts visible.
+        let reported = Cell::new(true);
+        let view = RecordingView::new();
+        let attached = AttachedView::new(view.clone());
+        sync_visibility(&reported, &attached);
+        assert!(view.calls().is_empty());
+    }
 
     struct Pool;
 

@@ -19,7 +19,7 @@ reference consumer of the bridge contract. It reaches the hosts through
 `RuntimeSource` like any other source, and nothing it can do is closed to an
 external engine.
 
-Two consumers, one contract. The presenters on macOS, Windows and the web
+Two consumers, one contract. The presenters on macOS, Windows, Linux and the web
 are written against the bridge contract alone and do not know the scene
 vocabulary exists; replacing or removing the built-in renderer does not
 touch them. A renderer with its own loop presents through the outlet's
@@ -309,7 +309,7 @@ crates/nsh-render-component/src/
 crates/nsh-render-linux/src/    lib.rs, host.rs, widget.rs, presenter.rs,
                                 input.rs, mailbox.rs, capture.rs, cpu.rs,
                                 capabilities.rs (GSK/GDK DMA-BUF checks),
-                                targets.rs (stage 2 CpuPixels pool)
+                                targets.rs (stage 2 CpuPixels + DMA-BUF pool)
 crates/nsh-render-macos/src/    lib.rs, host.rs, view.rs, presenter.rs, targets.rs,
                                 mailbox.rs, capture.rs, input.rs, clock.rs
 crates/nsh-render-windows/src/  lib.rs, host.rs, targets.rs, presenter/{mod,stages,shared,readback}.rs,
@@ -464,7 +464,14 @@ stays as the stage 1 compatibility path.
   signals `produced`, and the D3D11 host waits on the GPU before its copy and
   signals `consumed`), or pre-allocated RGBA8 `CpuPixels` slots for a CPU
   source (it writes the rows directly and the host uploads the slot with one
-  synchronous `UpdateSubresource`).
+  synchronous `UpdateSubresource`). `nsh-render-linux`'s `LinuxTargetPool`
+  offers RGBA8 `CpuPixels` slots for a CPU source and `TargetHandle::DmaBuf`
+  slots for a DMA-BUF-capable GPU source; DMA-BUF slots are allocated with
+  dynamically loaded `libgbm.so.1` on a DRM render node
+  (display-advertised modifiers, linear fallback) or with `/dev/udmabuf` as
+  the headless linear fallback, and submissions accept `TargetSync::Ready` or
+  `TargetSync::SyncFd`, the pool validating the plane descriptors into a
+  `DmaBufFrame` and forwarding any sync fd through the host's `FrameOutlet`.
 - **Web pool.** `nsh-render-web`'s `WebTargetPool` backs the page's
   `nsh-render.surface` canvas, which NSH 0.9's `player.registerComponent`
   creates and a browser `IntersectionObserver` makes visible/hidden. A GPU
@@ -480,9 +487,13 @@ stays as the stage 1 compatibility path.
   inside `PresentationPool::Host`. It caches one import per slot keyed by
   `(size, format, sample_count)`, drops the cache when `pool_generation`
   bumps, renders through a cached multisampled attachment and resolves into
-  the host's single-sampled target. Completion is non-blocking:
-  `queue.on_submitted_work_done` reports the flight off the render path and
-  the lease returns on a later turn.
+  the host's single-sampled target. On Linux it imports host DMA-BUF planes
+  into a `wgpu::Texture` through Vulkan external memory
+  (`VK_EXT_external_memory_dma_buf` / `VK_KHR_external_memory_fd`), honoring
+  DRM modifiers when `VK_EXT_image_drm_format_modifier` is enabled, with
+  external acquire/release barriers and optional sync-fd completion.
+  Completion is non-blocking: `queue.on_submitted_work_done` reports the
+  flight off the render path and the lease returns on a later turn.
 - **CPU direct write.** `nsh-render-cpu` writes `TargetHandle::CpuPixels`
   straight into the mapped slot at `padded_bytes_per_row` (`Bgra8` swaps red
   and blue in place), so a CPU source pays no upload and no intermediate
@@ -515,15 +526,21 @@ them.
 `Frame` is one variant per native presenter target: an opaque Apple
 `SharedSurface` valid for the present call, a Windows `SharedFrame`
 carrying the pool, slot and produced-fence value, or on Linux `Frame::DmaBuf`
-(a validated `DmaBufFrame` of DMA-BUF plane descriptors/modifier/format) or
-its portable `Frame::Readback` path (shown through `GdkMemoryTexture`, with
-`presentMode` reported as `Readback` or `Upload`). The wgpu backend on Linux
-produces `Frame::DmaBuf` by exporting a linear-tiling Vulkan image through
-`VK_EXT_external_memory_dma_buf`/`VK_KHR_external_memory_fd` wrapped back with
-`wgpu-hal`, and falls back to its CPU-readback pool when the device cannot
-export; the Linux presenter imports a `Frame::DmaBuf` as a
-`GdkDmabufTexture` when the GSK renderer and display formats support it
-(`presentMode` `DmaBuf`, `readbackBytes` 0). The CPU-pixel
+(a validated `DmaBufFrame` of DMA-BUF plane descriptors/modifier/format and
+an optional sync fd) or its portable `Frame::Readback` path (shown through
+`GdkMemoryTexture`, with `presentMode` reported as `Readback` or `Upload`).
+The wgpu backend on Linux produces `Frame::DmaBuf` by exporting a Vulkan image
+through `VK_EXT_external_memory_dma_buf`/`VK_KHR_external_memory_fd` wrapped
+back with `wgpu-hal` (a display-advertised tiled modifier when the device
+supports `VK_EXT_image_drm_format_modifier` and the display advertises one,
+else linear), attaches an explicit `SYNC_FD` from an external signal
+semaphore when `VK_KHR_external_semaphore_fd` is available, and falls back to
+its CPU-readback pool when the device cannot export. The Linux presenter
+imports a `Frame::DmaBuf` as a `GdkDmabufTexture` when the GSK renderer and
+display formats support it (`presentMode` `DmaBuf`, `readbackBytes` 0),
+attaching the frame's sync fd to each plane with
+`DMA_BUF_IOCTL_IMPORT_SYNC_FILE` (or polling it with a bounded timeout when
+the ioctl is unavailable). The CPU-pixel
 variant (`Readback`) exists on the web, on Linux, and under the
 `readback-frames` feature (tests and the software backend); Apple and Windows
 production builds drop it unless that test feature is enabled, and a GPU
@@ -641,15 +658,21 @@ Linux it exports a linear image through `VK_EXT_external_memory_dma_buf` /
 release/present hooks of `FrameOutlet::deliver_with_hooks` to keep the
 confirmed slot protected while a frame is in flight. When the host attaches a
 Stage 2 pool it instead imports the host's target: `IOSurface` on macOS
-(`VK_EXT_metal_objects`, reporting `TargetSync::Ready`) or shared D3D12
+(`VK_EXT_metal_objects`, reporting `TargetSync::Ready`), shared D3D12
 texture plus a timeline semaphore imported from the host's produced fence on
-Windows (reporting `TargetCompletion::fence`), from a generation-keyed
+Windows (reporting `TargetCompletion::fence`), or on Linux
+`TargetHandle::DmaBuf` planes imported with `VK_KHR_external_memory_fd`
+(`DMA_BUF_EXT`) into an explicit DRM-modifier/linear Vulkan image with
+release/acquire barriers (reporting `TargetSync::SyncFd` when external signal
+semaphores are supported, else `TargetSync::Ready`), from a generation-keyed
 import cache. Those are the GPU shapes with no CPU copy.
 
-Deliberately not in version 1: explicit sync-fd handoff for Linux DMA-BUF
-frames (the `Frame::DmaBuf` contract, GTK import path, wgpu producer and
-`vulkan-source` Linux export have landed, while sync-fd handoff and Linux
-Stage 2 DMA-BUF targets remain future work), wide-gamut color spaces beyond
+Linux explicit sync-fd handoff (`Frame::DmaBuf` with sync fd, GTK import and
+wgpu producer), Linux Stage 2 DMA-BUF targets (`TargetHandle::DmaBuf`,
+`TargetSync::SyncFd`, `libgbm.so.1`/`/dev/udmabuf` pool, `HostTargets` import)
+and `vulkan-source` Linux DMA-BUF export/Stage 2 import have landed; real
+GPU Wayland/X11 compositor validation remains the final hardware-only check
+beyond headless Xvfb + lavapipe CI. Deliberately not in version 1: wide-gamut color spaces beyond
 extended linear sRGB,
 and per-view capability renegotiation after attach. HDR
 (`Rgba16Float`, extended linear sRGB), MSAA, premultiplied alpha and
@@ -677,23 +700,39 @@ display advertises its fourcc/modifier (preferring the opaque fourcc for
 opaque frames); the duplicated descriptors and the delivery's slot hold stay
 alive in the texture's release callback until GTK finalizes the texture, the
 frame reports `DmaBuf` with `readbackBytes` 0, and capture downloads through
-`GdkTextureDownloader` in explicit `R8g8b8a8`/`R8g8b8x8`. A rejected import
-reports a capability error once, leaves the previous frame displayed and
-tells the source view to fall back to CPU readback; a wgpu worker rebuilds
-its pool on the readback plan. A driven source is ticked from the widget's
-frame clock while mapped and visible; a clean source (`needs_tick() ==
-false`) stops that callback and a wake listener schedules an idle callback
-to re-arm it. GTK event controllers forward pointer, scroll, key, focus,
-text/IME, pen pressure/tilt, pinch/rotate and multi-touch input; mouse button
-chords and pen/touch edge cases are read from a legacy controller, key
-presses reach the portable `Key` path before the `IMMulticontext` filter, and
-printable keys commit text only when the IM context did not consume them.
-The Linux wgpu target pool prefers a Vulkan-exported linear DMA-BUF
-(`Frame::DmaBuf`, `readbackBytes` 0) when the device supports external memory
-export, and otherwise uses the portable CPU-readback pool (with
-`readbackBytes` reporting the copy); sync-fd handoff and Stage 2 Linux
-DMA-BUF targets remain future work; `LinuxTargetPool` already provides the
-stage 2 `CpuPixels` backing for CPU sources.
+`GdkTextureDownloader` in explicit `R8g8b8a8`/`R8g8b8x8`. A frame's sync fd is
+attached to each plane with `DMA_BUF_IOCTL_IMPORT_SYNC_FILE`, falling back to
+polling the fd with a bounded timeout when the ioctl is unavailable. A
+rejected import or format reports a capability error once, leaves the previous
+frame displayed and negotiates an RGBA8/BGRA8 format fallback on the source
+before falling back to CPU readback; a wgpu worker rebuilds its pool on the
+readback plan. A driven source is ticked from the widget's frame clock while
+mapped and visible; a clean source (`needs_tick() == false`) stops that
+callback and a wake listener schedules an idle callback to re-arm it. GTK
+event controllers forward pointer, scroll, key, focus, text/IME, pen
+pressure/tilt, pinch/rotate and multi-touch input; mouse button chords and
+pen/touch edge cases are read from a legacy controller, key presses reach the
+portable `Key` path before the `IMMulticontext` filter, and printable keys
+commit text only when the IM context did not consume them. The Linux wgpu
+target pool prefers a Vulkan-exported DMA-BUF (`Frame::DmaBuf`,
+`readbackBytes` 0) when the device supports external memory export — using a
+display-advertised DRM modifier when `VK_EXT_image_drm_format_modifier` is
+available, else linear — and attaches an explicit sync fd when external
+semaphore export is supported; otherwise it uses the portable CPU-readback
+pool (`readbackBytes` reports the copy). `LinuxTargetPool` provides the stage 2
+backings: `CpuPixels` slots for CPU sources and `TargetHandle::DmaBuf` slots
+allocated through dynamically loaded `libgbm.so.1` on a DRM render node
+(display-advertised modifiers) or `/dev/udmabuf` (linear headless fallback),
+accepting `TargetSync::Ready` or `TargetSync::SyncFd`.
+
+The Linux CI job runs with a software adapter (lavapipe) opt-in: production
+defaults refuse CPU adapters, `WgpuOptions::allow_software_adapter` (or
+`NSH_RENDER_ALLOW_SOFTWARE=1` for a whole process) allows one for headless
+tests and diagnostics, and `scripts/smoke-linux.sh` enables it automatically
+for `dcc-demo` when the machine has no `/dev/dri/renderD*` node (other demos
+opt in with `SMOKE_ALLOW_SOFTWARE=1`). Real AMD/Intel/NVIDIA GPU Wayland/X11
+compositor validation remains the final hardware-only check beyond this
+headless CI.
 
 The web host keeps the same shape on one thread. Its presenter arms the
 `requestAnimationFrame` loop only while the page is visible, the element is
@@ -1052,18 +1091,31 @@ BGRA8/RGBA8 for SDR and `Rgba16Float` (8 bytes per texel) for HDR.
   presenter shows `Frame::Readback` through `GdkMemoryTexture` (`Readback` for
   a GPU source, `Upload` for a CPU source) and imports `Frame::DmaBuf` through
   `GdkDmabufTexture` (`DmaBuf`) after checking the GSK renderer and
-  `GdkDmabufFormats`. The CI Linux job installs the GTK 4 / graphics
-  development packages and runs the portable verification suite under
-  `xvfb-run -a`, including `nsh-render-linux`'s tests. The wgpu backend exports
-  linear DMA-BUF targets through Vulkan external memory and falls back to CPU
-  readback; sync-fd handoff and Stage 2 Linux DMA-BUF targets are future work,
-  while the stage 2 `CpuPixels` target pool has landed.
+  `GdkDmabufFormats`, attaching a frame's sync fd with
+  `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` (poll fallback) and negotiating an
+  RGBA8/BGRA8 format fallback before CPU readback. The CI Linux job installs
+  the GTK 4 / graphics development packages and runs the portable verification
+  suite under `xvfb-run -a`, including `nsh-render-linux`'s tests, then runs
+  the wgpu/Vulkan test suites under Xvfb with lavapipe and
+  `--test-threads=1`; `scripts/smoke-linux.sh` runs any of the four examples'
+  Linux host through the dev server with `NSH_RENDER_CAPTURE` (under
+  `xvfb-run -a` when no display is set), enabling
+  `NSH_RENDER_ALLOW_SOFTWARE=1` automatically for `dcc-demo` when no
+  `/dev/dri/renderD*` node exists (other demos opt in with
+  `SMOKE_ALLOW_SOFTWARE=1`). The wgpu backend exports DMA-BUF targets through
+  Vulkan external memory (display-advertised DRM modifiers with linear
+  fallback, explicit sync-fd when exportable) and falls back to CPU readback;
+  Stage 2 `LinuxTargetPool` provides both `CpuPixels` and `TargetHandle::DmaBuf`
+  slots (`libgbm.so.1` or `/dev/udmabuf`), imported by `HostTargets` and
+  `vulkan-source`. Real Linux GPU Wayland/X11 compositor validation remains
+  the final hardware-only check beyond headless Xvfb + lavapipe CI.
 - **Windows**: the host gives a component no visibility callback. One clock
   thread per device domain paces on `DwmFlush` and ticks while any viewport
   of the domain painted within the last 500 ms. Visibility is therefore a
   **domain-wide paint gate**, not per-view: a covered viewport of a painting
   domain can still receive ticks. Per-view visibility needs a host callback
-  and is future work.
+  and is future work; the copy-ready upstream patch specification is in
+  [upstream-nsh-windows.md](design/upstream-nsh-windows.md).
 - **Windows**: the wgpu backend's default is `wgpu::Backends::DX12`. The
   composition presenter opens shared textures through its D3D11/D2D device,
   and only a D3D12 texture can be shared with it, so the default never falls
@@ -1095,23 +1147,35 @@ and the no-features facade graph check). Every step logs under
 `scripts/verify.sh --quick` runs the host-only subset.
 
 The worker's stress and regression suites run with the workspace tests on a
-machine with a GPU adapter (macOS locally, Windows in CI):
+machine with a GPU adapter (macOS locally, Windows in CI, and Linux in CI
+under Xvfb with lavapipe):
 `crates/nsh-render-wgpu/src/worker/tests/{multi_viewport,resize_storm,loss_storm}.rs`
 cover four viewports on one domain with independent controls, destroying one
 while three continue, a domain-wide loss recovering every survivor, a
 resize/scale/pick storm, rapid loss exhaustion and the `stable_for` budget
-reset. `crates/nsh-render-wgpu/tests/bench_regression.rs` keeps 1,000 and
+reset. On Linux, `crates/nsh-render-wgpu/tests/linux_dmabuf_stress.rs` adds
+fast shared-domain tests for DMA-BUF format fallback with sibling isolation
+and retained-delivery resize/wraparound/device-loss recovery, plus an ignored
+3-viewport extended soak; `crates/nsh-render-linux/src/targets.rs` stresses
+concurrent `resize()` against acquire/submit/drop-without-submit across
+generations for CPU and DMA-BUF pools.
+`crates/nsh-render-wgpu/tests/bench_regression.rs` keeps 1,000 and
 10,000 built-in draws in one instanced call and under a per-draw CPU budget
 (the `wp1_throughput` suite proves the id pass and mesh cache behind it). The
-long soak is opt-in:
+long soaks are opt-in:
 
 ```sh
 cargo test -p nsh-render-wgpu --test soak -- --ignored
+cargo test -p nsh-render-wgpu --test linux_dmabuf_stress -- --ignored
 ```
 
-It sustains three viewports through periodic resize, pick, shared-cache churn
-and two device losses, asserting pool-slot, cache-byte and generation bounds.
-It is an opt-in local job, not part of the scheduled CI matrix.
+The Windows/macOS soak sustains three viewports through periodic resize,
+pick, shared-cache churn and two device losses, asserting pool-slot,
+cache-byte and generation bounds; the Linux soak sustains three viewports
+through 200 ticks of resizes, shared-cache churn, retained deliveries and
+periodic device losses. They are opt-in local jobs, not part of the scheduled
+CI matrix. CI instead runs the not-ignored `linux_dmabuf_stress` tests with
+the rest of the wgpu suite.
 
 On a Windows machine:
 
@@ -1137,6 +1201,20 @@ NSH_RENDER_FORCE_SETUP_FAILURE=2 nsh run -v examples/dcc-demo
 NSH_RENDER_FORCE_HIDDEN=180,destroy nsh run -v examples/dcc-demo
 NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo
 ```
+
+On Linux (a display, or `xvfb-run -a` when none is set):
+
+```sh
+scripts/smoke-linux.sh [dcc-demo|minimal-source|vello-source|vulkan-source]
+```
+
+`smoke-linux.sh` starts the dev server, launches the example's Linux host with
+`NSH_RENDER_CAPTURE`, waits for the PNG and stops both processes; it exits 2
+when the `nsh` CLI or a display/Xvfb is unavailable. On a machine without a
+GPU render node it sets `NSH_RENDER_ALLOW_SOFTWARE=1` for `dcc-demo`
+automatically; set `SMOKE_ALLOW_SOFTWARE=1` for the other demos. The headless
+CI path uses Xvfb + lavapipe and does not replace validating DMA-BUF import and
+explicit sync-fd against a real AMD/Intel/NVIDIA Wayland or X11 compositor.
 
 The web host is verified two ways: `scripts/verify.sh` compiles
 `nsh-render-web` with `--no-default-features` on wasm32 — the presenter

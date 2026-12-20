@@ -721,6 +721,10 @@ mod stage2_linux {
         if mapped == libc::MAP_FAILED {
             return None;
         }
+        super::dmabuf_sync(
+            fd.as_raw_fd(),
+            super::DMA_BUF_SYNC_START | super::DMA_BUF_SYNC_READ,
+        );
         // SAFETY: `mmap` returned a readable mapping of `length` bytes.
         let bytes = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), length) };
         let mut pixels = vec![0_u8; width * height * 4];
@@ -728,6 +732,10 @@ mod stage2_linux {
             pixels[y * width * 4..(y + 1) * width * 4]
                 .copy_from_slice(&bytes[y * stride..y * stride + width * 4]);
         }
+        super::dmabuf_sync(
+            fd.as_raw_fd(),
+            super::DMA_BUF_SYNC_END | super::DMA_BUF_SYNC_READ,
+        );
         // SAFETY: unmaps the mapping created above.
         assert_eq!(unsafe { libc::munmap(mapped, length) }, 0);
         Some(pixels)
@@ -776,26 +784,59 @@ mod stage2_linux {
             }
         };
 
-        let mut target = targets.acquire().expect("a slot in generation 1");
-        let slot = target.slot_index();
-        let generation = target.pool_generation();
-        assert_eq!(generation, 1);
-        let completion = renderer
-            .render_host_target(&mut target, std::f32::consts::FRAC_PI_6)
-            .expect("one host frame");
-        assert_eq!(completion.source_generation, 1);
-        assert!(
-            matches!(&completion.sync, TargetSync::Ready | TargetSync::SyncFd(_)),
-            "a Linux host target reports ready or an explicit sync fd"
-        );
-        let had_sync_fd = matches!(&completion.sync, TargetSync::SyncFd(_));
-        target.submit(completion).expect("submitted");
+        let mut first_slot = None;
+        let mut first_had_sync_fd = false;
+        for frame_index in 0..3 {
+            let mut target = targets.acquire().expect("a slot in generation 1");
+            let slot = target.slot_index();
+            let generation = target.pool_generation();
+            assert_eq!(generation, 1);
+            let angle = std::f32::consts::FRAC_PI_6 + frame_index as f32 * 0.2;
+            let completion = match renderer.render_host_target(&mut target, angle) {
+                Ok(completion) => completion,
+                Err(error) => {
+                    if frame_index == 0 {
+                        println!(
+                            "skipped: the Vulkan driver rejected the /dev/udmabuf host target \
+                             ({error})"
+                        );
+                        return;
+                    }
+                    panic!("follow-up host target frame failed: {error}");
+                }
+            };
+            assert_eq!(completion.source_generation, 1);
+            assert!(
+                matches!(&completion.sync, TargetSync::Ready | TargetSync::SyncFd(_)),
+                "a Linux host target reports ready or an explicit sync fd"
+            );
+            let had_sync_fd = matches!(&completion.sync, TargetSync::SyncFd(_));
+            if let TargetSync::SyncFd(fd) = &completion.sync {
+                assert!(
+                    super::poll_sync_fd(fd.as_raw_fd(), 5_000).expect("poll the sync fd"),
+                    "the host target sync fd timed out"
+                );
+            }
+            target.submit(completion).expect("submitted");
+            if frame_index == 0 {
+                first_slot = Some(slot);
+                first_had_sync_fd = had_sync_fd;
+            }
+        }
         {
             let submissions = pool.inner.submissions.lock().expect("submissions");
-            assert_eq!(submissions.len(), 1);
+            assert!(
+                submissions.len() >= 3,
+                "three generation-1 frames were submitted: {submissions:?}"
+            );
             assert_eq!(submissions[0].0, 1);
-            assert_eq!(submissions[0].1, had_sync_fd);
+            assert_eq!(submissions[0].1, first_had_sync_fd);
+            for &(source_generation, _) in &submissions[..3] {
+                assert_eq!(source_generation, 1);
+            }
         }
+        let generation = 1;
+        let slot = first_slot.expect("the first frame's slot");
         let (fd, stride) = pool.slot_fd(generation, slot).expect("the slot fd");
         let Some(pixels) = mapped_slot_pixels(&fd, first, stride) else {
             println!("skipped: the udmabuf target is not CPU-mappable");
@@ -815,6 +856,12 @@ mod stage2_linux {
             .render_host_target(&mut target, std::f32::consts::FRAC_PI_3)
             .expect("one resized host frame");
         assert_eq!(completion.source_generation, 1);
+        if let TargetSync::SyncFd(fd) = &completion.sync {
+            assert!(
+                super::poll_sync_fd(fd.as_raw_fd(), 5_000).expect("poll the resized sync fd"),
+                "the resized host target sync fd timed out"
+            );
+        }
         target.submit(completion).expect("submitted");
         let (fd, stride) = pool.slot_fd(generation, slot).expect("the new slot fd");
         let Some(pixels) = mapped_slot_pixels(&fd, second, stride) else {
@@ -1368,7 +1415,16 @@ fn dmabuf_pixels(frame: &nsh_render::Frame) -> Option<Vec<u8>> {
     let nsh_render::Frame::DmaBuf(frame) = frame else {
         panic!("expected a DMA-BUF frame");
     };
-    assert_eq!(frame.format(), nsh_render::FrameFormat::Rgba8);
+    assert!(matches!(
+        frame.format(),
+        nsh_render::FrameFormat::Rgba8 | nsh_render::FrameFormat::Bgra8
+    ));
+    if let Some(sync_fd) = frame.sync_fd() {
+        assert!(
+            poll_sync_fd(sync_fd.as_raw_fd(), 5_000).expect("poll the frame's sync fd"),
+            "the frame's explicit sync fd timed out"
+        );
+    }
     let plane = &frame.planes()[0];
     let size = frame.size();
     let width = size.width as usize;
@@ -1451,6 +1507,58 @@ fn dmabuf_sync(fd: std::os::fd::RawFd, flags: u64) {
     }
 }
 
+/// Polls `sync_fd` for readability (`POLLIN`), retrying on `EINTR` against
+/// one deadline. Returns `Ok(true)` when signalled and `Ok(false)` on
+/// timeout.
+#[cfg(target_os = "linux")]
+fn poll_sync_fd(fd: std::os::fd::RawFd, timeout_ms: i32) -> std::io::Result<bool> {
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(u64::try_from(timeout_ms.max(0)).unwrap_or(0));
+    let mut pollfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let now = std::time::Instant::now();
+        let remaining = if now >= deadline {
+            0
+        } else {
+            i32::try_from(deadline.saturating_duration_since(now).as_millis().max(1))
+                .unwrap_or(i32::MAX)
+        };
+        pollfd.revents = 0;
+        // SAFETY: `pollfd` is a valid one-element poll array.
+        let result = unsafe { libc::poll(&mut pollfd, 1, remaining) };
+        if result > 0 {
+            if pollfd.revents & libc::POLLNVAL != 0 {
+                return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+            }
+            if pollfd.revents & libc::POLLERR != 0 {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
+            if pollfd.revents & libc::POLLIN != 0 {
+                return Ok(true);
+            }
+            if remaining == 0 {
+                return Ok(false);
+            }
+            continue;
+        }
+        if result == 0 {
+            return Ok(false);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            continue;
+        }
+        return Err(error);
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_dmabuf_frame_is_exported_linear_and_holds_the_triangle() {
@@ -1479,7 +1587,10 @@ fn a_dmabuf_frame_is_exported_linear_and_holds_the_triangle() {
             panic!("the handoff carries a DMA-BUF frame");
         };
         assert_eq!(dmabuf.modifier(), 0, "the exported plane is DRM linear");
-        assert_eq!(dmabuf.format(), nsh_render::FrameFormat::Rgba8);
+        assert!(matches!(
+            dmabuf.format(),
+            nsh_render::FrameFormat::Rgba8 | nsh_render::FrameFormat::Bgra8
+        ));
 
         let pixels = if index == frame_count - 1 {
             checked_wrapped = true;

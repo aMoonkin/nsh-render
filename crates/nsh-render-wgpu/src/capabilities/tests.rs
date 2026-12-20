@@ -176,8 +176,8 @@ fn a_preferred_bgra_sdr_format_resolves_with_bgra_msaa_support() {
     assert_eq!(capabilities.format, wgpu::TextureFormat::Bgra8Unorm);
     assert_eq!(capabilities.sample_count, 4);
 
-    // A device whose BGRA8 format cannot resolve MSAA falls back to the
-    // platform SDR format and downgrades the sample count.
+    // A device whose BGRA8 format cannot resolve MSAA keeps BGRA8 and
+    // downgrades the sample count to one.
     let (capabilities, reasons) = resolve(
         TargetPreference {
             sample_count: 4,

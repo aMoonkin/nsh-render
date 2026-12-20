@@ -158,14 +158,13 @@ impl Drop for DeviceGeneration {
         if let Some(reaper) = &self.semaphore_reaper
             && reaper.has_pending()
         {
-            // An in-flight submission may still reference the semaphores:
-            // wait for the device to idle before destroying them.
-            // SAFETY: this only queries the live device backend.
-            if let Some(hal) = unsafe { self.cx.device.as_hal::<wgpu::hal::api::Vulkan>() } {
-                // SAFETY: waiting for our own submissions to finish on this
-                // generation's device before destroying their semaphores.
-                let _ = unsafe { hal.raw_device().device_wait_idle() };
-            }
+            // An in-flight submission may still reference the semaphores.
+            // Do not call vkDeviceWaitIdle: sibling workers share this
+            // VkDevice/VkQueue and may be submitting concurrently. Polling
+            // waits safely and fires on_submitted_work_done callbacks that
+            // release their semaphores; anything still held (for example
+            // after device loss) is destroyed below.
+            let _ = self.cx.device.poll(wgpu::PollType::wait_indefinitely());
             reaper.destroy_all();
         }
     }

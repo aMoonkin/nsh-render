@@ -13,8 +13,8 @@ use std::sync::{
 use nsh_platform_linux::gtk4::{gdk, glib, prelude::*};
 use nsh_render_component::CaptureRequest;
 use nsh_render_core::{
-    AlphaMode, EventSink, Frame, FrameDelivery, FrameFormat, PhysicalSize, PresentMode,
-    RenderError, RenderEvent, RenderStats, SourceView,
+    AlphaMode, EventSink, Frame, FrameDelivery, FrameFormat, MAX_TARGET_SLOTS, PhysicalSize,
+    PresentMode, RenderError, RenderEvent, RenderStats, SourceView,
     protocol::{CaptureCommand, capture_ready_json, events},
 };
 
@@ -50,6 +50,12 @@ pub(crate) struct PresenterCore {
     tried_bgra8: bool,
     /// A format fallback the source accepted, awaiting frames in that format.
     fallback_requested: Option<FrameFormat>,
+    /// Consecutive failures of the old format observed while a format
+    /// fallback is pending, before DMA-BUF is rejected outright.
+    fallback_failures: u32,
+    /// Called once when DMA-BUF presentation is finally rejected, so the
+    /// host can shut its DMA-BUF target pool down.
+    dmabuf_rejection_listener: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The one-shot `NSH_RENDER_CAPTURE` request, taken by its first frame.
     capture_env: Option<CaptureRequest>,
     /// `capture` commands waiting for the next presented frame.
@@ -76,6 +82,8 @@ impl PresenterCore {
             tried_rgba8: false,
             tried_bgra8: false,
             fallback_requested: None,
+            fallback_failures: 0,
+            dmabuf_rejection_listener: None,
             capture_env,
             captures: Vec::new(),
         }
@@ -85,6 +93,12 @@ impl PresenterCore {
     /// ask the source to fall back to CPU readback.
     pub(crate) fn set_source_view(&mut self, view: Arc<dyn SourceView>) {
         self.source_view = Some(view);
+    }
+
+    /// Registers a callback fired once when DMA-BUF presentation is finally
+    /// rejected, so the host can shut its DMA-BUF target pool down.
+    pub(crate) fn set_dmabuf_rejection_listener(&mut self, listener: Arc<dyn Fn() + Send + Sync>) {
+        self.dmabuf_rejection_listener = Some(listener);
     }
 
     pub(crate) fn request_capture(&mut self, command: CaptureCommand) {
@@ -125,6 +139,13 @@ impl PresenterCore {
         let mut capture_source = None;
         let is_dmabuf = matches!(delivery.frame, Frame::DmaBuf(_));
         if is_dmabuf {
+            if self.dmabuf_rejected {
+                // DMA-BUF is already rejected: drop the frame immediately
+                // instead of letting a stale sync fd block presentation.
+                self.present_skipped += 1;
+                drop(delivery);
+                return None;
+            }
             match capabilities::renderer_dmabuf_support(&self.widget) {
                 capabilities::RendererSupport::Unrealized => {
                     log::debug!(
@@ -152,6 +173,8 @@ impl PresenterCore {
                     };
                     match self.dmabuf_texture(delivery) {
                         Ok(texture) => {
+                            self.fallback_requested = None;
+                            self.fallback_failures = 0;
                             previous = self.widget.set_texture(texture);
                             presented = true;
                             capture_source = Some(CaptureSource::DmaBuf(alpha));
@@ -169,7 +192,6 @@ impl PresenterCore {
                                 serial,
                                 error,
                                 format,
-                                alpha,
                                 alternate_supported,
                             );
                         }
@@ -254,7 +276,6 @@ impl PresenterCore {
         serial: u64,
         error: RenderError,
         format: FrameFormat,
-        _alpha: AlphaMode,
         alternate_supported: bool,
     ) {
         log::warn!("nsh-render-linux: cannot present frame {serial}: {error}");
@@ -267,11 +288,27 @@ impl PresenterCore {
             FrameFormat::Bgra8 => self.tried_bgra8 = true,
             _ => {}
         }
-        if let Some(alternate) = alternate_dmabuf_format(format) {
-            if self.fallback_requested == Some(alternate) {
-                // A fallback is already in progress; wait for its frames.
+        if let Some(requested) = self.fallback_requested {
+            if format == requested {
+                // The requested alternate format also failed: both SDR
+                // formats are exhausted, so reject DMA-BUF.
+                self.fallback_requested = None;
+                self.fallback_failures = 0;
+                self.finalize_dmabuf_rejection(error);
                 return;
             }
+            // A frame of the old format failed while the source is switching
+            // to the alternate. Bound those consecutive failures: a source
+            // that never delivers the alternate must not wait forever.
+            self.fallback_failures = self.fallback_failures.saturating_add(1);
+            if self.fallback_failures > u32::try_from(MAX_TARGET_SLOTS).unwrap_or(u32::MAX) {
+                self.fallback_requested = None;
+                self.fallback_failures = 0;
+                self.finalize_dmabuf_rejection(error);
+            }
+            return;
+        }
+        if let Some(alternate) = alternate_dmabuf_format(format) {
             let alternate_tried = match alternate {
                 FrameFormat::Rgba8 => self.tried_rgba8,
                 FrameFormat::Bgra8 => self.tried_bgra8,
@@ -285,6 +322,7 @@ impl PresenterCore {
                     .is_some_and(|view| view.fallback_dmabuf_format(alternate))
             {
                 self.fallback_requested = Some(alternate);
+                self.fallback_failures = 0;
                 return;
             }
         }
@@ -296,9 +334,14 @@ impl PresenterCore {
             return;
         }
         self.dmabuf_rejected = true;
+        self.fallback_requested = None;
+        self.fallback_failures = 0;
         (self.events)(RenderEvent::Error(error));
         if let Some(view) = &self.source_view {
             view.dmabuf_unsupported();
+        }
+        if let Some(listener) = &self.dmabuf_rejection_listener {
+            listener();
         }
     }
 
@@ -587,25 +630,57 @@ fn attach_sync_file(plane_fds: &[RawFd], sync_fd: RawFd) -> bool {
     true
 }
 
-/// Polls `sync_fd` for readability, retrying on `EINTR`. Returns `Ok(true)`
-/// when signalled and `Ok(false)` on timeout.
+/// Polls `sync_fd` for readability, retrying on `EINTR` against one overall
+/// deadline. Returns `Ok(true)` when signalled and `Ok(false)` on timeout.
 fn poll_sync_fd(sync_fd: RawFd, timeout_ms: i32) -> std::io::Result<bool> {
+    let deadline = (timeout_ms >= 0).then(|| {
+        std::time::Instant::now()
+            + std::time::Duration::from_millis(u64::try_from(timeout_ms).unwrap_or(0))
+    });
     let mut pollfd = libc::pollfd {
         fd: sync_fd,
         events: libc::POLLIN,
         revents: 0,
     };
     loop {
+        let remaining = match deadline {
+            Some(deadline) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    0
+                } else {
+                    let ms = deadline.saturating_duration_since(now).as_millis().max(1);
+                    i32::try_from(ms).unwrap_or(i32::MAX)
+                }
+            }
+            None => -1,
+        };
+        pollfd.revents = 0;
         // SAFETY: `pollfd` is a valid one-element poll array.
-        let result = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+        let result = unsafe { libc::poll(&mut pollfd, 1, remaining) };
         if result > 0 {
-            return Ok(true);
+            if pollfd.revents & libc::POLLNVAL != 0 {
+                return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+            }
+            if pollfd.revents & libc::POLLERR != 0 {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
+            if pollfd.revents & libc::POLLIN != 0 {
+                return Ok(true);
+            }
+            if remaining == 0 {
+                return Ok(false);
+            }
+            continue;
         }
         if result == 0 {
             return Ok(false);
         }
         let error = std::io::Error::last_os_error();
         if error.kind() == std::io::ErrorKind::Interrupted {
+            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                return Ok(false);
+            }
             continue;
         }
         return Err(error);
@@ -747,10 +822,16 @@ mod tests {
     /// available in this environment.
     fn udmabuf_frame(size: PhysicalSize, pixels: &[u8]) -> Result<Option<Frame>, String> {
         let stride = size.width.checked_mul(4).ok_or("too wide")?;
-        let len = (stride as usize)
-            .checked_mul(size.height as usize)
+        let len = usize::try_from(stride)
+            .map_err(|_| "stride does not fit usize".to_owned())?
+            .checked_mul(usize::try_from(size.height).map_err(|_| "height does not fit")?)
             .ok_or("too tall")?;
-        if pixels.len() != len || len % 4096 != 0 {
+        // SAFETY: a plain query of the process's page size.
+        let page_size = match usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }) {
+            Ok(size) if size > 0 => size,
+            _ => 4096,
+        };
+        if pixels.len() != len || len % page_size != 0 {
             return Err(format!("udmabuf needs page-sized storage for {len} bytes"));
         }
         let udmabuf = match std::fs::OpenOptions::new()
@@ -814,10 +895,14 @@ mod tests {
         // valid create request; it returns a new DMA-BUF descriptor.
         let dmabuf = unsafe { libc::ioctl(udmabuf.as_raw_fd(), UDMABUF_CREATE, &create) };
         if dmabuf < 0 {
-            return Err(format!(
-                "UDMABUF_CREATE: {}",
-                std::io::Error::last_os_error()
-            ));
+            let error = std::io::Error::last_os_error();
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EPERM | libc::EACCES | libc::ENODEV | libc::ENOSYS)
+            ) {
+                return Ok(None);
+            }
+            return Err(format!("UDMABUF_CREATE: {error}"));
         }
         // SAFETY: the ioctl returned a new descriptor owned here.
         let dmabuf = unsafe { OwnedFd::from_raw_fd(dmabuf) };
@@ -935,13 +1020,7 @@ mod tests {
             core.set_source_view(view.clone());
             let failure = || RenderError::unavailable("realized renderer rejected the format");
 
-            core.handle_dmabuf_format_failure(
-                1,
-                failure(),
-                FrameFormat::Rgba8,
-                AlphaMode::Opaque,
-                true,
-            );
+            core.handle_dmabuf_format_failure(1, failure(), FrameFormat::Rgba8, true);
             assert_eq!(
                 *view.fallbacks.lock().unwrap_or_else(|e| e.into_inner()),
                 vec![FrameFormat::Bgra8]
@@ -954,13 +1033,7 @@ mod tests {
 
             // Another frame of the same rejected format while the fallback
             // is pending neither re-asks nor rejects DMA-BUF.
-            core.handle_dmabuf_format_failure(
-                2,
-                failure(),
-                FrameFormat::Rgba8,
-                AlphaMode::Opaque,
-                true,
-            );
+            core.handle_dmabuf_format_failure(2, failure(), FrameFormat::Rgba8, true);
             assert_eq!(
                 *view.fallbacks.lock().unwrap_or_else(|e| e.into_inner()),
                 vec![FrameFormat::Bgra8]
@@ -972,13 +1045,7 @@ mod tests {
 
             // The alternate format also fails: both formats are tried, so
             // the source is finally told DMA-BUF is unsupported.
-            core.handle_dmabuf_format_failure(
-                3,
-                failure(),
-                FrameFormat::Bgra8,
-                AlphaMode::Opaque,
-                true,
-            );
+            core.handle_dmabuf_format_failure(3, failure(), FrameFormat::Bgra8, true);
             assert_eq!(
                 *view.fallbacks.lock().unwrap_or_else(|e| e.into_inner()),
                 vec![FrameFormat::Bgra8]
@@ -1027,7 +1094,6 @@ mod tests {
                 1,
                 RenderError::unavailable("rejected"),
                 FrameFormat::Rgba8,
-                AlphaMode::Opaque,
                 true,
             );
             assert_eq!(

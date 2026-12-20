@@ -126,7 +126,10 @@ pub(super) fn create_device(
 #[cfg(target_os = "linux")]
 fn linux_extra_extensions(hal: &wgpu::hal::vulkan::Adapter) -> Vec<&'static std::ffi::CStr> {
     let caps = hal.physical_device_capabilities();
-    let api_version = caps.properties().api_version;
+    let api_version = caps
+        .properties()
+        .api_version
+        .min(hal.shared_instance().instance_api_version());
     let mut extra: Vec<&'static std::ffi::CStr> = Vec::new();
     if api_version < ash::vk::API_VERSION_1_1 {
         return extra;
@@ -142,11 +145,10 @@ fn linux_extra_extensions(hal: &wgpu::hal::vulkan::Adapter) -> Vec<&'static std:
         if api_version >= ash::vk::API_VERSION_1_2 {
             extra.push(modifier);
         } else {
-            let deps = [
-                ash::khr::image_format_list::NAME,
-                ash::khr::sampler_ycbcr_conversion::NAME,
-                ash::khr::bind_memory2::NAME,
-            ];
+            // Vulkan 1.1 already includes VK_KHR_bind_memory2 and
+            // VK_KHR_sampler_ycbcr_conversion; only
+            // VK_KHR_image_format_list is not core until 1.2.
+            let deps = [ash::khr::image_format_list::NAME];
             if deps.iter().all(|dep| caps.supports_extension(dep)) {
                 for dep in deps {
                     extra.push(dep);
@@ -161,11 +163,28 @@ fn linux_extra_extensions(hal: &wgpu::hal::vulkan::Adapter) -> Vec<&'static std:
 /// Opens the adapter through `wgpu-hal` with the optional Linux extensions
 /// enabled, returning `None` on any non-Vulkan backend or failure so the
 /// caller falls back to the default `request_device`.
+///
+/// The direct HAL path bypasses `wgpu-core`'s feature/limit validation, so
+/// this pre-checks the same conditions and returns `None` when they fail,
+/// letting `adapter.request_device(&desc)` report the standard error.
 #[cfg(target_os = "linux")]
 fn open_linux_vulkan_device(
     adapter: &wgpu::Adapter,
     desc: &wgpu::DeviceDescriptor<'_>,
 ) -> Option<(wgpu::Device, wgpu::Queue)> {
+    if !adapter.features().contains(desc.required_features) {
+        return None;
+    }
+    if desc
+        .required_features
+        .intersects(wgpu::Features::all_experimental_mask())
+        && !desc.experimental_features.is_enabled()
+    {
+        return None;
+    }
+    if !desc.required_limits.check_limits(&adapter.limits()) {
+        return None;
+    }
     // SAFETY: the HAL guard is held until the device has been created from
     // the adapter; it only inspects the actual backend type.
     let guard = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }?;

@@ -21,8 +21,9 @@ use nsh_render_component::{
     forward_event, gated_frame_sink,
 };
 use nsh_render_core::{
-    AttachedView, FrameClock, FrameDelivery, FrameKinds, FrameOutlet, MIN_TARGET_SLOTS,
-    PhysicalSize, PresentMode, RenderEvent, RenderUpdate, Renderer, Targets, ViewBinding,
+    AttachedView, FrameClock, FrameDelivery, FrameFormat, FrameKinds, FrameOutlet,
+    MIN_TARGET_SLOTS, PhysicalSize, PresentMode, RenderEvent, RenderUpdate, Renderer, Targets,
+    ViewBinding,
     protocol::{CaptureCommand, commands},
 };
 use serde_json::Value as JsonValue;
@@ -118,8 +119,15 @@ impl<S: Renderer> Shared<S> {
         self.last_resize = Some(key);
         // Rebuild the host-owned pool before the source hears the new size,
         // so its next acquire reports the new extent.
-        if let Some(targets) = &self.targets {
-            targets.resize(physical);
+        if let Some(targets) = &self.targets
+            && let Err(error) = targets.resize(physical)
+        {
+            self.core.borrow().report(RenderEvent::Error(error));
+            let dmabuf = targets.is_dmabuf();
+            targets.shutdown();
+            if dmabuf {
+                self.attached.view.dmabuf_unsupported();
+            }
         }
         self.attached.view.set_scale_factor(effective);
         self.attached.view.resize(physical);
@@ -286,7 +294,7 @@ impl<S: Renderer> LinuxHost<S> {
     ) -> Self {
         let widget = RenderWidget::new();
         let capabilities = source.capabilities();
-        let hint = source.target_hint();
+        let raw_hint = source.target_hint();
         let alive = Arc::new(AtomicBool::new(true));
         let event_sink = forward_event(emit);
         let reporter = source.reports_frame_stats();
@@ -294,21 +302,35 @@ impl<S: Renderer> LinuxHost<S> {
         // A CPU source's pixels are presented in the alpha its host-owned
         // pool grants; other frames follow the source declaration.
         let alpha = if uses_target_pool {
-            hint.alpha
+            raw_hint.alpha
         } else {
             capabilities.alpha
         };
+        let hint = raw_hint.with_alpha(alpha);
         // Hint the source before attach: the display's preferred format and
         // modifier list let a zero-copy source render something GTK can
         // import without a format negotiation round-trip.
         let display = widget.display();
-        let dmabuf_format = capabilities::preferred_dmabuf_format(&display, alpha);
+        let offers_dmabuf = capabilities.kinds.contains(FrameKinds::DMA_BUF);
+        let dmabuf_format = offers_dmabuf
+            .then(|| capabilities::preferred_dmabuf_format(&display, alpha))
+            .flatten();
         let dmabuf_modifiers = dmabuf_format
             .map(|format| capabilities::supported_dmabuf_modifiers(&display, format, alpha))
             .unwrap_or_default();
-        if let Some(format) = dmabuf_format {
-            source.prefer_target_format(format);
-            source.prefer_dmabuf_modifiers(format, &dmabuf_modifiers);
+        if offers_dmabuf {
+            // Both SDR formats get their own display modifier list so a late
+            // RGBA8 <-> BGRA8 fallback keeps the display's modifiers.
+            for format in [FrameFormat::Rgba8, FrameFormat::Bgra8] {
+                if capabilities::display_supports_dmabuf_format(&display, format, alpha) {
+                    let modifiers =
+                        capabilities::supported_dmabuf_modifiers(&display, format, alpha);
+                    source.prefer_dmabuf_modifiers(format, &modifiers);
+                }
+            }
+            if let Some(format) = dmabuf_format {
+                source.prefer_target_format(format);
+            }
         }
         let core = Rc::new(RefCell::new(PresenterCore::new(
             widget.clone(),
@@ -340,21 +362,37 @@ impl<S: Renderer> LinuxHost<S> {
         // A CPU source (its portable readback declaration and no worker
         // statistics of its own) renders straight into the host's CPU-pixel
         // slots. A GPU source that offers DMA-BUF renders into host-owned
-        // DMA-BUF slots when the display advertises a format and an allocator
-        // is available; otherwise it stays on stage 1 (its own pool).
-        let targets = if capabilities.kinds.contains(FrameKinds::DMA_BUF) {
-            dmabuf_format.and_then(|format| {
-                LinuxTargetPool::try_new_dmabuf(
-                    hint,
-                    format,
-                    &dmabuf_modifiers,
-                    outlet.clone(),
-                    alive.clone(),
-                )
+        // DMA-BUF slots when the display advertises a supported format and an
+        // allocator is available; otherwise it stays on stage 1 (its own
+        // pool).
+        let targets = if offers_dmabuf {
+            capabilities::fourcc_for_format(hint.format).and_then(|_| {
+                dmabuf_format.and_then(|format| {
+                    let fourcc = capabilities::preferred_fourcc_for_format(&display, format, alpha)
+                        .unwrap_or(capabilities::fourcc_for_format(format)?);
+                    LinuxTargetPool::try_new_dmabuf(
+                        hint,
+                        format,
+                        alpha,
+                        fourcc,
+                        &dmabuf_modifiers,
+                        outlet.clone(),
+                        alive.clone(),
+                    )
+                })
             })
+        } else if uses_target_pool {
+            Some(LinuxTargetPool::new(hint, outlet.clone(), alive.clone()))
         } else {
-            uses_target_pool.then(|| LinuxTargetPool::new(hint, outlet.clone(), alive.clone()))
+            None
         };
+        if let Some(pool) = &targets
+            && pool.is_dmabuf()
+        {
+            let pool = pool.clone();
+            core.borrow_mut()
+                .set_dmabuf_rejection_listener(Arc::new(move || pool.shutdown()));
+        }
         let binding_targets: Option<Arc<dyn Targets>> = targets
             .clone()
             .map(|pool| Arc::new(pool) as Arc<dyn Targets>);

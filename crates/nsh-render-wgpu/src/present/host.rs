@@ -50,7 +50,7 @@ use ash::vk;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 #[cfg(target_os = "linux")]
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crossbeam_channel::{Receiver, Sender};
 use nsh_render_core::{AcquiredTarget, PhysicalSize, PresentMode, TargetDescription, Targets};
@@ -194,6 +194,11 @@ pub(crate) struct HostTargets {
     completed_tx: Sender<HostCompletion>,
     /// The completions the worker drains each turn.
     completed: Receiver<HostCompletion>,
+    /// Linux: Stage 2 sync-fd submissions whose `on_submitted_work_done`
+    /// callback still owns the host textures and exported semaphore. Counted
+    /// as in-flight so the worker keeps polling until that callback runs.
+    #[cfg(target_os = "linux")]
+    pending_sync: Arc<AtomicUsize>,
 }
 
 impl HostTargets {
@@ -214,6 +219,8 @@ impl HostTargets {
             next_flight_id: 1,
             completed_tx,
             completed,
+            #[cfg(target_os = "linux")]
+            pending_sync: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -236,6 +243,10 @@ impl HostTargets {
         let present_mode = PresentMode::DmaBuf;
         #[cfg(not(any(target_vendor = "apple", target_os = "windows", target_os = "linux")))]
         let present_mode = PresentMode::Readback;
+        #[cfg(target_os = "linux")]
+        let pending_sync = self.pending_sync.load(Ordering::Acquire);
+        #[cfg(not(target_os = "linux"))]
+        let pending_sync = 0;
         PresenterFacts {
             present_mode,
             zero_copy: cfg!(any(
@@ -247,13 +258,27 @@ impl HostTargets {
             target: description.size,
             target_bytes: description.bytes_per_target(),
             pool_slots: u32::try_from(description.slot_count).unwrap_or(u32::MAX),
-            pool_in_flight: u32::try_from(self.in_flight.len()).unwrap_or(u32::MAX),
+            pool_in_flight: u32::try_from(self.in_flight.len() + pending_sync).unwrap_or(u32::MAX),
         }
     }
 
     /// Whether a submitted host frame is still in flight.
     pub(crate) fn any_in_flight(&self) -> bool {
-        !self.in_flight.is_empty()
+        #[cfg(target_os = "linux")]
+        {
+            !self.in_flight.is_empty() || self.pending_sync.load(Ordering::Acquire) > 0
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            !self.in_flight.is_empty()
+        }
+    }
+
+    /// The shared counter of Linux sync-fd submissions whose completion
+    /// callback still owns keepalive resources.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pending_sync(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.pending_sync)
     }
 
     /// Acquires a host target and returns its imported attachment.
@@ -408,6 +433,10 @@ impl HostTargets {
             self.imports.clear();
         }
         let size = target.size();
+        if size.is_empty() {
+            drop(target);
+            return AcquireOutcome::Empty;
+        }
         let Some(format) = texture_format(description.format) else {
             drop(target);
             return AcquireOutcome::Unsupported;
@@ -761,6 +790,10 @@ fn import_dmabuf_target(
     // SAFETY: the HAL guard lives while the image and texture are created on
     // this Vulkan device.
     let hal = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }?;
+    if !crate::present::dmabuf::dma_buf_supported(&hal) {
+        log::debug!("nsh-render-wgpu: the Vulkan device cannot import DMA-BUF external memory");
+        return None;
+    }
     let (first_fd, plane_layouts, modifier, plane_count) = {
         let handle = target.handle();
         let TargetHandle::DmaBuf {
@@ -775,15 +808,41 @@ fn import_dmabuf_target(
             return None;
         }
         let mut layouts = Vec::with_capacity(plane_count);
-        let mut first_fd = None;
+        let mut first_plane = None;
+        let mut first_stat = None;
         for (index, slot) in planes.iter().take(plane_count).enumerate() {
             let plane = (*slot)?;
             if index == 0 {
-                first_fd = Some(plane.fd);
+                let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+                // SAFETY: `plane.fd` is a live descriptor and `stat` is a
+                // valid output buffer for fstat.
+                if unsafe { libc::fstat(plane.fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+                    return None;
+                }
+                // SAFETY: fstat succeeded, so `stat` is initialised.
+                first_stat = Some(unsafe { stat.assume_init() });
+                first_plane = Some(plane.fd);
+            } else if plane_count > 1 {
+                let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+                // SAFETY: `plane.fd` is a live descriptor and `stat` is a
+                // valid output buffer for fstat.
+                if unsafe { libc::fstat(plane.fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+                    return None;
+                }
+                // SAFETY: fstat succeeded, so `stat` is initialised.
+                let stat = unsafe { stat.assume_init() };
+                let first = first_stat.as_ref()?;
+                if stat.st_dev != first.st_dev || stat.st_ino != first.st_ino {
+                    log::debug!(
+                        "nsh-render-wgpu: host target plane {index} is a disjoint DMA-BUF; \
+                         disjoint multi-plane imports are not supported"
+                    );
+                    return None;
+                }
             }
             layouts.push((plane.offset, plane.stride));
         }
-        (first_fd?, layouts, modifier, plane_count)
+        (first_plane?, layouts, modifier, plane_count)
     };
     let owned_fd = first_fd.try_clone_to_owned().ok()?;
     let vk_format = match format {
@@ -799,14 +858,28 @@ fn import_dmabuf_target(
         height: size.height,
         depth: 1,
     };
-    let modifier_enabled = modifier != 0
-        && hal
-            .enabled_device_extensions()
-            .contains(&ash::ext::image_drm_format_modifier::NAME);
+    let modifier_enabled = hal
+        .enabled_device_extensions()
+        .contains(&ash::ext::image_drm_format_modifier::NAME);
     if modifier != 0 && !modifier_enabled {
         log::debug!(
             "nsh-render-wgpu: host target modifier {modifier:#x} cannot be imported without \
              VK_EXT_image_drm_format_modifier"
+        );
+        return None;
+    }
+    if !crate::present::dmabuf::import_format_supported(
+        instance,
+        physical_device,
+        vk_format,
+        modifier,
+        plane_count,
+        extent,
+        modifier_enabled,
+    ) {
+        log::debug!(
+            "nsh-render-wgpu: the Vulkan device cannot import format {vk_format:?} with modifier \
+             {modifier:#x} and {plane_count} plane(s)"
         );
         return None;
     }
@@ -818,7 +891,6 @@ fn import_dmabuf_target(
             .map(|&(offset, stride)| {
                 vk::SubresourceLayout::default()
                     .offset(u64::from(offset))
-                    .size(u64::from(stride).saturating_mul(u64::from(size.height)))
                     .row_pitch(u64::from(stride))
             })
             .collect();
@@ -848,6 +920,9 @@ fn import_dmabuf_target(
             }
         }
     } else {
+        if plane_count != 1 {
+            return None;
+        }
         let mut external = vk::ExternalMemoryImageCreateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
         let info = vk::ImageCreateInfo::default()
@@ -894,7 +969,6 @@ fn import_dmabuf_target(
         }
         image
     };
-    let _ = plane_count;
     let requirements = unsafe { raw_device.get_image_memory_requirements(image) };
     let external_memory_fd = ash::khr::external_memory_fd::Device::new(instance, raw_device);
     let mut fd_properties = vk::MemoryFdPropertiesKHR::default();

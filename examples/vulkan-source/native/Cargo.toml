@@ -31,8 +31,8 @@ ash = { workspace = true }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFDictionary", "CFNumber", "CFString"] }
 objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-core-foundation", "IOSurfaceRef", "IOSurfaceTypes", "libc"] }
 
-# Reading the exported DMA-BUF pixels back in the Linux headless test.
-[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Reading the exported DMA-BUF pixels and importing host DMA-BUF slots.
+[target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
 # The Windows stage 2 integration test builds a real D3D11 shared-texture and

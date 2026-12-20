@@ -276,7 +276,7 @@ impl fmt::Debug for TargetHandle<'_> {
                 .debug_struct("DmaBuf")
                 .field("plane_count", plane_count)
                 .field("modifier", modifier)
-                .finish(),
+                .finish_non_exhaustive(),
             #[cfg(target_vendor = "apple")]
             Self::IoSurface(surface) => f.debug_tuple("IoSurface").field(surface).finish(),
             #[cfg(target_os = "windows")]

@@ -600,6 +600,9 @@ pub struct VulkanRenderer {
     queue: vk::Queue,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     queue_family: u32,
+    /// Linux: whether `VK_EXT_queue_family_foreign` is enabled.
+    #[cfg(target_os = "linux")]
+    queue_family_foreign: bool,
     command_pool: vk::CommandPool,
     render_pass: vk::RenderPass,
     pipeline_layout: vk::PipelineLayout,
@@ -812,6 +815,8 @@ impl VulkanRenderer {
             device,
             queue,
             queue_family,
+            #[cfg(target_os = "linux")]
+            queue_family_foreign: enabled_extensions.queue_family_foreign,
             command_pool,
             render_pass,
             pipeline_layout,
@@ -913,6 +918,7 @@ impl VulkanRenderer {
             command_pool,
             vulkan_format,
             queue_family,
+            enabled_extensions.queue_family_foreign,
             image_drm_format_modifier,
             sync_fd_supported,
         )?;
@@ -926,6 +932,7 @@ impl VulkanRenderer {
             queue_family,
             false,
             false,
+            false,
         )?;
         cleanup.disarm();
 
@@ -936,6 +943,8 @@ impl VulkanRenderer {
             device,
             queue,
             queue_family,
+            #[cfg(target_os = "linux")]
+            queue_family_foreign: enabled_extensions.queue_family_foreign,
             command_pool,
             render_pass,
             pipeline_layout,
@@ -1017,6 +1026,13 @@ impl VulkanRenderer {
             modifier_flag,
             &modifier_list,
         )?;
+        #[cfg(target_os = "linux")]
+        let fence = match &self.target_mode {
+            TargetMode::Owned { fence, .. } => *fence,
+            TargetMode::Host(_) => unreachable!("a stage 2 renderer stays stage 2"),
+        };
+        #[cfg(target_os = "linux")]
+        let fence_pending = self.fence_pending;
         if let TargetMode::Owned {
             target: current,
             #[cfg(target_vendor = "apple")]
@@ -1028,6 +1044,17 @@ impl VulkanRenderer {
             // command buffer or image is in use.
             unsafe {
                 let _ = self.device.device_wait_idle();
+            }
+            #[cfg(target_os = "linux")]
+            if fence_pending {
+                // A fence signalled by the previous submission must be reset
+                // before it is passed to another vkQueueSubmit.
+                // SAFETY: the device is idle and the fence was signalled.
+                unsafe { self.device.reset_fences(&[fence]) }.map_err(RendererError::from)?;
+            }
+            // SAFETY: every submit for the old target was waited on, so no
+            // command buffer or image is in use.
+            unsafe {
                 destroy_target(&self.device, self.command_pool, current);
             }
             #[cfg(target_os = "linux")]
@@ -1456,11 +1483,20 @@ impl VulkanRenderer {
             // fence and report no explicit sync fd.
             // SAFETY: `fence` was signalled by the submission above.
             let waited = unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) };
+            if let Err(error) = waited {
+                // The wait failed: do not reset the fence or destroy the
+                // semaphore while the submission may still reference it.
+                // SAFETY: after waiting for idle (or on a lost device) no
+                // queued submission can still access the semaphore.
+                let _ = unsafe { self.device.device_wait_idle() };
+                // SAFETY: no queued work references the semaphore.
+                unsafe { self.device.destroy_semaphore(semaphore, None) };
+                return Err(RendererError::from(error));
+            }
             let reset = unsafe { self.device.reset_fences(&[fence]) };
             // SAFETY: after the fence wait the submission no longer uses
             // the semaphore.
             unsafe { self.device.destroy_semaphore(semaphore, None) };
-            waited.map_err(RendererError::from)?;
             reset.map_err(RendererError::from)?;
             return Ok(None);
         }
@@ -1546,7 +1582,13 @@ impl VulkanRenderer {
             |device, command| {
                 #[cfg(target_os = "linux")]
                 if acquire_external && let Some(image) = dmabuf_image {
-                    emit_dmabuf_acquire_barrier(device, command, image, self.queue_family);
+                    emit_dmabuf_acquire_barrier(
+                        device,
+                        command,
+                        image,
+                        self.queue_family,
+                        self.queue_family_foreign,
+                    );
                 }
                 #[cfg(not(target_os = "linux"))]
                 let _ = (device, command);
@@ -1612,7 +1654,13 @@ impl VulkanRenderer {
         } else {
             #[cfg(target_os = "linux")]
             if let Some(image) = dmabuf_image {
-                emit_dmabuf_release_barrier(&self.device, command, image, self.queue_family);
+                emit_dmabuf_release_barrier(
+                    &self.device,
+                    command,
+                    image,
+                    self.queue_family,
+                    self.queue_family_foreign,
+                );
             }
             // SAFETY: the command buffer is recording.
             unsafe {
@@ -3424,11 +3472,21 @@ fn graphics_format(
 /// Releases an exported DMA-BUF image from this device's queue family into
 /// the external consumer in `GENERAL` layout, flushing the render writes.
 #[cfg(target_os = "linux")]
+fn external_queue_family(queue_family_foreign: bool) -> u32 {
+    if queue_family_foreign {
+        vk::QUEUE_FAMILY_FOREIGN_EXT
+    } else {
+        vk::QUEUE_FAMILY_EXTERNAL
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn emit_dmabuf_release_barrier(
     device: &ash::Device,
     command: vk::CommandBuffer,
     image: vk::Image,
     queue_family: u32,
+    queue_family_foreign: bool,
 ) {
     let barrier = vk::ImageMemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
@@ -3436,7 +3494,7 @@ fn emit_dmabuf_release_barrier(
         .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
         .new_layout(vk::ImageLayout::GENERAL)
         .src_queue_family_index(queue_family)
-        .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+        .dst_queue_family_index(external_queue_family(queue_family_foreign))
         .image(image)
         .subresource_range(dmabuf_subresource_range());
     // SAFETY: `command` is recording and owns `image`'s previous render
@@ -3462,13 +3520,14 @@ fn emit_dmabuf_acquire_barrier(
     command: vk::CommandBuffer,
     image: vk::Image,
     queue_family: u32,
+    queue_family_foreign: bool,
 ) {
     let barrier = vk::ImageMemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::empty())
         .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
         .old_layout(vk::ImageLayout::GENERAL)
         .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-        .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+        .src_queue_family_index(external_queue_family(queue_family_foreign))
         .dst_queue_family_index(queue_family)
         .image(image)
         .subresource_range(dmabuf_subresource_range());
@@ -3611,6 +3670,8 @@ struct EnabledExtensions {
     #[cfg(target_os = "linux")]
     sync_fd: bool,
     #[cfg(target_os = "linux")]
+    queue_family_foreign: bool,
+    #[cfg(target_os = "linux")]
     image_drm_format_modifier: bool,
 }
 
@@ -3646,6 +3707,8 @@ fn collect_device_extensions(
     let mut enabled: Vec<*const std::ffi::c_char> = Vec::new();
     #[cfg(target_os = "linux")]
     let mut sync_fd = false;
+    #[cfg(target_os = "linux")]
+    let mut queue_family_foreign = false;
     #[cfg(target_os = "linux")]
     let mut image_drm_format_modifier = false;
     if has(ash::khr::portability_subset::NAME) {
@@ -3701,6 +3764,7 @@ fn collect_device_extensions(
         }
         if has(ash::ext::queue_family_foreign::NAME) {
             enabled.push(ash::ext::queue_family_foreign::NAME.as_ptr());
+            queue_family_foreign = true;
         }
         let modifier = ash::ext::image_drm_format_modifier::NAME;
         if has(modifier) {
@@ -3710,15 +3774,13 @@ fn collect_device_extensions(
             let mut dependencies_ok = true;
             let mut dependencies: Vec<&'static std::ffi::CStr> = Vec::new();
             if api_version < vk::API_VERSION_1_2 {
-                for dependency in [
-                    ash::khr::image_format_list::NAME,
-                    ash::khr::sampler_ycbcr_conversion::NAME,
-                    ash::khr::bind_memory2::NAME,
-                ] {
-                    if !has(dependency) {
-                        dependencies_ok = false;
-                        break;
-                    }
+                // Vulkan 1.1 already includes VK_KHR_bind_memory2 and
+                // VK_KHR_sampler_ycbcr_conversion; only
+                // VK_KHR_image_format_list is not core until 1.2.
+                let dependency = ash::khr::image_format_list::NAME;
+                if !has(dependency) {
+                    dependencies_ok = false;
+                } else {
                     dependencies.push(dependency);
                 }
             }
@@ -3741,6 +3803,8 @@ fn collect_device_extensions(
         names: enabled,
         #[cfg(target_os = "linux")]
         sync_fd,
+        #[cfg(target_os = "linux")]
+        queue_family_foreign,
         #[cfg(target_os = "linux")]
         image_drm_format_modifier,
     })
@@ -3901,7 +3965,9 @@ fn host_target_physical_device(
     if let Some(luid) = adapter_luid {
         for &device in &devices {
             if shared_adapter_luid(instance, device).is_ok_and(|device_luid| device_luid == luid) {
-                if supports_color_attachment(instance, device, format) {
+                if supports_color_attachment(instance, device, format)
+                    && graphics_queue_family(instance, device).is_ok()
+                {
                     return Ok(device);
                 }
                 return Err(RendererError(format!(
@@ -3919,9 +3985,25 @@ fn host_target_physical_device(
     #[cfg(not(target_os = "windows"))]
     let _ = adapter_luid;
     for device in devices {
-        if supports_color_attachment(instance, device, format) {
-            return Ok(device);
+        if !supports_color_attachment(instance, device, format) {
+            continue;
         }
+        if graphics_queue_family(instance, device).is_err() {
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if !has_linux_dmabuf_extensions(instance, device) {
+                continue;
+            }
+            // SAFETY: `device` belongs to `instance`.
+            let api_version =
+                unsafe { instance.get_physical_device_properties(device) }.api_version;
+            if api_version < vk::API_VERSION_1_1 {
+                continue;
+            }
+        }
+        return Ok(device);
     }
     Err(RendererError(format!(
         "no Vulkan device can use format {} as a colour attachment",

@@ -50,7 +50,10 @@ struct UdmabufCreate {
 fn page_size() -> usize {
     // SAFETY: a plain query of the process's page size.
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if size > 0 { size as usize } else { 4096 }
+    match usize::try_from(size) {
+        Ok(size) if size > 0 => size,
+        _ => 4096,
+    }
 }
 
 type GbmCreateDevice = unsafe extern "C" fn(RawFd) -> *mut c_void;
@@ -93,10 +96,10 @@ unsafe impl Sync for GbmApi {}
 
 impl GbmApi {
     fn load() -> Option<Self> {
-        let name = CString::new("libgbm.so.1").ok()?;
         // SAFETY: dlopen resolves the library for this process; the handle is
         // closed in `Drop`.
-        let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+        let handle =
+            unsafe { libc::dlopen(c"libgbm.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
         if handle.is_null() {
             log::debug!("nsh-render-linux: libgbm.so.1 is unavailable");
             return None;
@@ -148,21 +151,27 @@ impl Drop for GbmApi {
 ///
 /// `T` must be the exact function pointer type the symbol exports.
 unsafe fn symbol<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
+    const { assert!(std::mem::size_of::<T>() == std::mem::size_of::<*mut c_void>()) };
     // SAFETY: `handle` is a live dlopen handle and `name` is NUL-terminated.
     let pointer = unsafe { libc::dlsym(handle, name.as_ptr()) };
     if pointer.is_null() {
         return None;
     }
     // SAFETY: the caller guarantees `T` matches the symbol's function type;
-    // both a data pointer and a function pointer share this target's size.
+    // the const assertion above proves a function pointer fits in `pointer`.
     Some(unsafe { std::mem::transmute_copy(&pointer) })
 }
 
 /// A GBM device opened on one DRM render node.
 struct GbmAllocator {
-    api: GbmApi,
     /// The live `gbm_device *`; destroyed when the last reference drops.
     device: Mutex<Option<*mut c_void>>,
+    /// The DRM render-node descriptor passed to `gbm_create_device`.
+    /// `gbm_device_destroy` does not close it, so it is owned here and
+    /// declared between `device` and `api` to drop after the device is
+    /// destroyed and before `libgbm` is unloaded.
+    _drm_fd: OwnedFd,
+    api: GbmApi,
 }
 
 // SAFETY: access to the GBM device is serialised by the mutex and the BO
@@ -174,26 +183,27 @@ unsafe impl Sync for GbmAllocator {}
 impl GbmAllocator {
     fn try_new() -> Option<Arc<Self>> {
         let api = GbmApi::load()?;
-        for index in 0..8 {
+        for index in 128..136 {
             let path = CString::new(format!("/dev/dri/renderD{index}")).ok()?;
             // SAFETY: `path` is a valid C string; open returns a new fd or -1.
             let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
             if fd < 0 {
                 continue;
             }
-            // SAFETY: on success libgbm owns `fd` and closes it in
-            // gbm_device_destroy; on failure the fd stays ours.
-            let device = unsafe { (api.create_device)(fd) };
+            // SAFETY: `fd` is a new descriptor owned here; `gbm_create_device`
+            // borrows it and does not take ownership.
+            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            // SAFETY: `fd` is a live DRM render-node descriptor.
+            let device = unsafe { (api.create_device)(fd.as_raw_fd()) };
             if device.is_null() {
-                // SAFETY: gbm_create_device failed, so the fd remains owned
-                // by this function.
-                unsafe { libc::close(fd) };
+                // The closed `OwnedFd` closes the descriptor on drop.
                 continue;
             }
             log::debug!("nsh-render-linux: opened GBM device {path:?}");
             return Some(Arc::new(Self {
-                api,
                 device: Mutex::new(Some(device)),
+                _drm_fd: fd,
+                api,
             }));
         }
         log::debug!("nsh-render-linux: no DRM render node accepted a GBM device");
@@ -212,27 +222,33 @@ impl GbmAllocator {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let device = (*guard)?;
+        let valid_modifiers: Vec<u64> = modifiers
+            .iter()
+            .copied()
+            .filter(|modifier| *modifier != crate::capabilities::DRM_FORMAT_MOD_INVALID)
+            .collect();
         let mut bo = std::ptr::null_mut();
-        if !modifiers.is_empty()
+        if !valid_modifiers.is_empty()
             && let Some(create_with_modifiers) = self.api.bo_create_with_modifiers2
+            && let Ok(count) = u32::try_from(valid_modifiers.len())
         {
-            // SAFETY: `device` is live, `modifiers` is a valid slice for the
-            // call, and the returned BO is destroyed by `GbmBo`.
+            // SAFETY: `device` is live, `valid_modifiers` is a valid slice
+            // for the call, and the returned BO is destroyed below.
             bo = unsafe {
                 create_with_modifiers(
                     device,
                     width,
                     height,
                     fourcc,
-                    modifiers.as_ptr(),
-                    modifiers.len() as u32,
+                    valid_modifiers.as_ptr(),
+                    count,
                     GBM_BO_USE_RENDERING,
                 )
             };
         }
         if bo.is_null() {
             // SAFETY: `device` is live and the flags are valid GBM usage
-            // bits; the returned BO is destroyed by `GbmBo`.
+            // bits; the returned BO is destroyed below.
             bo = unsafe {
                 (self.api.bo_create)(
                     device,
@@ -249,64 +265,85 @@ impl GbmAllocator {
             );
             return None;
         }
+        let result = (|| -> Option<(u64, Vec<DmaBufPlaneData>)> {
+            // SAFETY: `bo` is a live BO; the optional entry points have
+            // their documented signatures.
+            let plane_count = unsafe {
+                match self.api.bo_get_plane_count {
+                    Some(get_plane_count) => get_plane_count(bo),
+                    None => 1,
+                }
+            };
+            if !(1..=4).contains(&plane_count) {
+                log::debug!("nsh-render-linux: GBM BO reports {plane_count} planes");
+                return None;
+            }
+            let plane_count_usize = usize::try_from(plane_count).ok()?;
+            // SAFETY: `bo` is live.
+            let modifier = unsafe { (self.api.bo_get_modifier)(bo) };
+            if !modifiers.is_empty() && !modifiers.contains(&modifier) {
+                log::debug!(
+                    "nsh-render-linux: GBM BO modifier {modifier:#x} is not advertised by the \
+                     display"
+                );
+                return None;
+            }
+            let mut planes = Vec::with_capacity(plane_count_usize);
+            for index in 0..plane_count {
+                // SAFETY: `bo` is live and `index` is a valid plane index.
+                let mut raw_fd = unsafe {
+                    match self.api.bo_get_fd_for_plane {
+                        Some(get_fd_for_plane) => get_fd_for_plane(bo, index),
+                        None if index == 0 => (self.api.bo_get_fd)(bo),
+                        None => -1,
+                    }
+                };
+                if raw_fd < 0 && plane_count == 1 && index == 0 {
+                    // SAFETY: `bo` is live; older GBM only exposes the
+                    // whole-BO descriptor accessor.
+                    raw_fd = unsafe { (self.api.bo_get_fd)(bo) };
+                }
+                if raw_fd < 0 {
+                    log::debug!("nsh-render-linux: GBM BO plane {index} has no fd");
+                    return None;
+                }
+                // SAFETY: `raw_fd` is a new descriptor owned by this
+                // allocation.
+                let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+                // SAFETY: `bo` is live and `index` is a valid plane index.
+                let offset = unsafe { (self.api.bo_get_offset)(bo, index) };
+                // SAFETY: `bo` is live and `index` is a valid plane index.
+                let stride = unsafe {
+                    match self.api.bo_get_stride_for_plane {
+                        Some(get_stride_for_plane) => get_stride_for_plane(bo, index),
+                        None if index == 0 => (self.api.bo_get_stride)(bo),
+                        None => 0,
+                    }
+                };
+                if stride == 0 {
+                    log::debug!("nsh-render-linux: GBM BO plane {index} has a zero stride");
+                    return None;
+                }
+                planes.push(DmaBufPlaneData { fd, offset, stride });
+            }
+            Some((modifier, planes))
+        })();
+        let (modifier, planes) = match result {
+            Some(parsed) => parsed,
+            None => {
+                // SAFETY: `device` is live and `guard` still serialises this
+                // destruction with `GbmBo::drop` and `allocate`.
+                unsafe { (self.api.bo_destroy)(bo) };
+                return None;
+            }
+        };
+        // Drop the device guard before wrapping the BO: `GbmBo::drop` locks
+        // the same mutex.
+        drop(guard);
         let bo_handle = GbmBo {
             allocator: Arc::clone(self),
             bo,
         };
-        // SAFETY: `bo` is a live BO; the optional entry points have their
-        // documented signatures.
-        let plane_count = unsafe {
-            match self.api.bo_get_plane_count {
-                Some(get_plane_count) => get_plane_count(bo),
-                None => 1,
-            }
-        };
-        if !(1..=4).contains(&plane_count) {
-            log::debug!("nsh-render-linux: GBM BO reports {plane_count} planes");
-            return None;
-        }
-        // SAFETY: `bo` is live.
-        let modifier = unsafe { (self.api.bo_get_modifier)(bo) };
-        if !modifiers.is_empty() && !modifiers.contains(&modifier) {
-            log::debug!(
-                "nsh-render-linux: GBM BO modifier {modifier:#x} is not advertised by the display"
-            );
-            return None;
-        }
-        let mut planes = Vec::with_capacity(plane_count as usize);
-        for index in 0..plane_count {
-            let plane = index;
-            // SAFETY: `bo` is live and `plane` is a valid plane index.
-            let raw_fd = unsafe {
-                match (self.api.bo_get_fd_for_plane, index) {
-                    (Some(get_fd_for_plane), _) => get_fd_for_plane(bo, plane),
-                    (None, 0) => (self.api.bo_get_fd)(bo),
-                    (None, _) => -1,
-                }
-            };
-            if raw_fd < 0 {
-                log::debug!("nsh-render-linux: GBM BO plane {index} has no fd");
-                return None;
-            }
-            // SAFETY: `raw_fd` is a new descriptor owned by this allocation.
-            let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-            // SAFETY: `bo` is live and `plane` is a valid plane index.
-            let offset = unsafe { (self.api.bo_get_offset)(bo, plane) };
-            // SAFETY: `bo` is live and `plane` is a valid plane index.
-            let stride = unsafe {
-                match self.api.bo_get_stride_for_plane {
-                    Some(get_stride_for_plane) => get_stride_for_plane(bo, plane),
-                    None if index == 0 => (self.api.bo_get_stride)(bo),
-                    None => 0,
-                }
-            };
-            if stride == 0 {
-                log::debug!("nsh-render-linux: GBM BO plane {index} has a zero stride");
-                return None;
-            }
-            planes.push(DmaBufPlaneData { fd, offset, stride });
-        }
-        drop(guard);
         Some(DmaBufSlot {
             planes,
             modifier,
@@ -324,8 +361,9 @@ impl Drop for GbmAllocator {
             .take();
         if let Some(device) = device {
             // SAFETY: the device is live and every BO referencing it has
-            // dropped before the last allocator reference; gbm_device_destroy
-            // closes the DRM fd it took ownership of.
+            // dropped before the last allocator reference. GBM does not
+            // close the DRM fd passed to `gbm_create_device`; `_drm_fd`
+            // closes it after this call.
             unsafe { (self.api.device_destroy)(device) };
         }
     }
@@ -346,8 +384,16 @@ unsafe impl Sync for GbmBo {}
 impl Drop for GbmBo {
     fn drop(&mut self) {
         if !self.bo.is_null() {
+            // Serialise BO destruction with allocation on the same GBM
+            // device.
+            let _guard = self
+                .allocator
+                .device
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             // SAFETY: `bo` was created by this allocator's device, which is
-            // still alive through `self.allocator`, and is destroyed once.
+            // still alive through `self.allocator` and the guard, and is
+            // destroyed once.
             unsafe { (self.allocator.api.bo_destroy)(self.bo) };
         }
     }
@@ -373,7 +419,9 @@ impl UdmabufAllocator {
 
     fn allocate(&self, width: u32, height: u32) -> Option<DmaBufSlot> {
         let stride = width.checked_mul(4)?;
-        let tight = (stride as usize).checked_mul(height as usize)?;
+        let tight = usize::try_from(stride)
+            .ok()?
+            .checked_mul(usize::try_from(height).ok()?)?;
         let page = page_size();
         let len = tight.checked_add(page - 1)? / page * page;
         if len == 0 {
@@ -396,7 +444,7 @@ impl UdmabufAllocator {
         // SAFETY: `memfd` is a new descriptor owned here.
         let memfd = unsafe { OwnedFd::from_raw_fd(memfd) };
         // SAFETY: `memfd` is live; ftruncate sizes the backing file.
-        if unsafe { libc::ftruncate(memfd.as_raw_fd(), len as libc::off_t) } != 0 {
+        if unsafe { libc::ftruncate(memfd.as_raw_fd(), libc::off_t::try_from(len).ok()?) } != 0 {
             log::debug!(
                 "nsh-render-linux: ftruncate on the memfd failed: {}",
                 std::io::Error::last_os_error()
@@ -413,21 +461,26 @@ impl UdmabufAllocator {
             return None;
         }
         let create = UdmabufCreate {
-            memfd: memfd.as_raw_fd() as u32,
+            memfd: u32::try_from(memfd.as_raw_fd()).ok()?,
             flags: UDMABUF_FLAGS_CLOEXEC,
             offset: 0,
-            size: len as u64,
+            size: u64::try_from(len).ok()?,
         };
-        // SAFETY: `device` is the open /dev/udmabuf descriptor and `create`
-        // is a valid UDMABUF_CREATE request; success returns a new fd.
-        let dmabuf = unsafe { libc::ioctl(self.device.as_raw_fd(), UDMABUF_CREATE, &create) };
-        if dmabuf < 0 {
-            log::debug!(
-                "nsh-render-linux: UDMABUF_CREATE failed: {}",
-                std::io::Error::last_os_error()
-            );
+        let dmabuf = loop {
+            // SAFETY: `device` is the open /dev/udmabuf descriptor and
+            // `create` is a valid UDMABUF_CREATE request; success returns a
+            // new fd.
+            let dmabuf = unsafe { libc::ioctl(self.device.as_raw_fd(), UDMABUF_CREATE, &create) };
+            if dmabuf >= 0 {
+                break dmabuf;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            log::debug!("nsh-render-linux: UDMABUF_CREATE failed: {error}");
             return None;
-        }
+        };
         // SAFETY: the ioctl returned a new descriptor owned here.
         let fd = unsafe { OwnedFd::from_raw_fd(dmabuf) };
         Some(DmaBufSlot {
@@ -463,12 +516,31 @@ impl DmaBufAllocator {
         &self,
         size: PhysicalSize,
         format: FrameFormat,
+        alpha: AlphaMode,
+        fourcc: Option<u32>,
         modifiers: &[u64],
     ) -> Option<DmaBufSlot> {
         match self {
             Self::Gbm(gbm) => {
-                let fourcc = crate::capabilities::fourcc_for_format(format)?;
-                gbm.allocate(size.width, size.height, fourcc, modifiers)
+                let primary_fourcc = crate::capabilities::fourcc_for_format(format)?;
+                let fourcc = fourcc.unwrap_or(primary_fourcc);
+                if let Some(slot) = gbm.allocate(size.width, size.height, fourcc, modifiers) {
+                    return Some(slot);
+                }
+                if alpha == AlphaMode::Opaque {
+                    let alternate =
+                        if crate::capabilities::opaque_fourcc_for_format(format) == Some(fourcc) {
+                            Some(primary_fourcc)
+                        } else {
+                            crate::capabilities::opaque_fourcc_for_format(format)
+                        };
+                    if let Some(alternate) = alternate
+                        && alternate != fourcc
+                    {
+                        return gbm.allocate(size.width, size.height, alternate, modifiers);
+                    }
+                }
+                None
             }
             Self::Udmabuf(udmabuf) => udmabuf.allocate(size.width, size.height),
         }
@@ -513,9 +585,16 @@ struct GenerationPool {
 }
 
 impl GenerationPool {
-    fn new_cpu(generation: u64, size: PhysicalSize, slot_count: usize) -> Option<Self> {
+    fn new_cpu(
+        generation: u64,
+        size: PhysicalSize,
+        slot_count: usize,
+        alpha: AlphaMode,
+    ) -> Option<Self> {
         let padded_bytes_per_row = size.width.checked_mul(4)?;
-        let bytes_per_slot = (padded_bytes_per_row as usize).checked_mul(size.height as usize)?;
+        let bytes_per_slot = usize::try_from(padded_bytes_per_row)
+            .ok()?
+            .checked_mul(usize::try_from(size.height).ok()?)?;
         let slots = (0..slot_count)
             .map(|_| Slot {
                 borrowed: AtomicBool::new(false),
@@ -531,7 +610,7 @@ impl GenerationPool {
             bytes_per_slot,
             format: FrameFormat::Rgba8,
             color_space: ColorSpace::Srgb,
-            alpha: AlphaMode::Opaque,
+            alpha,
             slots,
             dma_slots: Vec::new(),
             _allocator: None,
@@ -546,13 +625,14 @@ impl GenerationPool {
         format: FrameFormat,
         color_space: ColorSpace,
         alpha: AlphaMode,
+        fourcc: Option<u32>,
         allocator: &Arc<DmaBufAllocator>,
         modifiers: &[u64],
     ) -> Option<Self> {
         let padded_bytes_per_row = size.width.checked_mul(4)?;
         let mut dma_slots = Vec::with_capacity(slot_count);
         for _ in 0..slot_count {
-            let slot = allocator.allocate(size, format, modifiers)?;
+            let slot = allocator.allocate(size, format, alpha, fourcc, modifiers)?;
             dma_slots.push(Some(slot));
         }
         let slots = (0..slot_count)
@@ -606,6 +686,8 @@ struct Inner {
     slot_count: usize,
     /// Present for a DMA-BUF pool; `None` for the CPU pool.
     allocator: Option<Arc<DmaBufAllocator>>,
+    /// The DRM fourcc chosen for a DMA-BUF pool, if any.
+    fourcc: Option<u32>,
     /// The display-advertised modifiers passed to the allocator.
     modifiers: Vec<u64>,
     state: Mutex<PoolState>,
@@ -649,6 +731,7 @@ impl LinuxTargetPool {
                 alpha: hint.alpha,
                 slot_count,
                 allocator: None,
+                fourcc: None,
                 modifiers: Vec::new(),
                 state: Mutex::new(PoolState {
                     pool_generation: 1,
@@ -665,12 +748,15 @@ impl LinuxTargetPool {
     pub(crate) fn try_new_dmabuf(
         hint: TargetHint,
         format: FrameFormat,
+        alpha: AlphaMode,
+        fourcc: u32,
         modifiers: &[u64],
         outlet: FrameOutlet,
         alive: Arc<AtomicBool>,
     ) -> Option<Self> {
         // Only formats with a DMA-BUF fourcc can be allocated.
-        crate::capabilities::fourcc_for_format(format)?;
+        let default_fourcc = crate::capabilities::fourcc_for_format(format)?;
+        let fourcc = if fourcc == 0 { default_fourcc } else { fourcc };
         let allocator = DmaBufAllocator::try_new()?;
         if matches!(allocator, DmaBufAllocator::Udmabuf(_))
             && !modifiers.is_empty()
@@ -683,7 +769,13 @@ impl LinuxTargetPool {
         // Probe one allocation so an allocator that opens but cannot create
         // the granted format/modifier does not leave the host with an
         // unusable pool that stalls a stage 2 source.
-        drop(allocator.allocate(PhysicalSize::new(64, 64), format, modifiers)?);
+        drop(allocator.allocate(
+            PhysicalSize::new(64, 64),
+            format,
+            alpha,
+            Some(fourcc),
+            modifiers,
+        )?);
         let slot_count = Self::slot_count(hint.slot_count);
         Some(Self {
             inner: Arc::new(Inner {
@@ -691,9 +783,10 @@ impl LinuxTargetPool {
                 alive,
                 format,
                 color_space: ColorSpace::Srgb,
-                alpha: hint.alpha,
+                alpha,
                 slot_count,
                 allocator: Some(Arc::new(allocator)),
+                fourcc: Some(fourcc),
                 modifiers: modifiers.to_vec(),
                 state: Mutex::new(PoolState {
                     pool_generation: 1,
@@ -704,41 +797,95 @@ impl LinuxTargetPool {
         })
     }
 
+    /// Whether this pool allocates DMA-BUF slots (rather than CPU pixels).
+    pub(crate) fn is_dmabuf(&self) -> bool {
+        self.inner.allocator.is_some()
+    }
+
     /// Changes the physical extent, rebuilding the generation when it
     /// differs. An empty extent drops the active generation; the old
     /// generation stays alive through leases and frame deliveries.
-    pub(crate) fn resize(&self, size: PhysicalSize) {
+    ///
+    /// DMA-BUF generations are allocated outside the state mutex; a
+    /// allocation failure returns an error so the host can report it and
+    /// shut the pool down instead of stalling the source forever.
+    pub(crate) fn resize(&self, size: PhysicalSize) -> Result<(), RenderError> {
         if !self.inner.alive.load(Ordering::Acquire) {
-            return;
+            return Ok(());
         }
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if size == state.size {
-            return;
+        loop {
+            let generation = {
+                let state = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if !self.inner.alive.load(Ordering::Acquire) || size == state.size {
+                    return Ok(());
+                }
+                state
+                    .pool_generation
+                    .checked_add(1)
+                    .ok_or_else(|| RenderError::invalid("the target pool generation overflowed"))?
+            };
+            let new_pool: Option<Arc<GenerationPool>> = if size.is_empty() {
+                None
+            } else if let Some(allocator) = &self.inner.allocator {
+                let pool = GenerationPool::new_dmabuf(
+                    generation,
+                    size,
+                    self.inner.slot_count,
+                    self.inner.format,
+                    self.inner.color_space,
+                    self.inner.alpha,
+                    self.inner.fourcc,
+                    allocator,
+                    &self.inner.modifiers,
+                )
+                .ok_or_else(|| {
+                    RenderError::unavailable(format!(
+                        "cannot allocate a {}x{} Linux DMA-BUF target generation",
+                        size.width, size.height
+                    ))
+                })?;
+                Some(Arc::new(pool))
+            } else {
+                let pool = GenerationPool::new_cpu(
+                    generation,
+                    size,
+                    self.inner.slot_count,
+                    self.inner.alpha,
+                )
+                .ok_or_else(|| {
+                    RenderError::unavailable(format!(
+                        "cannot allocate a {}x{} Linux CPU target generation",
+                        size.width, size.height
+                    ))
+                })?;
+                Some(Arc::new(pool))
+            };
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if !self.inner.alive.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if state.size == size {
+                // Another resize installed the same extent while this one
+                // was allocating; the redundant pool drops here.
+                return Ok(());
+            }
+            if state.pool_generation + 1 == generation {
+                state.pool_generation = generation;
+                state.size = size;
+                state.current = new_pool;
+                return Ok(());
+            }
+            // Another resize advanced the generation while allocating:
+            // retry against the new state.
         }
-        state.pool_generation += 1;
-        let generation = state.pool_generation;
-        state.size = size;
-        state.current = if size.is_empty() {
-            None
-        } else if let Some(allocator) = &self.inner.allocator {
-            GenerationPool::new_dmabuf(
-                generation,
-                size,
-                self.inner.slot_count,
-                self.inner.format,
-                self.inner.color_space,
-                self.inner.alpha,
-                allocator,
-                &self.inner.modifiers,
-            )
-            .map(Arc::new)
-        } else {
-            GenerationPool::new_cpu(generation, size, self.inner.slot_count).map(Arc::new)
-        };
     }
 
     /// Tears the pool down: no later acquire hands out a slot and a
@@ -988,7 +1135,8 @@ mod tests {
             slots,
         );
         let pool = LinuxTargetPool::new(hint, outlet, Arc::new(AtomicBool::new(true)));
-        pool.resize(PhysicalSize::new(4, 2));
+        pool.resize(PhysicalSize::new(4, 2))
+            .expect("a CPU pool resize");
         (pool, delivery)
     }
 
@@ -1010,11 +1158,14 @@ mod tests {
         let pool = LinuxTargetPool::try_new_dmabuf(
             hint,
             FrameFormat::Rgba8,
+            AlphaMode::Opaque,
+            crate::capabilities::fourcc_for_format(FrameFormat::Rgba8)?,
             &[],
             outlet,
             Arc::new(AtomicBool::new(true)),
         )?;
-        pool.resize(PhysicalSize::new(64, 48));
+        pool.resize(PhysicalSize::new(64, 48))
+            .expect("a DMA-BUF pool resize");
         Some((pool, delivery))
     }
 
@@ -1063,7 +1214,8 @@ mod tests {
     fn resize_bumps_the_generation_and_shutdown_rejects_acquire() {
         let (pool, _delivery) = pool(2);
         let first = pool.description().pool_generation;
-        pool.resize(PhysicalSize::new(8, 4));
+        pool.resize(PhysicalSize::new(8, 4))
+            .expect("a resized CPU pool");
         let resized = pool.description();
         assert_eq!(resized.size, PhysicalSize::new(8, 4));
         assert!(resized.pool_generation > first);
@@ -1105,6 +1257,8 @@ mod tests {
             LinuxTargetPool::try_new_dmabuf(
                 hint,
                 FrameFormat::Rgba16Float,
+                AlphaMode::Opaque,
+                0,
                 &[],
                 outlet,
                 Arc::new(AtomicBool::new(true)),
@@ -1130,9 +1284,13 @@ mod tests {
                 modifier,
             } => {
                 assert!((1..=4).contains(&plane_count), "{plane_count}");
-                for slot in planes.iter().take(plane_count) {
+                for (index, slot) in planes.iter().take(plane_count).enumerate() {
                     let plane = slot.expect("a live plane");
-                    assert!(plane.stride >= 64 * 4, "stride {}", plane.stride);
+                    if index == 0 || modifier == 0 {
+                        assert!(plane.stride >= 64 * 4, "stride {}", plane.stride);
+                    } else {
+                        assert!(plane.stride > 0, "auxiliary plane stride {}", plane.stride);
+                    }
                     // SAFETY: the plane fd is borrowed and live; F_GETFD is
                     // a plain descriptor query.
                     assert!(unsafe { libc::fcntl(plane.fd.as_raw_fd(), libc::F_GETFD) } >= 0);

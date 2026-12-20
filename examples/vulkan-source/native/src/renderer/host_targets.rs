@@ -106,6 +106,10 @@ pub(crate) struct HostTargetsCache {
     /// Linux: the queue family this cache's command buffer submits on.
     #[cfg(target_os = "linux")]
     queue_family: u32,
+    /// Linux: whether `VK_EXT_queue_family_foreign` is enabled, selecting
+    /// the foreign family for external acquire/release barriers.
+    #[cfg(target_os = "linux")]
+    queue_family_foreign: bool,
     /// Linux: whether `VK_EXT_image_drm_format_modifier` is enabled.
     #[cfg(target_os = "linux")]
     image_drm_format_modifier: bool,
@@ -131,6 +135,7 @@ impl HostTargetsCache {
         command_pool: vk::CommandPool,
         format: vk::Format,
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] queue_family: u32,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] queue_family_foreign: bool,
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
         image_drm_format_modifier: bool,
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] sync_fd_supported: bool,
@@ -158,6 +163,8 @@ impl HostTargetsCache {
             produced_semaphore: None,
             #[cfg(target_os = "linux")]
             queue_family,
+            #[cfg(target_os = "linux")]
+            queue_family_foreign,
             #[cfg(target_os = "linux")]
             image_drm_format_modifier,
             #[cfg(target_os = "linux")]
@@ -358,10 +365,11 @@ impl HostTargetsCache {
         };
         // SAFETY: the allocation satisfies the image's requirements.
         if let Err(error) = unsafe { device.bind_image_memory(image, memory, 0) } {
-            // SAFETY: both objects were created here and are not in use.
+            // SAFETY: both objects were created here and are not in use;
+            // destroy the image before freeing its memory.
             unsafe {
-                device.free_memory(memory, None);
                 device.destroy_image(image, None);
+                device.free_memory(memory, None);
             }
             return Err(RendererError::from(error));
         }
@@ -393,8 +401,23 @@ impl HostTargetsCache {
                 "the host granted {plane_count} DMA-BUF planes; at most four are supported"
             )));
         }
+        if modifier != 0 && !self.image_drm_format_modifier {
+            return Err(RendererError(
+                "the host granted a tiled DMA-BUF modifier but \
+                 VK_EXT_image_drm_format_modifier is unavailable"
+                    .to_owned(),
+            ));
+        }
+        if !self.image_drm_format_modifier && plane_count != 1 {
+            return Err(RendererError(
+                "the host granted a multi-plane DMA-BUF without \
+                 VK_EXT_image_drm_format_modifier"
+                    .to_owned(),
+            ));
+        }
         let mut layouts = Vec::with_capacity(plane_count);
         let mut first_fd = None;
+        let mut first_stat = None;
         for (index, slot) in planes.iter().take(plane_count).enumerate() {
             let Some(plane) = *slot else {
                 return Err(RendererError(
@@ -402,7 +425,37 @@ impl HostTargetsCache {
                 ));
             };
             if index == 0 {
+                let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+                // SAFETY: `plane.fd` is a live descriptor and `stat` is a
+                // valid output buffer for fstat.
+                if unsafe { libc::fstat(plane.fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+                    return Err(RendererError(
+                        "cannot fstat the host DMA-BUF descriptor".to_owned(),
+                    ));
+                }
+                // SAFETY: fstat succeeded, so `stat` is initialised.
+                first_stat = Some(unsafe { stat.assume_init() });
                 first_fd = Some(plane.fd);
+            } else if plane_count > 1 {
+                let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+                // SAFETY: `plane.fd` is a live descriptor and `stat` is a
+                // valid output buffer for fstat.
+                if unsafe { libc::fstat(plane.fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+                    return Err(RendererError(
+                        "cannot fstat the host DMA-BUF descriptor".to_owned(),
+                    ));
+                }
+                // SAFETY: fstat succeeded, so `stat` is initialised.
+                let stat = unsafe { stat.assume_init() };
+                let first = first_stat.as_ref().ok_or_else(|| {
+                    RendererError("the host DMA-BUF has no first plane".to_owned())
+                })?;
+                if stat.st_dev != first.st_dev || stat.st_ino != first.st_ino {
+                    return Err(RendererError(format!(
+                        "the host DMA-BUF plane {index} is a disjoint buffer; disjoint \
+                         multi-plane imports are not supported"
+                    )));
+                }
             }
             layouts.push((plane.offset, plane.stride));
         }
@@ -415,14 +468,7 @@ impl HostTargetsCache {
             RendererError(format!("cannot duplicate the host DMA-BUF fd: {error}"))
         })?;
         let extent = extent_of(size);
-        let image = if modifier != 0 {
-            if !self.image_drm_format_modifier {
-                return Err(RendererError(
-                    "the host granted a tiled DMA-BUF modifier but \
-                     VK_EXT_image_drm_format_modifier is unavailable"
-                        .to_owned(),
-                ));
-            }
+        let image = if self.image_drm_format_modifier {
             let mut external = vk::ExternalMemoryImageCreateInfo::default()
                 .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
             let plane_layouts: Vec<vk::SubresourceLayout> = layouts
@@ -430,7 +476,6 @@ impl HostTargetsCache {
                 .map(|&(offset, stride)| {
                     vk::SubresourceLayout::default()
                         .offset(u64::from(offset))
-                        .size(u64::from(stride).saturating_mul(u64::from(size.height)))
                         .row_pitch(u64::from(stride))
                 })
                 .collect();
@@ -572,10 +617,10 @@ impl HostTargetsCache {
                 Ok(attachments) => attachments,
                 Err(error) => {
                     // SAFETY: the image and memory were created here and are
-                    // not in use.
+                    // not in use; destroy the image before freeing its memory.
                     unsafe {
-                        device.free_memory(memory, None);
                         device.destroy_image(image, None);
+                        device.free_memory(memory, None);
                     }
                     return Err(error);
                 }
@@ -667,8 +712,9 @@ impl HostTargetsCache {
         angle: f32,
         signal_value: Option<u64>,
     ) -> Result<TargetCompletion, RendererError> {
-        // Reusing the command buffer requires the previous submission to be
-        // done; the host's slot rules are independent of this local gate.
+        // Reusing the command buffer (and resetting `self.fence`) requires
+        // the previous submission to be done; the host's own slot-release
+        // rules are separate and do not replace this local wait.
         if self.in_flight {
             // SAFETY: a fence this cache signalled in an earlier submit.
             unsafe { device.wait_for_fences(&[self.fence], true, u64::MAX) }
@@ -710,11 +756,18 @@ impl HostTargetsCache {
                             command,
                             linux_image,
                             self.queue_family,
+                            self.queue_family_foreign,
                         );
                     }
                 },
             )?;
-            emit_dmabuf_release_barrier(device, command, linux_image, self.queue_family);
+            emit_dmabuf_release_barrier(
+                device,
+                command,
+                linux_image,
+                self.queue_family,
+                self.queue_family_foreign,
+            );
         }
         // SAFETY: the command buffer is recording and the render pass ended.
         unsafe {
@@ -784,11 +837,22 @@ impl HostTargetsCache {
                 // and destroy the semaphore, then report ready.
                 // SAFETY: `self.fence` was signalled by the submission above.
                 let waited = unsafe { device.wait_for_fences(&[self.fence], true, u64::MAX) };
+                if let Err(error) = waited {
+                    // The wait failed (device lost or timeout): make sure no
+                    // submission still references the semaphore before
+                    // destroying it, and do not reset the fence.
+                    // SAFETY: waiting for idle either completes the work or
+                    // leaves the device lost, in both cases no queued
+                    // submission can still access the semaphore.
+                    let _ = unsafe { device.device_wait_idle() };
+                    // SAFETY: no queued work references the semaphore.
+                    unsafe { device.destroy_semaphore(semaphore, None) };
+                    return Err(RendererError::from(error));
+                }
                 let reset = unsafe { device.reset_fences(&[self.fence]) };
                 // SAFETY: the submission completed after the fence wait, so
                 // no work references the semaphore.
                 unsafe { device.destroy_semaphore(semaphore, None) };
-                waited.map_err(RendererError::from)?;
                 reset.map_err(RendererError::from)?;
                 return Ok(TargetCompletion::ready(SOURCE_GENERATION));
             }

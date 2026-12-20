@@ -19,6 +19,8 @@ const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
 /// DRM fourcc for the little-endian `R,G,B,X` byte layout
 /// (`DRM_FORMAT_XBGR8888`), with the unused alpha byte ignored.
 const DRM_FORMAT_XBGR8888: u32 = 0x3432_4258;
+/// The DRM sentinel meaning no valid modifier (`DRM_FORMAT_MOD_INVALID`).
+pub(crate) const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 /// The DRM fourcc for a presented frame format, or `None` when the format
 /// has no supported DMA-BUF layout (HDR `Rgba16Float`).
@@ -109,18 +111,42 @@ fn preferred_format_from(advertised: &[(u32, u64)], alpha: AlphaMode) -> Option<
 
 /// Collects the display-advertised modifiers for `format`/`alpha`,
 /// deduplicated in display order (keeping `DRM_FORMAT_MOD_LINEAR` when it is
-/// present).
+/// present) and omitting `DRM_FORMAT_MOD_INVALID`, which is a sentinel GTK
+/// can report but allocators and Vulkan reject.
 fn modifiers_from(advertised: &[(u32, u64)], format: FrameFormat, alpha: AlphaMode) -> Vec<u64> {
     let [primary, opaque] = matching_fourccs(format, alpha);
     let mut modifiers = Vec::new();
     for (fourcc, modifier) in advertised {
         if (Some(*fourcc) == primary || (opaque.is_some() && Some(*fourcc) == opaque))
+            && *modifier != DRM_FORMAT_MOD_INVALID
             && !modifiers.contains(modifier)
         {
             modifiers.push(*modifier);
         }
     }
     modifiers
+}
+
+/// The DRM fourcc to allocate for `format`/`alpha`: the opaque fourcc when
+/// the frame is opaque and the display advertises only the opaque variant,
+/// otherwise the alpha-bearing fourcc.
+pub(crate) fn preferred_fourcc_for_format(
+    display: &gdk::Display,
+    format: FrameFormat,
+    alpha: AlphaMode,
+) -> Option<u32> {
+    let primary = fourcc_for_format(format)?;
+    let advertised = advertised_formats(display);
+    let primary_ok = advertised.iter().any(|(fourcc, _)| *fourcc == primary);
+    let opaque = (alpha == AlphaMode::Opaque)
+        .then(|| opaque_fourcc_for_format(format))
+        .flatten();
+    let opaque_ok =
+        opaque.is_some_and(|opaque| advertised.iter().any(|(fourcc, _)| *fourcc == opaque));
+    if alpha == AlphaMode::Opaque && opaque_ok && !primary_ok {
+        return opaque;
+    }
+    (primary_ok || opaque_ok).then_some(primary)
 }
 
 /// The preferred SDR DMA-BUF format the display can import for `alpha`.
@@ -227,6 +253,7 @@ mod tests {
             (DRM_FORMAT_ABGR8888, 0x1000),
             (DRM_FORMAT_XBGR8888, 0x2000),
             (DRM_FORMAT_ABGR8888, 0x1000),
+            (DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_INVALID),
             (DRM_FORMAT_ARGB8888, 0x3000),
         ];
         assert_eq!(

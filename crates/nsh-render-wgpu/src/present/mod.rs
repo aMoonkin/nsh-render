@@ -424,10 +424,6 @@ impl TargetPool {
             && let Some(slots) =
                 dmabuf::slots(device, size, capabilities.format, slots, display_modifiers)
         {
-            log::info!(
-                "render target presentation: Vulkan DMA-BUF (Linear, {:?})",
-                capabilities.format
-            );
             return Ok((slots, PoolPlan::DmaBuf));
         }
         #[cfg(any(target_os = "linux", feature = "readback-frames", test))]

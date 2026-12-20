@@ -1,6 +1,6 @@
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nsh_render_core::{
     AcquiredTarget, AlphaMode, ColorSpace, FrameFormat, PhysicalSize, RenderError,
@@ -309,6 +309,31 @@ fn open_fd_count() -> usize {
         .unwrap_or(0)
 }
 
+/// Waits until at least `count` host frames were submitted, checking the
+/// worker's errors first so an adapter that cannot import DMA-BUFs skips the
+/// test cleanly instead of timing out.
+fn wait_for_host_frames(rig: &HostRig<MockTargets>, count: usize, mut step: impl FnMut()) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        step();
+        if rig.targets.submissions().len() >= count {
+            return true;
+        }
+        let errors = rig.errors();
+        if errors
+            .iter()
+            .any(|error| error.code == nsh_render_core::protocol::codes::FEATURE_UNAVAILABLE)
+        {
+            println!("skipped: the wgpu adapter cannot import the host DMA-BUF target: {errors:?}");
+            return false;
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for {count} submitted host frames; errors: {errors:?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn host_owned_dmabuf_targets_render_and_cache_their_imports() {
     let size = PhysicalSize::new(64, 48);
@@ -322,9 +347,10 @@ fn host_owned_dmabuf_targets_render_and_cache_their_imports() {
         rig.tick(now);
         now += 1.0 / 120.0;
     }
-    wait_for("three submitted host frames", || {
-        rig.targets.submissions().len() >= 3
-    });
+    if !wait_for_host_frames(&rig, 3, || {}) {
+        rig.shutdown();
+        return;
+    }
     let stats = rig.wait_stats("three displayed host frames", |stats| stats.displayed >= 3);
     assert_eq!(stats.generation, 1);
     assert_eq!(stats.present_mode, PresentMode::DmaBuf);
@@ -336,6 +362,10 @@ fn host_owned_dmabuf_targets_render_and_cache_their_imports() {
     );
     assert_eq!(stats.pool_slots, 2);
     assert!(stats.pool_in_flight <= 2);
+    // Stop continuous rendering and let the worker settle before sampling
+    // submissions, imports and handle calls, so the two reads cannot race.
+    rig.handle.set_continuous(false);
+    wait_for("the viewport to settle clean", || !rig.domain.needs_tick());
     let submissions = rig.targets.submissions();
     for submission in &submissions {
         assert_eq!(submission.size, size);
@@ -391,16 +421,35 @@ fn a_host_dmabuf_pool_resize_reimports_and_does_not_leak_fds() {
     };
     rig.handle.set_continuous(true);
     let now = std::cell::Cell::new(0.0);
-    wait_for("two frames of the first extent", || {
+    let initial_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
         rig.tick(now.get());
         now.set(now.get() + 1.0 / 120.0);
-        rig.targets
+        if rig
+            .targets
             .submissions()
             .iter()
             .filter(|submission| submission.size == first)
             .count()
             >= 2
-    });
+        {
+            break;
+        }
+        let errors = rig.errors();
+        if errors
+            .iter()
+            .any(|error| error.code == nsh_render_core::protocol::codes::FEATURE_UNAVAILABLE)
+        {
+            println!("skipped: the wgpu adapter cannot import the host DMA-BUF target: {errors:?}");
+            rig.shutdown();
+            return;
+        }
+        assert!(
+            Instant::now() < initial_deadline,
+            "timed out waiting for two frames of the first extent; errors: {errors:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     rig.wait_stats("two displayed frames of the first extent", |stats| {
         stats.target == first && stats.displayed >= 2
     });
@@ -429,6 +478,8 @@ fn a_host_dmabuf_pool_resize_reimports_and_does_not_leak_fds() {
                 .count()
                 >= 2
         });
+        rig.handle.set_continuous(false);
+        wait_for("the viewport to settle clean", || !rig.domain.needs_tick());
         let mut new_imports = rig.targets.imported_slots(generation);
         let new_import_count = new_imports.len();
         new_imports.sort_unstable();
@@ -452,8 +503,6 @@ fn a_host_dmabuf_pool_resize_reimports_and_does_not_leak_fds() {
             stats.target == size && stats.generation == 1
         });
         assert_eq!(stats.present_mode, PresentMode::DmaBuf);
-        rig.handle.set_continuous(false);
-        wait_for("the viewport to settle clean", || !rig.domain.needs_tick());
     }
     assert!(rig.errors().is_empty(), "{:?}", rig.errors());
     rig.shutdown();
@@ -462,10 +511,15 @@ fn a_host_dmabuf_pool_resize_reimports_and_does_not_leak_fds() {
         0,
         "the resized generations leaked a host slot"
     );
+    // Drop the worker's domain before checking descriptor closure, and allow
+    // generous margin for unrelated tests running in the same process.
+    let HostRig { domain, handle, .. } = rig;
+    drop(handle);
+    drop(domain);
     wait_for_at_most(
         "the dropped imports to close their descriptors",
-        Duration::from_secs(1),
-        || open_fd_count() <= warm_fds + 4,
+        Duration::from_secs(5),
+        || open_fd_count() <= warm_fds + 64,
     );
 }
 
@@ -479,9 +533,10 @@ fn an_exhausted_dmabuf_host_pool_defers_the_tick() {
     rig.handle.set_continuous(true);
     let mut now = 0.0;
     rig.tick(now);
-    wait_for("the first host frame", || {
-        !rig.targets.submissions().is_empty()
-    });
+    if !wait_for_host_frames(&rig, 1, || {}) {
+        rig.shutdown();
+        return;
+    }
     rig.targets.set_blocked(true);
     let submitted = rig.targets.submissions().len();
     now += 1.1;

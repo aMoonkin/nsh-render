@@ -56,10 +56,14 @@ jobs:
         run: xvfb-run -a scripts/verify.sh --quick --portable
 
       - name: Test wgpu and Vulkan GPU paths under lavapipe
+        # Lavapipe (llvmpipe) compiles shaders through LLVM per VkDevice; running
+        # dozens of multi-viewport/device-loss tests concurrently in one process
+        # triggers upstream Mesa/LLVM crashes on Ubuntu runners, so serialize
+        # GPU test cases within each test binary.
         run: >-
           xvfb-run -a cargo test -p nsh-render-wgpu
           -p nsh-dcc-demo-native
-          -p nsh-vulkan-source-native
+          -p nsh-vulkan-source-native -- --test-threads=1
 
   # Native Windows test and compile verification across the Windows presenter,
   # shared-texture/CPU target pools, and wgpu readback worker suite.

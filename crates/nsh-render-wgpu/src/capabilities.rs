@@ -9,6 +9,7 @@
 //! own `setup` with a `RenderError` — no new fatal error path exists for
 //! downgrades.
 
+use nsh_render_core::FrameFormat;
 use serde_json::{Value as JsonValue, json};
 
 // The colour and alpha vocabulary is the display half of the contract, so
@@ -102,6 +103,16 @@ pub(crate) fn platform_format() -> wgpu::TextureFormat {
     }
 }
 
+/// The wgpu texture format a contract frame format names, if any.
+pub(crate) fn texture_format_for(format: FrameFormat) -> Option<wgpu::TextureFormat> {
+    match format {
+        FrameFormat::Rgba8 => Some(wgpu::TextureFormat::Rgba8Unorm),
+        FrameFormat::Bgra8 => Some(wgpu::TextureFormat::Bgra8Unorm),
+        FrameFormat::Rgba16Float => Some(HDR_FORMAT),
+        _ => None,
+    }
+}
+
 /// The format an HDR target uses when the platform and adapter grant it.
 pub(crate) const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
@@ -130,6 +141,11 @@ pub(crate) struct TargetSupport {
     pub(crate) platform_samples: u32,
     /// The highest sample count the HDR format can resolve.
     pub(crate) hdr_samples: u32,
+    /// Whether the adapter can render a BGRA8 target (probed on Linux for
+    /// displays that only advertise ARGB8888/XRGB8888).
+    pub(crate) bgra_renderable: bool,
+    /// The highest sample count the BGRA8 format can resolve.
+    pub(crate) bgra_samples: u32,
 }
 
 impl TargetSupport {
@@ -142,6 +158,8 @@ impl TargetSupport {
             hdr,
             platform_samples: 4,
             hdr_samples: 4,
+            bgra_renderable: false,
+            bgra_samples: 1,
         }
     }
 
@@ -149,6 +167,7 @@ impl TargetSupport {
     pub(crate) fn probe(adapter: &wgpu::Adapter) -> Self {
         let platform = adapter.get_texture_format_features(platform_format());
         let hdr = adapter.get_texture_format_features(HDR_FORMAT);
+        let bgra = adapter.get_texture_format_features(wgpu::TextureFormat::Bgra8Unorm);
         Self {
             hdr: cfg!(any(target_vendor = "apple", target_os = "windows"))
                 && hdr
@@ -156,16 +175,32 @@ impl TargetSupport {
                     .contains(wgpu::TextureUsages::RENDER_ATTACHMENT),
             platform_samples: resolvable_samples(&platform),
             hdr_samples: resolvable_samples(&hdr),
+            #[cfg(target_os = "linux")]
+            bgra_renderable: bgra
+                .allowed_usages
+                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT),
+            #[cfg(not(target_os = "linux"))]
+            bgra_renderable: false,
+            #[cfg(target_os = "linux")]
+            bgra_samples: resolvable_samples(&bgra),
+            #[cfg(not(target_os = "linux"))]
+            bgra_samples: {
+                let _ = &bgra;
+                1
+            },
         }
     }
 
-    /// The highest resolvable sample count for the format a colour space
-    /// selects.
-    fn samples(self, color_space: ColorSpace) -> u32 {
-        match color_space {
-            ColorSpace::Hdr => self.hdr_samples,
-            _ => self.platform_samples,
+    /// The SDR target format and its highest resolvable sample count for a
+    /// preferred SDR format.
+    fn sdr(self, preferred: Option<FrameFormat>) -> (wgpu::TextureFormat, u32) {
+        #[cfg(target_os = "linux")]
+        if preferred == Some(FrameFormat::Bgra8) && self.bgra_renderable {
+            return (wgpu::TextureFormat::Bgra8Unorm, self.bgra_samples);
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = preferred;
+        (platform_format(), self.platform_samples)
     }
 }
 
@@ -199,16 +234,18 @@ pub(crate) fn resolve(
     preference: TargetPreference,
     max_size: u32,
     support: TargetSupport,
+    preferred_sdr: Option<FrameFormat>,
 ) -> (TargetCapabilities, Vec<&'static str>) {
     let mut reasons = Vec::new();
-    let (color_space, format) = match preference.color_space {
-        ColorSpace::Srgb => (ColorSpace::Srgb, platform_format()),
-        ColorSpace::Hdr if support.hdr => (ColorSpace::Hdr, HDR_FORMAT),
+    let (sdr_format, sdr_samples) = support.sdr(preferred_sdr);
+    let (color_space, format, format_samples) = match preference.color_space {
+        ColorSpace::Srgb => (ColorSpace::Srgb, sdr_format, sdr_samples),
+        ColorSpace::Hdr if support.hdr => (ColorSpace::Hdr, HDR_FORMAT, support.hdr_samples),
         // An HDR request the platform cannot carry, and any space this
         // build does not know, fall back to SDR.
         _ => {
             reasons.push("color-space-not-supported-by-the-presenter");
-            (ColorSpace::Srgb, platform_format())
+            (ColorSpace::Srgb, sdr_format, sdr_samples)
         }
     };
     let alpha = match preference.alpha {
@@ -221,8 +258,7 @@ pub(crate) fn resolve(
     };
     let sample_count = if preference.sample_count <= 1 {
         1
-    } else if preference.sample_count.is_power_of_two()
-        && preference.sample_count <= support.samples(color_space)
+    } else if preference.sample_count.is_power_of_two() && preference.sample_count <= format_samples
     {
         preference.sample_count
     } else {

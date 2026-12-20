@@ -115,6 +115,10 @@ pub(crate) struct DeviceGeneration {
     /// same reason as the pool and the readback service: its query sets and
     /// buffers belong to the device and must die before it.
     pub(crate) profiler: GpuProfiler,
+    /// Linux: exported external sync semaphores kept alive until their
+    /// submission completes (or the generation is dropped after an idle).
+    #[cfg(target_os = "linux")]
+    pub(crate) semaphore_reaper: Option<std::sync::Arc<crate::present::dmabuf::SemaphoreReaper>>,
     pub(crate) cx: WgpuContext,
     pub(crate) established: Instant,
     pub(crate) completed_tx: Sender<Completion>,
@@ -150,6 +154,20 @@ impl Drop for DeviceGeneration {
         // gone has no scene to serve: mark it cancelled so the completion is
         // discarded instead of cached for a dead worker.
         self.cx.cancel_async();
+        #[cfg(target_os = "linux")]
+        if let Some(reaper) = &self.semaphore_reaper
+            && reaper.has_pending()
+        {
+            // An in-flight submission may still reference the semaphores:
+            // wait for the device to idle before destroying them.
+            // SAFETY: this only queries the live device backend.
+            if let Some(hal) = unsafe { self.cx.device.as_hal::<wgpu::hal::api::Vulkan>() } {
+                // SAFETY: waiting for our own submissions to finish on this
+                // generation's device before destroying their semaphores.
+                let _ = unsafe { hal.raw_device().device_wait_idle() };
+            }
+            reaper.destroy_all();
+        }
     }
 }
 

@@ -26,6 +26,10 @@ pub struct WgpuContext {
     /// bumped on every device restart; contexts, target pools and frames of
     /// an older generation are stale and must be rebuilt or dropped.
     pub generation: u64,
+    /// Serialises queue submissions on Linux so a queued external signal
+    /// semaphore cannot be stolen by a sibling worker's submission.
+    #[cfg(target_os = "linux")]
+    pub(crate) submit_lock: Arc<std::sync::Mutex<()>>,
     pub(super) domain: WgpuDeviceDomain,
     pub(super) event_sink: EventSink,
     /// The viewport's logical-to-physical scale, as `f32` bits.
@@ -62,6 +66,17 @@ impl WgpuContext {
     /// The final target's granted sample count (1: no MSAA).
     pub fn sample_count(&self) -> u32 {
         self.domain.capabilities().sample_count
+    }
+
+    /// The display-advertised DRM format modifiers for `format`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn dmabuf_modifiers(&self, format: wgpu::TextureFormat) -> Vec<u64> {
+        let frame_format = match format {
+            wgpu::TextureFormat::Rgba8Unorm => nsh_render_core::FrameFormat::Rgba8,
+            wgpu::TextureFormat::Bgra8Unorm => nsh_render_core::FrameFormat::Bgra8,
+            _ => return Vec::new(),
+        };
+        self.domain.dmabuf_modifiers_for(frame_format)
     }
 
     /// Emits an application event to the platform adapter.

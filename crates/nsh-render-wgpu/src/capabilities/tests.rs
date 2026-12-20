@@ -8,6 +8,8 @@ fn capable() -> TargetSupport {
         hdr: true,
         platform_samples: 8,
         hdr_samples: 8,
+        bgra_renderable: true,
+        bgra_samples: 8,
     }
 }
 
@@ -17,13 +19,19 @@ fn plain() -> TargetSupport {
         hdr: false,
         platform_samples: 1,
         hdr_samples: 1,
+        bgra_renderable: false,
+        bgra_samples: 1,
     }
 }
 
 #[test]
 fn default_preferences_are_granted_without_downgrades() {
-    let (capabilities, reasons) =
-        resolve(TargetPreference::default(), 8192, TargetSupport::platform());
+    let (capabilities, reasons) = resolve(
+        TargetPreference::default(),
+        8192,
+        TargetSupport::platform(),
+        None,
+    );
     assert!(reasons.is_empty(), "{reasons:?}");
     assert_eq!(capabilities.sample_count, 1);
     assert!(capabilities.copy_source);
@@ -42,6 +50,7 @@ fn a_supported_sample_count_is_granted() {
         },
         8192,
         capable(),
+        None,
     );
     assert!(reasons.is_empty(), "{reasons:?}");
     assert_eq!(capabilities.sample_count, 4);
@@ -59,6 +68,7 @@ fn an_unsupported_sample_count_downgrades_to_one_with_a_reason() {
             platform_samples: 4,
             ..capable()
         },
+        None,
     );
     assert_eq!(capabilities.sample_count, 1);
     assert_eq!(reasons, ["msaa-sample-count-not-supported"]);
@@ -73,6 +83,7 @@ fn a_count_that_is_not_a_valid_sample_count_is_downgraded() {
         },
         8192,
         capable(),
+        None,
     );
     assert_eq!(capabilities.sample_count, 1);
     assert_eq!(reasons, ["msaa-sample-count-not-supported"]);
@@ -87,6 +98,7 @@ fn hdr_is_granted_only_when_the_adapter_and_presenter_carry_it() {
         },
         8192,
         capable(),
+        None,
     );
     assert!(reasons.is_empty(), "{reasons:?}");
     assert_eq!(granted.color_space, ColorSpace::Hdr);
@@ -99,6 +111,7 @@ fn hdr_is_granted_only_when_the_adapter_and_presenter_carry_it() {
         },
         8192,
         plain(),
+        None,
     );
     assert_eq!(downgraded.color_space, ColorSpace::Srgb);
     assert_eq!(downgraded.format, platform_format());
@@ -114,6 +127,7 @@ fn premultiplied_alpha_is_granted_on_every_presenter() {
         },
         8192,
         plain(),
+        None,
     );
     assert!(reasons.is_empty(), "{reasons:?}");
     assert_eq!(capabilities.alpha, AlphaMode::Premultiplied);
@@ -132,6 +146,7 @@ fn downgrades_report_in_a_stable_order() {
             platform_samples: 4,
             ..plain()
         },
+        None,
     );
     assert_eq!(capabilities.color_space, ColorSpace::Srgb);
     assert_eq!(capabilities.sample_count, 1);
@@ -142,6 +157,70 @@ fn downgrades_report_in_a_stable_order() {
             "msaa-sample-count-not-supported",
         ]
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_preferred_bgra_sdr_format_resolves_with_bgra_msaa_support() {
+    let support = capable();
+    let (capabilities, reasons) = resolve(
+        TargetPreference {
+            sample_count: 4,
+            ..Default::default()
+        },
+        8192,
+        support,
+        Some(FrameFormat::Bgra8),
+    );
+    assert!(reasons.is_empty(), "{reasons:?}");
+    assert_eq!(capabilities.format, wgpu::TextureFormat::Bgra8Unorm);
+    assert_eq!(capabilities.sample_count, 4);
+
+    // A device whose BGRA8 format cannot resolve MSAA falls back to the
+    // platform SDR format and downgrades the sample count.
+    let (capabilities, reasons) = resolve(
+        TargetPreference {
+            sample_count: 4,
+            ..Default::default()
+        },
+        8192,
+        TargetSupport {
+            bgra_renderable: true,
+            bgra_samples: 1,
+            ..support
+        },
+        Some(FrameFormat::Bgra8),
+    );
+    assert_eq!(capabilities.format, wgpu::TextureFormat::Bgra8Unorm);
+    assert_eq!(capabilities.sample_count, 1);
+    assert_eq!(reasons, ["msaa-sample-count-not-supported"]);
+
+    // A preferred BGRA8 the adapter cannot render keeps the platform SDR
+    // format instead.
+    let (capabilities, reasons) = resolve(
+        TargetPreference::default(),
+        8192,
+        TargetSupport {
+            bgra_renderable: false,
+            ..support
+        },
+        Some(FrameFormat::Bgra8),
+    );
+    assert!(reasons.is_empty(), "{reasons:?}");
+    assert_eq!(capabilities.format, platform_format());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_preferred_rgba_sdr_format_stays_rgba8() {
+    let (capabilities, reasons) = resolve(
+        TargetPreference::default(),
+        8192,
+        capable(),
+        Some(FrameFormat::Rgba8),
+    );
+    assert!(reasons.is_empty(), "{reasons:?}");
+    assert_eq!(capabilities.format, wgpu::TextureFormat::Rgba8Unorm);
 }
 
 #[test]

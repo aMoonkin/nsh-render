@@ -138,6 +138,11 @@ pub(crate) struct TargetSlot {
     pub(crate) msaa: Option<MsaaTarget>,
     pub(crate) size: PhysicalSize,
     pub(crate) in_flight: bool,
+    /// Linux: the slot's frame was already handed to the presenter with an
+    /// explicit sync fd, so the completion only clears `in_flight` and
+    /// reports statistics instead of presenting again.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) direct_presented: bool,
     pub(crate) backing: TargetBacking,
     /// When the occupying frame was submitted (the pacing log's base).
     pub(crate) submitted_at: Option<Instant>,
@@ -290,12 +295,14 @@ impl TargetPool {
         allow_shared: bool,
         slots: usize,
     ) -> Result<Self, RenderError> {
-        Self::build_with_dmabuf(device, size, capabilities, allow_shared, slots, true)
+        Self::build_with_dmabuf(device, size, capabilities, allow_shared, slots, true, &[])
     }
 
     /// Builds a pool like [`Self::build`], with DMA-BUF export optionally
     /// disabled so the Linux worker can fall back to CPU readback when the
-    /// host presenter rejects the exported frames.
+    /// host presenter rejects the exported frames. `display_modifiers` are
+    /// the DRM format modifiers the Linux display advertises for the target
+    /// format, in preference order.
     pub(crate) fn build_with_dmabuf(
         device: &wgpu::Device,
         size: PhysicalSize,
@@ -303,6 +310,7 @@ impl TargetPool {
         allow_shared: bool,
         slots: usize,
         allow_dmabuf: bool,
+        display_modifiers: &[u64],
     ) -> Result<Self, RenderError> {
         if !(MIN_TARGET_SLOTS..=MAX_TARGET_SLOTS).contains(&slots) {
             return Err(RenderError::invalid(format!(
@@ -317,6 +325,7 @@ impl TargetPool {
             allow_shared,
             slots,
             allow_dmabuf,
+            display_modifiers,
         )?;
         // The presentable backing stays single-sampled; a multisampled pass
         // resolves into it. The attachment matches the granted format and
@@ -373,6 +382,11 @@ impl TargetPool {
         allow_shared: bool,
         slots: usize,
         allow_dmabuf: bool,
+        #[cfg_attr(
+            any(not(target_os = "linux"), feature = "readback-frames"),
+            allow(unused_variables)
+        )]
+        display_modifiers: &[u64],
     ) -> Result<(Vec<TargetSlot>, PoolPlan), RenderError> {
         #[cfg(target_os = "windows")]
         if allow_shared
@@ -406,7 +420,9 @@ impl TargetPool {
         // portable GTK presenter falls back to CPU readback; tests and the
         // capture diagnostic opt into the same readback pool elsewhere.
         #[cfg(all(target_os = "linux", not(feature = "readback-frames")))]
-        if allow_dmabuf && let Some(slots) = dmabuf::slots(device, size, capabilities.format, slots)
+        if allow_dmabuf
+            && let Some(slots) =
+                dmabuf::slots(device, size, capabilities.format, slots, display_modifiers)
         {
             log::info!(
                 "render target presentation: Vulkan DMA-BUF (Linear, {:?})",
@@ -636,9 +652,11 @@ mod tests {
                     export: dmabuf::DmaBufExport {
                         format: FrameFormat::Rgba8,
                         modifier: dmabuf::DRM_FORMAT_MOD_LINEAR,
-                        fd,
-                        offset: index as u32,
-                        stride: 16,
+                        planes: vec![dmabuf::DmaBufExportPlane {
+                            fd,
+                            offset: index as u32,
+                            stride: 16,
+                        }],
                     },
                     released: false,
                 }

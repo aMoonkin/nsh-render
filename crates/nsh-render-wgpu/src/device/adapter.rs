@@ -79,14 +79,24 @@ pub(super) fn create_device(
     {
         log::debug!("the adapter does not grant GPU frame timestamps");
     }
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    let desc = wgpu::DeviceDescriptor {
         label: Some("nsh-render shared device"),
         required_features,
         required_limits,
         memory_hints: wgpu::MemoryHints::MemoryUsage,
         ..Default::default()
-    }))
-    .map_err(|error| RenderError::unavailable(format!("cannot create a wgpu device: {error}")))?;
+    };
+    #[cfg(target_os = "linux")]
+    let opened = match open_linux_vulkan_device(&adapter, &desc) {
+        Some(pair) => Ok(pair),
+        None => pollster::block_on(adapter.request_device(&desc)).map_err(|error| {
+            RenderError::unavailable(format!("cannot create a wgpu device: {error}"))
+        }),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let opened = pollster::block_on(adapter.request_device(&desc))
+        .map_err(|error| RenderError::unavailable(format!("cannot create a wgpu device: {error}")));
+    let (device, queue) = opened?;
     // A worker can be in the middle of recording a frame when the device is
     // destroyed (a loss, or the domain's diagnostic). Creating a resource on
     // that dead device then reports an uncaptured validation error — which
@@ -106,7 +116,106 @@ pub(super) fn create_device(
         support,
         // Assigned by `acquire`, which owns generation accounting.
         generation: 0,
+        #[cfg(target_os = "linux")]
+        submit_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
     })
+}
+
+/// The optional Linux Vulkan extensions the renderer uses when the adapter
+/// advertises them (promoted Vulkan 1.1 dependencies included).
+#[cfg(target_os = "linux")]
+fn linux_extra_extensions(hal: &wgpu::hal::vulkan::Adapter) -> Vec<&'static std::ffi::CStr> {
+    let caps = hal.physical_device_capabilities();
+    let api_version = caps.properties().api_version;
+    let mut extra: Vec<&'static std::ffi::CStr> = Vec::new();
+    if api_version < ash::vk::API_VERSION_1_1 {
+        return extra;
+    }
+    if caps.supports_extension(ash::khr::external_semaphore_fd::NAME) {
+        extra.push(ash::khr::external_semaphore_fd::NAME);
+    }
+    if caps.supports_extension(ash::ext::queue_family_foreign::NAME) {
+        extra.push(ash::ext::queue_family_foreign::NAME);
+    }
+    if caps.supports_extension(ash::ext::image_drm_format_modifier::NAME) {
+        let modifier = ash::ext::image_drm_format_modifier::NAME;
+        if api_version >= ash::vk::API_VERSION_1_2 {
+            extra.push(modifier);
+        } else {
+            let deps = [
+                ash::khr::image_format_list::NAME,
+                ash::khr::sampler_ycbcr_conversion::NAME,
+                ash::khr::bind_memory2::NAME,
+            ];
+            if deps.iter().all(|dep| caps.supports_extension(dep)) {
+                for dep in deps {
+                    extra.push(dep);
+                }
+                extra.push(modifier);
+            }
+        }
+    }
+    extra
+}
+
+/// Opens the adapter through `wgpu-hal` with the optional Linux extensions
+/// enabled, returning `None` on any non-Vulkan backend or failure so the
+/// caller falls back to the default `request_device`.
+#[cfg(target_os = "linux")]
+fn open_linux_vulkan_device(
+    adapter: &wgpu::Adapter,
+    desc: &wgpu::DeviceDescriptor<'_>,
+) -> Option<(wgpu::Device, wgpu::Queue)> {
+    // SAFETY: the HAL guard is held until the device has been created from
+    // the adapter; it only inspects the actual backend type.
+    let guard = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }?;
+    let extra = linux_extra_extensions(&guard);
+    if extra.is_empty() {
+        log::debug!(
+            "nsh-render-wgpu: no optional Linux Vulkan extensions available; using wgpu's device"
+        );
+        return None;
+    }
+    // SAFETY: every added name comes from the adapter's advertised
+    // extensions (with the promoted Vulkan 1.1 dependencies checked), and
+    // the callback only adds extensions, never removes them.
+    let opened = match unsafe {
+        guard.open_with_callback(
+            desc.required_features,
+            &desc.required_limits,
+            &desc.memory_hints,
+            Some(Box::new(move |args| {
+                for extension in &extra {
+                    if !args.extensions.contains(extension) {
+                        args.extensions.push(*extension);
+                    }
+                }
+            })),
+        )
+    } {
+        Ok(opened) => opened,
+        Err(error) => {
+            log::debug!(
+                "nsh-render-wgpu: opening the Vulkan device with optional extensions failed: \
+                 {error}; falling back to wgpu's device"
+            );
+            return None;
+        }
+    };
+    // SAFETY: the device was opened from this adapter and the descriptor
+    // describes the same required features the HAL device was opened with.
+    let created = unsafe { adapter.create_device_from_hal::<wgpu::hal::api::Vulkan>(opened, desc) };
+    drop(guard);
+    match created {
+        Ok(pair) => Some(pair),
+        Err(error) => {
+            log::debug!(
+                "nsh-render-wgpu: opening the Vulkan device with optional extensions failed: \
+                 {error}"
+            );
+            None
+        }
+    }
 }
 
 /// The default adapter selection, without a pin.

@@ -15,7 +15,7 @@ use ::windows::Win32::Graphics::Dxgi::{
 use ::windows::core::{Interface, PCWSTR};
 use nsh_render_core::{
     AcquiredTarget, AdapterLuid, AlphaMode, ColorSpace, FrameFormat, PhysicalSize, RenderError,
-    TargetCompletion, TargetDescription, TargetHandle, TargetLease, TargetSync, Targets,
+    TargetCompletion, TargetDescription, TargetHandle, TargetLease, Targets,
 };
 
 use super::*;
@@ -29,7 +29,8 @@ const TEXTURE_ACCESS: u32 = DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_W
 struct Submission {
     generation: u64,
     size: PhysicalSize,
-    completion: TargetCompletion,
+    source_generation: u64,
+    sync: SubmittedSync,
 }
 
 /// A generation's textures and their NT handles.
@@ -298,7 +299,8 @@ impl TargetLease for MockLease {
         lock(&self.inner.submissions).push(Submission {
             generation: self.generation,
             size: self.size,
-            completion,
+            source_generation: completion.source_generation,
+            sync: SubmittedSync::from(&completion.sync),
         });
         self.finish();
         Ok(())
@@ -471,15 +473,15 @@ fn windows_host_targets_render_through_shared_textures() {
         assert_eq!(submission.size, size);
         assert_eq!(submission.generation, 1);
         assert!(
-            matches!(submission.completion.sync, TargetSync::FenceValue(_)),
+            matches!(submission.sync, SubmittedSync::Fence(_)),
             "a Windows target reports the produced fence value"
         );
-        assert_eq!(submission.completion.source_generation, 1);
+        assert_eq!(submission.source_generation, 1);
     }
     assert!(
         submissions.windows(2).all(|pair| {
-            match (pair[0].completion.sync, pair[1].completion.sync) {
-                (TargetSync::FenceValue(a), TargetSync::FenceValue(b)) => b > a,
+            match (pair[0].sync, pair[1].sync) {
+                (SubmittedSync::Fence(a), SubmittedSync::Fence(b)) => b > a,
                 _ => false,
             }
         }),
@@ -489,8 +491,8 @@ fn windows_host_targets_render_through_shared_textures() {
     // cross-API synchronisation, not just the worker's bookkeeping.
     let last = submissions
         .iter()
-        .filter_map(|submission| match submission.completion.sync {
-            TargetSync::FenceValue(value) => Some(value),
+        .filter_map(|submission| match submission.sync {
+            SubmittedSync::Fence(value) => Some(value),
             _ => None,
         })
         .max()
@@ -697,9 +699,10 @@ fn a_windows_resize_and_device_loss_storm_reopens_handles_without_leaking() {
         || {
             rig.tick(now.get());
             now.set(now.get() + 1.0 / 120.0);
-            rig.targets.submissions().iter().any(|submission| {
-                submission.size == size && submission.completion.source_generation >= 2
-            })
+            rig.targets
+                .submissions()
+                .iter()
+                .any(|submission| submission.size == size && submission.source_generation >= 2)
         },
     );
     let stats = rig.wait_stats("stats at the final extent", |stats| {
@@ -715,8 +718,8 @@ fn a_windows_resize_and_device_loss_storm_reopens_handles_without_leaking() {
         .submissions()
         .iter()
         .filter(|submission| submission.size == size)
-        .filter_map(|submission| match submission.completion.sync {
-            TargetSync::FenceValue(value) => Some(value),
+        .filter_map(|submission| match submission.sync {
+            SubmittedSync::Fence(value) => Some(value),
             _ => None,
         })
         .max()

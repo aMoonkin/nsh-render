@@ -56,7 +56,8 @@ struct MockState {
 struct Submission {
     generation: u64,
     size: PhysicalSize,
-    completion: TargetCompletion,
+    source_generation: u64,
+    sync: SubmittedSync,
 }
 
 /// The state shared by the mock pool and every lease it hands out.
@@ -266,7 +267,8 @@ impl TargetLease for MockLease {
         lock(&self.inner.submissions).push(Submission {
             generation: self.generation,
             size: self.size,
-            completion,
+            source_generation: completion.source_generation,
+            sync: SubmittedSync::from(&completion.sync),
         });
         self.finish();
         Ok(())
@@ -313,7 +315,8 @@ fn host_owned_targets_render_and_cache_their_imports() {
     for submission in &submissions {
         assert_eq!(submission.size, size);
         assert_eq!(submission.generation, 1);
-        assert_eq!(submission.completion, TargetCompletion::ready(1));
+        assert_eq!(submission.source_generation, 1);
+        assert!(matches!(submission.sync, SubmittedSync::Ready));
     }
     let mut imported = rig.targets.imported_slots(1);
     let import_count = imported.len();
@@ -533,7 +536,7 @@ fn host_targets_recover_after_a_device_loss() {
             rig.targets
                 .submissions()
                 .iter()
-                .any(|submission| submission.completion.source_generation >= 2)
+                .any(|submission| submission.source_generation >= 2)
         },
     );
     let stats = rig.wait_stats("stats of the recovered device", |stats| {
@@ -629,9 +632,10 @@ fn a_host_pool_resize_and_device_loss_storm_leaks_no_slots() {
         || {
             rig.tick(now.get());
             now.set(now.get() + 1.0 / 120.0);
-            rig.targets.submissions().iter().any(|submission| {
-                submission.size == size && submission.completion.source_generation >= 2
-            })
+            rig.targets
+                .submissions()
+                .iter()
+                .any(|submission| submission.size == size && submission.source_generation >= 2)
         },
     );
     let stats = rig.wait_stats("stats at the final extent", |stats| {

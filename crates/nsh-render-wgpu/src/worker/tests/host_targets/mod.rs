@@ -17,11 +17,38 @@ use std::{
 
 use nsh_render_core::{
     EventSink, FrameOutlet, FrameSink, PhysicalSize, PresentMode, RenderError, RenderEvent,
-    RenderStats, Targets,
+    RenderStats, TargetSync, Targets,
 };
 
 use crate::worker::tests::support::wait_for;
 use crate::*;
+
+/// A cloneable summary of a submitted target's sync signal, since
+/// [`nsh_render_core::TargetCompletion`] owns a possible sync fd and is not
+/// cloneable or comparable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SubmittedSync {
+    Ready,
+    #[cfg(target_os = "windows")]
+    Fence(u64),
+    #[cfg(target_os = "linux")]
+    SyncFd,
+}
+
+impl From<&TargetSync> for SubmittedSync {
+    fn from(sync: &TargetSync) -> Self {
+        match sync {
+            TargetSync::Ready => Self::Ready,
+            #[cfg(target_os = "windows")]
+            TargetSync::FenceValue(value) => Self::Fence(*value),
+            #[cfg(target_os = "linux")]
+            TargetSync::SyncFd(_) => Self::SyncFd,
+            // A future sync kind is not expected from this backend; keep
+            // the summary total.
+            _ => Self::Ready,
+        }
+    }
+}
 
 /// Locks a mutex, recovering a poisoned lock: a test assertion that
 /// panicked while holding it must not cascade into a second panic.
@@ -31,6 +58,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// One frame's render arguments, as the scene observed them.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 struct RenderObservation {
     size: PhysicalSize,
     sample_count: u32,
@@ -232,6 +260,7 @@ fn test_options(sample_count: u32) -> WgpuOptions {
 /// deliberately brutal storm cannot exhaust the budget, and a short stable
 /// window (`max_backoff * 8`) so each generation that survives the storm
 /// resets it.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn storm_options(sample_count: u32) -> WgpuOptions {
     WgpuOptions {
         recovery: RecoveryOptions {
@@ -245,6 +274,9 @@ fn storm_options(sample_count: u32) -> WgpuOptions {
 
 #[cfg(target_vendor = "apple")]
 mod apple;
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 #[cfg(target_os = "windows")]
 mod windows;

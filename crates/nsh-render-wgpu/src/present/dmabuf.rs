@@ -17,6 +17,10 @@
 //! the portable CPU-readback pool.
 
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 use ash::vk;
 use nsh_render_core::{
@@ -29,13 +33,9 @@ use super::{TargetBacking, TargetSlot};
 /// The DRM format modifier for row-major (linear) memory.
 pub(crate) const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
-/// One slot's exported DMA-BUF and the layout the presenter hands to GTK.
-pub(crate) struct DmaBufExport {
-    /// The frame format the Vulkan image was created with.
-    pub(crate) format: FrameFormat,
-    /// The DRM format modifier of the exported plane.
-    pub(crate) modifier: u64,
-    /// The exported DMA-BUF descriptor, kept open for the slot's lifetime.
+/// One exported DMA-BUF plane: its descriptor and byte layout.
+pub(crate) struct DmaBufExportPlane {
+    /// The exported plane descriptor, kept open for the slot's lifetime.
     pub(crate) fd: OwnedFd,
     /// The byte offset of the plane's first row.
     pub(crate) offset: u32,
@@ -43,30 +43,230 @@ pub(crate) struct DmaBufExport {
     pub(crate) stride: u32,
 }
 
+/// One slot's exported DMA-BUF and the layout the presenter hands to GTK.
+pub(crate) struct DmaBufExport {
+    /// The frame format the Vulkan image was created with.
+    pub(crate) format: FrameFormat,
+    /// The DRM format modifier of the exported memory.
+    pub(crate) modifier: u64,
+    /// One to four exported planes, all backed by the slot's single
+    /// allocation (non-disjoint).
+    pub(crate) planes: Vec<DmaBufExportPlane>,
+}
+
 impl DmaBufExport {
-    /// Duplicates the exported descriptor into one frame's plane and builds
-    /// the validated contract frame.
+    /// Duplicates the exported descriptors into one frame's planes and
+    /// builds the validated contract frame.
     pub(crate) fn frame(
         &self,
         size: PhysicalSize,
         color_space: ColorSpace,
         alpha: AlphaMode,
     ) -> Result<DmaBufFrame, RenderError> {
-        let fd = self.fd.try_clone().map_err(|error| {
-            RenderError::new(
-                codes::DEVICE_LOST,
-                format!("cannot duplicate the DMA-BUF descriptor: {error}"),
-            )
-        })?;
-        DmaBufFrame::new(
-            size,
-            self.format,
-            color_space,
-            alpha,
-            self.modifier,
-            vec![DmaBufPlane::new(fd, self.offset, self.stride)],
-        )
+        let mut planes = Vec::with_capacity(self.planes.len());
+        for plane in &self.planes {
+            let fd = plane.fd.try_clone().map_err(|error| {
+                RenderError::new(
+                    codes::DEVICE_LOST,
+                    format!("cannot duplicate the DMA-BUF descriptor: {error}"),
+                )
+            })?;
+            planes.push(DmaBufPlane::new(fd, plane.offset, plane.stride));
+        }
+        DmaBufFrame::new(size, self.format, color_space, alpha, self.modifier, planes)
     }
+}
+
+/// Keeps exported Vulkan semaphores alive until their GPU submission
+/// completes, destroying them only after the work is done.
+pub(crate) struct SemaphoreReaper {
+    device: ash::Device,
+    semaphores: Mutex<Vec<(u64, vk::Semaphore)>>,
+    next_id: AtomicU64,
+}
+
+// SAFETY: `ash::Device` is a thread-safe dispatch table and logical-device
+// handle; the reaper serialises access to its semaphore list with a mutex.
+unsafe impl Send for SemaphoreReaper {}
+// SAFETY: as above.
+unsafe impl Sync for SemaphoreReaper {}
+
+impl SemaphoreReaper {
+    fn new(hal: &wgpu::hal::vulkan::Device) -> Self {
+        Self {
+            device: hal.raw_device().clone(),
+            semaphores: Mutex::new(Vec::new()),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Stores `semaphore` until [`Self::release`] or [`Self::destroy_all`].
+    pub(crate) fn hold(&self, semaphore: vk::Semaphore) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.semaphores
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((id, semaphore));
+        id
+    }
+
+    /// Destroys the semaphore held under `id`, once its submission is done.
+    pub(crate) fn release(&self, id: u64) {
+        let semaphore = {
+            let mut guard = self
+                .semaphores
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard
+                .iter()
+                .position(|(held, _)| *held == id)
+                .map(|index| guard.swap_remove(index).1)
+        };
+        if let Some(semaphore) = semaphore {
+            // SAFETY: the caller releases only after the submission that
+            // signalled this semaphore has completed; this reaper owns it.
+            unsafe { self.device.destroy_semaphore(semaphore, None) };
+        }
+    }
+
+    /// Whether any semaphore is still held.
+    pub(crate) fn has_pending(&self) -> bool {
+        !self
+            .semaphores
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty()
+    }
+
+    /// Destroys every held semaphore. The caller must ensure the device is
+    /// idle (or lost) first.
+    pub(crate) fn destroy_all(&self) {
+        let pending: Vec<vk::Semaphore> = self
+            .semaphores
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .drain(..)
+            .map(|(_, semaphore)| semaphore)
+            .collect();
+        for semaphore in pending {
+            // SAFETY: the caller waited for the device to go idle (or knows
+            // its generation is being dropped); this reaper owns it.
+            unsafe { self.device.destroy_semaphore(semaphore, None) };
+        }
+    }
+}
+
+impl Drop for SemaphoreReaper {
+    fn drop(&mut self) {
+        self.destroy_all();
+    }
+}
+
+/// Creates the semaphore reaper when this device can export external sync
+/// file descriptors, or `None` when `VK_KHR_external_semaphore_fd` is
+/// unavailable or `SYNC_FD` is not exportable.
+pub(crate) fn sync_fd_reaper(device: &wgpu::Device) -> Option<Arc<SemaphoreReaper>> {
+    // SAFETY: this only checks the device's actual backend.
+    let hal = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }?;
+    if !hal
+        .enabled_device_extensions()
+        .contains(&ash::khr::external_semaphore_fd::NAME)
+    {
+        return None;
+    }
+    let instance = hal.shared_instance().raw_instance();
+    if hal.shared_instance().instance_api_version() < vk::API_VERSION_1_1 {
+        return None;
+    }
+    let physical_device = hal.raw_physical_device();
+    // SAFETY: the physical device belongs to the instance it came from.
+    let properties = unsafe { instance.get_physical_device_properties(physical_device) };
+    if properties.api_version < vk::API_VERSION_1_1 {
+        return None;
+    }
+    let info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+        .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+    let mut out = vk::ExternalSemaphoreProperties::default();
+    // SAFETY: core 1.1 is available on both instance and physical device;
+    // both structures are fully initialised.
+    unsafe {
+        instance.get_physical_device_external_semaphore_properties(
+            physical_device,
+            &info,
+            &mut out,
+        );
+    }
+    if !out
+        .external_semaphore_features
+        .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
+        || !out
+            .compatible_handle_types
+            .contains(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
+    {
+        log::debug!(
+            "nsh-render-wgpu: Vulkan external semaphores cannot export SYNC_FD; \
+             explicit sync is unavailable"
+        );
+        return None;
+    }
+    Some(Arc::new(SemaphoreReaper::new(&hal)))
+}
+
+/// Creates a binary semaphore exportable as a `SYNC_FD`.
+pub(crate) fn create_export_semaphore(device: &wgpu::Device) -> Option<vk::Semaphore> {
+    // SAFETY: this only checks the device's actual backend.
+    let hal = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }?;
+    let mut export = vk::ExportSemaphoreCreateInfo::default()
+        .handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+    let info = vk::SemaphoreCreateInfo::default().push_next(&mut export);
+    // SAFETY: the create info names a binary semaphore with SYNC_FD export,
+    // which the caller verified is supported for this device.
+    match unsafe { hal.raw_device().create_semaphore(&info, None) } {
+        Ok(semaphore) => Some(semaphore),
+        Err(error) => {
+            log::debug!("nsh-render-wgpu: cannot create an exportable semaphore: {error}");
+            None
+        }
+    }
+}
+
+/// Exports a signalled semaphore as a `SYNC_FD`.
+pub(crate) fn export_sync_fd(device: &wgpu::Device, semaphore: vk::Semaphore) -> Option<OwnedFd> {
+    // SAFETY: this only checks the device's actual backend.
+    let hal = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }?;
+    let instance = hal.shared_instance().raw_instance();
+    let raw_device = hal.raw_device();
+    let external = ash::khr::external_semaphore_fd::Device::new(instance, raw_device);
+    let info = vk::SemaphoreGetFdInfoKHR::default()
+        .semaphore(semaphore)
+        .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+    // SAFETY: `semaphore` is live and exportable as SYNC_FD on this device.
+    match unsafe { external.get_semaphore_fd(&info) } {
+        Ok(fd) if fd >= 0 => {
+            // SAFETY: vkGetSemaphoreFdKHR returned a new owned descriptor.
+            Some(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+        Ok(_) => {
+            log::debug!("nsh-render-wgpu: vkGetSemaphoreFdKHR returned an invalid descriptor");
+            None
+        }
+        Err(error) => {
+            log::debug!("nsh-render-wgpu: cannot export a sync file descriptor: {error}");
+            None
+        }
+    }
+}
+
+/// Whether the queue is a Vulkan queue that can accept an explicit signal
+/// semaphore.
+pub(crate) fn add_queue_signal_semaphore(queue: &wgpu::Queue, semaphore: vk::Semaphore) -> bool {
+    // SAFETY: this only checks the queue's actual backend and enqueues a
+    // signal for the next submission on it.
+    let Some(hal) = (unsafe { queue.as_hal::<wgpu::hal::api::Vulkan>() }) else {
+        return false;
+    };
+    hal.add_signal_semaphore(semaphore, None);
+    true
 }
 
 /// The Vulkan image format and contract format of one granted wgpu format.
@@ -172,6 +372,158 @@ fn dma_buf_enabled(hal: &wgpu::hal::vulkan::Device) -> bool {
     enabled(ash::khr::external_memory_fd::NAME) && enabled(ash::ext::external_memory_dma_buf::NAME)
 }
 
+/// One selected DRM format modifier and its plane count.
+#[derive(Clone, Copy)]
+struct SelectedModifier {
+    modifier: u64,
+    plane_count: u32,
+}
+
+/// One plane's byte layout queried from the Vulkan image.
+struct PlaneLayout {
+    offset: u32,
+    stride: u32,
+}
+
+/// A created exportable image and its queried plane layouts.
+struct CreatedImage {
+    image: vk::Image,
+    modifier: u64,
+    planes: Vec<PlaneLayout>,
+}
+
+/// Queries the DRM format modifiers the physical device reports for
+/// `layout`.
+fn driver_modifiers(raw: &Raw<'_>, layout: &Layout) -> Vec<vk::DrmFormatModifierPropertiesEXT> {
+    let count = {
+        let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
+        let mut props = vk::FormatProperties2::default().push_next(&mut list);
+        // SAFETY: the physical device belongs to the instance and the chain
+        // is fully initialised.
+        unsafe {
+            raw.instance.get_physical_device_format_properties2(
+                raw.physical_device,
+                layout.vk,
+                &mut props,
+            );
+        }
+        list.drm_format_modifier_count as usize
+    };
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut properties = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
+    let reported = {
+        let mut list = vk::DrmFormatModifierPropertiesListEXT::default()
+            .drm_format_modifier_properties(&mut properties);
+        let mut props = vk::FormatProperties2::default().push_next(&mut list);
+        // SAFETY: the property array outlives the call and has `count`
+        // entries; the physical device belongs to the instance.
+        unsafe {
+            raw.instance.get_physical_device_format_properties2(
+                raw.physical_device,
+                layout.vk,
+                &mut props,
+            );
+        }
+        list.drm_format_modifier_count as usize
+    };
+    properties.truncate(reported.min(properties.len()));
+    properties
+}
+
+/// Whether `modifier` can be created at `size` and exported through a
+/// DMA-BUF descriptor.
+fn modifier_exportable(raw: &Raw<'_>, layout: &Layout, size: PhysicalSize, modifier: u64) -> bool {
+    let mut modifier_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
+        .drm_format_modifier(modifier)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default()
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let info = vk::PhysicalDeviceImageFormatInfo2::default()
+        .format(layout.vk)
+        .ty(vk::ImageType::TYPE_2D)
+        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        .push_next(&mut modifier_info)
+        .push_next(&mut external);
+    let mut properties = vk::ExternalImageFormatProperties::default();
+    let mut out = vk::ImageFormatProperties2::default().push_next(&mut properties);
+    // SAFETY: `info` describes the modifier image and `out` chains the
+    // external format properties on this instance's physical device.
+    let supported = unsafe {
+        raw.instance.get_physical_device_image_format_properties2(
+            raw.physical_device,
+            &info,
+            &mut out,
+        )
+    }
+    .is_ok();
+    supported
+        && size.width <= out.image_format_properties.max_extent.width
+        && size.height <= out.image_format_properties.max_extent.height
+        && properties
+            .external_memory_properties
+            .external_memory_features
+            .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+        && properties
+            .external_memory_properties
+            .compatible_handle_types
+            .contains(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+}
+
+/// Chooses a non-linear modifier from the driver's supported modifiers that
+/// is also in the display's advertised list. No display modifiers or no
+/// non-linear intersection returns `None` so the caller falls back to linear.
+fn select_modifier(supported: &[(u64, u32)], display: &[u64]) -> Option<SelectedModifier> {
+    if display.is_empty() {
+        return None;
+    }
+    supported
+        .iter()
+        .copied()
+        .find(|(modifier, plane_count)| {
+            *modifier != DRM_FORMAT_MOD_LINEAR
+                && (1..=4).contains(plane_count)
+                && display.contains(modifier)
+        })
+        .map(|(modifier, plane_count)| SelectedModifier {
+            modifier,
+            plane_count,
+        })
+}
+
+/// Queries the driver's exportable modifiers and intersects them with the
+/// display's advertised modifiers.
+fn query_modifier(
+    raw: &Raw<'_>,
+    layout: &Layout,
+    size: PhysicalSize,
+    display_modifiers: &[u64],
+) -> Option<SelectedModifier> {
+    let driver = driver_modifiers(raw, layout);
+    let mut supported = Vec::new();
+    for properties in driver {
+        let features = properties.drm_format_modifier_tiling_features;
+        if !features.contains(
+            vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND,
+        ) {
+            continue;
+        }
+        if !(1..=4).contains(&properties.drm_format_modifier_plane_count) {
+            continue;
+        }
+        if modifier_exportable(raw, layout, size, properties.drm_format_modifier) {
+            supported.push((
+                properties.drm_format_modifier,
+                properties.drm_format_modifier_plane_count,
+            ));
+        }
+    }
+    select_modifier(&supported, display_modifiers)
+}
+
 /// Builds `slots` Vulkan-backed DMA-BUF targets, or `None` when the device
 /// cannot export them (not Vulkan, external-memory extensions missing, or a
 /// slot allocation/export failed). The caller falls back to CPU readback.
@@ -180,6 +532,7 @@ pub(super) fn slots(
     size: PhysicalSize,
     format: wgpu::TextureFormat,
     slots: usize,
+    display_modifiers: &[u64],
 ) -> Option<Vec<TargetSlot>> {
     if size.is_empty() {
         return None;
@@ -211,6 +564,28 @@ pub(super) fn slots(
         );
         return None;
     }
+    let modifiers_enabled = hal
+        .enabled_device_extensions()
+        .contains(&ash::ext::image_drm_format_modifier::NAME);
+    if modifiers_enabled
+        && let Some(selected) = query_modifier(&raw, &layout, size, display_modifiers)
+    {
+        let built: Option<Vec<TargetSlot>> = (0..slots)
+            .map(|_| slot(device, &raw, size, &layout, Some(selected)))
+            .collect();
+        if let Some(slots) = built {
+            log::info!(
+                "render target presentation: Vulkan DMA-BUF (modifier {:#x}, {:?})",
+                selected.modifier,
+                format
+            );
+            return Some(slots);
+        }
+        log::debug!(
+            "nsh-render-wgpu: modifier {:#x} slot creation failed; falling back to linear",
+            selected.modifier
+        );
+    }
     if !external_format_supported(&raw, &layout, size) {
         log::debug!(
             "nsh-render-wgpu: DMA-BUF export is not supported for {:?}; using CPU readback",
@@ -219,7 +594,7 @@ pub(super) fn slots(
         return None;
     }
     (0..slots)
-        .map(|_| slot(device, &raw, size, &layout))
+        .map(|_| slot(device, &raw, size, &layout, None))
         .collect()
 }
 
@@ -228,13 +603,21 @@ fn slot(
     raw: &Raw<'_>,
     size: PhysicalSize,
     layout: &Layout,
+    modifier: Option<SelectedModifier>,
 ) -> Option<TargetSlot> {
-    let image = create_image(raw, size, layout)?;
+    let created = match modifier {
+        Some(selected) => create_modifier_image(raw, size, layout, selected),
+        None => create_linear_image(raw, size, layout),
+    }?;
+    let image = created.image;
+    // SAFETY: `image` was created on `raw.device` and is live here.
     let requirements = unsafe { raw.device.get_image_memory_requirements(image) };
     let Some(memory_type_index) =
         memory_type_index(&raw.memory_properties, requirements.memory_type_bits)
     else {
         log::debug!("nsh-render-wgpu: no Vulkan memory type can hold a DMA-BUF image");
+        // SAFETY: `image` was created on `raw.device` and is never used
+        // again after this failure path.
         unsafe { raw.device.destroy_image(image, None) };
         return None;
     };
@@ -253,6 +636,8 @@ fn slot(
         Ok(memory) => memory,
         Err(error) => {
             log::debug!("nsh-render-wgpu: cannot allocate DMA-BUF memory: {error}");
+            // SAFETY: allocation failed, so the image owns no memory and is
+            // destroyed here without being used again.
             unsafe { raw.device.destroy_image(image, None) };
             return None;
         }
@@ -270,7 +655,7 @@ fn slot(
         .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
     // SAFETY: `memory` was allocated with DMA_BUF_EXT export, and the
     // extension entry point is enabled on this device.
-    let fd = match unsafe { raw.external_memory_fd.get_memory_fd(&fd_info) } {
+    let base_fd = match unsafe { raw.external_memory_fd.get_memory_fd(&fd_info) } {
         Ok(fd) if fd >= 0 => {
             // SAFETY: vkGetMemoryFdKHR returned a new non-negative descriptor
             // the caller owns on success.
@@ -288,25 +673,42 @@ fn slot(
         }
     };
 
-    let subresource = vk::ImageSubresource {
-        aspect_mask: vk::ImageAspectFlags::COLOR,
-        mip_level: 0,
-        array_layer: 0,
-    };
-    // SAFETY: `image` is a color image with mip level 0 and one array layer.
-    let plane = unsafe { raw.device.get_image_subresource_layout(image, subresource) };
-    let (Ok(offset), Ok(stride)) = (u32::try_from(plane.offset), u32::try_from(plane.row_pitch))
-    else {
-        log::debug!("nsh-render-wgpu: DMA-BUF plane layout exceeds 32 bits");
-        release(raw, image, memory);
-        return None;
-    };
     let min_stride = size.width.saturating_mul(layout.frame.bytes_per_texel());
-    if stride < min_stride {
-        log::debug!("nsh-render-wgpu: DMA-BUF row pitch {stride} is shorter than {min_stride}");
+    if created
+        .planes
+        .first()
+        .is_none_or(|plane| plane.stride < min_stride || plane.stride == 0)
+    {
+        log::debug!("nsh-render-wgpu: DMA-BUF row pitch is shorter than {min_stride}");
+        drop(base_fd);
         release(raw, image, memory);
         return None;
     }
+    // Non-disjoint allocation: every plane shares the one exported
+    // descriptor, duplicated per plane with its own offset and stride.
+    let mut base_fd = Some(base_fd);
+    let mut export_planes = Vec::with_capacity(created.planes.len());
+    for plane in &created.planes {
+        let fd = match base_fd.take() {
+            Some(fd) => fd,
+            None => match export_planes
+                .first()
+                .map(|first: &DmaBufExportPlane| first.fd.try_clone())
+            {
+                Some(Ok(fd)) => fd,
+                _ => {
+                    release(raw, image, memory);
+                    return None;
+                }
+            },
+        };
+        export_planes.push(DmaBufExportPlane {
+            fd,
+            offset: plane.offset,
+            stride: plane.stride,
+        });
+    }
+    drop(base_fd);
 
     let hal_desc = wgpu::hal::TextureDescriptor {
         label: Some("nsh-render DMA-BUF target"),
@@ -382,13 +784,12 @@ fn slot(
         msaa: None,
         size,
         in_flight: false,
+        direct_presented: false,
         backing: TargetBacking::DmaBuf {
             export: DmaBufExport {
                 format: layout.frame,
-                modifier: DRM_FORMAT_MOD_LINEAR,
-                fd,
-                offset,
-                stride,
+                modifier: created.modifier,
+                planes: export_planes,
             },
             released: false,
         },
@@ -398,7 +799,7 @@ fn slot(
     })
 }
 
-fn create_image(raw: &Raw<'_>, size: PhysicalSize, layout: &Layout) -> Option<vk::Image> {
+fn create_linear_image(raw: &Raw<'_>, size: PhysicalSize, layout: &Layout) -> Option<CreatedImage> {
     let mut external = vk::ExternalMemoryImageCreateInfo::default()
         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
     let info = vk::ImageCreateInfo::default()
@@ -419,10 +820,126 @@ fn create_image(raw: &Raw<'_>, size: PhysicalSize, layout: &Layout) -> Option<vk
         .push_next(&mut external);
     // SAFETY: the create info is a valid 2D linear image with DMA-BUF
     // external memory; `external` lives for the call.
-    match unsafe { raw.device.create_image(&info, None) } {
-        Ok(image) => Some(image),
+    let image = match unsafe { raw.device.create_image(&info, None) } {
+        Ok(image) => image,
         Err(error) => {
             log::debug!("nsh-render-wgpu: cannot create a DMA-BUF image: {error}");
+            return None;
+        }
+    };
+    let subresource = vk::ImageSubresource {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        mip_level: 0,
+        array_layer: 0,
+    };
+    // SAFETY: `image` is a live linear color image with one subresource.
+    let plane = unsafe { raw.device.get_image_subresource_layout(image, subresource) };
+    let (Ok(offset), Ok(stride)) = (u32::try_from(plane.offset), u32::try_from(plane.row_pitch))
+    else {
+        log::debug!("nsh-render-wgpu: DMA-BUF plane layout exceeds 32 bits");
+        // SAFETY: the image was created here and owns no memory.
+        unsafe { raw.device.destroy_image(image, None) };
+        return None;
+    };
+    Some(CreatedImage {
+        image,
+        modifier: DRM_FORMAT_MOD_LINEAR,
+        planes: vec![PlaneLayout { offset, stride }],
+    })
+}
+
+fn create_modifier_image(
+    raw: &Raw<'_>,
+    size: PhysicalSize,
+    layout: &Layout,
+    selected: SelectedModifier,
+) -> Option<CreatedImage> {
+    let modifiers = [selected.modifier];
+    let mut external = vk::ExternalMemoryImageCreateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let mut modifier_list =
+        vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&modifiers);
+    let info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(layout.vk)
+        .extent(vk::Extent3D {
+            width: size.width,
+            height: size.height,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .push_next(&mut external)
+        .push_next(&mut modifier_list);
+    // SAFETY: the create info is a valid 2D modifier image with DMA-BUF
+    // external memory; both chained structs outlive the call.
+    let image = match unsafe { raw.device.create_image(&info, None) } {
+        Ok(image) => image,
+        Err(error) => {
+            log::debug!("nsh-render-wgpu: cannot create a modifier DMA-BUF image: {error}");
+            return None;
+        }
+    };
+    let result = (|| -> Option<(u64, Vec<PlaneLayout>)> {
+        let modifier_device =
+            ash::ext::image_drm_format_modifier::Device::new(raw.instance, raw.device);
+        let mut properties = vk::ImageDrmFormatModifierPropertiesEXT::default();
+        // SAFETY: `image` is a live DRM-format-modifier image of this device
+        // and the extension is enabled.
+        if let Err(error) = unsafe {
+            modifier_device.get_image_drm_format_modifier_properties(image, &mut properties)
+        } {
+            log::debug!("nsh-render-wgpu: cannot query the chosen DRM modifier: {error}");
+            return None;
+        }
+        if properties.drm_format_modifier != selected.modifier {
+            log::debug!(
+                "nsh-render-wgpu: driver chose modifier {:#x} instead of {:#x}",
+                properties.drm_format_modifier,
+                selected.modifier
+            );
+            return None;
+        }
+        let mut planes = Vec::with_capacity(selected.plane_count as usize);
+        for index in 0..selected.plane_count {
+            let aspect_mask = match index {
+                0 => vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
+                1 => vk::ImageAspectFlags::MEMORY_PLANE_1_EXT,
+                2 => vk::ImageAspectFlags::MEMORY_PLANE_2_EXT,
+                _ => vk::ImageAspectFlags::MEMORY_PLANE_3_EXT,
+            };
+            let subresource = vk::ImageSubresource {
+                aspect_mask,
+                mip_level: 0,
+                array_layer: 0,
+            };
+            // SAFETY: `image` is live and `aspect_mask` names a valid
+            // memory plane for the modifier.
+            let plane = unsafe { raw.device.get_image_subresource_layout(image, subresource) };
+            let offset = u32::try_from(plane.offset).ok()?;
+            let stride = u32::try_from(plane.row_pitch).ok()?;
+            if stride == 0 {
+                log::debug!("nsh-render-wgpu: modifier plane {index} has a zero stride");
+                return None;
+            }
+            planes.push(PlaneLayout { offset, stride });
+        }
+        Some((properties.drm_format_modifier, planes))
+    })();
+    match result {
+        Some((modifier, planes)) => Some(CreatedImage {
+            image,
+            modifier,
+            planes,
+        }),
+        None => {
+            // SAFETY: the image was created here and owns no memory yet.
+            unsafe { raw.device.destroy_image(image, None) };
             None
         }
     }
@@ -617,9 +1134,11 @@ mod tests {
         DmaBufExport {
             format: FrameFormat::Rgba8,
             modifier: DRM_FORMAT_MOD_LINEAR,
-            fd: stream.as_fd().try_clone_to_owned().expect("duplicate fd"),
-            offset: 0,
-            stride,
+            planes: vec![DmaBufExportPlane {
+                fd: stream.as_fd().try_clone_to_owned().expect("duplicate fd"),
+                offset: 0,
+                stride,
+            }],
         }
     }
 
@@ -643,12 +1162,68 @@ mod tests {
         assert_eq!(frame.planes()[0].stride(), 64 * 4);
         assert_ne!(
             frame.planes()[0].fd().as_raw_fd(),
-            export.fd.as_raw_fd(),
+            export.planes[0].fd.as_raw_fd(),
             "each frame owns its own descriptor"
         );
         // The frame validates and the duplicated descriptor is independent.
         let cloned = frame.planes()[0].fd().try_clone().expect("live descriptor");
-        assert_ne!(cloned.as_raw_fd(), export.fd.as_raw_fd());
+        assert_ne!(cloned.as_raw_fd(), export.planes[0].fd.as_raw_fd());
+    }
+
+    #[test]
+    fn a_multi_plane_dmabuf_export_builds_one_plane_per_entry() {
+        let (stream, _peer) = UnixStream::pair().expect("socket pair");
+        let first = stream.as_fd().try_clone_to_owned().expect("duplicate fd");
+        let (second_stream, _second_peer) = UnixStream::pair().expect("socket pair");
+        let second = second_stream
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("duplicate fd");
+        let export = DmaBufExport {
+            format: FrameFormat::Bgra8,
+            modifier: 0x1000,
+            planes: vec![
+                DmaBufExportPlane {
+                    fd: first,
+                    offset: 0,
+                    stride: 256,
+                },
+                DmaBufExportPlane {
+                    fd: second,
+                    offset: 4096,
+                    stride: 128,
+                },
+            ],
+        };
+        let frame = export
+            .frame(
+                PhysicalSize::new(64, 32),
+                ColorSpace::Srgb,
+                AlphaMode::Opaque,
+            )
+            .expect("a valid two-plane frame");
+        assert_eq!(frame.format(), FrameFormat::Bgra8);
+        assert_eq!(frame.modifier(), 0x1000);
+        assert_eq!(frame.planes().len(), 2);
+        assert_eq!(frame.planes()[1].offset(), 4096);
+        assert_eq!(frame.planes()[1].stride(), 128);
+    }
+
+    #[test]
+    fn modifier_selection_intersects_display_non_linear_modifiers_or_falls_back() {
+        let driver = [(DRM_FORMAT_MOD_LINEAR, 1), (0x1000, 1), (0x2000, 2)];
+        assert!(select_modifier(&driver, &[]).is_none());
+        assert!(select_modifier(&driver, &[DRM_FORMAT_MOD_LINEAR]).is_none());
+        assert!(select_modifier(&driver, &[0x3000]).is_none());
+        let selected = select_modifier(&driver, &[0x2000, 0x1000]).expect("a matching modifier");
+        assert_eq!(selected.modifier, 0x1000);
+        assert_eq!(selected.plane_count, 1);
+        let selected = select_modifier(&driver, &[0x2000]).expect("the second modifier");
+        assert_eq!(selected.modifier, 0x2000);
+        assert_eq!(selected.plane_count, 2);
+        // A modifier with more than four planes is never selected.
+        let too_many = [(0x1000, 5)];
+        assert!(select_modifier(&too_many, &[0x1000]).is_none());
     }
 
     #[test]
@@ -700,7 +1275,7 @@ mod tests {
     fn the_vulkan_pool_exports_dmabuf_or_falls_back_to_readback() {
         let cx = test_context();
         let size = PhysicalSize::new(64, 64);
-        let Some(slots) = slots(&cx.device, size, cx.target_format(), 2) else {
+        let Some(slots) = slots(&cx.device, size, cx.target_format(), 2, &[]) else {
             let pool =
                 super::super::TargetPool::build(&cx.device, size, &cx.capabilities(), false, 2)
                     .expect("a fallback readback pool");
@@ -717,11 +1292,45 @@ mod tests {
                 panic!("a DMA-BUF slot carries its export");
             };
             assert_eq!(export.format, FrameFormat::Rgba8);
-            assert_eq!(export.modifier, DRM_FORMAT_MOD_LINEAR);
-            assert!(export.stride >= size.width * 4);
-            let duplicate = export.fd.try_clone().expect("duplicate the exported fd");
-            assert_ne!(duplicate.as_raw_fd(), export.fd.as_raw_fd());
+            assert!(!export.planes.is_empty() && export.planes.len() <= 4);
+            assert!(export.planes[0].stride >= size.width * 4);
+            let duplicate = export.planes[0]
+                .fd
+                .try_clone()
+                .expect("duplicate the exported fd");
+            assert_ne!(duplicate.as_raw_fd(), export.planes[0].fd.as_raw_fd());
         }
+    }
+
+    #[test]
+    fn dmabuf_export_negotiates_bgra_format() {
+        let cx = test_context();
+        let size = PhysicalSize::new(64, 64);
+        let Some(slots) = slots(&cx.device, size, wgpu::TextureFormat::Bgra8Unorm, 1, &[]) else {
+            eprintln!("skipped: BGRA8 DMA-BUF export is unavailable on this Vulkan device");
+            return;
+        };
+        let TargetBacking::DmaBuf { export, .. } = &slots[0].backing else {
+            panic!("a DMA-BUF slot carries its export");
+        };
+        assert_eq!(export.format, FrameFormat::Bgra8);
+    }
+
+    #[test]
+    fn an_unadvertised_modifier_falls_back_to_linear() {
+        let cx = test_context();
+        let size = PhysicalSize::new(64, 64);
+        let Some(slots) = slots(&cx.device, size, cx.target_format(), 1, &[0xdead_beef]) else {
+            eprintln!("skipped: DMA-BUF export is unavailable on this Vulkan device");
+            return;
+        };
+        let TargetBacking::DmaBuf { export, .. } = &slots[0].backing else {
+            panic!("a DMA-BUF slot carries its export");
+        };
+        assert_eq!(
+            export.modifier, DRM_FORMAT_MOD_LINEAR,
+            "a modifier the display did not advertise is never exported"
+        );
     }
 
     #[test]
@@ -735,6 +1344,7 @@ mod tests {
             false,
             2,
             false,
+            &[],
         )
         .expect("a readback fallback pool");
         assert_eq!(pool.plan(), super::super::PoolPlan::Readback);
@@ -819,12 +1429,14 @@ mod tests {
     }
 
     fn mapped_pixels(export: &DmaBufExport, size: PhysicalSize) -> Option<Vec<u8>> {
+        let _ = export.modifier;
+        let plane = &export.planes[0];
         let width = size.width as usize;
         let height = size.height as usize;
-        let offset = export.offset as usize;
-        let stride = export.stride as usize;
+        let offset = plane.offset as usize;
+        let stride = plane.stride as usize;
         let length = offset + stride * (height - 1) + width * 4;
-        // SAFETY: `export.fd` is live and describes the linear image whose
+        // SAFETY: `plane.fd` is live and describes the linear image whose
         // memory covers `length` bytes; the mapping is read-only and shared.
         let mapped = unsafe {
             libc::mmap(
@@ -832,7 +1444,7 @@ mod tests {
                 length,
                 libc::PROT_READ,
                 libc::MAP_SHARED,
-                export.fd.as_raw_fd(),
+                plane.fd.as_raw_fd(),
                 0,
             )
         };
@@ -847,10 +1459,7 @@ mod tests {
             }
             panic!("the exported DMA-BUF memory maps: {error}");
         }
-        dmabuf_sync(
-            export.fd.as_raw_fd(),
-            DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
-        );
+        dmabuf_sync(plane.fd.as_raw_fd(), DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
         // SAFETY: `mmap` returned a valid mapping of `length` bytes.
         let bytes = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), length) };
         let mut pixels = vec![0_u8; width * height * 4];
@@ -859,7 +1468,7 @@ mod tests {
             pixels[y * width * 4..(y + 1) * width * 4]
                 .copy_from_slice(&bytes[start..start + width * 4]);
         }
-        dmabuf_sync(export.fd.as_raw_fd(), DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+        dmabuf_sync(plane.fd.as_raw_fd(), DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
         // SAFETY: unmaps the mapping created above with the same pointer and length.
         assert_eq!(unsafe { libc::munmap(mapped, length) }, 0);
         Some(pixels)
@@ -890,7 +1499,7 @@ mod tests {
     fn a_dmabuf_slot_renders_into_its_exported_memory() {
         let cx = test_context();
         let size = PhysicalSize::new(64, 64);
-        let Some(slots) = slots(&cx.device, size, cx.target_format(), 1) else {
+        let Some(slots) = slots(&cx.device, size, cx.target_format(), 1, &[]) else {
             eprintln!("DMA-BUF export unavailable on this Vulkan device; skipping the round trip");
             return;
         };
@@ -930,6 +1539,87 @@ mod tests {
         );
         let second = mapped_pixels(export, size).expect("the reused slot maps");
         assert_clear(&second, [191, 128, 64, 255]);
+    }
+
+    #[test]
+    fn a_sync_fd_semaphore_exports_or_reports_unsupported() {
+        let domain = WgpuDeviceDomain::new(WgpuOptions {
+            allow_software_adapter: true,
+            ..WgpuOptions::default()
+        });
+        let events: EventSink = std::sync::Arc::new(|_| {});
+        let Ok(cx) = domain.acquire(0, events) else {
+            eprintln!("skipped: no test device");
+            return;
+        };
+        let Some(reaper) = sync_fd_reaper(&cx.device) else {
+            eprintln!("skipped: this Vulkan device cannot export SYNC_FD semaphores");
+            return;
+        };
+        let Some(semaphore) = create_export_semaphore(&cx.device) else {
+            panic!("a supported device creates an exportable semaphore");
+        };
+        let semaphore_id = reaper.hold(semaphore);
+        let mut encoder = cx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sync fd export test"),
+            });
+        let texture = cx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sync fd export target"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sync fd export clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        let commands = [encoder.finish()];
+        let accepted = {
+            let _guard = cx
+                .submit_lock
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let accepted = add_queue_signal_semaphore(&cx.queue, semaphore);
+            if accepted {
+                cx.queue.submit(commands);
+            }
+            accepted
+        };
+        assert!(accepted, "the test queue is a Vulkan queue");
+        let fd = export_sync_fd(&cx.device, semaphore);
+        assert!(
+            fd.is_some(),
+            "a signalled exportable semaphore yields an fd"
+        );
+        drop(fd);
+        let _ = cx.device.poll(wgpu::PollType::wait_indefinitely());
+        reaper.release(semaphore_id);
+        assert!(!reaper.has_pending());
     }
 
     const DMA_BUF_SYNC_READ: u64 = 1 << 0;

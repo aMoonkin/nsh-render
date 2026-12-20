@@ -40,6 +40,13 @@ pub(crate) struct DomainInner {
     /// provisionally at creation and re-resolved from the adapter's real
     /// formats before the first device is handed out.
     pub(crate) grant: Mutex<CapabilityGrant>,
+    /// The presenter's preferred SDR target format, set before the device is
+    /// created or updated on a late DMA-BUF format fallback.
+    pub(crate) sdr_format: Mutex<Option<FrameFormat>>,
+    /// The display-advertised DRM format modifiers for a frame format, set
+    /// by a Linux presenter before attach.
+    #[cfg(target_os = "linux")]
+    pub(crate) dmabuf_modifiers: Mutex<(Option<FrameFormat>, Vec<u64>)>,
     pub(crate) state: Mutex<DomainState>,
     pub(crate) ready: Condvar,
     pub(crate) resources: Mutex<ResourceCache>,
@@ -81,6 +88,10 @@ pub(crate) struct SharedDevice {
     /// The target formats and sample counts the adapter can render.
     pub(crate) support: capabilities::TargetSupport,
     pub(crate) generation: u64,
+    /// Serialises queue submissions on Linux so a queued external signal
+    /// semaphore cannot be stolen by a sibling worker's submission.
+    #[cfg(target_os = "linux")]
+    pub(crate) submit_lock: Arc<Mutex<()>>,
 }
 
 /// The capabilities a domain grants, and why each requested one was
@@ -103,6 +114,7 @@ impl WgpuDeviceDomain {
             options.target,
             options.max_side,
             capabilities::TargetSupport::platform(),
+            None,
         );
         let memory_budget = options.memory_budget;
         Self {
@@ -114,6 +126,9 @@ impl WgpuDeviceDomain {
                     capabilities,
                     downgrades,
                 }),
+                sdr_format: Mutex::new(None),
+                #[cfg(target_os = "linux")]
+                dmabuf_modifiers: Mutex::new((None, Vec::new())),
                 state: Mutex::new(DomainState::Empty),
                 ready: Condvar::new(),
                 resources: Mutex::new(ResourceCache::new(memory_budget)),
@@ -229,6 +244,56 @@ impl WgpuDeviceDomain {
         &self.inner.options
     }
 
+    /// Re-resolves the granted target capabilities from `support` and the
+    /// current preferred SDR format.
+    fn resolve_grant(&self, support: capabilities::TargetSupport) -> CapabilityGrant {
+        let preferred_sdr = *lock(&self.inner.sdr_format);
+        let (capabilities, downgrades) = capabilities::resolve(
+            self.inner.options.target,
+            self.inner.options.max_side,
+            support,
+            preferred_sdr,
+        );
+        CapabilityGrant {
+            capabilities,
+            downgrades,
+        }
+    }
+
+    /// Hints the preferred SDR target format. A device already created
+    /// re-resolves its grant against the adapter's real formats; the next
+    /// worker `establish` observes the new format.
+    pub fn prefer_target_format(&self, format: FrameFormat) {
+        *lock(&self.inner.sdr_format) = Some(format);
+        let support = match &*lock(&self.inner.state) {
+            DomainState::Ready(shared) => Some(shared.support),
+            _ => None,
+        };
+        if let Some(support) = support {
+            let grant = self.resolve_grant(support);
+            *lock(&self.inner.grant) = grant;
+        }
+    }
+
+    /// Hints the DRM format modifiers the Linux display advertises for
+    /// DMA-BUF import, in preference order.
+    #[cfg(target_os = "linux")]
+    pub fn prefer_dmabuf_modifiers(&self, format: FrameFormat, modifiers: &[u64]) {
+        *lock(&self.inner.dmabuf_modifiers) = (Some(format), modifiers.to_vec());
+    }
+
+    /// The display-advertised modifiers stored for `format`, or an empty
+    /// slice when none were supplied for it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn dmabuf_modifiers_for(&self, format: FrameFormat) -> Vec<u64> {
+        let guard = lock(&self.inner.dmabuf_modifiers);
+        if guard.0 == Some(format) {
+            guard.1.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
     /// The generation of the domain's current device (0 before the first).
     pub(crate) fn current_generation(&self) -> u64 {
         self.inner.generation.load(Ordering::Acquire)
@@ -317,15 +382,8 @@ impl WgpuDeviceDomain {
                 // The adapter exists now: resolve the preference against
                 // what it can really render. The worker reports any gap as
                 // one `targetChanged` after this first establish.
-                let (capabilities, downgrades) = capabilities::resolve(
-                    self.inner.options.target,
-                    self.inner.options.max_side,
-                    shared.support,
-                );
-                *lock(&self.inner.grant) = CapabilityGrant {
-                    capabilities,
-                    downgrades,
-                };
+                let grant = self.resolve_grant(shared.support);
+                *lock(&self.inner.grant) = grant;
                 let generation = self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
                 shared.generation = generation;
                 // wgpu fires this callback from `Device::poll` once the
@@ -383,6 +441,8 @@ impl WgpuDeviceDomain {
             adapter: shared.adapter.clone(),
             adapter_luid: shared.adapter_luid,
             generation: shared.generation,
+            #[cfg(target_os = "linux")]
+            submit_lock: shared.submit_lock.clone(),
             domain: self.clone(),
             event_sink,
             scale_factor: Arc::new(std::sync::atomic::AtomicU32::new(1.0_f32.to_bits())),

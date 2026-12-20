@@ -45,18 +45,27 @@
 
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
+#[cfg(target_os = "linux")]
+use ash::vk;
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
+
 use crossbeam_channel::{Receiver, Sender};
 use nsh_render_core::{AcquiredTarget, PhysicalSize, PresentMode, TargetDescription, Targets};
-#[cfg(any(target_vendor = "apple", target_os = "windows"))]
+#[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
 use nsh_render_core::{FrameFormat, TargetHandle};
 
 #[cfg(not(target_os = "windows"))]
 use crate::WorkerMessage;
+#[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+use crate::present::MsaaTarget;
 use crate::present::PresenterFacts;
+#[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+use crate::present::multisample_target;
 #[cfg(target_os = "windows")]
 use crate::present::shared_texture::adopt_shared_texture;
-#[cfg(any(target_vendor = "apple", target_os = "windows"))]
-use crate::present::{MsaaTarget, multisample_target};
 #[cfg(target_os = "windows")]
 use windows::Win32::Foundation::HANDLE;
 #[cfg(target_os = "windows")]
@@ -110,13 +119,18 @@ pub(crate) struct HostFrame {
     /// The value to signal on [`Self::produced`] for this frame.
     #[cfg(target_os = "windows")]
     pub(crate) fence_value: u64,
+    /// Linux: whether the imported image was released to the external
+    /// consumer and needs an acquire barrier before its next render.
+    #[cfg(target_os = "linux")]
+    pub(crate) released: Arc<AtomicBool>,
 }
 
 /// One slot's imported texture and the cached attachments beside it.
-#[cfg(any(target_vendor = "apple", target_os = "windows"))]
+#[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
 struct ImportedTarget {
     /// The presentable texture: an imported IOSurface on Apple, the host's
-    /// shared resource (or the worker's private render target) on Windows.
+    /// shared resource (or the worker's private render target) on Windows,
+    /// an imported DMA-BUF on Linux.
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     /// The host's shared texture a copy-mode Windows frame is copied into;
@@ -128,6 +142,10 @@ struct ImportedTarget {
     size: PhysicalSize,
     format: wgpu::TextureFormat,
     sample_count: u32,
+    /// Linux: whether the imported DMA-BUF image was released to the
+    /// external consumer.
+    #[cfg(target_os = "linux")]
+    released: Arc<AtomicBool>,
 }
 
 /// One submitted frame still owned by the worker: the lease returns to the
@@ -156,10 +174,10 @@ pub(crate) struct HostTargets {
     /// extent, format and sample count this generation renders at.
     description: TargetDescription,
     /// The host pool generation the import cache belongs to.
-    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
+    #[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
     pool_generation: u64,
     /// One imported texture per host slot, indexed by `slot_index`.
-    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
+    #[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
     imports: Vec<Option<ImportedTarget>>,
     /// The host's `produced` fence, opened on the worker's device once per
     /// host pool generation. The `consumed` fence needs no worker-side open:
@@ -186,9 +204,9 @@ impl HostTargets {
         Self {
             targets,
             description,
-            #[cfg(any(target_vendor = "apple", target_os = "windows"))]
+            #[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
             pool_generation: description.pool_generation,
-            #[cfg(any(target_vendor = "apple", target_os = "windows"))]
+            #[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
             imports: Vec::new(),
             #[cfg(target_os = "windows")]
             produced_fence: None,
@@ -214,11 +232,17 @@ impl HostTargets {
         let present_mode = PresentMode::IoSurface;
         #[cfg(target_os = "windows")]
         let present_mode = PresentMode::SharedTexture;
-        #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
+        #[cfg(target_os = "linux")]
+        let present_mode = PresentMode::DmaBuf;
+        #[cfg(not(any(target_vendor = "apple", target_os = "windows", target_os = "linux")))]
         let present_mode = PresentMode::Readback;
         PresenterFacts {
             present_mode,
-            zero_copy: cfg!(any(target_vendor = "apple", target_os = "windows")),
+            zero_copy: cfg!(any(
+                target_vendor = "apple",
+                target_os = "windows",
+                target_os = "linux"
+            )),
             readback_bytes: 0,
             target: description.size,
             target_bytes: description.bytes_per_target(),
@@ -265,11 +289,15 @@ impl HostTargets {
         {
             self.acquire_windows(device, sample_count, description)
         }
-        #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
+        #[cfg(target_os = "linux")]
         {
-            // No backend can render into a host handle off Apple and
-            // Windows; a portable presenter keeps stage 1's own pool.
-            let _ = (device, sample_count);
+            self.acquire_linux(device, sample_count, description)
+        }
+        #[cfg(not(any(target_vendor = "apple", target_os = "windows", target_os = "linux")))]
+        {
+            // No backend can render into a host handle off Apple, Windows
+            // and Linux; a portable presenter keeps stage 1's own pool.
+            let _ = (device, sample_count, description);
             AcquireOutcome::Unsupported
         }
     }
@@ -360,6 +388,86 @@ impl HostTargets {
             format: imported.format,
             sample_count: imported.sample_count,
             slot_index: index,
+        }
+    }
+
+    /// The Linux acquire path: a host-owned DMA-BUF lease imported into a
+    /// Vulkan texture on the worker's device, cached per slot.
+    #[cfg(target_os = "linux")]
+    fn acquire_linux(
+        &mut self,
+        device: &wgpu::Device,
+        sample_count: u32,
+        description: TargetDescription,
+    ) -> AcquireOutcome {
+        let Some(mut target) = self.targets.acquire() else {
+            return AcquireOutcome::Busy;
+        };
+        if target.pool_generation() != self.pool_generation {
+            self.pool_generation = target.pool_generation();
+            self.imports.clear();
+        }
+        let size = target.size();
+        let Some(format) = texture_format(description.format) else {
+            drop(target);
+            return AcquireOutcome::Unsupported;
+        };
+        let sample_count = sample_count.max(1);
+        let index = target.slot_index();
+        if let Some(imported) = self.imports.get(index).and_then(Option::as_ref)
+            && imported.size == size
+            && imported.format == format
+            && imported.sample_count == sample_count
+        {
+            return AcquireOutcome::Ready(Box::new(Self::frame_linux(target, index, imported)));
+        }
+        let Some((texture, released)) = import_dmabuf_target(device, &mut target, size, format)
+        else {
+            drop(target);
+            return AcquireOutcome::Unsupported;
+        };
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let msaa =
+            (sample_count > 1).then(|| multisample_target(device, size, format, sample_count));
+        let imported = ImportedTarget {
+            texture,
+            view,
+            msaa,
+            size,
+            format,
+            sample_count,
+            released,
+        };
+        let frame = Self::frame_linux(target, index, &imported);
+        if self.imports.len() <= index {
+            self.imports.resize_with(index + 1, || None);
+        }
+        self.imports[index] = Some(imported);
+        AcquireOutcome::Ready(Box::new(frame))
+    }
+
+    /// Builds one Linux frame's attachment handles from a cached import.
+    #[cfg(target_os = "linux")]
+    fn frame_linux(target: AcquiredTarget, index: usize, imported: &ImportedTarget) -> HostFrame {
+        let (attachment, resolve_target, msaa_texture) = match &imported.msaa {
+            Some(msaa) => (
+                msaa.view.clone(),
+                Some(imported.view.clone()),
+                Some(msaa._texture.clone()),
+            ),
+            None => (imported.view.clone(), None, None),
+        };
+        HostFrame {
+            target,
+            texture: imported.texture.clone(),
+            attachment,
+            resolve_target,
+            _msaa_texture: msaa_texture,
+            size: imported.size,
+            format: imported.format,
+            sample_count: imported.sample_count,
+            slot_index: index,
+            released: imported.released.clone(),
         }
     }
 
@@ -624,6 +732,312 @@ fn texture_format(format: FrameFormat) -> Option<wgpu::TextureFormat> {
         // The Windows host grants RGBA8/RGBA16F only.
         _ => None,
     }
+}
+
+/// The `wgpu` texture format a Linux host target names.
+#[cfg(target_os = "linux")]
+fn texture_format(format: FrameFormat) -> Option<wgpu::TextureFormat> {
+    match format {
+        FrameFormat::Rgba8 => Some(wgpu::TextureFormat::Rgba8Unorm),
+        FrameFormat::Bgra8 => Some(wgpu::TextureFormat::Bgra8Unorm),
+        // Linux DMA-BUF host targets are SDR RGBA8/BGRA8 only.
+        _ => None,
+    }
+}
+
+/// Imports the DMA-BUF behind an acquired host target into a `wgpu::Texture`.
+///
+/// The FD is borrowed from the lease, so a duplicate is made before
+/// `vkAllocateMemory`; a successful import transfers that duplicate to
+/// Vulkan, and a failed one closes it explicitly. Returns the texture and its
+/// external-release flag.
+#[cfg(target_os = "linux")]
+fn import_dmabuf_target(
+    device: &wgpu::Device,
+    target: &mut AcquiredTarget,
+    size: PhysicalSize,
+    format: wgpu::TextureFormat,
+) -> Option<(wgpu::Texture, Arc<AtomicBool>)> {
+    // SAFETY: the HAL guard lives while the image and texture are created on
+    // this Vulkan device.
+    let hal = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }?;
+    let (first_fd, plane_layouts, modifier, plane_count) = {
+        let handle = target.handle();
+        let TargetHandle::DmaBuf {
+            planes,
+            plane_count,
+            modifier,
+        } = handle
+        else {
+            return None;
+        };
+        if plane_count == 0 || plane_count > 4 || plane_count > planes.len() {
+            return None;
+        }
+        let mut layouts = Vec::with_capacity(plane_count);
+        let mut first_fd = None;
+        for (index, slot) in planes.iter().take(plane_count).enumerate() {
+            let plane = (*slot)?;
+            if index == 0 {
+                first_fd = Some(plane.fd);
+            }
+            layouts.push((plane.offset, plane.stride));
+        }
+        (first_fd?, layouts, modifier, plane_count)
+    };
+    let owned_fd = first_fd.try_clone_to_owned().ok()?;
+    let vk_format = match format {
+        wgpu::TextureFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
+        wgpu::TextureFormat::Bgra8Unorm => vk::Format::B8G8R8A8_UNORM,
+        _ => return None,
+    };
+    let raw_device = hal.raw_device();
+    let instance = hal.shared_instance().raw_instance();
+    let physical_device = hal.raw_physical_device();
+    let extent = vk::Extent3D {
+        width: size.width,
+        height: size.height,
+        depth: 1,
+    };
+    let modifier_enabled = modifier != 0
+        && hal
+            .enabled_device_extensions()
+            .contains(&ash::ext::image_drm_format_modifier::NAME);
+    if modifier != 0 && !modifier_enabled {
+        log::debug!(
+            "nsh-render-wgpu: host target modifier {modifier:#x} cannot be imported without \
+             VK_EXT_image_drm_format_modifier"
+        );
+        return None;
+    }
+    let image = if modifier_enabled {
+        let mut external = vk::ExternalMemoryImageCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let layouts: Vec<vk::SubresourceLayout> = plane_layouts
+            .iter()
+            .map(|&(offset, stride)| {
+                vk::SubresourceLayout::default()
+                    .offset(u64::from(offset))
+                    .size(u64::from(stride).saturating_mul(u64::from(size.height)))
+                    .row_pitch(u64::from(stride))
+            })
+            .collect();
+        let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+            .drm_format_modifier(modifier)
+            .plane_layouts(&layouts);
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk_format)
+            .extent(extent)
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut external)
+            .push_next(&mut explicit);
+        // SAFETY: every chained structure is fully initialised and the
+        // explicit plane layouts outlive the call.
+        match unsafe { raw_device.create_image(&info, None) } {
+            Ok(image) => image,
+            Err(error) => {
+                log::debug!("nsh-render-wgpu: cannot create an imported modifier image: {error}");
+                return None;
+            }
+        }
+    } else {
+        let mut external = vk::ExternalMemoryImageCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk_format)
+            .extent(extent)
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::LINEAR)
+            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut external);
+        // SAFETY: the create info names a linear DMA-BUF external image and
+        // every referenced structure is fully initialised.
+        let image = match unsafe { raw_device.create_image(&info, None) } {
+            Ok(image) => image,
+            Err(error) => {
+                log::debug!("nsh-render-wgpu: cannot create an imported linear image: {error}");
+                return None;
+            }
+        };
+        // A linear Vulkan image implies a row pitch: reject a host plane
+        // whose stride or offset the driver cannot represent.
+        let subresource = vk::ImageSubresource {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            array_layer: 0,
+        };
+        // SAFETY: `image` is a live linear color image of this device.
+        let layout = unsafe { raw_device.get_image_subresource_layout(image, subresource) };
+        let (offset, stride) = plane_layouts[0];
+        if layout.offset != u64::from(offset) || layout.row_pitch != u64::from(stride) {
+            log::debug!(
+                "nsh-render-wgpu: host plane offset/stride {offset}/{stride} does not match \
+                 the Vulkan linear layout {}/{}",
+                layout.offset,
+                layout.row_pitch
+            );
+            // SAFETY: the image was created here and owns no memory.
+            unsafe { raw_device.destroy_image(image, None) };
+            return None;
+        }
+        image
+    };
+    let _ = plane_count;
+    let requirements = unsafe { raw_device.get_image_memory_requirements(image) };
+    let external_memory_fd = ash::khr::external_memory_fd::Device::new(instance, raw_device);
+    let mut fd_properties = vk::MemoryFdPropertiesKHR::default();
+    // SAFETY: `owned_fd` is a live DMA-BUF descriptor and the extension is
+    // enabled on this device.
+    if let Err(error) = unsafe {
+        external_memory_fd.get_memory_fd_properties(
+            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+            owned_fd.as_raw_fd(),
+            &mut fd_properties,
+        )
+    } {
+        log::debug!("nsh-render-wgpu: cannot query imported FD memory properties: {error}");
+        // SAFETY: the image owns no memory yet.
+        unsafe { raw_device.destroy_image(image, None) };
+        return None;
+    }
+    let compatible = requirements.memory_type_bits & fd_properties.memory_type_bits;
+    let memory_properties =
+        unsafe { instance.get_physical_device_memory_properties(physical_device) };
+    let Some(memory_type) = memory_type_index(&memory_properties, compatible) else {
+        log::debug!("nsh-render-wgpu: no memory type accepts the imported DMA-BUF FD");
+        // SAFETY: the image owns no memory yet.
+        unsafe { raw_device.destroy_image(image, None) };
+        return None;
+    };
+    let raw_fd = owned_fd.into_raw_fd();
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    let mut import = vk::ImportMemoryFdInfoKHR::default()
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+        .fd(raw_fd);
+    let allocate_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements.size)
+        .memory_type_index(memory_type)
+        .push_next(&mut dedicated)
+        .push_next(&mut import);
+    // SAFETY: the allocation imports the duplicated DMA-BUF fd into a
+    // dedicated allocation for this image. On success Vulkan owns the fd; on
+    // failure the duplicate is reclaimed and closed below.
+    let memory = match unsafe { raw_device.allocate_memory(&allocate_info, None) } {
+        Ok(memory) => memory,
+        Err(error) => {
+            log::debug!("nsh-render-wgpu: cannot import the host DMA-BUF FD: {error}");
+            // SAFETY: a failed import leaves the duplicated fd owned here.
+            let _ = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            // SAFETY: the image owns no memory.
+            unsafe { raw_device.destroy_image(image, None) };
+            return None;
+        }
+    };
+    // SAFETY: the allocation satisfies the image's requirements.
+    if let Err(error) = unsafe { raw_device.bind_image_memory(image, memory, 0) } {
+        log::debug!("nsh-render-wgpu: cannot bind imported DMA-BUF memory: {error}");
+        // SAFETY: both objects were created here and are not in use; the
+        // image must be destroyed before its memory is freed.
+        unsafe {
+            raw_device.destroy_image(image, None);
+            raw_device.free_memory(memory, None);
+        }
+        return None;
+    }
+    let hal_desc = wgpu::hal::TextureDescriptor {
+        label: Some("nsh-render host DMA-BUF target"),
+        size: wgpu::Extent3d {
+            width: size.width,
+            height: size.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUses::COLOR_TARGET,
+        memory_flags: wgpu::hal::MemoryFlags::empty(),
+        view_formats: Vec::new(),
+    };
+    let cleanup_device = raw_device.clone();
+    let drop_callback: wgpu::hal::DropCallback = Box::new(move || {
+        // SAFETY: the image and memory were created by this device and the
+        // callback runs once when wgpu is done with them.
+        unsafe {
+            cleanup_device.destroy_image(image, None);
+            cleanup_device.free_memory(memory, None);
+        }
+    });
+    // SAFETY: the descriptor matches the created image; the drop callback
+    // owns its destruction.
+    let hal_texture = unsafe {
+        hal.texture_from_raw(
+            image,
+            &hal_desc,
+            Some(drop_callback),
+            wgpu::hal::vulkan::TextureMemory::External,
+        )
+    };
+    let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let out_of_memory_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let internal_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    // SAFETY: the descriptor matches `hal_texture` and only requests render
+    // attachment usage, which the image was created for.
+    let texture = unsafe {
+        device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(
+            hal_texture,
+            &wgpu::TextureDescriptor {
+                label: Some("nsh-render host DMA-BUF target"),
+                size: wgpu::Extent3d {
+                    width: size.width,
+                    height: size.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            },
+        )
+    };
+    let internal_error = pollster::block_on(internal_scope.pop());
+    let out_of_memory_error = pollster::block_on(out_of_memory_scope.pop());
+    let validation_error = pollster::block_on(validation_scope.pop());
+    if let Some(error) = validation_error.or(out_of_memory_error).or(internal_error) {
+        log::debug!("nsh-render-wgpu: wgpu rejected the host DMA-BUF texture: {error}");
+        return None;
+    }
+    Some((texture, Arc::new(AtomicBool::new(false))))
+}
+
+/// Prefers a device-local Vulkan memory type among `bits`.
+#[cfg(target_os = "linux")]
+fn memory_type_index(properties: &vk::PhysicalDeviceMemoryProperties, bits: u32) -> Option<u32> {
+    properties
+        .memory_types_as_slice()
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| bits & (1u32 << index) != 0)
+        .min_by_key(|(_, memory)| {
+            !memory
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        })
+        .map(|(index, _)| index as u32)
 }
 
 /// The physical extent of `size`, at least one texel.

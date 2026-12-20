@@ -52,6 +52,7 @@ pub(super) fn slots(
                 msaa: None,
                 size,
                 in_flight: false,
+                direct_presented: false,
                 backing: TargetBacking::Readback {
                     buffer,
                     padded_bytes_per_row,

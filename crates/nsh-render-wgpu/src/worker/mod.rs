@@ -14,6 +14,7 @@ use nsh_render_core::{
     PhysicalSize, RenderError, RenderStats, Targets, UpdateQueue, protocol::codes,
 };
 
+use crate::capabilities::texture_format_for;
 use crate::control::ViewportControl;
 use crate::gpu_profiler::GpuProfiler;
 #[cfg(target_os = "windows")]
@@ -230,6 +231,33 @@ impl<S: WgpuScene> Worker<S> {
         let cx = self
             .domain
             .acquire(self.previous_generation, self.event_sink.clone())?;
+        // Stage 2: the host-owned pool's granted format is the authority the
+        // scene's pipelines must match. Reconcile the domain's SDR
+        // preference with it before `scene.setup` bakes the format into
+        // pipelines; an adapter that cannot render the host's format falls
+        // back to the worker's own portable readback pool instead of
+        // drawing through a mismatched pipeline.
+        let mut host_format_mismatch = false;
+        if let Some(targets) = &self.targets {
+            let description = targets.description();
+            self.domain.prefer_target_format(description.format);
+            if let Some(granted) = texture_format_for(description.format)
+                && cx.target_format() != granted
+            {
+                log::warn!(
+                    "render worker of domain {}: host target grants {:?} but the adapter \
+                     resolved {:?}; falling back to CPU readback",
+                    self.domain.id(),
+                    description.format,
+                    cx.target_format()
+                );
+                host_format_mismatch = true;
+            }
+        }
+        if host_format_mismatch {
+            self.targets = None;
+            self.control.reject_dmabuf();
+        }
         // The outlet stamps every delivery of this device generation with
         // it: a frame of the superseded generation then never passes the
         // gate. The serial keeps climbing across the rebuild.
@@ -248,6 +276,10 @@ impl<S: WgpuScene> Worker<S> {
         let first_generation = self.previous_generation == 0;
         self.previous_generation = cx.generation;
         let capabilities = cx.capabilities();
+        #[cfg(target_os = "linux")]
+        let dmabuf_modifiers = cx.dmabuf_modifiers(capabilities.format);
+        #[cfg(not(target_os = "linux"))]
+        let dmabuf_modifiers: Vec<u64> = Vec::new();
         // A zero-sized viewport gets no targets until it has an extent.
         let pool_size = if self.control.size().is_empty() {
             PhysicalSize::new(1, 1)
@@ -262,14 +294,17 @@ impl<S: WgpuScene> Worker<S> {
         // pool. The import cache and every in-flight target live on the
         // generation (and die before its device on a restart).
         let pool = match self.targets.clone() {
-            Some(targets) => PresentationPool::Host(HostTargets::new(targets)),
-            None => PresentationPool::Owned(TargetPool::build_with_dmabuf(
+            Some(targets) if !self.control.dmabuf_unsupported() => {
+                PresentationPool::Host(HostTargets::new(targets))
+            }
+            _ => PresentationPool::Owned(TargetPool::build_with_dmabuf(
                 &cx.device,
                 pool_size,
                 &capabilities,
                 self.presenter.allow_shared(),
                 self.options.slots,
                 !self.control.dmabuf_unsupported(),
+                &dmabuf_modifiers,
             )?),
         };
         let zero_copy = pool.facts().zero_copy;
@@ -316,10 +351,14 @@ impl<S: WgpuScene> Worker<S> {
             })
             .max(1);
         let profiler = GpuProfiler::new(&cx.device, &cx.queue, profile_slots);
+        #[cfg(target_os = "linux")]
+        let semaphore_reaper = crate::present::dmabuf::sync_fd_reaper(&cx.device);
         self.generation = Some(DeviceGeneration {
             pool,
             readback,
             profiler,
+            #[cfg(target_os = "linux")]
+            semaphore_reaper,
             cx,
             established: Instant::now(),
             completed_tx,
@@ -425,6 +464,51 @@ impl<S: WgpuScene> Worker<S> {
             if self.presenter_failed || !self.control.dmabuf_unsupported() {
                 return;
             }
+            let Some(generation) = self.generation.as_ref() else {
+                return;
+            };
+            if matches!(generation.pool, PresentationPool::Host(_)) {
+                let (size, capabilities) = match &generation.pool {
+                    PresentationPool::Host(host) => {
+                        (host.description().size, generation.cx.capabilities())
+                    }
+                    PresentationPool::Owned(_) => return,
+                };
+                log::warn!(
+                    "render worker of domain {}: the presenter rejected the host DMA-BUF \
+                     targets; switching to a worker-owned CPU readback pool",
+                    self.domain.id()
+                );
+                self.targets = None;
+                let Some(generation) = self.generation.as_mut() else {
+                    return;
+                };
+                let size = if size.is_empty() {
+                    self.control.size()
+                } else {
+                    size
+                };
+                match TargetPool::build_with_dmabuf(
+                    &generation.cx.device,
+                    size,
+                    &capabilities,
+                    false,
+                    self.options.slots,
+                    false,
+                    &[],
+                ) {
+                    Ok(pool) => {
+                        generation.pool = PresentationPool::Owned(pool);
+                        self.schedule.dirty = true;
+                        self.control.request_dirty();
+                    }
+                    Err(error) => {
+                        (self.event_sink)(RenderEvent::Error(error));
+                        self.presenter_failed = true;
+                    }
+                }
+                return;
+            }
             let Some((plan, in_flight, size, capabilities)) = (|| {
                 let generation = self.generation.as_ref()?;
                 let PresentationPool::Owned(pool) = &generation.pool else {
@@ -457,6 +541,7 @@ impl<S: WgpuScene> Worker<S> {
                 false,
                 self.options.slots,
                 false,
+                &[],
             ) {
                 Ok(pool) => {
                     generation.pool = PresentationPool::Owned(pool);
@@ -468,6 +553,46 @@ impl<S: WgpuScene> Worker<S> {
                     self.presenter_failed = true;
                 }
             }
+        }
+    }
+
+    /// Switches the worker's preferred SDR target format after the Linux
+    /// presenter rejected the current DMA-BUF format, re-running
+    /// `establish` so the scene's pipelines and target pool match the new
+    /// format. On an adapter that cannot render or export the alternate, or
+    /// a host-owned target pool that cannot change layout, falls back to the
+    /// portable CPU-readback pool.
+    #[cfg(target_os = "linux")]
+    fn apply_fallback_dmabuf_format(&mut self, alternate: nsh_render_core::FrameFormat) {
+        let Some(wanted) = texture_format_for(alternate) else {
+            log::warn!(
+                "render worker of domain {}: unsupported DMA-BUF fallback format {alternate:?}",
+                self.domain.id()
+            );
+            self.control.reject_dmabuf();
+            self.schedule.dirty = true;
+            return;
+        };
+        if self.targets.is_some() {
+            // A host-owned target pool's format cannot be renegotiated from
+            // the worker: release it and fall back to the worker's own
+            // portable readback pool.
+            self.targets = None;
+            self.control.reject_dmabuf();
+        } else {
+            self.domain.prefer_target_format(alternate);
+            if self.domain.capabilities().format != wanted {
+                log::warn!(
+                    "render worker of domain {}: the adapter cannot render {alternate:?} as \
+                     an SDR target; falling back to CPU readback",
+                    self.domain.id()
+                );
+                self.control.reject_dmabuf();
+            }
+        }
+        self.schedule.dirty = true;
+        if let Err(cause) = self.establish() {
+            self.restart(cause);
         }
     }
 
@@ -781,6 +906,10 @@ impl<S: WgpuScene> Worker<S> {
             // application resends its props; GPU resources are not rebuilt —
             // that is teardown/setup's job, on device recovery.
             WorkerMessage::Reset => self.apply_reset(),
+            #[cfg(target_os = "linux")]
+            WorkerMessage::FallbackDmaBufFormat(alternate) => {
+                self.apply_fallback_dmabuf_format(alternate);
+            }
         }
     }
 

@@ -45,7 +45,24 @@ pub mod renderer;
 use renderer::VulkanRenderer;
 
 /// The source: one Vulkan renderer per attached view.
-pub struct Vulkan;
+#[derive(Default)]
+pub struct Vulkan {
+    /// The display's preferred SDR DMA-BUF format, hinted before attach.
+    #[cfg(target_os = "linux")]
+    preferred_format: Mutex<Option<nsh_render::FrameFormat>>,
+    /// The display's advertised DMA-BUF modifiers and their format.
+    #[cfg(target_os = "linux")]
+    preferred_modifiers: Mutex<Option<(nsh_render::FrameFormat, Vec<u64>)>>,
+}
+
+/// The per-view renderer preferences captured from the host's hints.
+#[derive(Default)]
+struct Preferences {
+    #[cfg(target_os = "linux")]
+    format: Option<nsh_render::FrameFormat>,
+    #[cfg(target_os = "linux")]
+    modifiers: Vec<u64>,
+}
 
 impl Renderer for Vulkan {
     /// Apple hands the compositor an IOSurface, Windows a shared D3D12
@@ -78,6 +95,22 @@ impl Renderer for Vulkan {
         FrameClock::Pushing
     }
 
+    #[cfg(target_os = "linux")]
+    fn prefer_target_format(&self, format: nsh_render::FrameFormat) {
+        *self
+            .preferred_format
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(format);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prefer_dmabuf_modifiers(&self, format: nsh_render::FrameFormat, modifiers: &[u64]) {
+        *self
+            .preferred_modifiers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some((format, modifiers.to_vec()));
+    }
+
     fn attach(&self, binding: ViewBinding) -> AttachedView {
         let view = Arc::new(VulkanView {
             size: Mutex::new(binding.size),
@@ -85,7 +118,29 @@ impl Renderer for Vulkan {
             shutdown: AtomicBool::new(false),
         });
         let loop_view = view.clone();
-        thread::spawn(move || run(binding, loop_view));
+        #[allow(unused_mut)]
+        let mut preferences = Preferences::default();
+        #[cfg(target_os = "linux")]
+        {
+            preferences.format = *self
+                .preferred_format
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let stored = self
+                .preferred_modifiers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            if let Some((format, modifiers)) = stored {
+                if preferences.format.is_none() {
+                    preferences.format = Some(format);
+                }
+                if preferences.format == Some(format) {
+                    preferences.modifiers = modifiers;
+                }
+            }
+        }
+        thread::spawn(move || run(binding, loop_view, preferences));
         AttachedView::new(view)
     }
 }
@@ -118,16 +173,16 @@ impl SourceView for VulkanView {
 
 /// One view's render loop: when the host owns the target pool, draw into its
 /// slots (stage 2); otherwise keep the source-owned stage 1 loop.
-fn run(binding: ViewBinding, view: Arc<VulkanView>) {
+fn run(binding: ViewBinding, view: Arc<VulkanView>, preferences: Preferences) {
     match binding.targets.clone() {
         Some(targets) => run_targets(&binding, targets, &view),
-        None => run_outlet(&binding, &view),
+        None => run_outlet(&binding, &view, &preferences),
     }
 }
 
 /// The stage 1 loop: build the device and its own target on the first
 /// non-empty size, then render, present and deliver while the view is live.
-fn run_outlet(binding: &ViewBinding, view: &Arc<VulkanView>) {
+fn run_outlet(binding: &ViewBinding, view: &Arc<VulkanView>, preferences: &Preferences) {
     let start = Instant::now();
     let mut renderer: Option<VulkanRenderer> = None;
 
@@ -141,7 +196,7 @@ fn run_outlet(binding: &ViewBinding, view: &Arc<VulkanView>) {
         // A zero-sized attach is legal; the device is built when the view
         // first has pixels to fill.
         let ready = match renderer.as_mut() {
-            None => match new_renderer(size) {
+            None => match new_renderer(size, preferences) {
                 Ok(created) => {
                     renderer = Some(created);
                     true
@@ -271,20 +326,29 @@ fn target_adapter_luid(_targets: &Arc<dyn Targets>) -> Option<nsh_render::Adapte
 }
 
 /// Builds the renderer for this platform: Metal-backed IOSurfaces on Apple,
-/// shared D3D12 textures on Windows and exported linear DMA-BUFs on Linux.
+/// shared D3D12 textures on Windows and exported DMA-BUFs on Linux.
 #[cfg(target_vendor = "apple")]
-fn new_renderer(size: PhysicalSize) -> Result<VulkanRenderer, renderer::RendererError> {
+fn new_renderer(
+    size: PhysicalSize,
+    _preferences: &Preferences,
+) -> Result<VulkanRenderer, renderer::RendererError> {
     VulkanRenderer::new_surface(size)
 }
 
 #[cfg(target_os = "windows")]
-fn new_renderer(size: PhysicalSize) -> Result<VulkanRenderer, renderer::RendererError> {
+fn new_renderer(
+    size: PhysicalSize,
+    _preferences: &Preferences,
+) -> Result<VulkanRenderer, renderer::RendererError> {
     VulkanRenderer::new_shared(size)
 }
 
 #[cfg(target_os = "linux")]
-fn new_renderer(size: PhysicalSize) -> Result<VulkanRenderer, renderer::RendererError> {
-    VulkanRenderer::new_dmabuf(size)
+fn new_renderer(
+    size: PhysicalSize,
+    preferences: &Preferences,
+) -> Result<VulkanRenderer, renderer::RendererError> {
+    VulkanRenderer::new_dmabuf_with_preferences(size, preferences.format, &preferences.modifiers)
 }
 
 /// Renders one frame and hands it to the host.
@@ -373,6 +437,6 @@ fn native(registry: &mut Registry) {
 // One registration body for every desktop platform.
 nsh_render::components!(
     fn register(components: &nsh_render::Components) {
-        nsh_render::register_renderer(components, "vulkan.viewport", Vulkan);
+        nsh_render::register_renderer(components, "vulkan.viewport", Vulkan::default());
     }
 );

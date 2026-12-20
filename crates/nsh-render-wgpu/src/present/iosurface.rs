@@ -77,6 +77,7 @@ fn slot(device: &wgpu::Device, size: PhysicalSize, layout: &Layout) -> Option<Ta
         msaa: None,
         size,
         in_flight: false,
+        direct_presented: false,
         backing: TargetBacking::IoSurface { surface },
         submitted_at: None,
         presented_at: None,

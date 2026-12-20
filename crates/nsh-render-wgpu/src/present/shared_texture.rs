@@ -401,6 +401,7 @@ mod platform {
                         msaa: None,
                         size,
                         in_flight: false,
+                        direct_presented: false,
                         backing: TargetBacking::SharedTexture {
                             pool: pool.clone(),
                             slot: index,

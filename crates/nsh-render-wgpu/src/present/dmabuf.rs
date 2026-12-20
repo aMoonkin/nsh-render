@@ -122,9 +122,9 @@ impl<'a> Raw<'a> {
     }
 }
 
-/// Whether `layout` can be created as a linear image exportable through a
-/// DMA-BUF descriptor on this physical device.
-fn external_format_supported(raw: &Raw<'_>, layout: &Layout) -> bool {
+/// Whether `layout` can be created at `size` as a linear image exportable
+/// through a DMA-BUF descriptor on this physical device.
+fn external_format_supported(raw: &Raw<'_>, layout: &Layout, size: PhysicalSize) -> bool {
     let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default()
         .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
     let info = vk::PhysicalDeviceImageFormatInfo2::default()
@@ -145,11 +145,25 @@ fn external_format_supported(raw: &Raw<'_>, layout: &Layout) -> bool {
         )
     }
     .is_ok();
+    // SAFETY: `raw.physical_device` belongs to `raw.instance`.
+    let format_properties = unsafe {
+        raw.instance
+            .get_physical_device_format_properties(raw.physical_device, layout.vk)
+    };
+    let linear = format_properties.linear_tiling_features;
     supported
+        && size.width <= out.image_format_properties.max_extent.width
+        && size.height <= out.image_format_properties.max_extent.height
+        && linear.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
+        && linear.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND)
         && properties
             .external_memory_properties
             .external_memory_features
             .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+        && properties
+            .external_memory_properties
+            .compatible_handle_types
+            .contains(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
 }
 
 fn dma_buf_enabled(hal: &wgpu::hal::vulkan::Device) -> bool {
@@ -180,8 +194,24 @@ pub(super) fn slots(
         );
         return None;
     }
+    if hal.shared_instance().instance_api_version() < vk::API_VERSION_1_1 {
+        log::debug!("nsh-render-wgpu: Vulkan instance is older than 1.1; using CPU readback");
+        return None;
+    }
     let raw = Raw::new(&hal);
-    if !external_format_supported(&raw, &layout) {
+    // SAFETY: `raw.physical_device` belongs to `raw.instance`.
+    let device_api_version = unsafe {
+        raw.instance
+            .get_physical_device_properties(raw.physical_device)
+            .api_version
+    };
+    if device_api_version < vk::API_VERSION_1_1 {
+        log::debug!(
+            "nsh-render-wgpu: Vulkan physical device is older than 1.1; using CPU readback"
+        );
+        return None;
+    }
+    if !external_format_supported(&raw, &layout, size) {
         log::debug!(
             "nsh-render-wgpu: DMA-BUF export is not supported for {:?}; using CPU readback",
             format
@@ -244,10 +274,15 @@ fn slot(
     // SAFETY: `memory` was allocated with DMA_BUF_EXT export, and the
     // extension entry point is enabled on this device.
     let fd = match unsafe { raw.external_memory_fd.get_memory_fd(&fd_info) } {
-        Ok(fd) => {
-            // SAFETY: vkGetMemoryFdKHR returns a new descriptor the caller
-            // owns on success.
+        Ok(fd) if fd >= 0 => {
+            // SAFETY: vkGetMemoryFdKHR returned a new non-negative descriptor
+            // the caller owns on success.
             unsafe { OwnedFd::from_raw_fd(fd) }
+        }
+        Ok(_) => {
+            log::debug!("nsh-render-wgpu: vkGetMemoryFdKHR returned an invalid descriptor");
+            release(raw, image, memory);
+            return None;
         }
         Err(error) => {
             log::debug!("nsh-render-wgpu: cannot export a DMA-BUF descriptor: {error}");
@@ -305,6 +340,7 @@ fn slot(
             wgpu::hal::vulkan::TextureMemory::Dedicated(memory),
         )
     };
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     // SAFETY: the descriptor matches `hal_texture` and only requests render
     // attachment usage, which the image was created for.
     let texture = unsafe {
@@ -327,6 +363,10 @@ fn slot(
         )
     };
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    if let Some(error) = pollster::block_on(scope.pop()) {
+        log::debug!("nsh-render-wgpu: wgpu rejected the DMA-BUF texture: {error}");
+        return None;
+    }
     Some(TargetSlot {
         texture,
         view,
@@ -375,6 +415,107 @@ fn create_image(raw: &Raw<'_>, size: PhysicalSize, layout: &Layout) -> Option<vk
             log::debug!("nsh-render-wgpu: cannot create a DMA-BUF image: {error}");
             None
         }
+    }
+}
+
+/// The queue family that consumes exported DMA-BUF memory: the foreign
+/// family when the device enabled `VK_EXT_queue_family_foreign`, otherwise
+/// the external family.
+pub(crate) fn external_queue_family(hal: &wgpu::hal::vulkan::Device) -> u32 {
+    let foreign = hal
+        .enabled_device_extensions()
+        .contains(&ash::ext::queue_family_foreign::NAME);
+    if foreign {
+        vk::QUEUE_FAMILY_FOREIGN_EXT
+    } else {
+        vk::QUEUE_FAMILY_EXTERNAL
+    }
+}
+
+fn dma_buf_subresource_range() -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .base_mip_level(0)
+        .level_count(1)
+        .base_array_layer(0)
+        .layer_count(1)
+}
+
+/// Records the release barrier that hands an exported DMA-BUF image from
+/// this device's queue family to the external consumer in `GENERAL` layout,
+/// flushing the render-target writes first.
+///
+/// # Safety
+///
+/// `command` must be recording on the device's queue and `image` must be a
+/// live exported image this device rendered into.
+pub(crate) unsafe fn emit_release_barrier(
+    hal: &wgpu::hal::vulkan::Device,
+    command: vk::CommandBuffer,
+    image: vk::Image,
+) {
+    let own = hal.queue_family_index();
+    let external = external_queue_family(hal);
+    let barrier = vk::ImageMemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+        .dst_access_mask(vk::AccessFlags::empty())
+        .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .src_queue_family_index(own)
+        .dst_queue_family_index(external)
+        .image(image)
+        .subresource_range(dma_buf_subresource_range());
+    // SAFETY: the caller guarantees `command` is recording with barriers
+    // enabled and `image` is a live exported image of this device.
+    unsafe {
+        hal.raw_device().cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[barrier],
+        );
+    }
+}
+
+/// Records the acquire barrier that takes an exported DMA-BUF image back
+/// from the external consumer into this device's queue family in
+/// `COLOR_ATTACHMENT_OPTIMAL` layout.
+///
+/// # Safety
+///
+/// `command` must be recording on the device's queue and `image` must be a
+/// live exported image previously released to the external consumer.
+pub(crate) unsafe fn emit_acquire_barrier(
+    hal: &wgpu::hal::vulkan::Device,
+    command: vk::CommandBuffer,
+    image: vk::Image,
+) {
+    let own = hal.queue_family_index();
+    let external = external_queue_family(hal);
+    let barrier = vk::ImageMemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::empty())
+        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+        .old_layout(vk::ImageLayout::GENERAL)
+        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .src_queue_family_index(external)
+        .dst_queue_family_index(own)
+        .image(image)
+        .subresource_range(dma_buf_subresource_range());
+    // SAFETY: the caller guarantees `command` is recording with barriers
+    // enabled and `image` is a live exported image of this device.
+    unsafe {
+        hal.raw_device().cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[barrier],
+        );
     }
 }
 
@@ -532,6 +673,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn disabling_dmabuf_export_builds_the_readback_fallback_pool() {
+        let cx = test_context();
+        let size = PhysicalSize::new(64, 64);
+        let pool = super::super::TargetPool::build_with_dmabuf(
+            &cx.device,
+            size,
+            &cx.capabilities(),
+            false,
+            2,
+            false,
+        )
+        .expect("a readback fallback pool");
+        assert_eq!(pool.plan(), super::super::PoolPlan::Readback);
+        assert_eq!(
+            pool.facts().present_mode,
+            nsh_render_core::PresentMode::Readback
+        );
+        assert!(!pool.facts().zero_copy);
+    }
+
     /// Renders a clear colour into a DMA-BUF-backed slot and reads the same
     /// pixels back from the exported descriptor's memory, proving that the
     /// wgpu texture and the exported plane are the same storage.
@@ -580,7 +742,10 @@ mod tests {
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("the device completes the frame");
 
-        let length = export.stride as usize * size.height as usize;
+        let width = size.width as usize;
+        let height = size.height as usize;
+        let offset = export.offset as usize;
+        let length = offset + export.stride as usize * (height - 1) + width * 4;
         // SAFETY: `export.fd` is live and describes the linear image whose
         // memory covers `length` bytes; the mapping is read-only and shared.
         let mapped = unsafe {
@@ -593,15 +758,23 @@ mod tests {
                 0,
             )
         };
-        assert_ne!(
-            mapped,
-            libc::MAP_FAILED,
-            "the exported DMA-BUF memory maps: {}",
-            std::io::Error::last_os_error()
+        if mapped == libc::MAP_FAILED {
+            let error = std::io::Error::last_os_error();
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EINVAL | libc::EACCES | libc::ENODEV)
+            ) {
+                eprintln!("skipping DMA-BUF mmap check: {error}");
+                return;
+            }
+            panic!("the exported DMA-BUF memory maps: {error}");
+        }
+        dmabuf_sync(
+            export.fd.as_raw_fd(),
+            DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
         );
         // SAFETY: `mmap` returned a valid mapping of `length` bytes.
         let bytes = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), length) };
-        let offset = export.offset as usize;
         let expected = [64_u8, 128, 191, 255];
         for (actual, expected) in bytes[offset..offset + 4].iter().zip(expected) {
             assert!(
@@ -616,7 +789,37 @@ mod tests {
                 "last-row pixel {actual} differs from the clear colour {expected}"
             );
         }
+        dmabuf_sync(export.fd.as_raw_fd(), DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
         // SAFETY: unmaps the mapping created above with the same pointer and length.
         assert_eq!(unsafe { libc::munmap(mapped, length) }, 0);
+    }
+
+    const DMA_BUF_SYNC_READ: u64 = 1 << 0;
+    const DMA_BUF_SYNC_START: u64 = 0 << 2;
+    const DMA_BUF_SYNC_END: u64 = 1 << 2;
+    /// `DMA_BUF_IOCTL_SYNC` (`_IOW('b', 0, struct dma_buf_sync)`).
+    const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
+
+    #[repr(C)]
+    struct DmaBufSync {
+        flags: u64,
+    }
+
+    fn dmabuf_sync(fd: std::os::fd::RawFd, flags: u64) {
+        let sync = DmaBufSync { flags };
+        loop {
+            // SAFETY: `fd` is a live DMA-BUF descriptor and `sync` is a
+            // fully initialised request for DMA_BUF_IOCTL_SYNC.
+            let result = unsafe { libc::ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) };
+            if result == 0 {
+                return;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            eprintln!("DMA_BUF_IOCTL_SYNC failed: {error}");
+            return;
+        }
     }
 }

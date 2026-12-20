@@ -260,8 +260,9 @@ nsh_render::components!(fn register(components: &nsh_render::Components) {
 });
 ```
 
-The macro stamps the two per-platform `#[native_components(...)]` entries the
-generated hosts call and a web entry the crate's `#[native_module]` calls; the
+The macro stamps the three per-platform `#[native_components(...)]` entries
+the generated hosts call and a web entry the crate's `#[native_module]` calls;
+the
 application names no `nsh-platform-*` crate and imports nothing extra
 (`nsh-core` is already its dependency for `#[native_module]`). On the web,
 `register_scene` wraps the scene in a lazily initialized WebGPU runtime, so one
@@ -534,9 +535,9 @@ docs build (including empty-target doc checks), the demo host check, the app
 check, the facade feature matrix, the Windows and wasm cross-checks, the
 standalone web host check, the dependency-direction / vocabulary-free /
 renderer-removable guards and the no-`readback-frames`-in-apps guard. A full run
-is 22 steps, and `cargo test --workspace` runs 354 tests (including
-multi-viewport, resize-storm, loss-storm, Rust↔TS protocol parity and
-throughput regression suites). Each step logs under `target/verify/`.
+is 22 steps, and `cargo test --workspace` runs the multi-viewport,
+resize-storm, loss-storm, Rust↔TS protocol parity and throughput regression
+suites. Each step logs under `target/verify/`.
 
 The app check type-checks and bundles all four examples (`dcc-demo`,
 `minimal-source`, `vello-source`, `vulkan-source`) with the NSH CLI. It finds
@@ -633,7 +634,7 @@ entirely on GitHub-hosted runners:
 | `crates/nsh-render-scene-wgpu` | The scene vocabulary recorded on wgpu (storage-buffer instancing, MSAA, on-demand ID/aux targets), shared by native and web |
 | `crates/nsh-render-cpu` | Software backend (color, ID, depth/normal/UV picking) and its golden-image test |
 | `crates/nsh-render-component` | Platform-independent host rules: props, capture, event forwarding, chord/multi-touch pointer adapter, portable keymap; native and web |
-| `crates/nsh-render-linux` | Linux component: GTK 4 native component, `GdkMemoryTexture` readback presenter, frame-clock tick callback, GTK input controllers, capture and `cpu::frame` helper |
+| `crates/nsh-render-linux` | Linux component: GTK 4 native component, `GdkMemoryTexture` readback and `GdkDmabufTexture` DMA-BUF presenter, frame-clock tick callback, GTK input controllers, capture and `cpu::frame` helper |
 | `crates/nsh-render-macos` | macOS component: view, coalescing mailbox presenter, pause-when-clean `CADisplayLink` clock, native input/IME/touch, capture |
 | `crates/nsh-render-windows` | Windows component: DirectComposition & drawn presenters, stage 2 target pools (shared D3D12 and CPU pixels), composed device-loss recovery, D3D11 staging capture, clock thread |
 | `crates/nsh-render-web` | Web host: presenter, `Components` source table, `RenderHost` class, `WebTargetPool` (zero-copy WebGPU canvas + CPU `putImageData`); the `renderer` feature adds lazy WebGPU `WebSceneRuntime`, `device.lost` recovery and WebGPU picking |

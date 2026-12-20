@@ -302,7 +302,7 @@ check_dependency_direction() {
     if has_package nsh-render-component; then
         for dep in $(deps_of nsh-render-component); do
             case "$dep" in
-                nsh-platform-*|nsh-core|nsh-base|objc2-*|windows)
+                nsh-platform-*|nsh-core|nsh-base|objc2-*|windows|gtk4|gdk4|glib|gio)
                     echo "nsh-render-component depends on $dep"
                     violations=1
                     ;;
@@ -342,7 +342,9 @@ if [ "$PORTABLE" = 1 ]; then
     # create one keep their tests on a developer machine.
     step "tests (portable)" cargo test -p nsh-render-core \
         -p nsh-render-runtime -p nsh-render-scene -p nsh-render-cpu \
-        -p nsh-render-component -p nsh-render-linux
+        -p nsh-render-component -p nsh-render-linux \
+        -p nsh-dcc-demo-native -p nsh-minimal-source-native \
+        -p nsh-vello-source-native -p nsh-vulkan-source-native
 else
     step "tests" cargo test --workspace
 fi

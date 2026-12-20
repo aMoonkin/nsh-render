@@ -14,6 +14,7 @@
 //! and touch contacts take ids from 2.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use nsh_platform_linux::gtk4::{
@@ -27,8 +28,8 @@ use nsh_platform_linux::gtk4::{
 };
 use nsh_render_component::keymap;
 use nsh_render_core::{
-    ButtonMask, Key, KeyPhase, Modifiers, PointerButton, PointerDevice, PointerId, PointerInput,
-    PointerPhase, RenderInput, RenderUpdate, TextPhase, UpdateSink,
+    ButtonMask, GesturePhase, Key, KeyPhase, Modifiers, PointerButton, PointerDevice, PointerId,
+    PointerInput, PointerPhase, RenderInput, RenderUpdate, TextPhase, UpdateSink,
 };
 
 use crate::widget::RenderWidget;
@@ -57,6 +58,16 @@ impl InputHandle {
         let mut state = self.state.borrow_mut();
         state.cancel_composition();
         state.cancel_all();
+    }
+
+    /// Detaches the input method and update channel when the host tears
+    /// down, so a widget outliving the host receives no further input or
+    /// IM callbacks.
+    pub(crate) fn shutdown(&self) {
+        self.cancel_all();
+        self.im.focus_out();
+        self.im.set_client_widget(None::<&gtk::Widget>);
+        self.state.borrow_mut().updates = None;
     }
 }
 
@@ -186,6 +197,13 @@ pub(crate) struct InputState {
     captured: bool,
     /// The current input-method composition's preedit text, if any.
     marked: Option<String>,
+    /// Hardware keycodes currently held, for repeat detection and modifier
+    /// post-transition state.
+    held_keys: HashSet<u32>,
+    /// The previous cumulative scale and angle of the active pinch/rotate
+    /// gesture, for incremental deltas.
+    pinch_scale: f64,
+    pinch_angle: f64,
 }
 
 impl InputState {
@@ -198,6 +216,9 @@ impl InputState {
             next_touch_pointer: FIRST_TOUCH_POINTER,
             captured: false,
             marked: None,
+            held_keys: HashSet::new(),
+            pinch_scale: 1.0,
+            pinch_angle: 0.0,
         }
     }
 
@@ -309,16 +330,17 @@ impl InputState {
     }
 
     fn mouse_enter(&mut self, position: [f32; 2], modifiers: Modifiers) {
-        let delta = self.mouse.advance(position);
-        let sample = Self::mouse_sample(PointerPhase::Enter, position, delta, None, modifiers);
+        let _ = self.mouse.advance(position);
+        let sample = Self::mouse_sample(PointerPhase::Enter, position, [0.0; 2], None, modifiers);
         self.send_pointer(&self.mouse, sample);
     }
 
     /// Drops the mouse's last position (the pointer left the widget).
-    fn pointer_left(&mut self) {
+    fn pointer_left(&mut self, modifiers: Modifiers) {
         if let Some(position) = self.mouse.leave() {
-            let input = PointerInput::new(PointerPhase::Leave, position);
-            self.send(RenderInput::Pointer(input));
+            let sample =
+                Self::mouse_sample(PointerPhase::Leave, position, [0.0; 2], None, modifiers);
+            self.send_pointer(&self.mouse, sample);
         }
     }
 
@@ -572,16 +594,17 @@ impl InputState {
             self.mouse.clear()
         };
         for button in held {
+            let track = if pen { &self.pen } else { &self.mouse };
+            let position = track.last_position.unwrap_or([0.0; 2]);
             let sample = PointerSample {
                 phase: PointerPhase::Cancel,
-                position: [0.0; 2],
+                position,
                 delta: [0.0; 2],
                 button: Some(button),
                 modifiers: Modifiers::default(),
                 pressure: 0.0,
                 tilt: [0.0; 2],
             };
-            let track = if pen { &self.pen } else { &self.mouse };
             self.send_pointer(track, sample);
         }
         self.update_capture();
@@ -591,6 +614,7 @@ impl InputState {
     /// capture: used when the widget is hidden, leaves the window, or loses
     /// focus.
     pub(crate) fn cancel_all(&mut self) {
+        self.held_keys.clear();
         self.cancel_touches();
         self.cancel_buttons(false);
         self.cancel_buttons(true);
@@ -638,6 +662,109 @@ impl InputState {
             });
         }
     }
+
+    /// Records one key press: repeated hardware keycodes become Repeat, a
+    /// modifier key reports the post-transition modifier set.
+    fn key_pressed(
+        &mut self,
+        keycode: u32,
+        key: Key,
+        modifiers: Modifiers,
+    ) -> (KeyPhase, Modifiers) {
+        let repeated = !self.held_keys.insert(keycode);
+        let phase = if repeated {
+            KeyPhase::Repeat
+        } else {
+            KeyPhase::Down
+        };
+        let modifiers = self.adjust_modifier(modifiers, key, true);
+        self.send(RenderInput::Key {
+            phase,
+            key,
+            modifiers,
+        });
+        (phase, modifiers)
+    }
+
+    /// Records one key release, reporting the post-transition modifier set
+    /// when the released key is itself a modifier.
+    fn key_released(&mut self, keycode: u32, key: Key, modifiers: Modifiers) -> Modifiers {
+        self.held_keys.remove(&keycode);
+        let modifiers = self.adjust_modifier(modifiers, key, false);
+        self.send(RenderInput::Key {
+            phase: KeyPhase::Up,
+            key,
+            modifiers,
+        });
+        modifiers
+    }
+
+    fn adjust_modifier(&self, mut modifiers: Modifiers, key: Key, pressed: bool) -> Modifiers {
+        if !matches!(key, Key::Shift | Key::Control | Key::Alt | Key::Meta) {
+            return modifiers;
+        }
+        let still_held = pressed
+            || self
+                .held_keys
+                .iter()
+                .any(|code| key_from_keycode(*code) == Some(key));
+        match key {
+            Key::Shift => modifiers.shift = still_held,
+            Key::Control => modifiers.control = still_held,
+            Key::Alt => modifiers.alt = still_held,
+            Key::Meta => modifiers.meta = still_held,
+            _ => {}
+        }
+        modifiers
+    }
+
+    /// Reports one pinch or rotate gesture sample, converting GTK's
+    /// cumulative transition deltas to incremental ratios/degrees.
+    fn gesture_begin(&mut self, position: [f32; 2]) {
+        self.pinch_scale = 1.0;
+        self.pinch_angle = 0.0;
+        self.send(RenderInput::Pinch {
+            phase: GesturePhase::Begin,
+            position,
+            magnification: 0.0,
+            rotation: 0.0,
+        });
+    }
+
+    fn gesture_scale(&mut self, position: [f32; 2], scale: f64) {
+        let magnification = if self.pinch_scale > 0.0 {
+            scale / self.pinch_scale
+        } else {
+            1.0
+        };
+        self.pinch_scale = scale;
+        self.send(RenderInput::Pinch {
+            phase: GesturePhase::Change,
+            position,
+            magnification: magnification as f32,
+            rotation: 0.0,
+        });
+    }
+
+    fn gesture_rotate(&mut self, position: [f32; 2], angle_delta: f64) {
+        let rotation = (angle_delta - self.pinch_angle).to_degrees();
+        self.pinch_angle = angle_delta;
+        self.send(RenderInput::Pinch {
+            phase: GesturePhase::Change,
+            position,
+            magnification: 0.0,
+            rotation: rotation as f32,
+        });
+    }
+
+    fn gesture_end(&mut self, position: [f32; 2]) {
+        self.send(RenderInput::Pinch {
+            phase: GesturePhase::End,
+            position,
+            magnification: 0.0,
+            rotation: 0.0,
+        });
+    }
 }
 
 /// Attaches the controllers to `widget` and returns the input handle so the
@@ -645,12 +772,12 @@ impl InputState {
 pub(crate) fn attach(widget: &RenderWidget, updates: Option<UpdateSink>) -> InputHandle {
     let state = Rc::new(RefCell::new(InputState::new(updates)));
 
-    // Pen and touchscreen events: GDK reports pen tool events as button
-    // and motion events tagged with the pen device and tool, and each touch
-    // contact as its own touch event sequence. Reading them from a legacy
-    // controller in the capture phase gives every contact its own pointer
-    // and leaves the mouse gestures their pointer grab. The mouse events
-    // the legacy controller also sees are ignored here.
+    // Mouse buttons, pen and touchscreen events: GDK reports pen tool
+    // events as button and motion events tagged with the pen device and
+    // tool, and each touch contact as its own touch event sequence. Reading
+    // them from a legacy controller in the capture phase gives every contact
+    // its own pointer and handles simultaneous mouse button chords without
+    // a single-button gesture swallowing additional buttons.
     let legacy = gtk::EventControllerLegacy::new();
     legacy.set_propagation_phase(gtk::PropagationPhase::Capture);
     legacy.connect_event({
@@ -664,48 +791,6 @@ pub(crate) fn attach(widget: &RenderWidget, updates: Option<UpdateSink>) -> Inpu
         }
     });
     widget.add_controller(legacy);
-
-    // Mouse buttons.
-    let click = gtk::GestureClick::new();
-    click.set_button(0);
-    click.connect_pressed({
-        let state = state.clone();
-        let widget = widget.downgrade();
-        move |gesture, _n_press, x, y| {
-            if !mouse_controller_event(gesture) {
-                return;
-            }
-            let position = [x as f32, y as f32];
-            let button = pointer_button(gesture.current_button());
-            let modifiers = modifiers_from_state(gesture.current_event_state());
-            state.borrow_mut().mouse_down(button, position, modifiers);
-            if let Some(widget) = widget.upgrade() {
-                let _ = widget.grab_focus();
-            }
-        }
-    });
-    click.connect_released({
-        let state = state.clone();
-        move |gesture, _n_press, x, y| {
-            if !mouse_controller_event(gesture) {
-                return;
-            }
-            let position = [x as f32, y as f32];
-            let button = pointer_button(gesture.current_button());
-            let modifiers = modifiers_from_state(gesture.current_event_state());
-            state.borrow_mut().mouse_up(button, position, modifiers);
-        }
-    });
-    click.connect_cancel({
-        let state = state.clone();
-        move |gesture, _sequence| {
-            if !mouse_controller_event(gesture) {
-                return;
-            }
-            state.borrow_mut().cancel_buttons(false);
-        }
-    });
-    widget.add_controller(click);
 
     // Mouse hover and movement.
     let motion = gtk::EventControllerMotion::new();
@@ -724,10 +809,11 @@ pub(crate) fn attach(widget: &RenderWidget, updates: Option<UpdateSink>) -> Inpu
     motion.connect_leave({
         let state = state.clone();
         move |controller| {
-            if !mouse_controller_event(controller) {
-                return;
-            }
-            state.borrow_mut().pointer_left();
+            let modifiers = modifiers_from_state(controller.current_event_state());
+            let mut input = state.borrow_mut();
+            input.pointer_left(modifiers);
+            input.cancel_buttons(true);
+            input.pen_leave(modifiers);
         }
     });
     motion.connect_motion({
@@ -751,10 +837,14 @@ pub(crate) fn attach(widget: &RenderWidget, updates: Option<UpdateSink>) -> Inpu
         move |controller, dx, dy| {
             let input = state.borrow();
             let position = input.scroll_position();
+            let precise = matches!(controller.unit(), gdk::ScrollUnit::Surface);
+            // Discrete wheels report notches; a line is about 33 logical
+            // points, matching the web host's wheel conversion.
+            let factor = if precise { 1.0 } else { 33.0 };
             input.send(RenderInput::Scroll {
                 position,
-                delta: [dx as f32, dy as f32],
-                precise: matches!(controller.unit(), gdk::ScrollUnit::Surface),
+                delta: [(dx * factor) as f32, (dy * factor) as f32],
+                precise,
                 modifiers: modifiers_from_state(controller.current_event_state()),
             });
             glib::Propagation::Proceed
@@ -762,9 +852,79 @@ pub(crate) fn attach(widget: &RenderWidget, updates: Option<UpdateSink>) -> Inpu
     });
     widget.add_controller(scroll);
 
-    // Input method: GTK feeds key events to the IM context before the key
-    // controller emits them, so a consumed key never reaches the Key path;
-    // committed and preedit text arrive on the context's own signals.
+    // Pinch and rotation touch gestures.
+    let zoom = gtk::GestureZoom::new();
+    zoom.connect_begin({
+        let state = state.clone();
+        let widget = widget.downgrade();
+        move |controller, _sequence| {
+            let position = gesture_position(&widget, controller);
+            state.borrow_mut().gesture_begin(position);
+        }
+    });
+    zoom.connect_scale_changed({
+        let state = state.clone();
+        let widget = widget.downgrade();
+        move |controller, scale| {
+            let position = gesture_position(&widget, controller);
+            state.borrow_mut().gesture_scale(position, scale);
+        }
+    });
+    zoom.connect_end({
+        let state = state.clone();
+        let widget = widget.downgrade();
+        move |controller, _sequence| {
+            let position = gesture_position(&widget, controller);
+            state.borrow_mut().gesture_end(position);
+        }
+    });
+    zoom.connect_cancel({
+        let state = state.clone();
+        let widget = widget.downgrade();
+        move |controller, _sequence| {
+            let position = gesture_position(&widget, controller);
+            state.borrow_mut().gesture_end(position);
+        }
+    });
+    widget.add_controller(zoom);
+    let rotate = gtk::GestureRotate::new();
+    rotate.connect_begin({
+        let state = state.clone();
+        let widget = widget.downgrade();
+        move |controller, _sequence| {
+            let position = gesture_position(&widget, controller);
+            state.borrow_mut().gesture_begin(position);
+        }
+    });
+    rotate.connect_angle_changed({
+        let state = state.clone();
+        let widget = widget.downgrade();
+        move |controller, _angle, angle_delta| {
+            let position = gesture_position(&widget, controller);
+            state.borrow_mut().gesture_rotate(position, angle_delta);
+        }
+    });
+    rotate.connect_end({
+        let state = state.clone();
+        let widget = widget.downgrade();
+        move |controller, _sequence| {
+            let position = gesture_position(&widget, controller);
+            state.borrow_mut().gesture_end(position);
+        }
+    });
+    rotate.connect_cancel({
+        let state = state.clone();
+        let widget = widget.downgrade();
+        move |controller, _sequence| {
+            let position = gesture_position(&widget, controller);
+            state.borrow_mut().gesture_end(position);
+        }
+    });
+    widget.add_controller(rotate);
+
+    // Input method: committed and preedit text arrive on the context's own
+    // signals, and key presses are offered to it explicitly so a consumed
+    // key still reaches the portable `Key` path first.
     let im: gtk::IMContext = gtk::IMMulticontext::new().upcast();
     im.set_client_widget(Some(widget));
     im.set_use_preedit(true);
@@ -783,37 +943,48 @@ pub(crate) fn attach(widget: &RenderWidget, updates: Option<UpdateSink>) -> Inpu
                 .preedit_changed(&text, usize::try_from(cursor).ok());
         }
     });
+    im.connect_preedit_end({
+        let state = state.clone();
+        move |_im| {
+            state.borrow_mut().cancel_composition();
+        }
+    });
 
     // Keyboard.
     let key = gtk::EventControllerKey::new();
-    key.set_im_context(Some(&im));
     key.connect_key_pressed({
         let state = state.clone();
-        move |_controller, keyval, _keycode, modifier_state| {
+        let im = im.clone();
+        move |controller, keyval, keycode, modifier_state| {
+            let key = key_from_event(keycode, keyval);
             let modifiers = modifiers_from_state(modifier_state);
-            let input = state.borrow();
-            input.send(RenderInput::Key {
-                phase: KeyPhase::Down,
-                key: key_from_keyval(keyval),
-                modifiers,
-            });
-            if let Some(text) = printable_text(keyval, modifiers) {
-                input.send(RenderInput::Text {
-                    text,
-                    composition: TextPhase::Commit,
-                });
+            let (phase, modifiers) = state.borrow_mut().key_pressed(keycode, key, modifiers);
+            let consumed = controller
+                .current_event()
+                .is_some_and(|event| im.filter_keypress(&event));
+            if !consumed
+                && matches!(phase, KeyPhase::Down | KeyPhase::Repeat)
+                && let Some(text) = printable_text(keyval, modifiers)
+            {
+                state.borrow_mut().commit_text(&text);
             }
-            glib::Propagation::Proceed
+            if is_focus_key(key) {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
         }
     });
     key.connect_key_released({
         let state = state.clone();
-        move |_controller, keyval, _keycode, modifier_state| {
-            state.borrow().send(RenderInput::Key {
-                phase: KeyPhase::Up,
-                key: key_from_keyval(keyval),
-                modifiers: modifiers_from_state(modifier_state),
-            });
+        let im = im.clone();
+        move |controller, keyval, keycode, modifier_state| {
+            let key = key_from_event(keycode, keyval);
+            let modifiers = modifiers_from_state(modifier_state);
+            state.borrow_mut().key_released(keycode, key, modifiers);
+            if let Some(event) = controller.current_event() {
+                let _ = im.filter_keypress(&event);
+            }
         }
     });
     widget.add_controller(key);
@@ -845,16 +1016,53 @@ pub(crate) fn attach(widget: &RenderWidget, updates: Option<UpdateSink>) -> Inpu
     InputHandle { state, im }
 }
 
-/// Handles the pen and touchscreen events read from the legacy controller.
-/// Mouse events are left to the gesture and motion controllers; emulated
-/// pointer events from a touchscreen are ignored so a touch is reported
-/// once, as a touch contact.
+/// The position of a gesture controller's current event in widget-logical
+/// coordinates, or the origin when no position is available.
+fn gesture_position(
+    widget: &glib::WeakRef<RenderWidget>,
+    controller: &impl EventControllerExt,
+) -> [f32; 2] {
+    controller
+        .current_event()
+        .and_then(|event| {
+            widget
+                .upgrade()
+                .and_then(|widget| widget_position(&widget, &event))
+        })
+        .unwrap_or([0.0, 0.0])
+}
+
+/// Handles mouse button chords, pen and touchscreen events read from the
+/// legacy controller. Emulated pointer events from a touchscreen are ignored
+/// so a touch is reported once, as a touch contact.
 fn pointer_event(widget: &RenderWidget, state: &Rc<RefCell<InputState>>, event: &gdk::Event) {
     use gdk::EventType as T;
     if event.is_pointer_emulated() {
         return;
     }
     match event.event_type() {
+        T::GrabBroken => state.borrow_mut().cancel_all(),
+        T::ButtonPress if is_mouse_event(event) => {
+            let Some(position) = widget_position(widget, event) else {
+                return;
+            };
+            let Some(button) = event_button(event) else {
+                return;
+            };
+            let modifiers = modifiers_from_state(event.modifier_state());
+            state.borrow_mut().mouse_down(button, position, modifiers);
+            let _ = widget.grab_focus();
+        }
+        T::ButtonRelease if is_mouse_event(event) => {
+            let Some(position) = widget_position(widget, event) else {
+                return;
+            };
+            let Some(button) = event_button(event) else {
+                return;
+            };
+            let modifiers = modifiers_from_state(event.modifier_state());
+            state.borrow_mut().mouse_up(button, position, modifiers);
+        }
         T::TouchCancel => state.borrow_mut().touch_cancel(TouchKey::of(event)),
         ty @ (T::TouchBegin | T::TouchUpdate | T::TouchEnd) => {
             let Some(position) = widget_position(widget, event) else {
@@ -923,7 +1131,9 @@ fn pointer_event(widget: &RenderWidget, state: &Rc<RefCell<InputState>>, event: 
         }
         T::ProximityOut if is_pen_event(event) => {
             let modifiers = modifiers_from_state(event.modifier_state());
-            state.borrow_mut().pen_leave(modifiers);
+            let mut input = state.borrow_mut();
+            input.cancel_buttons(true);
+            input.pen_leave(modifiers);
         }
         _ => {}
     }
@@ -964,6 +1174,7 @@ fn is_pen_tool(tool: gdk::DeviceToolType) -> bool {
             | gdk::DeviceToolType::Eraser
             | gdk::DeviceToolType::Pencil
             | gdk::DeviceToolType::Brush
+            | gdk::DeviceToolType::Airbrush
     )
 }
 
@@ -975,6 +1186,20 @@ fn is_pen_event(event: &gdk::Event) -> bool {
         .device_tool()
         .is_some_and(|tool| is_pen_tool(tool.tool_type()));
     source || tool
+}
+
+/// Whether a legacy-controller event is a mouse button belonging to the
+/// mouse (pen and touchscreen events are handled separately).
+fn is_mouse_event(event: &gdk::Event) -> bool {
+    if event.is_pointer_emulated() || is_pen_event(event) {
+        return false;
+    }
+    event.device().is_some_and(|device| {
+        is_mouse_source(device.source())
+            && !device
+                .device_tool()
+                .is_some_and(|tool| is_pen_tool(tool.tool_type()))
+    })
 }
 
 fn is_mouse_source(source: gdk::InputSource) -> bool {
@@ -991,6 +1216,11 @@ fn is_mouse_source(source: gdk::InputSource) -> bool {
 /// and pen events reach the same controllers and are skipped here: they are
 /// handled by the legacy controller.
 fn mouse_controller_event(controller: &impl EventControllerExt) -> bool {
+    if let Some(event) = controller.current_event()
+        && (event.is_pointer_emulated() || is_pen_event(&event))
+    {
+        return false;
+    }
     controller.current_event_device().is_none_or(|device| {
         is_mouse_source(device.source())
             && !device
@@ -1033,6 +1263,122 @@ fn printable_text(keyval: gdk::Key, modifiers: Modifiers) -> Option<String> {
     Some(character.to_string())
 }
 
+/// Maps a hardware key event to the portable [`Key`], preferring the
+/// physical XKB keycode when it names a portable key and falling back to the
+/// composed keyval for layouts and keys outside the physical map.
+pub(crate) fn key_from_event(keycode: u32, keyval: gdk::Key) -> Key {
+    key_from_keycode(keycode).unwrap_or_else(|| key_from_keyval(keyval))
+}
+
+/// Maps an XKB hardware keycode to the portable [`Key`], or `None` when the
+/// keycode is outside the portable keymap.
+pub(crate) fn key_from_keycode(keycode: u32) -> Option<Key> {
+    Some(match keycode {
+        9 => Key::Escape,
+        10 => Key::Digit1,
+        11 => Key::Digit2,
+        12 => Key::Digit3,
+        13 => Key::Digit4,
+        14 => Key::Digit5,
+        15 => Key::Digit6,
+        16 => Key::Digit7,
+        17 => Key::Digit8,
+        18 => Key::Digit9,
+        19 => Key::Digit0,
+        22 => Key::Backspace,
+        23 => Key::Tab,
+        24 => Key::Q,
+        25 => Key::W,
+        26 => Key::E,
+        27 => Key::R,
+        28 => Key::T,
+        29 => Key::Y,
+        30 => Key::U,
+        31 => Key::I,
+        32 => Key::O,
+        33 => Key::P,
+        36 => Key::Return,
+        37 => Key::Control,
+        38 => Key::A,
+        39 => Key::S,
+        40 => Key::D,
+        41 => Key::F,
+        42 => Key::G,
+        43 => Key::H,
+        44 => Key::J,
+        45 => Key::K,
+        46 => Key::L,
+        50 => Key::Shift,
+        52 => Key::Z,
+        53 => Key::X,
+        54 => Key::C,
+        55 => Key::V,
+        56 => Key::B,
+        57 => Key::N,
+        58 => Key::M,
+        62 => Key::Shift,
+        64 => Key::Alt,
+        65 => Key::Space,
+        67 => Key::F1,
+        68 => Key::F2,
+        69 => Key::F3,
+        70 => Key::F4,
+        71 => Key::F5,
+        72 => Key::F6,
+        73 => Key::F7,
+        74 => Key::F8,
+        75 => Key::F9,
+        76 => Key::F10,
+        79 => Key::Digit7,
+        80 => Key::Digit8,
+        81 => Key::Digit9,
+        83 => Key::Digit4,
+        84 => Key::Digit5,
+        85 => Key::Digit6,
+        87 => Key::Digit1,
+        88 => Key::Digit2,
+        89 => Key::Digit3,
+        90 => Key::Digit0,
+        95 => Key::F11,
+        96 => Key::F12,
+        104 => Key::Return,
+        105 => Key::Control,
+        108 => Key::Alt,
+        110 => Key::Home,
+        111 => Key::Up,
+        112 => Key::PageUp,
+        113 => Key::Left,
+        114 => Key::Right,
+        115 => Key::End,
+        116 => Key::Down,
+        117 => Key::PageDown,
+        119 => Key::Delete,
+        133 | 134 => Key::Meta,
+        _ => return None,
+    })
+}
+
+/// Whether a key is consumed by the viewport and must not move GTK focus.
+fn is_focus_key(key: Key) -> bool {
+    matches!(
+        key,
+        Key::Tab
+            | Key::Escape
+            | Key::Return
+            | Key::Space
+            | Key::Backspace
+            | Key::Delete
+            | Key::Left
+            | Key::Right
+            | Key::Up
+            | Key::Down
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+    )
+}
+
 /// A GDK keyval → the portable [`Key`], or [`Key::Other`] with the raw
 /// keyval for a key outside the portable keymap.
 pub(crate) fn key_from_keyval(keyval: gdk::Key) -> Key {
@@ -1058,9 +1404,19 @@ pub(crate) fn key_from_keyval(keyval: gdk::Key) -> Key {
 fn named_key(name: &str) -> Option<Key> {
     Some(match name {
         "Escape" => Key::Escape,
-        "Return" | "KP_Enter" => Key::Return,
-        "Tab" => Key::Tab,
-        "space" => Key::Space,
+        "Return" | "KP_Enter" | "ISO_Enter" => Key::Return,
+        "Tab" | "ISO_Left_Tab" | "KP_Tab" => Key::Tab,
+        "space" | "KP_Space" => Key::Space,
+        "KP_0" => Key::Digit0,
+        "KP_1" => Key::Digit1,
+        "KP_2" => Key::Digit2,
+        "KP_3" => Key::Digit3,
+        "KP_4" => Key::Digit4,
+        "KP_5" => Key::Digit5,
+        "KP_6" => Key::Digit6,
+        "KP_7" => Key::Digit7,
+        "KP_8" => Key::Digit8,
+        "KP_9" => Key::Digit9,
         "BackSpace" => Key::Backspace,
         "Delete" | "KP_Delete" => Key::Delete,
         "Left" | "KP_Left" => Key::Left,
@@ -1231,6 +1587,79 @@ mod tests {
         assert_eq!(key_from_keyval(gdk::Key::Page_Up), Key::PageUp);
         assert_eq!(key_from_keyval(gdk::Key::F5), Key::F5);
         assert_eq!(key_from_keyval(gdk::Key::Shift_L), Key::Shift);
+        assert_eq!(key_from_keyval(gdk::Key::ISO_Left_Tab), Key::Tab);
+        assert_eq!(key_from_keyval(gdk::Key::ISO_Enter), Key::Return);
+        assert_eq!(key_from_keyval(gdk::Key::KP_Space), Key::Space);
+        assert_eq!(key_from_keyval(gdk::Key::KP_5), Key::Digit5);
+    }
+
+    #[test]
+    fn physical_keycodes_map_before_the_composed_keyval() {
+        // XKB keycodes: 38 is A, 65 is Space, 113 is Left.
+        assert_eq!(key_from_event(38, gdk::Key::Cyrillic_a), Key::A);
+        assert_eq!(key_from_event(65, gdk::Key::KP_Space), Key::Space);
+        assert_eq!(key_from_event(113, gdk::Key::Left), Key::Left);
+        assert_eq!(key_from_event(104, gdk::Key::Return), Key::Return);
+        // A keycode outside the map falls back to the keyval.
+        assert_eq!(key_from_event(999, gdk::Key::Escape), Key::Escape);
+    }
+
+    #[test]
+    fn held_keycodes_emit_repeat_and_modifiers_report_post_transition_state() {
+        let (mut input, events) = recording_state();
+        let plain = Modifiers::default();
+        let (phase, _) = input.key_pressed(38, Key::A, plain);
+        assert_eq!(phase, KeyPhase::Down);
+        let (phase, _) = input.key_pressed(38, Key::A, plain);
+        assert_eq!(phase, KeyPhase::Repeat);
+        input.key_released(38, Key::A, plain);
+        // A modifier press reports itself held; releasing it clears the bit
+        // only when the other side is not held.
+        let (_, modifiers) = input.key_pressed(50, Key::Shift, plain);
+        assert!(modifiers.shift);
+        let modifiers = input.key_released(50, Key::Shift, plain);
+        assert!(!modifiers.shift);
+        let (_, modifiers) = input.key_pressed(50, Key::Shift, plain);
+        assert!(modifiers.shift);
+        let (_, modifiers) = input.key_pressed(62, Key::Shift, modifiers);
+        assert!(modifiers.shift);
+        let modifiers = input.key_released(50, Key::Shift, modifiers);
+        assert!(modifiers.shift, "the right shift is still held");
+        let modifiers = input.key_released(62, Key::Shift, modifiers);
+        assert!(!modifiers.shift);
+        let events = recorded(&events);
+        assert!(matches!(
+            events[1],
+            RenderInput::Key {
+                phase: KeyPhase::Repeat,
+                key: Key::A,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn pointer_leave_keeps_buttons_and_enter_has_zero_delta() {
+        let (mut input, events) = recording_state();
+        let plain = Modifiers::default();
+        input.mouse_enter([4.0, 5.0], plain);
+        input.mouse_down(PointerButton::Left, [6.0, 7.0], plain);
+        input.pointer_left(plain);
+        let events = recorded(&events);
+        let enter = pointer_at(&events, 0);
+        assert_eq!(enter.delta, [0.0, 0.0]);
+        let leave = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                RenderInput::Pointer(pointer) if pointer.phase == PointerPhase::Leave => {
+                    Some(*pointer)
+                }
+                _ => None,
+            })
+            .expect("a mouse leave");
+        assert_eq!(leave.position, [6.0, 7.0]);
+        assert!(leave.buttons.contains(PointerButton::Left));
     }
 
     fn pointer_at(events: &[RenderInput], index: usize) -> PointerInput {
@@ -1248,7 +1677,7 @@ mod tests {
         input.mouse_down(PointerButton::Left, [12.0, 13.0], modifiers);
         input.mouse_move([15.0, 17.0], modifiers);
         input.mouse_up(PointerButton::Left, [16.0, 17.0], modifiers);
-        input.pointer_left();
+        input.pointer_left(modifiers);
         let events = recorded(&events);
         assert_eq!(events.len(), 7);
         let enter = pointer_at(&events, 0);

@@ -2,11 +2,11 @@
 //! presentation, the frame clock and input wiring.
 
 use std::cell::RefCell;
-use std::marker::PhantomData;
-use std::rc::Rc;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use nsh_platform_linux::gtk4::{
@@ -29,9 +29,31 @@ use serde_json::Value as JsonValue;
 
 use crate::input::{self, InputHandle};
 use crate::mailbox::Mailbox;
-use crate::presenter::{MainThreadPresenter, PresenterCore};
+use crate::presenter::{self, MainThreadPresenter, PresenterCore};
 use crate::targets::LinuxTargetPool;
 use crate::widget::RenderWidget;
+
+thread_local! {
+    /// The live host states on the GTK main thread, by id: wake listeners
+    /// and idle callbacks find one through its id, so no callback ever
+    /// holds a raw pointer or a non-`Send` handle across threads.
+    static HOSTS: RefCell<HashMap<u64, Weak<dyn HostWake>>> = RefCell::new(HashMap::new());
+}
+
+static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// What a queued main-context wake does for one host.
+trait HostWake {
+    fn wake(&self);
+}
+
+impl<S: Renderer> HostWake for RefCell<Shared<S>> {
+    fn wake(&self) {
+        let mut state = self.borrow_mut();
+        state.update_visibility();
+        state.arm_tick();
+    }
+}
 
 /// Everything the widget's signals, the frame clock and the native-component
 /// methods share on the GTK main thread.
@@ -43,11 +65,14 @@ struct Shared<S: Renderer> {
     input: InputHandle,
     /// The host-owned CPU-pixel pool for a stage 2 CPU source.
     targets: Option<LinuxTargetPool>,
-    /// Shared with LinuxHost: false once teardown started, so queued
-    /// main-context wake-ups never dereference the freed state.
-    alive: Arc<AtomicBool>,
     /// The source's wake-listener token for this view's host.
     wake_listener: Option<u64>,
+    /// The thread-local registry key of this host's wake state.
+    wake_id: u64,
+    /// The thread-local registry key of this host's presenter.
+    presenter_id: u64,
+    /// The host state itself, weak so GTK callbacks never keep it alive.
+    self_weak: Weak<RefCell<Shared<S>>>,
     driven: bool,
     render_scale: f32,
     logical_size: (f64, f64),
@@ -65,9 +90,13 @@ impl<S: Renderer> Shared<S> {
         }
     }
 
-    fn on_resized(&mut self, width: i32, height: i32, scale: i32) {
+    fn on_resized(&mut self, width: i32, height: i32, scale: f64) {
         self.logical_size = (f64::from(width.max(0)), f64::from(height.max(0)));
-        self.display_scale = f64::from(scale.max(1));
+        self.display_scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
         self.apply_layout();
     }
 
@@ -97,7 +126,8 @@ impl<S: Renderer> Shared<S> {
     }
 
     /// Reports whether the viewport is mapped, visible and non-empty to the
-    /// source, cancelling held input when it stops being visible.
+    /// source, cancelling held input and stopping the clock when it stops
+    /// being visible, and re-arming the clock when it becomes visible.
     fn update_visibility(&mut self) {
         let mapped = self.widget.is_mapped() && self.widget.is_visible();
         let nonempty = self.last_resize.is_some_and(|(size, _)| !size.is_empty());
@@ -107,8 +137,14 @@ impl<S: Renderer> Shared<S> {
         }
         self.reported_visible = visible;
         self.attached.view.set_visible(visible);
-        if !visible {
+        if visible {
+            self.arm_tick();
+        } else {
             self.input.cancel_all();
+            if let Some(tick) = self.tick.take() {
+                tick.remove();
+            }
+            self.last_tick = 0.0;
         }
     }
 
@@ -117,7 +153,8 @@ impl<S: Renderer> Shared<S> {
     /// callback until a wake listener re-arms it.
     fn on_tick(&mut self, widget: &RenderWidget, clock: &gdk::FrameClock) -> ControlFlow {
         if !self.reported_visible || !widget.is_mapped() || !widget.is_visible() {
-            return ControlFlow::Continue;
+            self.last_tick = 0.0;
+            return ControlFlow::Break;
         }
         if !self.source.needs_tick() {
             self.last_tick = 0.0;
@@ -128,7 +165,13 @@ impl<S: Renderer> Shared<S> {
         let interval = if self.last_tick > 0.0 {
             (now - self.last_tick).clamp(1e-4, 1.0)
         } else {
-            1.0 / 60.0
+            let (refresh_interval, _) = clock.refresh_info(frame_time);
+            let refreshed = refresh_interval.max(0) as f64 / 1_000_000.0;
+            if refreshed > 0.0 {
+                refreshed.clamp(1e-4, 1.0)
+            } else {
+                1.0 / 60.0
+            }
         };
         self.last_tick = now;
         self.source.tick(now, interval);
@@ -136,25 +179,21 @@ impl<S: Renderer> Shared<S> {
     }
 
     /// Arms the frame clock's tick callback while a driven source's widget
-    /// is mapped and visible. Idempotent; a no-op while paused or hidden.
-    fn arm_tick(&mut self, wake: &MainThreadWake<S>) {
+    /// is visible. Idempotent; a no-op while paused or hidden.
+    fn arm_tick(&mut self) {
         if !self.driven
             || self.tick.is_some()
+            || !self.reported_visible
             || !self.widget.is_mapped()
             || !self.widget.is_visible()
         {
             return;
         }
-        let wake = wake.clone();
+        let weak = self.self_weak.clone();
         let id = self.widget.add_tick_callback(move |widget, clock| {
-            if !wake.alive.load(Ordering::Acquire) {
+            let Some(shared) = weak.upgrade() else {
                 return ControlFlow::Break;
-            }
-            // SAFETY: the tick callback runs on the GTK main context. The
-            // host owns the shared state and removes this callback and the
-            // wake listeners before dropping it; the alive check above also
-            // rejects a callback raced by teardown.
-            let shared = unsafe { &*(wake.shared as *const RefCell<Shared<S>>) };
+            };
             let mut state = shared.borrow_mut();
             let flow = state.on_tick(widget, clock);
             if matches!(flow, ControlFlow::Break) {
@@ -176,29 +215,15 @@ impl<S: Renderer> Shared<S> {
 /// dirty again). They schedule an idle callback with `glib::idle_add_once`,
 /// which never runs immediately even when called on the GTK thread, so a
 /// wake cannot re-enter the host while it is ticking the source.
-struct MainThreadWake<S: Renderer> {
-    shared: usize,
+#[derive(Clone)]
+struct MainThreadWake {
+    id: u64,
     alive: Arc<AtomicBool>,
-    marker: PhantomData<fn() -> S>,
 }
 
-impl<S: Renderer> Clone for MainThreadWake<S> {
-    fn clone(&self) -> Self {
-        Self {
-            shared: self.shared,
-            alive: self.alive.clone(),
-            marker: PhantomData,
-        }
-    }
-}
-
-impl<S: Renderer> MainThreadWake<S> {
-    fn new(shared: &Rc<RefCell<Shared<S>>>, alive: Arc<AtomicBool>) -> Self {
-        Self {
-            shared: Rc::as_ptr(shared) as usize,
-            alive,
-            marker: PhantomData,
-        }
+impl MainThreadWake {
+    fn new(id: u64, alive: Arc<AtomicBool>) -> Self {
+        Self { id, alive }
     }
 
     /// Schedules the host to re-check visibility and re-arm the frame clock.
@@ -206,21 +231,30 @@ impl<S: Renderer> MainThreadWake<S> {
         if !self.alive.load(Ordering::Acquire) {
             return;
         }
-        let this = self.clone();
+        let id = self.id;
         let _ = glib::idle_add_once(move || {
-            if !this.alive.load(Ordering::Acquire) {
-                return;
+            let host = HOSTS.with(|hosts| hosts.borrow().get(&id).and_then(Weak::upgrade));
+            if let Some(host) = host {
+                host.wake();
             }
-            // SAFETY: the idle callback runs on the GTK main context. The
-            // host clears `alive` and removes its wake listener before
-            // dropping the shared state; the check above rejects a callback
-            // that was already queued at teardown.
-            let shared = unsafe { &*(this.shared as *const RefCell<Shared<S>>) };
-            let mut state = shared.borrow_mut();
-            state.update_visibility();
-            state.arm_tick(&this);
         });
     }
+}
+
+fn register_host<S: Renderer>(shared: &Rc<RefCell<Shared<S>>>) -> u64 {
+    let id = NEXT_HOST_ID.fetch_add(1, Ordering::Relaxed);
+    let weak: Weak<RefCell<Shared<S>>> = Rc::downgrade(shared);
+    let weak: Weak<dyn HostWake> = weak;
+    HOSTS.with(|hosts| {
+        hosts.borrow_mut().insert(id, weak);
+    });
+    id
+}
+
+fn unregister_host(id: u64) {
+    HOSTS.with(|hosts| {
+        hosts.borrow_mut().remove(&id);
+    });
 }
 
 pub(crate) struct LinuxHost<S: Renderer> {
@@ -248,15 +282,15 @@ impl<S: Renderer> LinuxHost<S> {
             event_sink.clone(),
             !reporter,
             capabilities.alpha,
-            capabilities.format.bytes_per_texel(),
             CaptureRequest::from_env(),
         )));
-        let presenter = MainThreadPresenter::new(&core, alive.clone());
+        let presenter = MainThreadPresenter::new(&core);
+        let presenter_id = presenter.id();
         let mailbox = Mailbox::new(
             move |delivery: FrameDelivery| presenter.present(delivery),
             |mailbox| {
                 let mailbox = mailbox.clone();
-                glib::MainContext::default().invoke(move || mailbox.flush());
+                let _ = glib::idle_add_once(move || mailbox.flush());
             },
         );
         let frame_sink = gated_frame_sink(alive.clone(), {
@@ -289,32 +323,42 @@ impl<S: Renderer> LinuxHost<S> {
             scale: 1.0,
             targets: binding_targets,
         });
+        core.borrow_mut().set_source_view(attached.view.clone());
         let input = input::attach(&widget, attached.updates.clone());
         let driven = matches!(source.clock(), FrameClock::Driven);
-        let shared = Rc::new(RefCell::new(Shared {
-            widget: widget.clone(),
-            source,
-            attached,
-            core,
-            input,
-            targets,
-            alive: alive.clone(),
-            wake_listener: None,
-            driven,
-            render_scale: DEFAULT_RENDER_SCALE,
-            logical_size: (0.0, 0.0),
-            display_scale: 1.0,
-            last_resize: None,
-            reported_visible: false,
-            tick: None,
-            last_tick: 0.0,
-        }));
+        let shared = Rc::new_cyclic(|weak| {
+            RefCell::new(Shared {
+                widget: widget.clone(),
+                source,
+                attached,
+                core,
+                input,
+                targets,
+                wake_listener: None,
+                wake_id: 0,
+                presenter_id,
+                self_weak: weak.clone(),
+                driven,
+                render_scale: DEFAULT_RENDER_SCALE,
+                logical_size: (0.0, 0.0),
+                display_scale: 1.0,
+                last_resize: None,
+                reported_visible: true,
+                tick: None,
+                last_tick: 0.0,
+            })
+        });
+        let wake_id = register_host(&shared);
+        shared.borrow_mut().wake_id = wake_id;
         if driven {
-            let wake = MainThreadWake::new(&shared, alive.clone());
+            let wake = MainThreadWake::new(wake_id, alive.clone());
             let listener: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake.wake());
             let id = shared.borrow().source.add_wake_listener(listener);
             shared.borrow_mut().wake_listener = Some(id);
         }
+        // Report the initial visibility (the widget is not mapped yet, so a
+        // source sees the hidden state until the view actually maps).
+        shared.borrow_mut().update_visibility();
 
         {
             let weak = Rc::downgrade(&shared);
@@ -328,11 +372,9 @@ impl<S: Renderer> LinuxHost<S> {
             let weak = Rc::downgrade(&shared);
             widget.connect_map(move |_widget| {
                 if let Some(shared) = weak.upgrade() {
-                    let alive = shared.borrow().alive.clone();
-                    let wake = MainThreadWake::new(&shared, alive);
                     let mut state = shared.borrow_mut();
                     state.update_visibility();
-                    state.arm_tick(&wake);
+                    state.arm_tick();
                 }
             });
         }
@@ -354,12 +396,10 @@ impl<S: Renderer> LinuxHost<S> {
             let weak = Rc::downgrade(&shared);
             widget.connect_visible_notify(move |widget| {
                 if let Some(shared) = weak.upgrade() {
-                    let alive = shared.borrow().alive.clone();
-                    let wake = MainThreadWake::new(&shared, alive);
                     let mut state = shared.borrow_mut();
                     state.update_visibility();
                     if widget.is_visible() {
-                        state.arm_tick(&wake);
+                        state.arm_tick();
                     }
                 }
             });
@@ -391,7 +431,9 @@ impl<S: Renderer> Drop for LinuxHost<S> {
         if let Some(tick) = state.tick.take() {
             tick.remove();
         }
-        state.input.cancel_all();
+        unregister_host(state.wake_id);
+        presenter::unregister(state.presenter_id);
+        state.input.shutdown();
         state.core.borrow_mut().clear();
         if let Some(targets) = &state.targets {
             targets.shutdown();
@@ -413,6 +455,7 @@ impl<S: Renderer> NativeComponent for LinuxHost<S> {
             HostProp::RenderScale(scale) => {
                 let scale = render_scale(scale);
                 state.render_scale = scale;
+                state.attached.view.set_render_scale(scale);
                 state.core.borrow_mut().set_render_scale(scale);
                 state.apply_layout();
             }
@@ -425,7 +468,7 @@ impl<S: Renderer> NativeComponent for LinuxHost<S> {
     }
 
     fn command(&mut self, name: &str, args: &JsonValue) {
-        let state = self.shared.borrow_mut();
+        let state = self.shared.borrow();
         match name {
             commands::RESET => {
                 state.attached.view.reset();

@@ -105,10 +105,9 @@
 //! }
 //! ```
 //!
-//! Deliberately not in this version: a `Frame` variant for Linux external
-//! memory (declared in [`FrameKinds`] already, produced when the Linux
-//! presenter lands), wide-gamut color spaces beyond extended linear sRGB,
-//! and per-view capability renegotiation after attach. HDR
+//! Deliberately not in this version: explicit sync-fd handoff for Linux
+//! DMA-BUF frames, wide-gamut color spaces beyond extended linear sRGB, and
+//! per-view capability renegotiation after attach. HDR
 //! ([`FrameFormat::Rgba16Float`] with [`ColorSpace::Hdr`]) and
 //! premultiplied alpha are expressible capabilities where a presenter
 //! carries them.
@@ -238,11 +237,10 @@ impl SourceCapabilities {
     /// Declares what a source can deliver, exactly as given.
     ///
     /// A CPU source passes [`FrameKinds::READBACK`]; a native GPU source
-    /// passes its platform's zero-copy kind (Linux's portable GTK path uses
-    /// [`FrameKinds::READBACK`] until the DMA-BUF path lands). Apple and
-    /// Windows presenters accept only the platform's zero-copy frame, so a
-    /// readback declaration there describes no frame that build can carry;
-    /// Linux's GTK presenter accepts readback frames.
+    /// passes its platform's zero-copy kind. Apple and Windows presenters
+    /// accept only the platform's zero-copy frame, so a readback declaration
+    /// there describes no frame that build can carry; Linux's GTK presenter
+    /// accepts both DMA-BUF frames and readback frames.
     pub fn new(
         kinds: FrameKinds,
         preferred: PresentMode,
@@ -428,6 +426,12 @@ pub trait SourceView: Send + Sync + 'static {
     /// source presents. Unlike [`Self::recover`] it resets no state and
     /// rebuilds no device. The default is a no-op.
     fn request_frame(&self) {}
+
+    /// Reports that the presenter could not import a DMA-BUF frame (its
+    /// renderer, display, format or modifier cannot composite it). A source
+    /// that can produce CPU readback frames falls back to them for this
+    /// view; the default ignores the signal.
+    fn dmabuf_unsupported(&self) {}
 }
 
 /// What a host hands a source when one view attaches.

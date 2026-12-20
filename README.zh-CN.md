@@ -163,7 +163,7 @@ nsh_render::components!(fn register(components: &nsh_render::Components) {
 });
 ```
 
-该宏会自动展开为供原生宿主调用的两个平台入口（`#[native_components(...)]`），以及供 crate 的 `#[native_module]` 调用的 web 入口。应用层无需显式引用任何 `nsh-platform-*` crate，也无需额外导入（`nsh-core` 已作为 `#[native_module]` 的依赖引入）。在 web 端，`register_scene` 会将场景封装进延迟初始化的 WebGPU 运行时，一份不带 `#[cfg]` 的注册代码即可在全平台编译。
+该宏会自动展开为供原生宿主调用的三个平台入口（`#[native_components(...)]`），以及供 crate 的 `#[native_module]` 调用的 web 入口。应用层无需显式引用任何 `nsh-platform-*` crate，也无需额外导入（`nsh-core` 已作为 `#[native_module]` 的依赖引入）。在 web 端，`register_scene` 会将场景封装进延迟初始化的 WebGPU 运行时，一份不带 `#[cfg]` 的注册代码即可在全平台编译。
 
 ### 前端 TSX 挂载
 
@@ -278,7 +278,7 @@ scripts/verify.sh --quick  # 仅运行格式检查、clippy、单元测试与文
 scripts/check-apps.sh      # 使用 nsh 检查并打包全部四个示例应用
 ```
 
-完整的 `verify.sh` 包含 22 个步骤：代码格式化与 clippy（`-D warnings`）、workspace 单元测试与文档生成（含空目标文档检查）、demo 宿主检查、应用打包检查、facade feature 矩阵编译、Windows 与 wasm 交叉编译检查、独立 web host 检查，以及 crate 依赖方向 / 零词汇泄漏 / 可移除渲染器 / 应用禁带 `readback-frames` 守卫。`cargo test --workspace` 共包含 354 个测试用例（含多视口、resize 风暴、device-loss 风暴、Rust↔TS 协议一致性与吞吐回归套件），各步骤详细日志输出在 `target/verify/` 目录下。
+完整的 `verify.sh` 包含 22 个步骤：代码格式化与 clippy（`-D warnings`）、workspace 单元测试与文档生成（含空目标文档检查）、demo 宿主检查、应用打包检查、facade feature 矩阵编译、Windows 与 wasm 交叉编译检查、独立 web host 检查，以及 crate 依赖方向 / 零词汇泄漏 / 可移除渲染器 / 应用禁带 `readback-frames` 守卫。`cargo test --workspace` 覆盖多视口、resize 风暴、device-loss 风暴、Rust↔TS 协议一致性与吞吐回归套件，各步骤详细日志输出在 `target/verify/` 目录下。
 
 `check-apps.sh` 会依次在 `$NSH`、`PATH` 和 `vendor/nsh/target/debug/` 中查找 NSH CLI 并对全部四个示例（`dcc-demo`、`minimal-source`、`vello-source`、`vulkan-source`）执行类型检查与打包；若均未找到则自动跳过（避免触发完整 CLI 重编）。
 
@@ -354,7 +354,7 @@ NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo           # 输出指�
 | `crates/nsh-render-scene-wgpu` | 场景词汇的 wgpu 录制器（storage buffer 实例合批、MSAA、按需 ID/辅助目标），由原生 worker 与 web 运行时共用 |
 | `crates/nsh-render-cpu` | CPU 软件光栅化后端（颜色、ID、深度/法线/UV 拾取）及其基准图回归测试 |
 | `crates/nsh-render-component` | 平台无关的宿主规则：处理属性同步、捕获、事件转发、多键和弦/多点触控指针适配与便携键位映射（原生与 web 共用） |
-| `crates/nsh-render-linux` | Linux 平台实现：GTK 4 原生组件、`GdkMemoryTexture` 回读 presenter、帧时钟 tick 回调、GTK 输入控制器、捕获与 `cpu::frame` 辅助 |
+| `crates/nsh-render-linux` | Linux 平台实现：GTK 4 原生组件、`GdkMemoryTexture` 回读与 `GdkDmabufTexture` DMA-BUF presenter、帧时钟 tick 回调、GTK 输入控制器、捕获与 `cpu::frame` 辅助 |
 | `crates/nsh-render-macos` | macOS 平台实现：原生视图、非阻塞合并邮箱 presenter、空闲暂停 `CADisplayLink` 时钟、原生输入/IME/触控与捕获 |
 | `crates/nsh-render-windows` | Windows 平台实现：DirectComposition 与绘制 presenter、Stage 2 目标池（共享 D3D12 与 CPU 像素）、合成模式设备恢复、D3D11 staging 捕获与时钟线程 |
 | `crates/nsh-render-web` | web 宿主实现：presenter、`Components` 源注册表、`RenderHost` 类与 `WebTargetPool`（零拷贝 WebGPU canvas + CPU `putImageData`）；开启 `renderer` feature 后包含延迟 WebGPU `WebSceneRuntime`、`device.lost` 恢复与 WebGPU 拾取 |

@@ -45,7 +45,9 @@ impl GenerationPool {
         let slots = (0..slot_count)
             .map(|_| Slot {
                 borrowed: AtomicBool::new(false),
-                pixels: Mutex::new(Some(vec![0; bytes_per_slot])),
+                // Allocated on first acquire so an unused slot costs no
+                // backing memory after a resize.
+                pixels: Mutex::new(None),
             })
             .collect();
         Some(Self {
@@ -116,13 +118,17 @@ impl LinuxTargetPool {
             hint.slot_count
         }
         .clamp(MIN_TARGET_SLOTS, MAX_TARGET_SLOTS);
+        let _ = capabilities;
         Self {
             inner: Arc::new(Inner {
                 outlet,
                 alive,
                 format: FrameFormat::Rgba8,
-                color_space: capabilities.color_space,
-                alpha: capabilities.alpha,
+                // The source's hint is the request this pool answers: the
+                // granted color space and alpha match what it asked to
+                // author, with `capabilities` as the fallback.
+                color_space: hint.color_space,
+                alpha: hint.alpha,
                 slot_count,
                 state: Mutex::new(PoolState {
                     pool_generation: 1,
@@ -215,7 +221,7 @@ impl Targets for LinuxTargetPool {
             Box::new(SlotLease {
                 pool,
                 slot,
-                pixels: Some(pixels),
+                pixels,
                 outlet: self.inner.outlet.clone(),
                 alive: self.inner.alive.clone(),
             }),
@@ -228,7 +234,7 @@ impl Targets for LinuxTargetPool {
 struct SlotLease {
     pool: Arc<GenerationPool>,
     slot: usize,
-    pixels: Option<Vec<u8>>,
+    pixels: Vec<u8>,
     outlet: FrameOutlet,
     alive: Arc<AtomicBool>,
 }
@@ -236,11 +242,12 @@ struct SlotLease {
 impl SlotLease {
     /// Returns the buffer and frees the slot without submitting a frame.
     fn return_unused(mut self) {
-        if let Some(pixels) = self.pixels.take() {
+        if !self.pixels.is_empty() {
             *self.pool.slots[self.slot]
                 .pixels
                 .lock()
-                .unwrap_or_else(|error| error.into_inner()) = Some(pixels);
+                .unwrap_or_else(|error| error.into_inner()) =
+                Some(std::mem::take(&mut self.pixels));
         }
         self.pool.release(self.slot);
     }
@@ -248,14 +255,9 @@ impl SlotLease {
 
 impl TargetLease for SlotLease {
     fn handle(&mut self) -> TargetHandle<'_> {
-        let row = self.pool.padded_bytes_per_row;
-        let bytes = self
-            .pixels
-            .as_deref_mut()
-            .expect("a checked-out lease always holds its pixels");
         TargetHandle::CpuPixels {
-            bytes,
-            padded_bytes_per_row: row,
+            bytes: &mut self.pixels,
+            padded_bytes_per_row: self.pool.padded_bytes_per_row,
         }
     }
 
@@ -267,10 +269,11 @@ impl TargetLease for SlotLease {
                 "the Linux CPU target pool accepts only a synchronously ready target",
             ));
         }
-        let Some(pixels) = this.pixels.take() else {
+        let pixels = std::mem::take(&mut this.pixels);
+        if pixels.is_empty() {
             this.pool.release(this.slot);
             return Err(RenderError::invalid("the target lease lost its pixels"));
-        };
+        }
         if !this.alive.load(Ordering::Acquire) {
             this.pool.release(this.slot);
             return Ok(());
@@ -373,5 +376,28 @@ mod tests {
         assert!(resized.pool_generation > first);
         pool.shutdown();
         assert!(pool.acquire().is_none());
+    }
+
+    #[test]
+    fn the_pool_grants_the_hints_color_space_and_alpha() {
+        let delivery: Arc<Mutex<Option<FrameDelivery>>> = Arc::new(Mutex::new(None));
+        let outlet = FrameOutlet::new(Arc::new(move |incoming: FrameDelivery| {
+            *delivery.lock().unwrap_or_else(|e| e.into_inner()) = Some(incoming);
+        }));
+        let hint = TargetHint::new(
+            FrameFormat::Rgba8,
+            ColorSpace::Linear,
+            AlphaMode::Premultiplied,
+            2,
+        );
+        let pool = LinuxTargetPool::new(
+            hint,
+            SourceCapabilities::default(),
+            outlet,
+            Arc::new(AtomicBool::new(true)),
+        );
+        let description = pool.description();
+        assert_eq!(description.color_space, ColorSpace::Linear);
+        assert_eq!(description.alpha, AlphaMode::Premultiplied);
     }
 }

@@ -170,4 +170,9 @@ pub trait ViewHandle: Clone + Send + Sync + 'static {
 
     /// Requests worker shutdown without joining it on the caller's thread.
     fn shutdown(&self);
+
+    /// Reports that the host's presenter could not import a DMA-BUF frame:
+    /// a source with a CPU-readback fallback switches to it for this view.
+    /// The default ignores the signal.
+    fn dmabuf_unsupported(&self) {}
 }

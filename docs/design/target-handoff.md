@@ -1,8 +1,9 @@
 # Host-owned render targets (stage 2)
 
-Status: **implemented** for macOS, Windows, the CPU backend and the web
-(Phase 2, [roadmap](../roadmap.md) item 16). The host owns the target pool and
-a source renders into a target the host can show:
+Status: **implemented** for Linux (host-owned CPU `CpuPixels` slots), macOS,
+Windows, the CPU backend and the web (Phase 2, [roadmap](../roadmap.md)
+item 16). The host owns the target pool and a source renders into a target
+the host can show:
 
 - **macOS** — `MacTargetPool` hands out `IOSurface` slots from a generation
   pool; a CPU source maps one with `IOSurfaceLock` and writes the granted
@@ -135,6 +136,8 @@ pub enum TargetHandle<'a> {
         consumed_fence: *mut c_void,
         next_fence_value: u64,
     },
+    #[cfg(target_arch = "wasm32")]
+    WebCanvas { surface_id: u64 },
     CpuPixels { bytes: &'a mut [u8], padded_bytes_per_row: u32 },
 }
 

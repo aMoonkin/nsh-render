@@ -37,13 +37,14 @@ applications
                             ├─> nsh-render-scene     (wgpu feature)
                             ├─> nsh-render-wgpu      (wgpu feature)
                             ├─> nsh-render-component
+                            ├─> nsh-render-linux
                             ├─> nsh-render-macos
                             ├─> nsh-render-windows
                             └─> nsh-render-web
 
 vendor/nsh  (read-only upstream)
-  └─ nsh-platform-macos / nsh-platform-windows
-        └─ nsh-render-macos / nsh-render-windows
+  └─ nsh-platform-linux / nsh-platform-macos / nsh-platform-windows
+        └─ nsh-render-linux / nsh-render-macos / nsh-render-windows
 
 nsh-render-runtime ──> nsh-render-core
 nsh-render-scene   ──> nsh-render-core
@@ -75,10 +76,10 @@ nsh-render-web   ──> nsh-render-core and nsh-render-component (the
   `WgpuRuntime<NeutralScene<S>>`; `register_wgpu_scene` is the backend-typed
   escape hatch for a custom `WgpuScene`; `register_renderer` registers a
   bring-your-own-renderer `Renderer` below the scene layer, in the
-  platform's `Components` on macOS and Windows and in the web table on
-  wasm. `components!` is the registration macro: one body at the
+  platform's `Components` on Linux, macOS and Windows and in the web table
+  on wasm. `components!` is the registration macro: one body at the
   application crate's root, taking `&nsh_render::Components` (the
-  platform's registry), expanded into the two per-platform
+  platform's registry), expanded into the three per-platform
   `#[native_components]` entries the generated native hosts call and one
   `__nsh_render_components_web` entry the crate's `#[native_module]`
   calls with its `Registry`, so the crate names no `nsh-platform-*`
@@ -205,9 +206,8 @@ on `nsh-render-wgpu`; `nsh-render-scene-wgpu` may depend only on
 (`--no-default-features`) may depend only on `nsh-render-core`, `nsh-render-component` and its wasm support crates
 (`nsh-core`, `png`, `wasm-bindgen`, `web-sys`), never on a renderer crate —
 the web host compiles without the built-in renderer, the same seam the
-native platforms compile through; the component and both
-platform crates must not depend on `nsh-render-runtime`, `nsh-render-scene`
-or any backend; and
+native platforms compile through; the component and platform crates must
+not depend on `nsh-render-runtime`, `nsh-render-scene` or any backend; and
 `nsh-render-component` must not depend on NSH, a platform crate or an
 Objective-C/Win32 binding. A grep over comment-stripped sources proves the
 bridge contract never names the scene vocabulary, and a
@@ -229,8 +229,9 @@ crates/nsh-render-core/src/
                       Modifiers, ButtonMask
   frame.rs            PhysicalSize, RenderFrame, FrameGate
   presenter.rs        Frame, FrameDelivery, FrameLease, FrameOutlet,
-                      FrameSink, SharedSurface, SharedFrame, TexturePool,
-                      AdapterLuid, SharedHandles, TARGET_SLOTS
+                      FrameSink, SharedSurface, SharedFrame, DmaBufFrame,
+                      DmaBufPlane, TexturePool, AdapterLuid, SharedHandles,
+                      TARGET_SLOTS
   event.rs            EventSink, RenderEvent
   source.rs           Renderer, FrameClock, SourceCapabilities,
                       FrameKinds, SourceView, ViewBinding, AttachedView
@@ -285,7 +286,7 @@ crates/nsh-render-wgpu/src/
   present/            TargetPool, TargetSlot, TargetBacking, PresenterFacts,
                       PoolPlan/PoolDecision, host.rs (HostTargets: per-slot
                       import cache, MSAA resolve, completion),
-                      readback/iosurface/shared_texture
+                      readback/iosurface/dmabuf/shared_texture
   gpu_profiler.rs     GpuProfiler: one timestamp query ring per target slot,
                       named pass scopes, opportunistic map collection
   texel_readback.rs   one generation's staging buffers and pending readbacks
@@ -672,16 +673,21 @@ coalescing mailbox, wraps each `RenderFrame` in a `GdkMemoryTexture` and
 snapshots it, and reports `PresentMode::Readback` for a GPU readback or
 `Upload` for a CPU source's `cpu::frame`. A `Frame::DmaBuf` is imported as a
 `GdkDmabufTexture` when the GSK renderer supports DMA-BUF compositing and the
-display advertises its fourcc/modifier; the presenter duplicates and keeps
-the descriptors alive beside the texture, reports `DmaBuf` with
-`readbackBytes` 0, and captures via `GdkTexture::download`. An unsupported
-import reports a capability error and leaves the previous frame displayed. A
-driven source is ticked from the widget's frame clock while mapped and
-visible; a clean source (`needs_tick() == false`) stops that callback and a
-wake listener schedules an idle callback to re-arm it. GTK event controllers
-forward pointer, scroll, key, focus, text/IME, pen pressure/tilt and
-multi-touch input; the key controller feeds events through an
-`IMMulticontext`, and printable non-chord key presses also commit text.
+display advertises its fourcc/modifier (preferring the opaque fourcc for
+opaque frames); the duplicated descriptors and the delivery's slot hold stay
+alive in the texture's release callback until GTK finalizes the texture, the
+frame reports `DmaBuf` with `readbackBytes` 0, and capture downloads through
+`GdkTextureDownloader` in explicit `R8g8b8a8`/`R8g8b8x8`. A rejected import
+reports a capability error once, leaves the previous frame displayed and
+tells the source view to fall back to CPU readback; a wgpu worker rebuilds
+its pool on the readback plan. A driven source is ticked from the widget's
+frame clock while mapped and visible; a clean source (`needs_tick() ==
+false`) stops that callback and a wake listener schedules an idle callback
+to re-arm it. GTK event controllers forward pointer, scroll, key, focus,
+text/IME, pen pressure/tilt, pinch/rotate and multi-touch input; mouse button
+chords and pen/touch edge cases are read from a legacy controller, key
+presses reach the portable `Key` path before the `IMMulticontext` filter, and
+printable keys commit text only when the IM context did not consume them.
 The Linux wgpu target pool prefers a Vulkan-exported linear DMA-BUF
 (`Frame::DmaBuf`, `readbackBytes` 0) when the device supports external memory
 export, and otherwise uses the portable CPU-readback pool (with
@@ -988,7 +994,8 @@ Error codes: `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`,
 `renderScale`. `readbackBytes` is the
 presentation copy (0 on a zero-copy path); `sceneReadbackBytes` counts the
 scene's own pick and auxiliary copies. `presentMode` is `iosurface`,
-`sharedTexture`, `dmaBuf`, `upload` or `readback`; the target format is
+`sharedTexture`, `dmaBuf`, `webGpuCanvas`, `upload` or `readback`; the target
+format is
 BGRA8/RGBA8 for SDR and `Rgba16Float` (8 bytes per texel) for HDR.
 
 ## Statistics semantics
@@ -1104,7 +1111,7 @@ cargo test -p nsh-render-wgpu --test soak -- --ignored
 
 It sustains three viewports through periodic resize, pick, shared-cache churn
 and two device losses, asserting pool-slot, cache-byte and generation bounds.
-CI exposes it as a `workflow_dispatch` input rather than a scheduled job.
+It is an opt-in local job, not part of the scheduled CI matrix.
 
 On a Windows machine:
 
@@ -1155,10 +1162,10 @@ before a push rather than at run time.
 On any other target nothing uses the application's own items, and `clippy -D
 warnings` reports them as dead code. An example whose contents are only
 reachable through those entries gates the whole crate,
-`#![cfg(any(target_os = "macos", target_os = "windows", target_arch =
-"wasm32"))]`, the way the platform crates do. The hosted Linux runner is
-what enforces this: no such toolchain is installed on the development Mac, so
-this class of break reaches CI and not the local run.
+`#![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows",
+target_arch = "wasm32"))]`, the way the platform crates do. The hosted Linux
+runner enforces the Linux entries; a Mac-only local run can miss that class
+of break.
 
 ## Review checklist
 

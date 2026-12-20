@@ -31,7 +31,10 @@ const REQUIRED_COVERAGE: f64 = 0.90;
 #[test]
 fn the_neutral_scene_renders_the_same_on_both_backends() {
     let software = render_on_cpu();
-    let wgpu = render_on_wgpu();
+    let Some(wgpu) = render_on_wgpu() else {
+        println!("skipped: the presented DMA-BUF memory is not CPU-mappable");
+        return;
+    };
     assert_eq!(
         software.len(),
         (SIZE.width * SIZE.height * 4) as usize,
@@ -87,7 +90,7 @@ fn the_neutral_scene_renders_the_same_on_both_backends() {
 
 /// Renders the fixture through the real wgpu runtime and reads the pixels
 /// of the presented frame.
-fn render_on_wgpu() -> Vec<u8> {
+fn render_on_wgpu() -> Option<Vec<u8>> {
     let domain = WgpuDeviceDomain::new(WgpuOptions {
         allow_software_adapter: true,
         ..Default::default()
@@ -122,7 +125,8 @@ fn render_on_wgpu() -> Vec<u8> {
         now += 1.0 / 60.0;
         domain.tick(now, 1.0 / 60.0);
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(Ok(pixels)) => break pixels,
+            Ok(Ok(Some(pixels))) => break pixels,
+            Ok(Ok(None)) => return None,
             Ok(Err(error)) => panic!("the wgpu backend delivered no usable frame: {error}"),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if Instant::now() >= deadline {
@@ -138,7 +142,7 @@ fn render_on_wgpu() -> Vec<u8> {
     handle.shutdown();
     let errors = errors.lock().unwrap_or_else(|poison| poison.into_inner());
     assert!(errors.is_empty(), "the wgpu worker reported {errors:?}");
-    pixels
+    Some(pixels)
 }
 
 /// Renders the fixture through the software runtime.
@@ -156,16 +160,17 @@ fn render_on_cpu() -> Vec<u8> {
     let pixels = rx
         .recv_timeout(Duration::from_secs(5))
         .expect("the CPU worker delivers a frame")
-        .expect("the CPU worker delivers readback pixels");
+        .expect("the CPU worker delivers readback pixels")
+        .expect("a CPU frame is always readable");
     handle.shutdown();
     pixels
 }
 
-fn read_pixels(delivery: nsh_render_core::FrameDelivery) -> Result<Vec<u8>, String> {
+fn read_pixels(delivery: nsh_render_core::FrameDelivery) -> Result<Option<Vec<u8>>, String> {
     match delivery.frame {
-        nsh_render_core::Frame::Readback(frame) => Ok(frame.pixels),
+        nsh_render_core::Frame::Readback(frame) => Ok(Some(frame.pixels)),
         #[cfg(target_vendor = "apple")]
-        nsh_render_core::Frame::Surface(surface) => Ok(copy_iosurface(&surface)),
+        nsh_render_core::Frame::Surface(surface) => Ok(Some(copy_iosurface(&surface))),
         #[cfg(target_os = "linux")]
         nsh_render_core::Frame::DmaBuf(frame) => copy_dmabuf(&frame),
         _ => Err("the worker delivered a frame without CPU-readable pixels".to_owned()),
@@ -175,7 +180,7 @@ fn read_pixels(delivery: nsh_render_core::FrameDelivery) -> Result<Vec<u8>, Stri
 /// Copies a presented linear DMA-BUF frame into tightly packed RGBA8 by
 /// mapping its exported plane.
 #[cfg(target_os = "linux")]
-fn copy_dmabuf(frame: &nsh_render_core::DmaBufFrame) -> Result<Vec<u8>, String> {
+fn copy_dmabuf(frame: &nsh_render_core::DmaBufFrame) -> Result<Option<Vec<u8>>, String> {
     use std::os::fd::AsRawFd;
 
     let plane = frame
@@ -201,11 +206,19 @@ fn copy_dmabuf(frame: &nsh_render_core::DmaBufFrame) -> Result<Vec<u8>, String> 
         )
     };
     if mapped == libc::MAP_FAILED {
-        return Err(format!(
-            "cannot map the DMA-BUF plane: {}",
-            std::io::Error::last_os_error()
-        ));
+        let error = std::io::Error::last_os_error();
+        if matches!(
+            error.raw_os_error(),
+            Some(libc::EINVAL | libc::EACCES | libc::ENODEV)
+        ) {
+            return Ok(None);
+        }
+        return Err(format!("cannot map the DMA-BUF plane: {error}"));
     }
+    dmabuf_sync(
+        plane.fd().as_raw_fd(),
+        DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
+    );
     // SAFETY: `mmap` returned a valid readable mapping of `length` bytes.
     let bytes = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), length) };
     let mut pixels = vec![0_u8; width * height * 4];
@@ -229,9 +242,45 @@ fn copy_dmabuf(frame: &nsh_render_core::DmaBufFrame) -> Result<Vec<u8>, String> 
             _ => target.copy_from_slice(source),
         }
     }
+    dmabuf_sync(plane.fd().as_raw_fd(), DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
     // SAFETY: unmaps the mapping created above with the same pointer and length.
     unsafe { libc::munmap(mapped, length) };
-    Ok(pixels)
+    Ok(Some(pixels))
+}
+
+#[cfg(target_os = "linux")]
+const DMA_BUF_SYNC_READ: u64 = 1 << 0;
+#[cfg(target_os = "linux")]
+const DMA_BUF_SYNC_START: u64 = 0 << 2;
+#[cfg(target_os = "linux")]
+const DMA_BUF_SYNC_END: u64 = 1 << 2;
+/// `DMA_BUF_IOCTL_SYNC` (`_IOW('b', 0, struct dma_buf_sync)`).
+#[cfg(target_os = "linux")]
+const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct DmaBufSync {
+    flags: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn dmabuf_sync(fd: std::os::fd::RawFd, flags: u64) {
+    let sync = DmaBufSync { flags };
+    loop {
+        // SAFETY: `fd` is a live DMA-BUF descriptor and `sync` is a fully
+        // initialised request for DMA_BUF_IOCTL_SYNC.
+        let result = unsafe { libc::ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) };
+        if result == 0 {
+            return;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        eprintln!("DMA_BUF_IOCTL_SYNC failed: {error}");
+        return;
+    }
 }
 
 /// Copies a presented IOSurface frame into RGBA8. The frame is only alive

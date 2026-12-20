@@ -50,9 +50,10 @@ pub(crate) fn capture_frame(frame: &Frame, alpha: AlphaMode) -> Result<CapturedP
 /// Downloads a presented GDK texture (a DMA-BUF frame included) and encodes
 /// it as PNG.
 ///
-/// `GdkTexture::download` returns Cairo ARGB32 — premultiplied BGRA on
-/// little-endian hosts — so the rows are swizzled to RGBA before the alpha
-/// mode is applied and the image is encoded.
+/// `GdkTextureDownloader` is asked for straight `R8g8b8a8` (or `R8g8b8x8`
+/// for opaque frames), so GDK performs the colour/alpha conversion from the
+/// texture's native layout instead of `GdkTexture::download`'s premultiplied
+/// Cairo ARGB32.
 pub(crate) fn capture_texture(
     texture: &gdk::Texture,
     alpha: AlphaMode,
@@ -62,26 +63,33 @@ pub(crate) fn capture_texture(
     if width == 0 || height == 0 {
         return Err(RenderError::invalid("capture: the texture has no pixels"));
     }
-    let stride = (width as usize)
+    let tight = (width as usize)
         .checked_mul(4)
         .ok_or_else(|| RenderError::invalid("capture: the texture is too wide"))?;
-    let len = stride
+    let len = tight
         .checked_mul(height as usize)
         .ok_or_else(|| RenderError::invalid("capture: the texture is too large"))?;
-    let mut downloaded = vec![0_u8; len];
-    texture.download(&mut downloaded, stride);
-    let mut rgba = Vec::with_capacity(len);
-    for pixel in downloaded.as_chunks::<4>().0 {
-        rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+    let mut downloader = gdk::TextureDownloader::new(texture);
+    downloader.set_format(match alpha {
+        AlphaMode::Opaque => gdk::MemoryFormat::R8g8b8x8,
+        _ => gdk::MemoryFormat::R8g8b8a8,
+    });
+    let (downloaded, stride) = downloader.download_bytes();
+    let downloaded: &[u8] = downloaded.as_ref();
+    if stride < tight || downloaded.len() < stride * height as usize {
+        return Err(RenderError::invalid(
+            "capture: GDK downloaded an under-sized texture",
+        ));
     }
-    match alpha {
-        AlphaMode::Premultiplied => unpremultiply(&mut rgba),
-        AlphaMode::Opaque => {
-            for pixel in rgba.as_chunks_mut::<4>().0 {
-                pixel[3] = 255;
-            }
+    let mut rgba = Vec::with_capacity(len);
+    for row in 0..height as usize {
+        let start = row * stride;
+        rgba.extend_from_slice(&downloaded[start..start + tight]);
+    }
+    if alpha == AlphaMode::Opaque {
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
         }
-        _ => {}
     }
     let png = encode_png(width, height, &rgba)?;
     Ok(CapturedPng { width, height, png })
@@ -150,6 +158,29 @@ mod tests {
             let mut decoded = vec![0; reader.output_buffer_size().expect("a known size")];
             let info = reader.next_frame(&mut decoded).expect("one frame");
             assert_eq!(&decoded[..info.buffer_size()], &pixels[..]);
+        });
+    }
+
+    #[test]
+    fn a_premultiplied_texture_downloads_as_straight_rgba() {
+        crate::test_support::run(|| {
+            let pixels = [128_u8, 0, 0, 128];
+            let bytes = glib::Bytes::from(&pixels[..]);
+            let texture: gdk::Texture =
+                gdk::MemoryTexture::new(1, 1, gdk::MemoryFormat::R8g8b8a8Premultiplied, &bytes, 4)
+                    .upcast();
+            let captured =
+                capture_texture(&texture, AlphaMode::Premultiplied).expect("a captured texture");
+            let decoder = png::Decoder::new(std::io::Cursor::new(&captured.png));
+            let mut reader = decoder.read_info().expect("a readable PNG");
+            let mut decoded = vec![0; reader.output_buffer_size().expect("a known size")];
+            let info = reader.next_frame(&mut decoded).expect("one frame");
+            let pixel = &decoded[..info.buffer_size()];
+            assert_eq!(pixel[3], 128);
+            assert!(
+                pixel[0].abs_diff(255) <= 2,
+                "premultiplied red un-premultiplies to 255, got {pixel:?}"
+            );
         });
     }
 

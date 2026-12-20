@@ -48,8 +48,9 @@ use renderer::VulkanRenderer;
 pub struct Vulkan;
 
 impl Renderer for Vulkan {
-    /// Apple hands the compositor an IOSurface; Windows hands it a shared
-    /// D3D12 texture. Neither frame touches the CPU.
+    /// Apple hands the compositor an IOSurface, Windows a shared D3D12
+    /// texture and Linux an exported linear DMA-BUF. No frame touches the
+    /// CPU.
     #[cfg(target_vendor = "apple")]
     fn capabilities(&self) -> SourceCapabilities {
         SourceCapabilities::iosurface()
@@ -62,7 +63,14 @@ impl Renderer for Vulkan {
 
     #[cfg(target_os = "linux")]
     fn capabilities(&self) -> SourceCapabilities {
-        SourceCapabilities::dma_buf()
+        // This source refuses a CPU-readback fallback, so it declares only
+        // the DMA-BUF kind it can actually deliver.
+        SourceCapabilities::new(
+            nsh_render::FrameKinds::DMA_BUF,
+            nsh_render::PresentMode::DmaBuf,
+            nsh_render::FrameFormat::Rgba8,
+            nsh_render::ColorSpace::Srgb,
+        )
     }
 
     fn clock(&self) -> FrameClock {
@@ -257,8 +265,8 @@ fn target_adapter_luid(_targets: &Arc<dyn Targets>) -> Option<nsh_render::Adapte
     None
 }
 
-/// Builds the renderer for this platform: Metal-backed surfaces on Apple,
-/// CPU pixels elsewhere.
+/// Builds the renderer for this platform: Metal-backed IOSurfaces on Apple,
+/// shared D3D12 textures on Windows and exported linear DMA-BUFs on Linux.
 #[cfg(target_vendor = "apple")]
 fn new_renderer(size: PhysicalSize) -> Result<VulkanRenderer, renderer::RendererError> {
     VulkanRenderer::new_surface(size)

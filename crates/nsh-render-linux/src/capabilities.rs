@@ -13,6 +13,12 @@ const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
 /// DRM fourcc for the little-endian `R,G,B,A` byte layout
 /// (`DRM_FORMAT_ABGR8888`).
 const DRM_FORMAT_ABGR8888: u32 = 0x3432_4241;
+/// DRM fourcc for the little-endian `B,G,R,X` byte layout
+/// (`DRM_FORMAT_XRGB8888`), with the unused alpha byte ignored.
+const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
+/// DRM fourcc for the little-endian `R,G,B,X` byte layout
+/// (`DRM_FORMAT_XBGR8888`), with the unused alpha byte ignored.
+const DRM_FORMAT_XBGR8888: u32 = 0x3432_4258;
 
 /// The DRM fourcc for a presented frame format, or `None` when the format
 /// has no supported DMA-BUF layout (HDR `Rgba16Float`).
@@ -20,6 +26,16 @@ pub(crate) fn fourcc_for_format(format: FrameFormat) -> Option<u32> {
     match format {
         FrameFormat::Bgra8 => Some(DRM_FORMAT_ARGB8888),
         FrameFormat::Rgba8 => Some(DRM_FORMAT_ABGR8888),
+        _ => None,
+    }
+}
+
+/// The alpha-ignoring DRM fourcc for an opaque frame of `format`, preferred
+/// when the display advertises it.
+pub(crate) fn opaque_fourcc_for_format(format: FrameFormat) -> Option<u32> {
+    match format {
+        FrameFormat::Bgra8 => Some(DRM_FORMAT_XRGB8888),
+        FrameFormat::Rgba8 => Some(DRM_FORMAT_XBGR8888),
         _ => None,
     }
 }
@@ -60,5 +76,14 @@ mod tests {
             Some(DRM_FORMAT_ABGR8888)
         );
         assert_eq!(fourcc_for_format(FrameFormat::Rgba16Float), None);
+        assert_eq!(
+            opaque_fourcc_for_format(FrameFormat::Bgra8),
+            Some(DRM_FORMAT_XRGB8888)
+        );
+        assert_eq!(
+            opaque_fourcc_for_format(FrameFormat::Rgba8),
+            Some(DRM_FORMAT_XBGR8888)
+        );
+        assert_eq!(opaque_fourcc_for_format(FrameFormat::Rgba16Float), None);
     }
 }

@@ -15,10 +15,10 @@
 //! platform has a presenter) is the only registration entry point.
 //!
 //! Registration itself is one [`components!`] invocation at the
-//! application crate's root: it writes both native platforms' entries and
-//! the web entry the crate's `#[native_module]` calls from a single body,
-//! so the crate keeps no per-platform registration functions and depends
-//! on no `nsh-platform-*` crate.
+//! application crate's root: it writes the three native platforms' entries
+//! and the web entry the crate's `#[native_module]` calls from a single
+//! body, so the crate keeps no per-platform registration functions and
+//! depends on no `nsh-platform-*` crate.
 
 pub use nsh_render_core::*;
 
@@ -89,18 +89,15 @@ pub use nsh_render_web as web;
 
 /// The platform's component registry: what a [`components!`] body fills.
 ///
-/// The macOS and Windows registries come from their platform crates; on the
-/// web it is `nsh_render_web::Components`, the source table behind the
-/// `RenderHost` class the app's `#[native_module]` exports.
-/// The platform's component registry: what a [`components!`] body fills.
+/// The Linux, macOS and Windows registries come from their platform
+/// crates; on the web it is `nsh_render_web::Components`, the source table
+/// behind the `RenderHost` class the app's `#[native_module]` exports.
 #[cfg(target_os = "linux")]
 pub use nsh_render_linux::Components;
 #[cfg(target_os = "macos")]
 pub use nsh_render_macos::Components;
-/// The platform's component registry: what a [`components!`] body fills.
 #[cfg(target_arch = "wasm32")]
 pub use nsh_render_web::Components;
-/// The platform's component registry: what a [`components!`] body fills.
 #[cfg(target_os = "windows")]
 pub use nsh_render_windows::Components;
 

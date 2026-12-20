@@ -2,18 +2,19 @@
 //! and answers captures and statistics.
 
 use std::cell::RefCell;
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::rc::Rc;
+use std::collections::HashMap;
+use std::os::fd::AsRawFd;
+use std::rc::{Rc, Weak};
 use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use nsh_platform_linux::gtk4::{gdk, glib, prelude::*};
 use nsh_render_component::CaptureRequest;
 use nsh_render_core::{
     AlphaMode, DmaBufFrame, EventSink, Frame, FrameDelivery, PhysicalSize, PresentMode,
-    RenderError, RenderEvent, RenderStats,
+    RenderError, RenderEvent, RenderStats, SourceView,
     protocol::{CaptureCommand, capture_ready_json, events},
 };
 
@@ -28,10 +29,13 @@ pub(crate) struct PresenterCore {
     reports_stats: bool,
     render_scale: f32,
     alpha: AlphaMode,
-    bytes_per_texel: u32,
-    /// Duplicated DMA-BUF descriptors kept alive while the widget shows the
-    /// texture built from them. Cleared only after the texture is replaced.
-    dmabuf_keepalive: Option<Vec<OwnedFd>>,
+    /// The attached source view, told once when GTK rejects DMA-BUF frames
+    /// so a wgpu source can fall back to CPU readback.
+    source_view: Option<Arc<dyn SourceView>>,
+    /// Frames the presenter took but could not put on screen.
+    present_skipped: u64,
+    /// Whether the source has been told this host cannot import DMA-BUF.
+    dmabuf_rejected: bool,
     /// The one-shot `NSH_RENDER_CAPTURE` request, taken by its first frame.
     capture_env: Option<CaptureRequest>,
     /// `capture` commands waiting for the next presented frame.
@@ -44,7 +48,6 @@ impl PresenterCore {
         events: EventSink,
         reports_stats: bool,
         alpha: AlphaMode,
-        bytes_per_texel: u32,
         capture_env: Option<CaptureRequest>,
     ) -> Self {
         Self {
@@ -53,11 +56,18 @@ impl PresenterCore {
             reports_stats,
             render_scale: 1.0,
             alpha,
-            bytes_per_texel,
-            dmabuf_keepalive: None,
+            source_view: None,
+            present_skipped: 0,
+            dmabuf_rejected: false,
             capture_env,
             captures: Vec::new(),
         }
+    }
+
+    /// Records the attached source view so a rejected DMA-BUF frame can
+    /// ask the source to fall back to CPU readback.
+    pub(crate) fn set_source_view(&mut self, view: Arc<dyn SourceView>) {
+        self.source_view = Some(view);
     }
 
     pub(crate) fn request_capture(&mut self, command: CaptureCommand) {
@@ -74,7 +84,6 @@ impl PresenterCore {
 
     pub(crate) fn clear(&mut self) {
         self.widget.clear_texture();
-        self.dmabuf_keepalive = None;
         self.captures.clear();
     }
 
@@ -82,86 +91,143 @@ impl PresenterCore {
     /// delivery when done, releasing its credit or slot.
     pub(crate) fn present(&mut self, mut delivery: FrameDelivery) {
         let serial = delivery.serial();
+        let generation = delivery.generation();
         let frame_size = delivery.frame.size();
-        let mut presented = false;
-        match &delivery.frame {
-            Frame::Readback(readback) => match self.memory_texture(readback) {
-                Some(texture) => {
-                    self.widget.set_texture(texture);
-                    self.dmabuf_keepalive = None;
-                    delivery.confirm_presented();
-                    presented = true;
-                }
-                None => log::warn!(
-                    "nsh-render-linux: frame {serial} is not a valid {}x{} RGBA8 image",
-                    frame_size.width,
-                    frame_size.height
-                ),
-            },
-            Frame::DmaBuf(dmabuf) => match self.dmabuf_texture(dmabuf) {
-                Ok((texture, keepalive)) => {
-                    // Install the new texture before swapping the descriptor
-                    // keepalive: the widget drops the old texture first, so
-                    // the old descriptors stay valid until it is gone.
-                    self.widget.set_texture(texture);
-                    self.dmabuf_keepalive = Some(keepalive);
-                    delivery.confirm_presented();
-                    presented = true;
-                }
-                Err(error) => {
-                    log::warn!("nsh-render-linux: cannot present frame {serial}: {error}");
-                    (self.events)(RenderEvent::Error(error));
-                }
-            },
-            _ => log::warn!("nsh-render-linux: unsupported frame variant"),
-        }
-        if self.reports_stats {
-            let stats = frame_stats(
+        let stats = self.reports_stats.then(|| {
+            frame_stats(
                 &delivery.frame,
                 serial,
-                delivery.generation(),
+                generation,
                 frame_size,
-                self.bytes_per_texel,
                 self.render_scale,
-            );
-            (self.events)(RenderEvent::Stats(stats));
+            )
+        });
+        let mut presented = false;
+        let mut deferred: Option<Arc<Mutex<Option<FrameDelivery>>>> = None;
+        match &mut delivery.frame {
+            Frame::Readback(readback) => {
+                let expected = (readback.size.width as usize)
+                    .checked_mul(readback.size.height as usize)
+                    .and_then(|texels| texels.checked_mul(4));
+                let capture_needed = self
+                    .capture_env
+                    .as_ref()
+                    .is_some_and(|capture| capture.wants(serial))
+                    || !self.captures.is_empty();
+                if expected == Some(readback.pixels.len()) {
+                    let owned = if capture_needed {
+                        None
+                    } else {
+                        Some(std::mem::take(&mut readback.pixels))
+                    };
+                    match self.memory_texture(readback.size, readback.pixels.as_slice(), owned) {
+                        Some(texture) => {
+                            self.widget.set_texture(texture);
+                            delivery.confirm_presented();
+                            presented = true;
+                        }
+                        None => {
+                            log::warn!(
+                                "nsh-render-linux: frame {serial} is not a valid {}x{} RGBA8 \
+                                 image",
+                                frame_size.width,
+                                frame_size.height
+                            );
+                            self.present_skipped += 1;
+                        }
+                    }
+                } else {
+                    log::warn!(
+                        "nsh-render-linux: frame {serial} is not a valid {}x{} RGBA8 image",
+                        frame_size.width,
+                        frame_size.height
+                    );
+                    self.present_skipped += 1;
+                }
+            }
+            Frame::DmaBuf(dmabuf) => {
+                let slot: Arc<Mutex<Option<FrameDelivery>>> = Arc::new(Mutex::new(None));
+                match self.dmabuf_texture(dmabuf, slot.clone()) {
+                    Ok(texture) => {
+                        self.widget.set_texture(texture);
+                        delivery.confirm_presented();
+                        presented = true;
+                        deferred = Some(slot);
+                    }
+                    Err(error) => {
+                        log::warn!("nsh-render-linux: cannot present frame {serial}: {error}");
+                        self.present_skipped += 1;
+                        if !self.dmabuf_rejected {
+                            self.dmabuf_rejected = true;
+                            (self.events)(RenderEvent::Error(error));
+                            if let Some(view) = &self.source_view {
+                                view.dmabuf_unsupported();
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                log::warn!("nsh-render-linux: unsupported frame variant");
+                self.present_skipped += 1;
+            }
         }
         if presented {
+            if let Some(mut stats) = stats {
+                stats.present_skipped = self.present_skipped;
+                (self.events)(RenderEvent::Stats(stats));
+            }
             self.answer_captures(&delivery.frame, serial);
+        }
+        if let Some(slot) = deferred {
+            *slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(delivery);
         }
     }
 
-    fn memory_texture(&self, frame: &nsh_render_core::RenderFrame) -> Option<gdk::Texture> {
-        let width = i32::try_from(frame.size.width).ok()?;
-        let height = i32::try_from(frame.size.height).ok()?;
+    fn memory_texture(
+        &self,
+        size: PhysicalSize,
+        pixels: &[u8],
+        owned: Option<Vec<u8>>,
+    ) -> Option<gdk::Texture> {
+        let width = i32::try_from(size.width).ok()?;
+        let height = i32::try_from(size.height).ok()?;
         if width <= 0 || height <= 0 {
             return None;
         }
-        let expected = (frame.size.width as usize)
-            .checked_mul(frame.size.height as usize)?
+        let expected = (size.width as usize)
+            .checked_mul(size.height as usize)?
             .checked_mul(4)?;
-        if frame.pixels.len() != expected {
+        let len = owned.as_ref().map_or(pixels.len(), Vec::len);
+        if len != expected {
             return None;
         }
-        let bytes = glib::Bytes::from(&frame.pixels[..]);
         let format = match self.alpha {
+            AlphaMode::Opaque => gdk::MemoryFormat::R8g8b8x8,
             AlphaMode::Premultiplied => gdk::MemoryFormat::R8g8b8a8Premultiplied,
             _ => gdk::MemoryFormat::R8g8b8a8,
         };
+        let bytes = match owned {
+            Some(pixels) => glib::Bytes::from_owned(pixels),
+            None => glib::Bytes::from(pixels),
+        };
         let texture =
-            gdk::MemoryTexture::new(width, height, format, &bytes, frame.size.width as usize * 4);
+            gdk::MemoryTexture::new(width, height, format, &bytes, size.width as usize * 4);
         Some(texture.upcast())
     }
 
     /// Imports one DMA-BUF frame into a `GdkDmabufTexture`.
     ///
-    /// Returns the texture and duplicated descriptors; the caller keeps the
-    /// descriptors alive until the widget stops showing the texture.
+    /// The duplicated descriptors and the delivery's release hold are kept
+    /// alive in the texture's release callback until GTK finalizes the
+    /// texture, so neither the FDs nor the DMA-BUF slot can be recycled while
+    /// GSK still reads them.
     fn dmabuf_texture(
         &self,
         frame: &DmaBufFrame,
-    ) -> Result<(gdk::Texture, Vec<OwnedFd>), RenderError> {
-        let fourcc = capabilities::fourcc_for_format(frame.format()).ok_or_else(|| {
+        deferred: Arc<Mutex<Option<FrameDelivery>>>,
+    ) -> Result<gdk::Texture, RenderError> {
+        let mut fourcc = capabilities::fourcc_for_format(frame.format()).ok_or_else(|| {
             RenderError::unavailable(format!(
                 "DMA-BUF presentation does not support {:?} frames",
                 frame.format()
@@ -173,6 +239,12 @@ impl PresenterCore {
             ));
         }
         let display = self.widget.display();
+        if frame.alpha() == AlphaMode::Opaque
+            && let Some(opaque) = capabilities::opaque_fourcc_for_format(frame.format())
+            && capabilities::dmabuf_format_supported(&display, opaque, frame.modifier())
+        {
+            fourcc = opaque;
+        }
         if !capabilities::dmabuf_format_supported(&display, fourcc, frame.modifier()) {
             return Err(RenderError::unavailable(format!(
                 "the display does not support DMA-BUF format {fourcc:#010x} with modifier {:#x}",
@@ -200,29 +272,57 @@ impl PresenterCore {
             builder = builder
                 .set_offset(plane_index, plane.offset())
                 .set_stride(plane_index, plane.stride());
-            // SAFETY: `keepalive` owns this duplicated descriptor and is
-            // returned to the caller, which holds it until the widget drops
-            // the texture; the builder borrows the descriptor for the
-            // texture's lifetime.
+            // SAFETY: the duplicated descriptor lives in `keepalive`, which
+            // is moved into the texture's release callback below (and
+            // explicitly cleared on build failure), so it stays valid for
+            // the texture's lifetime.
             builder = unsafe { builder.set_fd(plane_index, fd.as_raw_fd()) };
         }
-        // SAFETY: every descriptor passed to the builder is owned by
-        // `keepalive`, which the caller keeps alongside the built texture, so
-        // the descriptors remain valid for as long as the texture is used.
-        let texture = unsafe { builder.build() }.map_err(|error| {
-            RenderError::unavailable(format!("GTK could not import the DMA-BUF frame: {error}"))
-        })?;
-        Ok((texture.upcast(), keepalive))
+        let descriptors = Arc::new(Mutex::new(Some(keepalive)));
+        let release_descriptors = descriptors.clone();
+        // SAFETY: the builder only borrows the descriptors until the texture
+        // is finalized; the release callback drops them (and the deferred
+        // delivery whose slot hold keeps the DMA-BUF out of the worker's
+        // reuse) only after GTK is done with the texture. A failed build
+        // does not invoke the callback, so the descriptors are explicitly
+        // cleared in the error arm below.
+        let built = unsafe {
+            builder.build_with_release_func(move || {
+                let descriptors = release_descriptors
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take();
+                drop(descriptors);
+                let deferred = deferred
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take();
+                drop(deferred);
+            })
+        };
+        match built {
+            Ok(texture) => Ok(texture.upcast()),
+            Err(error) => {
+                let descriptors = descriptors
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take();
+                drop(descriptors);
+                Err(RenderError::unavailable(format!(
+                    "GTK could not import the DMA-BUF frame: {error}"
+                )))
+            }
+        }
     }
 
     fn capture_now(&self, frame: &Frame) -> Result<capture::CapturedPng, RenderError> {
         match frame {
             Frame::Readback(_) => capture::capture_frame(frame, self.alpha),
-            Frame::DmaBuf(_) => {
+            Frame::DmaBuf(dmabuf) => {
                 let texture = self.widget.texture().ok_or_else(|| {
                     RenderError::invalid("capture: the viewport has no presented texture")
                 })?;
-                capture::capture_texture(&texture, self.alpha)
+                capture::capture_texture(&texture, dmabuf.alpha())
             }
             _ => Err(RenderError::unavailable(
                 "capture: this frame has no pixels to capture",
@@ -280,11 +380,10 @@ impl PresenterCore {
 
 impl Drop for PresenterCore {
     fn drop(&mut self) {
-        // The widget is dropped before the keepalive descriptors (field
-        // order), and clearing the texture here makes that explicit even
-        // when another owner still holds a widget clone.
+        // Clearing the texture here makes the teardown explicit even when
+        // another owner still holds a widget clone; the texture's release
+        // callback later releases its descriptors and deferred delivery.
         self.widget.clear_texture();
-        self.dmabuf_keepalive = None;
     }
 }
 
@@ -295,16 +394,20 @@ pub(crate) fn frame_stats(
     serial: u64,
     generation: u64,
     size: PhysicalSize,
-    bytes_per_texel: u32,
     render_scale: f32,
 ) -> RenderStats {
+    let bytes_per_texel = match frame {
+        Frame::Readback(_) => 4,
+        Frame::DmaBuf(frame) => frame.format().bytes_per_texel(),
+        _ => 4,
+    };
     let mut stats = RenderStats {
         displayed: serial,
         generation,
         target: size,
         target_bytes: u64::from(size.width)
-            * u64::from(size.height)
-            * u64::from(bytes_per_texel.max(1)),
+            .saturating_mul(u64::from(size.height))
+            .saturating_mul(u64::from(bytes_per_texel.max(1))),
         render_scale,
         ..RenderStats::default()
     };
@@ -326,21 +429,40 @@ pub(crate) fn frame_stats(
     stats
 }
 
+thread_local! {
+    /// The live main-thread presenters on this thread, by id. The mailbox
+    /// schedules a flush on the GTK main context, which looks the core up
+    /// here; no raw pointer or non-`Send` handle crosses threads.
+    static PRESENTERS: RefCell<HashMap<u64, Weak<RefCell<PresenterCore>>>> =
+        RefCell::new(HashMap::new());
+}
+
+static NEXT_PRESENTER_ID: AtomicU64 = AtomicU64::new(1);
+
 /// A cloneable handle to the host's main-thread presenter.
 #[derive(Clone)]
 pub(crate) struct MainThreadPresenter {
-    core: usize,
+    id: u64,
     alive: Arc<AtomicBool>,
 }
 
 impl MainThreadPresenter {
-    /// Builds a presenter handle pointing at `core`, which the host keeps
-    /// alive as long as it keeps `alive` set.
-    pub(crate) fn new(core: &Rc<RefCell<PresenterCore>>, alive: Arc<AtomicBool>) -> Self {
+    /// Builds a presenter handle registered under a fresh id for `core`,
+    /// which the host keeps alive as long as it keeps `alive` set.
+    pub(crate) fn new(core: &Rc<RefCell<PresenterCore>>) -> Self {
+        let id = NEXT_PRESENTER_ID.fetch_add(1, Ordering::Relaxed);
+        PRESENTERS.with(|presenters| {
+            presenters.borrow_mut().insert(id, Rc::downgrade(core));
+        });
         Self {
-            core: Rc::as_ptr(core) as usize,
-            alive,
+            id,
+            alive: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    /// The registry key removed when the host tears down.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     /// Presents one frame. Runs on the GTK main context, where the mailbox
@@ -349,22 +471,20 @@ impl MainThreadPresenter {
         if !self.alive.load(Ordering::Acquire) {
             return;
         }
-        // SAFETY: the presenter is only called from the mailbox's drain on
-        // the GTK main context. The host clears `alive` and shuts the
-        // mailbox down on that same thread before dropping the
-        // `Rc<RefCell<PresenterCore>>` this address points to, so no call
-        // can reach a dropped core.
-        let core = unsafe { &*(self.core as *const RefCell<PresenterCore>) };
-        core.borrow_mut().present(delivery);
+        let core =
+            PRESENTERS.with(|presenters| presenters.borrow().get(&self.id).and_then(Weak::upgrade));
+        if let Some(core) = core {
+            core.borrow_mut().present(delivery);
+        }
     }
 }
 
-// SAFETY: the address is only dereferenced on the GTK main context after
-// the `alive` check; clones are shared with the worker's frame sink and the
-// mailbox's scheduler, which hand deliveries to that context.
-unsafe impl Send for MainThreadPresenter {}
-// SAFETY: the same main-context-only access rule permits sharing the value.
-unsafe impl Sync for MainThreadPresenter {}
+/// Removes the presenter registered under `id` when a host tears down.
+pub(crate) fn unregister(id: u64) {
+    PRESENTERS.with(|presenters| {
+        presenters.borrow_mut().remove(&id);
+    });
+}
 
 #[cfg(test)]
 mod tests {
@@ -519,7 +639,6 @@ mod tests {
                 event_sink,
                 true,
                 AlphaMode::Opaque,
-                4,
                 None,
             )));
             let delivery: Arc<Mutex<Option<FrameDelivery>>> = Arc::new(Mutex::new(None));
@@ -562,7 +681,7 @@ mod tests {
         )
         .expect("a valid DMA-BUF frame");
         let frame = Frame::DmaBuf(dmabuf);
-        let stats = frame_stats(&frame, 3, 1, size, 4, 1.0);
+        let stats = frame_stats(&frame, 3, 1, size, 1.0);
         assert_eq!(stats.present_mode, PresentMode::DmaBuf);
         assert_eq!(stats.readback_bytes, 0);
         assert_eq!(stats.target, size);
@@ -582,14 +701,24 @@ mod tests {
                         .push((name.to_owned(), data));
                 }
             });
+            struct TestView(std::sync::atomic::AtomicBool);
+            impl SourceView for TestView {
+                fn set_visible(&self, _visible: bool) {}
+                fn resize(&self, _size: PhysicalSize) {}
+                fn shutdown(&self) {}
+                fn dmabuf_unsupported(&self) {
+                    self.0.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let view = Arc::new(TestView(std::sync::atomic::AtomicBool::new(false)));
             let core = Rc::new(RefCell::new(PresenterCore::new(
                 widget.clone(),
                 event_sink,
                 true,
                 AlphaMode::Opaque,
-                4,
                 None,
             )));
+            core.borrow_mut().set_source_view(view.clone());
             let delivery: Arc<Mutex<Option<FrameDelivery>>> = Arc::new(Mutex::new(None));
             let outlet = FrameOutlet::new({
                 let delivery = delivery.clone();
@@ -625,8 +754,8 @@ mod tests {
                 .expect("a DMA-BUF delivery");
             core.borrow_mut().present(queued);
 
-            let events = events.lock().unwrap_or_else(|e| e.into_inner());
-            let new_events = &events[before..];
+            let guard = events.lock().unwrap_or_else(|e| e.into_inner());
+            let new_events = &guard[before..];
             assert!(
                 new_events.iter().any(|(name, data)| {
                     name == events::ERROR && data["code"] == "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"
@@ -637,12 +766,35 @@ mod tests {
                 widget.has_texture(),
                 "a rejected DMA-BUF frame leaves the previous texture on screen"
             );
-            let (_, stats) = new_events
+            assert!(
+                !new_events
+                    .iter()
+                    .any(|(name, _)| name == events::FRAME_STATS),
+                "a rejected frame emits no frameStats: {new_events:?}"
+            );
+            assert!(
+                view.0.load(std::sync::atomic::Ordering::Acquire),
+                "the source is asked to fall back from DMA-BUF"
+            );
+            drop(guard);
+
+            // The next presented frame reports the rejected frame as
+            // skipped alongside its own statistics.
+            outlet.present(Frame::Readback(RenderFrame::new(vec![0x7F; 16], size)));
+            let queued = delivery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .expect("a readback delivery");
+            core.borrow_mut().present(queued);
+            let events = events.lock().unwrap_or_else(|e| e.into_inner());
+            let (_, stats) = events
                 .iter()
+                .rev()
                 .find(|(name, _)| name == events::FRAME_STATS)
-                .expect("frameStats was emitted");
-            assert_eq!(stats["presentMode"], "dmaBuf");
-            assert_eq!(stats["readbackBytes"], 0);
+                .expect("frameStats was emitted for the presented frame");
+            assert_eq!(stats["presentMode"], "readback");
+            assert_eq!(stats["presentSkipped"], 1);
         });
     }
 
@@ -650,7 +802,7 @@ mod tests {
     fn a_gpu_readback_reports_readback_bytes() {
         let size = PhysicalSize::new(4, 2);
         let frame = Frame::Readback(RenderFrame::new(vec![0; 32], size));
-        let stats = frame_stats(&frame, 5, 2, size, 4, 1.0);
+        let stats = frame_stats(&frame, 5, 2, size, 1.0);
         assert_eq!(stats.displayed, 5);
         assert_eq!(stats.generation, 2);
         assert_eq!(stats.present_mode, PresentMode::Readback);
@@ -663,7 +815,7 @@ mod tests {
     fn a_cpu_upload_reports_upload_mode() {
         let size = PhysicalSize::new(4, 2);
         let frame = Frame::Readback(RenderFrame::uploaded(vec![0; 32], size));
-        let stats = frame_stats(&frame, 1, 0, size, 4, 1.0);
+        let stats = frame_stats(&frame, 1, 0, size, 1.0);
         assert_eq!(stats.present_mode, PresentMode::Upload);
         assert_eq!(stats.readback_bytes, 32);
     }
@@ -749,7 +901,6 @@ mod tests {
                 event_sink,
                 true,
                 AlphaMode::Opaque,
-                4,
                 None,
             )));
             let delivery: Arc<Mutex<Option<FrameDelivery>>> = Arc::new(Mutex::new(None));

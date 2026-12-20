@@ -388,9 +388,9 @@ impl DmaBufFrame {
     ///
     /// # Errors
     ///
-    /// When the extent is empty, the format is HDR (`Rgba16Float`), the
-    /// plane count is outside `1..=4`, or a plane's stride is shorter than
-    /// one row of `planesz`.
+    /// When the extent is empty, the format is outside RGBA8/BGRA8, the
+    /// plane count is outside `1..=4`, or a plane's stride is too short for
+    /// one row of the format.
     pub fn new(
         size: PhysicalSize,
         format: FrameFormat,
@@ -418,10 +418,11 @@ impl DmaBufFrame {
                 "a DMA-BUF frame needs a non-empty extent",
             ));
         }
-        if self.format == FrameFormat::Rgba16Float {
-            return Err(RenderError::unavailable(
-                "DMA-BUF frames support RGBA8/BGRA8 only; Rgba16Float is not supported yet",
-            ));
+        if !matches!(self.format, FrameFormat::Rgba8 | FrameFormat::Bgra8) {
+            return Err(RenderError::unavailable(format!(
+                "DMA-BUF frames support RGBA8/BGRA8 only; {:?} is not supported yet",
+                self.format
+            )));
         }
         if self.planes.is_empty() || self.planes.len() > 4 {
             return Err(RenderError::invalid(format!(
@@ -435,7 +436,15 @@ impl DmaBufFrame {
             .checked_mul(self.format.bytes_per_texel())
             .ok_or_else(|| RenderError::invalid("the DMA-BUF row size overflows"))?;
         for (index, plane) in self.planes.iter().enumerate() {
-            if plane.stride < row_bytes {
+            if plane.stride == 0 {
+                return Err(RenderError::invalid(format!(
+                    "DMA-BUF plane {index} has a zero row stride"
+                )));
+            }
+            // Only the primary plane's stride must cover a full row; an
+            // auxiliary plane of a multi-plane format can be narrower (subsampled)
+            // unless the layout is explicitly linear.
+            if (index == 0 || self.modifier == 0) && plane.stride < row_bytes {
                 return Err(RenderError::invalid(format!(
                     "DMA-BUF plane {index} stride {} is shorter than {row_bytes} bytes per row",
                     plane.stride
@@ -948,6 +957,35 @@ mod tests {
             short_stride.expect_err("short stride").code,
             crate::protocol::codes::INVALID_OPERATION
         );
+        let zero_stride = DmaBufFrame::new(
+            PhysicalSize::new(4, 2),
+            FrameFormat::Rgba8,
+            ColorSpace::Srgb,
+            AlphaMode::Opaque,
+            1,
+            vec![
+                DmaBufPlane::new(test_fd(), 0, 16),
+                DmaBufPlane::new(test_fd(), 0, 0),
+            ],
+        );
+        assert_eq!(
+            zero_stride.expect_err("zero auxiliary stride").code,
+            crate::protocol::codes::INVALID_OPERATION
+        );
+        // A tiled multi-plane format's auxiliary plane may have a shorter
+        // stride than a full RGBA row.
+        let auxiliary = DmaBufFrame::new(
+            PhysicalSize::new(4, 2),
+            FrameFormat::Rgba8,
+            ColorSpace::Srgb,
+            AlphaMode::Opaque,
+            0x1234,
+            vec![
+                DmaBufPlane::new(test_fd(), 0, 16),
+                DmaBufPlane::new(test_fd(), 0, 4),
+            ],
+        );
+        assert!(auxiliary.is_ok(), "{auxiliary:?}");
         let no_planes = DmaBufFrame::new(
             PhysicalSize::new(4, 2),
             FrameFormat::Rgba8,

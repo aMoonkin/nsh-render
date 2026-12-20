@@ -532,14 +532,19 @@ otherwise (`PresentMode::Readback`; a CPU source through
 declares both DMA-BUF and the readback fallback. A stage 2 `LinuxTargetPool`
 also hands CPU sources host-owned RGBA8 `CpuPixels` slots. `nsh-render` wires the Linux platform crate into
 `components!`, `register_scene`, `register_wgpu_scene` and `register_renderer`;
-`dcc-demo`, `minimal-source` and `vello-source` compile and run on Linux.
+`dcc-demo`, `minimal-source`, `vello-source` and `vulkan-source` compile and
+run on Linux.
 `FrameKinds::DMA_BUF` / `PresentMode::DmaBuf` now have the `Frame::DmaBuf`
 variant (`DmaBufFrame` / `DmaBufPlane`), and the GTK presenter imports such
 frames through `GdkDmabufTexture` after checking the GSK renderer and
 `GdkDmabufFormats` fourcc/modifier support, reporting `DmaBuf` with
-`readbackBytes` 0 and capturing via `GdkTexture::download`; unsupported
-imports report `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` and leave the previous
-frame on screen. Pause-when-clean clocking has landed: a driven source whose
+`readbackBytes` 0 and capturing through `GdkTextureDownloader`; unsupported
+imports report `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`, leave the previous
+frame on screen and signal the source to fall back to CPU readback (the wgpu
+worker switches its target pool to the readback plan). The presenter also
+handles mouse button chords, pen/touch edge cases, key repeats and
+post-transition modifiers, fractional surface scale and pinch/rotate
+gestures. Pause-when-clean clocking has landed: a driven source whose
 `needs_tick()` turns false stops the GTK frame-clock callback until a wake
 listener schedules an idle callback that re-arms it. The GTK `GdkDmabufTexture`
 success path is covered by a `/dev/udmabuf`-backed RGBA8 frame test under
@@ -826,7 +831,7 @@ versus continuous, zero-copy versus readback, UI responsiveness with a busy
 GPU, CPU/GPU/memory and frame-pool high-water marks).
 
 **Today.** `scripts/verify.sh` runs a 22-step local matrix (format, clippy
-with `-D warnings`, 354 workspace tests, docs, demo host check, facade feature
+with `-D warnings`, the workspace tests, docs, demo host check, facade feature
 matrix, Windows and wasm cross-checks, dependency-direction and
 vocabulary-free guards, no-`readback-frames`-in-apps guard, and app packaging
 checks for all four examples). Unit and integration tests cover queue coalescing, overflow and
@@ -856,9 +861,8 @@ scale-factor and render-scale changes with ticks and pick readbacks;
 cache invalidation, `RECOVERY_EXHAUSTED`, and the `stable_for` budget reset.
 `tests/bench_regression.rs` keeps 1,000 and 10,000 built-in draws batched,
 cached and under a per-draw CPU budget, and `tests/soak.rs` (ignored during a
-normal run, and available as an optional `workflow_dispatch` CI job)
-sustains multi-viewport render, resize, pick and cache churn across periodic
-device losses with slot and memory bounds. `worker/tests.rs` also proves a
+normal run and opt-in locally) sustains multi-viewport render, resize, pick
+and cache churn across periodic device losses with slot and memory bounds. `worker/tests.rs` also proves a
 resize arriving while slots are in flight is deferred rather than attached at
 a mismatched extent, and that a device lost mid-readback is dropped without
 taking the worker down.
@@ -1015,8 +1019,9 @@ diagnostics.
 2. **Phase 2 (Medium term — BYOR architecture & Linux):** Stage 2 host-owned
    render targets on macOS, Windows (shared textures and CPU `CpuPixels`) and
    the CPU backend **landed** (item 16) and verified on real Windows hardware;
-   the Linux GTK readback presenter **landed** (item 7), while advancing to
-   `Frame::DmaBuf` zero-copy remains.
+   the Linux GTK presenter **landed** (item 7) with its readback path, the
+   `Frame::DmaBuf` zero-copy path and wgpu fallback; Stage 2 host-owned
+   DMA-BUF targets and explicit sync-fd handoff remain.
 3. **Phase 3 (Post-public — Upstream `vendor/nsh` coordination):** Web zero-copy
    Route C **landed** via NSH 0.9 `web.host` + `player.registerComponent` and
    Stage 2 targets; the remaining upstream work is Windows per-view visibility

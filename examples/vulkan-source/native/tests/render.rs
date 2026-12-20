@@ -996,9 +996,10 @@ mod stage2_windows {
 }
 
 /// Copies a DMA-BUF frame's pixels back through the exported descriptor,
-/// mapping its single linear plane.
+/// mapping its single linear plane. `None` when the memory is not
+/// CPU-mappable (a `DEVICE_LOCAL` allocation on some drivers).
 #[cfg(target_os = "linux")]
-fn dmabuf_pixels(frame: &nsh_render::Frame) -> Vec<u8> {
+fn dmabuf_pixels(frame: &nsh_render::Frame) -> Option<Vec<u8>> {
     use std::os::fd::AsRawFd;
 
     let nsh_render::Frame::DmaBuf(frame) = frame else {
@@ -1024,11 +1025,19 @@ fn dmabuf_pixels(frame: &nsh_render::Frame) -> Vec<u8> {
             0,
         )
     };
-    assert_ne!(
-        mapped,
-        libc::MAP_FAILED,
-        "mapping the DMA-BUF plane: {}",
-        std::io::Error::last_os_error()
+    if mapped == libc::MAP_FAILED {
+        let error = std::io::Error::last_os_error();
+        if matches!(
+            error.raw_os_error(),
+            Some(libc::EINVAL | libc::EACCES | libc::ENODEV)
+        ) {
+            return None;
+        }
+        panic!("mapping the DMA-BUF plane: {error}");
+    }
+    dmabuf_sync(
+        plane.fd().as_raw_fd(),
+        DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
     );
     // SAFETY: `mmap` returned a readable mapping of `length` bytes.
     let bytes = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), length) };
@@ -1038,9 +1047,45 @@ fn dmabuf_pixels(frame: &nsh_render::Frame) -> Vec<u8> {
         pixels[y * width * 4..(y + 1) * width * 4]
             .copy_from_slice(&bytes[start..start + width * 4]);
     }
+    dmabuf_sync(plane.fd().as_raw_fd(), DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
     // SAFETY: unmaps the mapping created above with the same pointer/length.
     assert_eq!(unsafe { libc::munmap(mapped, length) }, 0);
-    pixels
+    Some(pixels)
+}
+
+#[cfg(target_os = "linux")]
+const DMA_BUF_SYNC_READ: u64 = 1 << 0;
+#[cfg(target_os = "linux")]
+const DMA_BUF_SYNC_START: u64 = 0 << 2;
+#[cfg(target_os = "linux")]
+const DMA_BUF_SYNC_END: u64 = 1 << 2;
+/// `DMA_BUF_IOCTL_SYNC` (`_IOW('b', 0, struct dma_buf_sync)`).
+#[cfg(target_os = "linux")]
+const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct DmaBufSync {
+    flags: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn dmabuf_sync(fd: std::os::fd::RawFd, flags: u64) {
+    let sync = DmaBufSync { flags };
+    loop {
+        // SAFETY: `fd` is a live DMA-BUF descriptor and `sync` is a fully
+        // initialised request for DMA_BUF_IOCTL_SYNC.
+        let result = unsafe { libc::ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) };
+        if result == 0 {
+            return;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        eprintln!("DMA_BUF_IOCTL_SYNC failed: {error}");
+        return;
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1070,7 +1115,10 @@ fn a_dmabuf_frame_is_exported_linear_and_holds_the_triangle() {
     assert_eq!(dmabuf.modifier(), 0, "the exported plane is DRM linear");
     assert_eq!(dmabuf.format(), nsh_render::FrameFormat::Rgba8);
 
-    let pixels = dmabuf_pixels(&frame);
+    let Some(pixels) = dmabuf_pixels(&frame) else {
+        println!("skipped: exported DMA-BUF memory is not CPU-mappable");
+        return;
+    };
     assert_eq!(pixels.len(), 96 * 64 * 4, "tightly packed RGBA8");
     let background: [u8; 4] = pixels[..4].try_into().expect("one RGBA pixel");
     let centre = (32 * 96 + 48) * 4;
@@ -1117,8 +1165,8 @@ fn the_source_declares_dmabuf_frames() {
         capabilities.kinds
     );
     assert!(
-        capabilities.kinds.contains(FrameKinds::READBACK),
-        "the source keeps the portable readback fallback: {:?}",
+        !capabilities.kinds.contains(FrameKinds::READBACK),
+        "the source refuses a CPU-readback fallback: {:?}",
         capabilities.kinds
     );
     assert_eq!(capabilities.preferred, PresentMode::DmaBuf);

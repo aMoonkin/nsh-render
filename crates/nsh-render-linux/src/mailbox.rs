@@ -8,21 +8,25 @@
 //! (or [`Mailbox::shutdown`]) drains any queued delivery, so a host torn
 //! down with a frame in flight never leaks a delivery.
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 
 /// Consumes the newest item on the main context.
 type Present<T> = Box<dyn Fn(T) + Send + Sync>;
 /// Schedules one call to [`Mailbox::flush`] on the main context.
 type Scheduler<T> = Box<dyn Fn(&Arc<Mailbox<T>>) + Send + Sync>;
 
+/// The queue state: the pending delivery, whether a drain is scheduled and
+/// whether the mailbox still accepts work. One mutex keeps the scheduling
+/// decision and the pending item's publication in one happens-before chain.
+struct MailboxState<T> {
+    pending: Option<T>,
+    scheduled: bool,
+    alive: bool,
+}
+
 /// The newest item posted, drained once on the main context.
 pub(crate) struct Mailbox<T: Send + 'static> {
-    pending: Mutex<Option<T>>,
-    scheduled: AtomicBool,
-    alive: AtomicBool,
+    state: Mutex<MailboxState<T>>,
     present: Present<T>,
     schedule: Scheduler<T>,
 }
@@ -35,9 +39,11 @@ impl<T: Send + 'static> Mailbox<T> {
         schedule: impl Fn(&Arc<Self>) + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new_cyclic(|_| Self {
-            pending: Mutex::new(None),
-            scheduled: AtomicBool::new(false),
-            alive: AtomicBool::new(true),
+            state: Mutex::new(MailboxState {
+                pending: None,
+                scheduled: false,
+                alive: true,
+            }),
             present: Box::new(present),
             schedule: Box::new(schedule),
         })
@@ -45,16 +51,21 @@ impl<T: Send + 'static> Mailbox<T> {
 
     /// Posts `item`, replacing and dropping any undelivered one at once.
     pub(crate) fn post(self: &Arc<Self>, item: T) {
-        let superseded = {
-            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            if !self.alive.load(Ordering::Acquire) {
-                Some(item)
+        let (superseded, schedule) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.alive {
+                (Some(item), false)
             } else {
-                pending.replace(item)
+                let superseded = state.pending.replace(item);
+                let schedule = !state.scheduled;
+                if schedule {
+                    state.scheduled = true;
+                }
+                (superseded, schedule)
             }
         };
         drop(superseded);
-        if self.alive.load(Ordering::Acquire) && !self.scheduled.swap(true, Ordering::AcqRel) {
+        if schedule {
             (self.schedule)(self);
         }
     }
@@ -62,28 +73,29 @@ impl<T: Send + 'static> Mailbox<T> {
     /// Presents the newest pending item, if one is queued. Runs on the GTK
     /// main context.
     pub(crate) fn flush(&self) {
-        self.scheduled.store(false, Ordering::Release);
-        let item = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(item) = item
-            && self.alive.load(Ordering::Acquire)
-        {
+        let item = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.scheduled = false;
+            if state.alive {
+                state.pending.take()
+            } else {
+                drop(state.pending.take());
+                None
+            }
+        };
+        if let Some(item) = item {
             (self.present)(item);
         }
     }
 
     /// Stops presenting and drains the queued item.
     pub(crate) fn shutdown(&self) {
-        self.alive.store(false, Ordering::Release);
-        self.scheduled.store(false, Ordering::Release);
-        let queued = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let queued = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.alive = false;
+            state.scheduled = false;
+            state.pending.take()
+        };
         drop(queued);
     }
 }
@@ -91,6 +103,7 @@ impl<T: Send + 'static> Mailbox<T> {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     use super::*;
 

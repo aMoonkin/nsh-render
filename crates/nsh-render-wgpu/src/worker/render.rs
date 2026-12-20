@@ -27,6 +27,52 @@ use crate::present::host::AcquireOutcome;
 use crate::present::{TargetBacking, TargetPool};
 use crate::{RenderEvent, WgpuScene, WgpuTarget};
 
+/// The raw Vulkan image behind a DMA-BUF target texture.
+#[cfg(target_os = "linux")]
+fn dma_buf_image(texture: &wgpu::Texture) -> Option<ash::vk::Image> {
+    // SAFETY: this only queries the device backend's texture type.
+    let hal_texture = unsafe { texture.as_hal::<wgpu::hal::api::Vulkan>() }?;
+    // SAFETY: the raw handle stays valid while the texture is alive; the
+    // caller only reads the handle value and uses it before dropping it.
+    Some(unsafe { hal_texture.raw_handle() })
+}
+
+/// Records a release (`GENERAL`) or acquire (`COLOR_ATTACHMENT_OPTIMAL`)
+/// barrier for an exported DMA-BUF image into the frame's encoder.
+#[cfg(target_os = "linux")]
+fn record_dma_buf_barrier(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    image: ash::vk::Image,
+    release: bool,
+) {
+    // SAFETY: this only queries the device backend type; DMA-BUF slots are
+    // only built on a Vulkan device.
+    let hal = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() };
+    let Some(hal) = hal.as_deref() else {
+        return;
+    };
+    // SAFETY: `device` is a live Vulkan device and the encoder belongs to
+    // it; the HAL encoder is only used while `encoder` is exclusively
+    // borrowed, and only raw barrier calls are issued on it. The encoder is
+    // recording and the command buffer handle is passed directly to the
+    // barrier record call; `image` is the live exported texture's Vulkan
+    // image on this device's queue.
+    unsafe {
+        encoder.as_hal_mut::<wgpu::hal::api::Vulkan, _, _>(|hal_encoder| {
+            let Some(hal_encoder) = hal_encoder else {
+                return;
+            };
+            let command = hal_encoder.raw_handle();
+            if release {
+                crate::present::dmabuf::emit_release_barrier(hal, command, image);
+            } else {
+                crate::present::dmabuf::emit_acquire_barrier(hal, command, image);
+            }
+        });
+    }
+}
+
 impl<S: WgpuScene> Worker<S> {
     /// Emits a stats snapshot: the counters, the last completed diagnostic
     /// second's timings and the live pool's presenter facts.
@@ -242,7 +288,7 @@ impl<S: WgpuScene> Worker<S> {
                             frame,
                             move || drop(hold),
                             move || {
-                                commit.fetch_max(index + 1, Ordering::AcqRel);
+                                commit.store(index + 1, Ordering::Release);
                             },
                         );
                     } else {
@@ -441,13 +487,25 @@ impl<S: WgpuScene> Worker<S> {
         }
         if rebuild {
             let capabilities = generation.cx.capabilities();
-            match TargetPool::build(
-                &generation.cx.device,
-                size,
-                &capabilities,
-                self.presenter.allow_shared(),
-                self.options.slots,
-            ) {
+            let built = if self.control.dmabuf_unsupported() {
+                TargetPool::build_with_dmabuf(
+                    &generation.cx.device,
+                    size,
+                    &capabilities,
+                    self.presenter.allow_shared(),
+                    self.options.slots,
+                    false,
+                )
+            } else {
+                TargetPool::build(
+                    &generation.cx.device,
+                    size,
+                    &capabilities,
+                    self.presenter.allow_shared(),
+                    self.options.slots,
+                )
+            };
+            match built {
                 Ok(pool) => generation.pool = PresentationPool::Owned(pool),
                 Err(error) => {
                     // A native presenter has no readback fallback: report
@@ -457,6 +515,17 @@ impl<S: WgpuScene> Worker<S> {
                 }
             }
             self.schedule.dirty = true;
+        }
+
+        // The host rejected DMA-BUF frames: do not submit more of them
+        // while the fallback rebuild drains the in-flight ones.
+        #[cfg(target_os = "linux")]
+        if self.control.dmabuf_unsupported()
+            && let PresentationPool::Owned(pool) = &generation.pool
+            && matches!(pool.plan(), crate::present::PoolPlan::DmaBuf)
+        {
+            self.schedule.busy_deferred = false;
+            return None;
         }
 
         if !(self.schedule.dirty || self.control.continuous()) {
@@ -503,6 +572,13 @@ impl<S: WgpuScene> Worker<S> {
             return None;
         };
         let slot = &mut pool.slots[index];
+        #[cfg(target_os = "linux")]
+        let (dma_buf_image, dma_buf_reuse) = match &slot.backing {
+            TargetBacking::DmaBuf { .. } => {
+                (dma_buf_image(&slot.texture), slot.submitted_at.is_some())
+            }
+            _ => (None, false),
+        };
         // The GPU must not overwrite a texture the host still shows. The
         // selection above already ruled that out on the CPU side; the queue
         // wait states it for the frame itself, and is already satisfied
@@ -547,6 +623,10 @@ impl<S: WgpuScene> Worker<S> {
             Some(msaa) => (&msaa.view, Some(&slot.view), msaa.sample_count),
             None => (&slot.view, None, 1),
         };
+        #[cfg(target_os = "linux")]
+        if dma_buf_reuse && let Some(image) = dma_buf_image {
+            record_dma_buf_barrier(&generation.cx.device, &mut encoder, image, false);
+        }
         let encode_at = Instant::now();
         {
             // The target borrows the encoder and the generation's readback
@@ -572,6 +652,10 @@ impl<S: WgpuScene> Worker<S> {
             }
         }
         generation.profiler.end_frame(&mut encoder, index);
+        #[cfg(target_os = "linux")]
+        if let Some(image) = dma_buf_image {
+            record_dma_buf_barrier(&generation.cx.device, &mut encoder, image, true);
+        }
         // A target where readback is the only backing makes this pattern
         // irrefutable; the Apple and Windows targets add the others.
         #[allow(irrefutable_let_patterns)]

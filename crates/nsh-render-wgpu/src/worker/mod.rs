@@ -18,6 +18,8 @@ use crate::control::ViewportControl;
 use crate::gpu_profiler::GpuProfiler;
 #[cfg(target_os = "windows")]
 use crate::present::PoolDecision;
+#[cfg(target_os = "linux")]
+use crate::present::PoolPlan;
 use crate::present::TargetPool;
 use crate::present::host::HostTargets;
 use crate::texel_readback::TexelReadbackService;
@@ -262,13 +264,24 @@ impl<S: WgpuScene> Worker<S> {
         // generation (and die before its device on a restart).
         let pool = match self.targets.clone() {
             Some(targets) => PresentationPool::Host(HostTargets::new(targets)),
-            None => PresentationPool::Owned(TargetPool::build(
-                &cx.device,
-                pool_size,
-                &capabilities,
-                self.presenter.allow_shared(),
-                self.options.slots,
-            )?),
+            None => PresentationPool::Owned(if self.control.dmabuf_unsupported() {
+                TargetPool::build_with_dmabuf(
+                    &cx.device,
+                    pool_size,
+                    &capabilities,
+                    self.presenter.allow_shared(),
+                    self.options.slots,
+                    false,
+                )?
+            } else {
+                TargetPool::build(
+                    &cx.device,
+                    pool_size,
+                    &capabilities,
+                    self.presenter.allow_shared(),
+                    self.options.slots,
+                )?
+            }),
         };
         let zero_copy = pool.facts().zero_copy;
         if first_generation {
@@ -413,6 +426,64 @@ impl<S: WgpuScene> Worker<S> {
         }
     }
 
+    /// Rebuilds a Linux DMA-BUF pool as CPU readback after the host
+    /// presenter reported that it cannot import the exported frames. The
+    /// rebuild waits until every submitted frame and held delivery has
+    /// drained, so no exported descriptor is torn down while the presenter
+    /// still holds it.
+    fn maintain_linux_pool(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            if self.presenter_failed || !self.control.dmabuf_unsupported() {
+                return;
+            }
+            let Some((plan, in_flight, held, size, capabilities)) = (|| {
+                let generation = self.generation.as_ref()?;
+                let PresentationPool::Owned(pool) = &generation.pool else {
+                    return None;
+                };
+                Some((
+                    pool.plan(),
+                    pool.any_in_flight(),
+                    pool.any_presenter_held(),
+                    pool.size(),
+                    generation.cx.capabilities(),
+                ))
+            })() else {
+                return;
+            };
+            if plan != PoolPlan::DmaBuf || in_flight || held {
+                return;
+            }
+            log::warn!(
+                "render worker of domain {}: the presenter rejected DMA-BUF frames; \
+                 rebuilding the target pool as CPU readback",
+                self.domain.id()
+            );
+            let Some(generation) = self.generation.as_mut() else {
+                return;
+            };
+            match TargetPool::build_with_dmabuf(
+                &generation.cx.device,
+                size,
+                &capabilities,
+                false,
+                self.options.slots,
+                false,
+            ) {
+                Ok(pool) => {
+                    generation.pool = PresentationPool::Owned(pool);
+                    self.schedule.dirty = true;
+                    self.control.request_dirty();
+                }
+                Err(error) => {
+                    (self.event_sink)(RenderEvent::Error(error));
+                    self.presenter_failed = true;
+                }
+            }
+        }
+    }
+
     fn iterate(&mut self) {
         if self.shutdown.load(Ordering::Acquire) {
             self.running = false;
@@ -427,6 +498,7 @@ impl<S: WgpuScene> Worker<S> {
             return;
         }
         self.maintain_shared_pool();
+        self.maintain_linux_pool();
         self.sync_control();
         let wake = self.wake_at();
         let message = match wake.as_ref() {

@@ -1,7 +1,7 @@
 //! The vello source through the host's presenter path: a real renderer, a
 //! real frame, accepted by the same gated sink the platform hosts build.
 
-#![cfg(any(target_os = "macos", target_os = "windows"))]
+#![cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,6 +36,15 @@ fn the_vello_source_presents_through_the_host_path() {
             if let Frame::Shared(shared) = &delivery.frame {
                 *seen.lock().unwrap() = Some((delivery.serial(), shared.size, 0));
             }
+            #[cfg(target_os = "linux")]
+            if let Frame::Readback(frame) = &delivery.frame {
+                let painted = frame
+                    .pixels
+                    .chunks_exact(4)
+                    .filter(|pixel| pixel[0] > 120 || pixel[1] > 120 || pixel[2] > 120)
+                    .count();
+                *seen.lock().unwrap() = Some((delivery.serial(), frame.size, painted));
+            }
         }
     });
     let attached = Vello.attach(ViewBinding {
@@ -56,11 +65,8 @@ fn the_vello_source_presents_through_the_host_path() {
     let (serial, seen_size, painted) = seen.lock().unwrap().take().expect("a frame within 5 s");
     assert!(serial >= 1, "the outlet stamped the first delivery");
     assert_eq!(seen_size, size, "the frame has the view's physical extent");
-    #[cfg(target_vendor = "apple")]
-    assert!(
-        painted > 0,
-        "the scene is visible in the IOSurface the framework uploaded"
-    );
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    assert!(painted > 0, "the scene is visible in the uploaded frame");
     #[cfg(target_os = "windows")]
     let _ = painted;
 }

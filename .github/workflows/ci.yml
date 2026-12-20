@@ -99,7 +99,9 @@ jobs:
       - name: Check every target of the Windows-facing crates
         run: >-
           cargo check --profile ci -p nsh-render -p nsh-render-wgpu
-          -p nsh-render-windows -p nsh-render-component --all-targets
+          -p nsh-render-windows -p nsh-render-component
+          -p nsh-dcc-demo-native -p nsh-minimal-source-native
+          -p nsh-vello-source-native -p nsh-vulkan-source-native --all-targets
 
   # GitHub-hosted Apple Silicon macOS runner: verifies macOS compilation,
   # clippy across all targets, portable suite, docs, guards, and the

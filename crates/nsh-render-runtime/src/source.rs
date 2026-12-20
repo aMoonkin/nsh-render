@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use nsh_render_core::{
-    AttachedView, FrameClock, PhysicalSize, RenderUpdate, Renderer, SourceCapabilities, SourceView,
-    UpdateSink, ViewBinding,
+    AttachedView, FrameClock, FrameFormat, PhysicalSize, RenderUpdate, Renderer,
+    SourceCapabilities, SourceView, UpdateSink, ViewBinding,
 };
 
 #[cfg(target_os = "windows")]
@@ -138,6 +138,15 @@ where
         self.runtime.force_device_lost()
     }
 
+    fn prefer_target_format(&self, format: FrameFormat) {
+        self.runtime.prefer_target_format(format);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prefer_dmabuf_modifiers(&self, format: FrameFormat, modifiers: &[u64]) {
+        self.runtime.prefer_dmabuf_modifiers(format, modifiers);
+    }
+
     #[cfg(target_os = "windows")]
     fn pin_adapter(&self, luid: AdapterLuid) -> AdapterLuid {
         self.runtime.pin_adapter(luid)
@@ -190,6 +199,10 @@ impl<H: ViewHandle> SourceView for RuntimeView<H> {
 
     fn dmabuf_unsupported(&self) {
         self.0.dmabuf_unsupported();
+    }
+
+    fn fallback_dmabuf_format(&self, alternate: FrameFormat) -> bool {
+        self.0.fallback_dmabuf_format(alternate)
     }
 }
 

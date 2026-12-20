@@ -78,7 +78,8 @@ struct MockState {
 #[derive(Clone)]
 struct Submission {
     size: PhysicalSize,
-    completion: TargetCompletion,
+    source_generation: u64,
+    sync_ready: bool,
     pixels: Vec<u8>,
     padded: u32,
 }
@@ -215,9 +216,12 @@ impl TargetLease for MockLease {
 
     fn submit(self: Box<Self>, completion: TargetCompletion) -> Result<(), RenderError> {
         let this = *self;
+        let source_generation = completion.source_generation;
+        let sync_ready = matches!(&completion.sync, TargetSync::Ready);
         lock(&this.inner.submissions).push(Submission {
             size: this.size,
-            completion,
+            source_generation,
+            sync_ready,
             pixels: this.storage.clone().unwrap_or_default(),
             padded: this.padded,
         });
@@ -318,12 +322,11 @@ fn rgba8_pixels_are_written_directly_into_the_host_slot() {
 
     let submission = rig.targets.submissions().remove(0);
     assert_eq!(submission.size, size);
-    assert_eq!(
-        submission.completion,
-        TargetCompletion::ready(1),
+    assert_eq!(submission.source_generation, 1);
+    assert!(
+        submission.sync_ready,
         "a CPU frame is ready synchronously, from the software generation"
     );
-    assert!(matches!(submission.completion.sync, TargetSync::Ready));
     assert_eq!(submission.padded, size.width * 4 + 16);
     assert_eq!(
         submission.pixels.len(),

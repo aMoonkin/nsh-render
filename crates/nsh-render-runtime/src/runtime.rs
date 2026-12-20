@@ -15,7 +15,9 @@
 
 use std::sync::Arc;
 
-use nsh_render_core::{EventSink, FrameOutlet, PhysicalSize, RenderUpdate, TARGET_SLOTS, Targets};
+use nsh_render_core::{
+    EventSink, FrameFormat, FrameOutlet, PhysicalSize, RenderUpdate, TARGET_SLOTS, Targets,
+};
 
 #[cfg(target_os = "windows")]
 use nsh_render_core::AdapterLuid;
@@ -116,6 +118,19 @@ pub trait Runtime: Clone + Send + Sync + 'static {
     /// worker turn notices the loss and recovers.
     fn force_device_lost(&self) -> bool;
 
+    /// Hints the preferred SDR target format the platform presenter can
+    /// import zero-copy. The default is a no-op.
+    fn prefer_target_format(&self, format: FrameFormat) {
+        let _ = format;
+    }
+
+    /// Hints the DRM format modifiers the Linux presenter's display advertises
+    /// for DMA-BUF import (in preference order). The default is a no-op.
+    #[cfg(target_os = "linux")]
+    fn prefer_dmabuf_modifiers(&self, format: FrameFormat, modifiers: &[u64]) {
+        let _ = (format, modifiers);
+    }
+
     /// Pins the runtime's device to the host window's adapter; returns the
     /// LUID the runtime will actually use.
     #[cfg(target_os = "windows")]
@@ -175,4 +190,12 @@ pub trait ViewHandle: Clone + Send + Sync + 'static {
     /// a source with a CPU-readback fallback switches to it for this view.
     /// The default ignores the signal.
     fn dmabuf_unsupported(&self) {}
+
+    /// Reports that the presenter could not import a DMA-BUF of its current
+    /// format and asks the source to switch to `alternate` before giving up
+    /// on DMA-BUF. Returns `true` when the source accepted the switch.
+    fn fallback_dmabuf_format(&self, alternate: FrameFormat) -> bool {
+        let _ = alternate;
+        false
+    }
 }

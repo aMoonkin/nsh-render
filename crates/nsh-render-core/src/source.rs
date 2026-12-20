@@ -105,9 +105,8 @@
 //! }
 //! ```
 //!
-//! Deliberately not in this version: explicit sync-fd handoff for Linux
-//! DMA-BUF frames, wide-gamut color spaces beyond extended linear sRGB, and
-//! per-view capability renegotiation after attach. HDR
+//! Deliberately not in this version: wide-gamut color spaces beyond extended
+//! linear sRGB, and per-view capability renegotiation after attach. HDR
 //! ([`FrameFormat::Rgba16Float`] with [`ColorSpace::Hdr`]) and
 //! premultiplied alpha are expressible capabilities where a presenter
 //! carries them.
@@ -432,6 +431,16 @@ pub trait SourceView: Send + Sync + 'static {
     /// that can produce CPU readback frames falls back to them for this
     /// view; the default ignores the signal.
     fn dmabuf_unsupported(&self) {}
+
+    /// Reports that the presenter could not import a DMA-BUF of its current
+    /// format and asks the source to switch to `alternate` before giving up
+    /// on DMA-BUF. Returns `true` if the source accepted the format switch;
+    /// the default returns `false` so the presenter immediately falls back to
+    /// [`Self::dmabuf_unsupported`].
+    fn fallback_dmabuf_format(&self, alternate: crate::FrameFormat) -> bool {
+        let _ = alternate;
+        false
+    }
 }
 
 /// What a host hands a source when one view attaches.
@@ -626,6 +635,20 @@ pub trait Renderer: Send + Sync + 'static {
     /// loss and recovers. The default reports that there is no device.
     fn force_device_lost(&self) -> bool {
         false
+    }
+
+    /// Hints the preferred SDR target format the platform presenter can import
+    /// zero-copy (for example `Bgra8` on a Linux display that advertises
+    /// `ARGB8888`/`XRGB8888` without `ABGR8888`/`XBGR8888`). Default is a no-op.
+    fn prefer_target_format(&self, format: crate::FrameFormat) {
+        let _ = format;
+    }
+
+    /// Hints the DRM format modifiers the Linux presenter's display advertises
+    /// for DMA-BUF import (in preference order). Default is a no-op.
+    #[cfg(target_os = "linux")]
+    fn prefer_dmabuf_modifiers(&self, format: crate::FrameFormat, modifiers: &[u64]) {
+        let _ = (format, modifiers);
     }
 
     /// Pins the source's device to the host window's adapter, so a shared

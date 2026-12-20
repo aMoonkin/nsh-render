@@ -67,6 +67,8 @@ pub use source::{
     AttachedView, FrameClock, FrameKinds, Renderer, SourceCapabilities, SourceView, ViewBinding,
 };
 pub use stats::RenderStats;
+#[cfg(target_os = "linux")]
+pub use targets::TargetDmaBufPlane;
 pub use targets::{
     AcquiredTarget, TargetCompletion, TargetDescription, TargetHandle, TargetHint, TargetLease,
     TargetSync, Targets,

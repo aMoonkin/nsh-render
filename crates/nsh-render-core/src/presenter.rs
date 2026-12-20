@@ -380,6 +380,9 @@ pub struct DmaBufFrame {
     alpha: AlphaMode,
     modifier: u64,
     planes: Vec<DmaBufPlane>,
+    /// An optional explicit sync file descriptor that becomes readable when
+    /// the frame's GPU work completes.
+    sync_fd: Option<OwnedFd>,
 }
 
 #[cfg(target_os = "linux")]
@@ -406,9 +409,28 @@ impl DmaBufFrame {
             alpha,
             modifier,
             planes,
+            sync_fd: None,
         };
         frame.validate()?;
         Ok(frame)
+    }
+
+    /// Attaches an explicit sync file descriptor signalled when the frame's
+    /// GPU work completes.
+    pub fn with_sync_fd(mut self, sync_fd: OwnedFd) -> Self {
+        self.sync_fd = Some(sync_fd);
+        self
+    }
+
+    /// The explicit sync file descriptor, if one was attached.
+    pub fn sync_fd(&self) -> Option<&OwnedFd> {
+        self.sync_fd.as_ref()
+    }
+
+    /// Takes the explicit sync file descriptor, leaving the frame without
+    /// one.
+    pub fn take_sync_fd(&mut self) -> Option<OwnedFd> {
+        self.sync_fd.take()
     }
 
     /// Validates the frame's extent, format, plane count and row strides.
@@ -927,6 +949,30 @@ mod tests {
         assert_eq!(frame.planes().len(), 1);
         assert_eq!(frame.planes()[0].stride(), 16);
         assert_eq!(Frame::DmaBuf(frame).size(), size);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dma_buf_frames_sync_fd_is_optional_and_can_be_taken() {
+        let size = PhysicalSize::new(4, 2);
+        let frame = DmaBufFrame::new(
+            size,
+            FrameFormat::Rgba8,
+            ColorSpace::Srgb,
+            AlphaMode::Opaque,
+            0,
+            vec![DmaBufPlane::new(test_fd(), 0, 16)],
+        )
+        .expect("a valid DMA-BUF frame");
+        assert!(frame.sync_fd().is_none());
+        let mut frame = frame.with_sync_fd(test_fd());
+        let sync_fd = frame.sync_fd().expect("the attached sync fd");
+        let raw = std::os::fd::AsRawFd::as_raw_fd(sync_fd);
+        assert!(raw >= 0);
+        let taken = frame.take_sync_fd().expect("the taken sync fd");
+        assert_eq!(std::os::fd::AsRawFd::as_raw_fd(&taken), raw);
+        assert!(frame.sync_fd().is_none());
+        assert!(frame.take_sync_fd().is_none());
     }
 
     #[cfg(target_os = "linux")]

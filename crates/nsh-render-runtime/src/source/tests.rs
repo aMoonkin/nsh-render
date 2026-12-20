@@ -33,6 +33,10 @@ struct Recorded {
     shutdown: bool,
     listeners: Vec<u64>,
     removed_listeners: Vec<u64>,
+    preferred_format: Option<FrameFormat>,
+    #[cfg(target_os = "linux")]
+    preferred_modifiers: Option<(FrameFormat, Vec<u64>)>,
+    fallback_format: Option<FrameFormat>,
 }
 
 impl Recorded {
@@ -81,6 +85,15 @@ impl Runtime for RecordingRuntime {
 
     fn force_device_lost(&self) -> bool {
         true
+    }
+
+    fn prefer_target_format(&self, format: FrameFormat) {
+        Recorded::lock(&self.state).preferred_format = Some(format);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prefer_dmabuf_modifiers(&self, format: FrameFormat, modifiers: &[u64]) {
+        Recorded::lock(&self.state).preferred_modifiers = Some((format, modifiers.to_vec()));
     }
 
     #[cfg(target_os = "windows")]
@@ -132,6 +145,11 @@ impl ViewHandle for RecordingHandle {
 
     fn shutdown(&self) {
         Recorded::lock(&self.state).shutdown = true;
+    }
+
+    fn fallback_dmabuf_format(&self, alternate: FrameFormat) -> bool {
+        Recorded::lock(&self.state).fallback_format = Some(alternate);
+        true
     }
 }
 
@@ -230,4 +248,22 @@ fn the_clock_caps_and_diagnostics_delegate_to_the_runtime() {
     assert_eq!(state.ticks, [(1.5, 1.0 / 60.0)]);
     assert_eq!(state.listeners, [1]);
     assert_eq!(state.removed_listeners, [1]);
+}
+
+#[test]
+fn format_hints_and_dmabuf_fallbacks_forward_to_the_runtime_and_handle() {
+    let source = driven_source();
+    source.prefer_target_format(FrameFormat::Bgra8);
+    #[cfg(target_os = "linux")]
+    source.prefer_dmabuf_modifiers(FrameFormat::Bgra8, &[0, 0x1000]);
+    let attached = source.attach(test_binding());
+    assert!(attached.view.fallback_dmabuf_format(FrameFormat::Rgba8));
+    let state = Recorded::lock(&source.runtime().state);
+    assert_eq!(state.preferred_format, Some(FrameFormat::Bgra8));
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        state.preferred_modifiers,
+        Some((FrameFormat::Bgra8, vec![0, 0x1000]))
+    );
+    assert_eq!(state.fallback_format, Some(FrameFormat::Rgba8));
 }

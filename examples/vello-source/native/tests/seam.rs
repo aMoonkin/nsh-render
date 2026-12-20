@@ -40,7 +40,9 @@ fn the_vello_source_presents_through_the_host_path() {
             if let Frame::Readback(frame) = &delivery.frame {
                 let painted = frame
                     .pixels
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .filter(|pixel| pixel[0] > 120 || pixel[1] > 120 || pixel[2] > 120)
                     .count();
                 *seen.lock().unwrap() = Some((delivery.serial(), frame.size, painted));

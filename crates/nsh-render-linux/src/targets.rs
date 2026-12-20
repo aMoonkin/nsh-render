@@ -281,10 +281,12 @@ impl GbmAllocator {
             let plane_count_usize = usize::try_from(plane_count).ok()?;
             // SAFETY: `bo` is live.
             let modifier = unsafe { (self.api.bo_get_modifier)(bo) };
-            if !modifiers.is_empty() && !modifiers.contains(&modifier) {
+            if modifier == crate::capabilities::DRM_FORMAT_MOD_INVALID
+                || (!modifiers.is_empty() && !modifiers.contains(&modifier))
+            {
                 log::debug!(
-                    "nsh-render-linux: GBM BO modifier {modifier:#x} is not advertised by the \
-                     display"
+                    "nsh-render-linux: GBM BO modifier {modifier:#x} is invalid or not advertised \
+                     by the display"
                 );
                 return None;
             }
@@ -717,12 +719,17 @@ impl LinuxTargetPool {
 
     /// Builds a pool for `hint`'s depth at `size` (empty until the widget's
     /// first allocation) with the portable `Rgba8` CPU-pixel grant.
-    pub(crate) fn new(hint: TargetHint, outlet: FrameOutlet, alive: Arc<AtomicBool>) -> Self {
+    ///
+    /// The pool owns an independent liveness flag: shutting the pool down
+    /// must not flip the host's own `alive` flag (the host's frame gate and
+    /// presenter keep serving CPU readback frames after a DMA-BUF pool
+    /// rejection or resize failure).
+    pub(crate) fn new(hint: TargetHint, outlet: FrameOutlet) -> Self {
         let slot_count = Self::slot_count(hint.slot_count);
         Self {
             inner: Arc::new(Inner {
                 outlet,
-                alive,
+                alive: Arc::new(AtomicBool::new(true)),
                 format: FrameFormat::Rgba8,
                 // The CPU pool is always tightly packed RGBA8 sRGB, matching
                 // the host snapshot layout Windows grants a CPU source; the
@@ -752,7 +759,6 @@ impl LinuxTargetPool {
         fourcc: u32,
         modifiers: &[u64],
         outlet: FrameOutlet,
-        alive: Arc<AtomicBool>,
     ) -> Option<Self> {
         // Only formats with a DMA-BUF fourcc can be allocated.
         let default_fourcc = crate::capabilities::fourcc_for_format(format)?;
@@ -780,7 +786,7 @@ impl LinuxTargetPool {
         Some(Self {
             inner: Arc::new(Inner {
                 outlet,
-                alive,
+                alive: Arc::new(AtomicBool::new(true)),
                 format,
                 color_space: ColorSpace::Srgb,
                 alpha,
@@ -1134,7 +1140,7 @@ mod tests {
             AlphaMode::Opaque,
             slots,
         );
-        let pool = LinuxTargetPool::new(hint, outlet, Arc::new(AtomicBool::new(true)));
+        let pool = LinuxTargetPool::new(hint, outlet);
         pool.resize(PhysicalSize::new(4, 2))
             .expect("a CPU pool resize");
         (pool, delivery)
@@ -1162,7 +1168,6 @@ mod tests {
             crate::capabilities::fourcc_for_format(FrameFormat::Rgba8)?,
             &[],
             outlet,
-            Arc::new(AtomicBool::new(true)),
         )?;
         pool.resize(PhysicalSize::new(64, 48))
             .expect("a DMA-BUF pool resize");
@@ -1235,7 +1240,7 @@ mod tests {
             AlphaMode::Premultiplied,
             2,
         );
-        let pool = LinuxTargetPool::new(hint, outlet, Arc::new(AtomicBool::new(true)));
+        let pool = LinuxTargetPool::new(hint, outlet);
         let description = pool.description();
         assert_eq!(description.color_space, ColorSpace::Srgb);
         assert_eq!(description.alpha, AlphaMode::Premultiplied);
@@ -1261,7 +1266,6 @@ mod tests {
                 0,
                 &[],
                 outlet,
-                Arc::new(AtomicBool::new(true)),
             )
             .is_none()
         );

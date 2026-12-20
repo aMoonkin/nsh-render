@@ -1050,7 +1050,13 @@ impl VulkanRenderer {
                 // A fence signalled by the previous submission must be reset
                 // before it is passed to another vkQueueSubmit.
                 // SAFETY: the device is idle and the fence was signalled.
-                unsafe { self.device.reset_fences(&[fence]) }.map_err(RendererError::from)?;
+                if let Err(error) = unsafe { self.device.reset_fences(&[fence]) } {
+                    // The replacement target was never submitted; destroy it
+                    // before returning so it does not leak.
+                    // SAFETY: the device is idle and `target` was never used.
+                    unsafe { destroy_target(&self.device, self.command_pool, &target) };
+                    return Err(RendererError::from(error));
+                }
             }
             // SAFETY: every submit for the old target was waited on, so no
             // command buffer or image is in use.

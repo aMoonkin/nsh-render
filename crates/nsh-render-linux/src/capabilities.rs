@@ -96,8 +96,9 @@ fn matching_fourccs(format: FrameFormat, alpha: AlphaMode) -> [Option<u32>; 2] {
 /// Whether any advertised pair matches `format` for `alpha`.
 fn format_advertised(advertised: &[(u32, u64)], format: FrameFormat, alpha: AlphaMode) -> bool {
     let [primary, opaque] = matching_fourccs(format, alpha);
-    advertised.iter().any(|(fourcc, _)| {
-        Some(*fourcc) == primary || (opaque.is_some() && Some(*fourcc) == opaque)
+    advertised.iter().any(|(fourcc, modifier)| {
+        *modifier != DRM_FORMAT_MOD_INVALID
+            && (Some(*fourcc) == primary || (opaque.is_some() && Some(*fourcc) == opaque))
     })
 }
 
@@ -136,7 +137,10 @@ pub(crate) fn preferred_fourcc_for_format(
     alpha: AlphaMode,
 ) -> Option<u32> {
     let primary = fourcc_for_format(format)?;
-    let advertised = advertised_formats(display);
+    let advertised: Vec<(u32, u64)> = advertised_formats(display)
+        .into_iter()
+        .filter(|(_, modifier)| *modifier != DRM_FORMAT_MOD_INVALID)
+        .collect();
     let primary_ok = advertised.iter().any(|(fourcc, _)| *fourcc == primary);
     let opaque = (alpha == AlphaMode::Opaque)
         .then(|| opaque_fourcc_for_format(format))
@@ -243,6 +247,29 @@ mod tests {
         assert_eq!(
             preferred_format_from(&opaque_bgra, AlphaMode::Premultiplied),
             None
+        );
+    }
+
+    #[test]
+    fn an_invalid_only_format_is_not_advertised() {
+        let invalid = [(DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_INVALID)];
+        assert_eq!(
+            preferred_format_from(&invalid, AlphaMode::Opaque),
+            None,
+            "an INVALID-only modifier does not advertise the format"
+        );
+        assert!(!format_advertised(
+            &invalid,
+            FrameFormat::Rgba8,
+            AlphaMode::Opaque
+        ));
+        let mixed = [
+            (DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_INVALID),
+            (DRM_FORMAT_ABGR8888, 0),
+        ];
+        assert_eq!(
+            preferred_format_from(&mixed, AlphaMode::Opaque),
+            Some(FrameFormat::Rgba8)
         );
     }
 

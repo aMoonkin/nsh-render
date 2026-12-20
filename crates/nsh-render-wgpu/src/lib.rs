@@ -401,8 +401,10 @@ impl WgpuHandle {
         if continuous {
             self.control.request_dirty();
             self.clock.domain.notify_wake();
-            self.wake_worker();
         }
+        // Switching off must also wake a worker blocked on its channel so it
+        // publishes the clean state and lets the clock settle.
+        self.wake_worker();
     }
 
     /// Reports whether the viewport is visible. While it is not, the

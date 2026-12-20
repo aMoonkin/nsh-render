@@ -105,6 +105,14 @@ impl PresenterCore {
         self.captures.push(command);
     }
 
+    /// Records a host-side DMA-BUF pool failure (a resize allocation error)
+    /// as a DMA-BUF rejection: any queued DMA-BUF frame is dropped, the
+    /// error is reported once, the source is told to fall back, and the
+    /// rejection listener shuts the pool down.
+    pub(crate) fn reject_dmabuf_from_pool(&mut self, error: RenderError) {
+        self.finalize_dmabuf_rejection(error);
+    }
+
     pub(crate) fn report(&self, event: RenderEvent) {
         (self.events)(event);
     }

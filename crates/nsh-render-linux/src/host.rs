@@ -122,12 +122,13 @@ impl<S: Renderer> Shared<S> {
         if let Some(targets) = &self.targets
             && let Err(error) = targets.resize(physical)
         {
-            self.core.borrow().report(RenderEvent::Error(error));
             let dmabuf = targets.is_dmabuf();
-            targets.shutdown();
             if dmabuf {
-                self.attached.view.dmabuf_unsupported();
+                self.core.borrow_mut().reject_dmabuf_from_pool(error);
+            } else {
+                self.core.borrow().report(RenderEvent::Error(error));
             }
+            targets.shutdown();
         }
         self.attached.view.set_scale_factor(effective);
         self.attached.view.resize(physical);
@@ -366,23 +367,29 @@ impl<S: Renderer> LinuxHost<S> {
         // allocator is available; otherwise it stays on stage 1 (its own
         // pool).
         let targets = if offers_dmabuf {
-            capabilities::fourcc_for_format(hint.format).and_then(|_| {
-                dmabuf_format.and_then(|format| {
-                    let fourcc = capabilities::preferred_fourcc_for_format(&display, format, alpha)
-                        .unwrap_or(capabilities::fourcc_for_format(format)?);
-                    LinuxTargetPool::try_new_dmabuf(
-                        hint,
-                        format,
-                        alpha,
-                        fourcc,
-                        &dmabuf_modifiers,
-                        outlet.clone(),
-                        alive.clone(),
-                    )
+            // A format advertised only with `DRM_FORMAT_MOD_INVALID` has an
+            // empty modifier list; never build a DMA-BUF pool for it.
+            if dmabuf_modifiers.is_empty() {
+                None
+            } else {
+                capabilities::fourcc_for_format(hint.format).and_then(|_| {
+                    dmabuf_format.and_then(|format| {
+                        let fourcc =
+                            capabilities::preferred_fourcc_for_format(&display, format, alpha)
+                                .unwrap_or(capabilities::fourcc_for_format(format)?);
+                        LinuxTargetPool::try_new_dmabuf(
+                            hint,
+                            format,
+                            alpha,
+                            fourcc,
+                            &dmabuf_modifiers,
+                            outlet.clone(),
+                        )
+                    })
                 })
-            })
+            }
         } else if uses_target_pool {
-            Some(LinuxTargetPool::new(hint, outlet.clone(), alive.clone()))
+            Some(LinuxTargetPool::new(hint, outlet.clone()))
         } else {
             None
         };
@@ -613,7 +620,8 @@ mod tests {
 
     use nsh_platform_linux::gtk4::{self as gtk, glib};
     use nsh_render_core::{
-        SourceCapabilities, SourceView, TargetCompletion, TargetHandle, protocol::events,
+        Frame, RenderFrame, SourceCapabilities, SourceView, TargetCompletion, TargetHandle,
+        protocol::events,
     };
 
     use super::*;
@@ -623,6 +631,7 @@ mod tests {
 
     struct CpuSource {
         targets: Mutex<Option<Arc<dyn Targets>>>,
+        outlet: Mutex<Option<FrameOutlet>>,
         ticks: AtomicUsize,
         needs_tick: AtomicBool,
         clean_after_tick: bool,
@@ -634,6 +643,7 @@ mod tests {
         fn new(clean_after_tick: bool) -> Self {
             Self {
                 targets: Mutex::new(None),
+                outlet: Mutex::new(None),
                 ticks: AtomicUsize::new(0),
                 needs_tick: AtomicBool::new(true),
                 clean_after_tick,
@@ -678,6 +688,7 @@ mod tests {
 
         fn attach(&self, binding: ViewBinding) -> AttachedView {
             *self.targets.lock().unwrap_or_else(|e| e.into_inner()) = binding.targets.clone();
+            *self.outlet.lock().unwrap_or_else(|e| e.into_inner()) = Some(binding.outlet.clone());
             AttachedView::new(Arc::new(CpuView))
         }
 
@@ -830,6 +841,63 @@ mod tests {
             drop(events);
             drop(host);
             window.close();
+        });
+    }
+
+    #[test]
+    fn shutting_down_the_target_pool_keeps_the_host_alive_and_presents_readback_frames() {
+        crate::test_support::run(|| {
+            let events = Arc::new(Mutex::new(Vec::<(String, JsonValue)>::new()));
+            let source = Arc::new(CpuSource::new(true));
+            let host = LinuxHost::with_emitter(
+                {
+                    let events = events.clone();
+                    move |name: &str, data: JsonValue| {
+                        events
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((name.to_owned(), data));
+                    }
+                },
+                source.clone(),
+            );
+            let targets = host
+                .shared
+                .borrow()
+                .targets
+                .clone()
+                .expect("the host owns a CPU target pool");
+            targets.shutdown();
+            assert!(
+                host.alive.load(Ordering::Acquire),
+                "shutting down the target pool must not flip the host's alive flag"
+            );
+            assert!(
+                targets.acquire().is_none(),
+                "a shut-down pool grants no slots"
+            );
+            let outlet = source
+                .outlet
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .expect("the source was attached to the host's outlet");
+            let size = PhysicalSize::new(4, 2);
+            outlet.present(Frame::Readback(RenderFrame::new(vec![0x7F; 32], size)));
+            let context = glib::MainContext::default();
+            assert!(
+                pump_until(&context, || {
+                    events
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .any(|(name, data)| {
+                            name == events::FRAME_STATS && data["presentMode"] == "readback"
+                        })
+                }),
+                "readback frames still present through the outlet after pool shutdown"
+            );
+            drop(host);
         });
     }
 

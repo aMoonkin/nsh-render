@@ -365,7 +365,9 @@ fn host_owned_dmabuf_targets_render_and_cache_their_imports() {
     // Stop continuous rendering and let the worker settle before sampling
     // submissions, imports and handle calls, so the two reads cannot race.
     rig.handle.set_continuous(false);
-    wait_for("the viewport to settle clean", || !rig.domain.needs_tick());
+    wait_for("the viewport to settle clean", || {
+        !rig.domain.needs_tick() && rig.targets.total_outstanding() == 0
+    });
     let submissions = rig.targets.submissions();
     for submission in &submissions {
         assert_eq!(submission.size, size);
@@ -454,7 +456,9 @@ fn a_host_dmabuf_pool_resize_reimports_and_does_not_leak_fds() {
         stats.target == first && stats.displayed >= 2
     });
     rig.handle.set_continuous(false);
-    wait_for("the viewport to settle clean", || !rig.domain.needs_tick());
+    wait_for("the viewport to settle clean", || {
+        !rig.domain.needs_tick() && rig.targets.total_outstanding() == 0
+    });
     let imports_before = rig.targets.handle_calls();
     let warm_fds = open_fd_count();
 
@@ -479,7 +483,9 @@ fn a_host_dmabuf_pool_resize_reimports_and_does_not_leak_fds() {
                 >= 2
         });
         rig.handle.set_continuous(false);
-        wait_for("the viewport to settle clean", || !rig.domain.needs_tick());
+        wait_for("the viewport to settle clean", || {
+            !rig.domain.needs_tick() && rig.targets.total_outstanding() == 0
+        });
         let mut new_imports = rig.targets.imported_slots(generation);
         let new_import_count = new_imports.len();
         new_imports.sort_unstable();

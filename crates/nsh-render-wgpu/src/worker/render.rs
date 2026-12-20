@@ -63,6 +63,31 @@ impl SubmitScopes {
     }
 }
 
+/// Returns whether `index` names a submission the queue accepted.
+///
+/// `DeviceError::Lost` is never inserted into wgpu's error scopes, so a
+/// submit into a lost/destroyed device still yields clean scopes; polling
+/// the returned submission index reports `WrongSubmissionIndex` in that case
+/// (or panics when the device handle is gone). A zero timeout only checks
+/// the index without waiting for the GPU.
+#[cfg(target_os = "linux")]
+fn submission_accepted(
+    device: &wgpu::Device,
+    index: wgpu::SubmissionIndex,
+    scopes: SubmitScopes,
+) -> bool {
+    scopes.pop_ok()
+        && !matches!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                device.poll(wgpu::PollType::Wait {
+                    submission_index: Some(index),
+                    timeout: Some(std::time::Duration::ZERO),
+                })
+            })),
+            Ok(Err(wgpu::PollError::WrongSubmissionIndex(..))) | Err(_)
+        )
+}
+
 /// Submits `commands` on `queue`, capturing wgpu validation, OOM and internal
 /// errors instead of letting the uncaptured-error handler log them unseen.
 /// Returns `false` when the submission was rejected (in which case the HAL
@@ -74,8 +99,8 @@ fn submit_checked(
     commands: Vec<wgpu::CommandBuffer>,
 ) -> bool {
     let scopes = SubmitScopes::push(device);
-    queue.submit(commands);
-    scopes.pop_ok()
+    let index = queue.submit(commands);
+    submission_accepted(device, index, scopes)
 }
 
 /// The raw Vulkan image behind a DMA-BUF target texture.
@@ -825,6 +850,8 @@ impl<S: WgpuScene> Worker<S> {
         #[cfg(target_os = "linux")]
         let mut semaphore_submitted = false;
         #[cfg(target_os = "linux")]
+        let mut submitted = false;
+        #[cfg(target_os = "linux")]
         {
             let mut commands = Vec::with_capacity(3);
             if let Some(acquire) = acquire_cmd {
@@ -841,7 +868,7 @@ impl<S: WgpuScene> Worker<S> {
                     crate::present::dmabuf::create_export_semaphore(&generation.cx.device)
             {
                 let semaphore_id = reaper.hold(semaphore);
-                let (accepted, submitted) = {
+                let accepted = {
                     let _guard = generation
                         .cx
                         .submit_lock
@@ -852,29 +879,33 @@ impl<S: WgpuScene> Worker<S> {
                         &generation.cx.queue,
                         semaphore,
                     );
-                    let mut submitted = false;
                     if accepted && let Some(commands) = commands.take() {
-                        generation.cx.queue.submit(commands);
-                        submitted = scopes.pop_ok();
+                        let index = generation.cx.queue.submit(commands);
+                        submitted = submission_accepted(&generation.cx.device, index, scopes);
                         if submitted {
                             pending_semaphore = Some((reaper.clone(), semaphore_id, semaphore));
-                        } else if !self.domain.device_lost_since(generation.cx.generation) {
+                        } else {
                             // Flush the queued signal semaphore with an empty
                             // submit so Vulkan legitimately signals it; the
                             // completion callback releases it. No sync fd is
                             // exported from a rejected frame.
                             let flush_scopes = SubmitScopes::push(&generation.cx.device);
-                            generation.cx.queue.submit(Vec::new());
-                            if flush_scopes.pop_ok() {
-                                pending_semaphore = Some((reaper.clone(), semaphore_id, semaphore));
+                            let flush_index = generation.cx.queue.submit(Vec::new());
+                            if submission_accepted(&generation.cx.device, flush_index, flush_scopes)
+                            {
+                                let release_reaper = reaper.clone();
+                                generation.cx.queue.on_submitted_work_done(move || {
+                                    release_reaper.release(semaphore_id);
+                                });
                             }
+                            // A lost or still-failing device keeps the
+                            // semaphore in `reaper` until
+                            // `DeviceGeneration::drop`.
                         }
-                        // A lost or still-failing device keeps the semaphore
-                        // in `reaper` until `DeviceGeneration::drop`.
                     } else {
                         let _ = scopes.pop_ok();
                     }
-                    (accepted, submitted)
+                    accepted
                 };
                 if !accepted {
                     reaper.release(semaphore_id);
@@ -888,9 +919,9 @@ impl<S: WgpuScene> Worker<S> {
                     .submit_lock
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                let _ = submit_checked(&generation.cx.device, &generation.cx.queue, commands);
+                submitted = submit_checked(&generation.cx.device, &generation.cx.queue, commands);
             }
-            if let TargetBacking::DmaBuf { released, .. } = &mut slot.backing {
+            if submitted && let TargetBacking::DmaBuf { released, .. } = &mut slot.backing {
                 *released = true;
             }
         }
@@ -1067,6 +1098,11 @@ impl<S: WgpuScene> Worker<S> {
     /// completion callback exactly like the worker-pool path; the lease is
     /// returned to the host when the completion is collected.
     fn render_host_frame(&mut self, now: f64, queued_at: Instant) -> Option<RenderError> {
+        #[cfg(target_os = "linux")]
+        if self.control.dmabuf_unsupported() {
+            self.schedule.busy_deferred = false;
+            return None;
+        }
         let size = self.control.size();
         if !self.control.visible() || size.is_empty() {
             self.stats.skipped_invisible += 1;
@@ -1307,6 +1343,8 @@ impl<S: WgpuScene> Worker<S> {
         #[cfg(target_os = "linux")]
         let mut host_semaphore_submitted = false;
         #[cfg(target_os = "linux")]
+        let mut host_submitted = false;
+        #[cfg(target_os = "linux")]
         let mut host_sync_export: Option<crate::present::dmabuf::SyncFdExport> = None;
         #[cfg(target_os = "linux")]
         {
@@ -1325,7 +1363,7 @@ impl<S: WgpuScene> Worker<S> {
                     crate::present::dmabuf::create_export_semaphore(&generation.cx.device)
             {
                 let semaphore_id = reaper.hold(semaphore);
-                let (accepted, submitted) = {
+                let accepted = {
                     let _guard = generation
                         .cx
                         .submit_lock
@@ -1336,35 +1374,38 @@ impl<S: WgpuScene> Worker<S> {
                         &generation.cx.queue,
                         semaphore,
                     );
-                    let mut submitted = false;
                     if accepted && let Some(commands) = commands.take() {
-                        generation.cx.queue.submit(commands);
-                        submitted = scopes.pop_ok();
-                        if submitted {
+                        let index = generation.cx.queue.submit(commands);
+                        host_submitted = submission_accepted(&generation.cx.device, index, scopes);
+                        if host_submitted {
                             host_pending_semaphore =
                                 Some((reaper.clone(), semaphore_id, semaphore));
-                        } else if !self.domain.device_lost_since(generation.cx.generation) {
+                        } else {
                             // Flush the queued signal semaphore with an empty
                             // submit so Vulkan legitimately signals it; the
                             // completion callback releases it. No sync fd is
                             // exported from a rejected frame.
                             let flush_scopes = SubmitScopes::push(&generation.cx.device);
-                            generation.cx.queue.submit(Vec::new());
-                            if flush_scopes.pop_ok() {
-                                host_pending_semaphore =
-                                    Some((reaper.clone(), semaphore_id, semaphore));
+                            let flush_index = generation.cx.queue.submit(Vec::new());
+                            if submission_accepted(&generation.cx.device, flush_index, flush_scopes)
+                            {
+                                let release_reaper = reaper.clone();
+                                generation.cx.queue.on_submitted_work_done(move || {
+                                    release_reaper.release(semaphore_id);
+                                });
                             }
+                            // A lost or still-failing device keeps the
+                            // semaphore in `reaper` until
+                            // `DeviceGeneration::drop`.
                         }
-                        // A lost or still-failing device keeps the semaphore
-                        // in `reaper` until `DeviceGeneration::drop`.
                     } else {
                         let _ = scopes.pop_ok();
                     }
-                    (accepted, submitted)
+                    accepted
                 };
                 if !accepted {
                     reaper.release(semaphore_id);
-                } else if submitted {
+                } else if host_submitted {
                     host_semaphore_submitted = true;
                 }
             }
@@ -1374,9 +1415,10 @@ impl<S: WgpuScene> Worker<S> {
                     .submit_lock
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                let _ = submit_checked(&generation.cx.device, &generation.cx.queue, commands);
+                host_submitted =
+                    submit_checked(&generation.cx.device, &generation.cx.queue, commands);
             }
-            if host_image.is_some() {
+            if host_submitted && host_image.is_some() {
                 frame.released.store(true, Ordering::Release);
             }
             if host_semaphore_submitted && let Some((_, _, semaphore)) = &host_pending_semaphore {

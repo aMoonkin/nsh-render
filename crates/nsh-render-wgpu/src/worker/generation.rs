@@ -164,7 +164,11 @@ impl Drop for DeviceGeneration {
             // waits safely and fires on_submitted_work_done callbacks that
             // release their semaphores; anything still held (for example
             // after device loss) is destroyed below.
-            let _ = self.cx.device.poll(wgpu::PollType::wait_indefinitely());
+            // wgpu 29 panics inside `poll` on `VK_ERROR_DEVICE_LOST`
+            // (`handle_error_fatal`); a drop must never unwind from here.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = self.cx.device.poll(wgpu::PollType::wait_indefinitely());
+            }));
             reaper.destroy_all();
         }
     }

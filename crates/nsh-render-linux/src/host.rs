@@ -21,8 +21,8 @@ use nsh_render_component::{
     forward_event, gated_frame_sink,
 };
 use nsh_render_core::{
-    AttachedView, FrameClock, FrameDelivery, FrameOutlet, PhysicalSize, PresentMode, RenderEvent,
-    RenderUpdate, Renderer, Targets, ViewBinding,
+    AttachedView, FrameClock, FrameDelivery, FrameKinds, FrameOutlet, MIN_TARGET_SLOTS,
+    PhysicalSize, PresentMode, RenderEvent, RenderUpdate, Renderer, Targets, ViewBinding,
     protocol::{CaptureCommand, commands},
 };
 use serde_json::Value as JsonValue;
@@ -219,20 +219,31 @@ impl<S: Renderer> Shared<S> {
 struct MainThreadWake {
     id: u64,
     alive: Arc<AtomicBool>,
+    pending: Arc<AtomicBool>,
 }
 
 impl MainThreadWake {
     fn new(id: u64, alive: Arc<AtomicBool>) -> Self {
-        Self { id, alive }
+        Self {
+            id,
+            alive,
+            pending: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// Schedules the host to re-check visibility and re-arm the frame clock.
+    /// At most one idle callback is queued at a time.
     fn wake(&self) {
         if !self.alive.load(Ordering::Acquire) {
             return;
         }
+        if self.pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let id = self.id;
+        let pending = self.pending.clone();
         let _ = glib::idle_add_once(move || {
+            pending.store(false, Ordering::Release);
             let host = HOSTS.with(|hosts| hosts.borrow().get(&id).and_then(Weak::upgrade));
             if let Some(host) = host {
                 host.wake();
@@ -274,17 +285,26 @@ impl<S: Renderer> LinuxHost<S> {
     ) -> Self {
         let widget = RenderWidget::new();
         let capabilities = source.capabilities();
+        let hint = source.target_hint();
         let alive = Arc::new(AtomicBool::new(true));
         let event_sink = forward_event(emit);
         let reporter = source.reports_frame_stats();
+        let uses_target_pool = capabilities.preferred == PresentMode::Readback && !reporter;
+        // A CPU source's pixels are presented in the alpha its host-owned
+        // pool grants; other frames follow the source declaration.
+        let alpha = if uses_target_pool {
+            hint.alpha
+        } else {
+            capabilities.alpha
+        };
         let core = Rc::new(RefCell::new(PresenterCore::new(
             widget.clone(),
             event_sink.clone(),
             !reporter,
-            capabilities.alpha,
+            alpha,
             CaptureRequest::from_env(),
         )));
-        let presenter = MainThreadPresenter::new(&core);
+        let presenter = MainThreadPresenter::new(&core, alive.clone());
         let presenter_id = presenter.id();
         let mailbox = Mailbox::new(
             move |delivery: FrameDelivery| presenter.present(delivery),
@@ -297,19 +317,19 @@ impl<S: Renderer> LinuxHost<S> {
             let mailbox = mailbox.clone();
             move |delivery: FrameDelivery| mailbox.post(delivery)
         });
-        let outlet = FrameOutlet::with_credits(frame_sink, source.outlet_credits());
+        let source_credits = source.outlet_credits();
+        let credits = if capabilities.kinds.contains(FrameKinds::DMA_BUF) {
+            source_credits.max(MIN_TARGET_SLOTS)
+        } else {
+            source_credits
+        };
+        let outlet = FrameOutlet::with_credits(frame_sink, credits);
         // A CPU source (its portable readback declaration and no worker
         // statistics of its own) renders straight into the host's CPU-pixel
         // slots; the wgpu worker keeps its own readback pool until a GPU
         // target backing (DMA-BUF) exists.
-        let targets = (capabilities.preferred == PresentMode::Readback && !reporter).then(|| {
-            LinuxTargetPool::new(
-                source.target_hint(),
-                capabilities,
-                outlet.clone(),
-                alive.clone(),
-            )
-        });
+        let targets =
+            uses_target_pool.then(|| LinuxTargetPool::new(hint, outlet.clone(), alive.clone()));
         let binding_targets: Option<Arc<dyn Targets>> = targets
             .clone()
             .map(|pool| Arc::new(pool) as Arc<dyn Targets>);
@@ -424,21 +444,28 @@ impl<S: Renderer> Drop for LinuxHost<S> {
         // their credits/slots with them.
         self.mailbox.shutdown();
         let shared = self.shared.clone();
-        let mut state = shared.borrow_mut();
-        if let Some(id) = state.wake_listener.take() {
-            state.source.remove_wake_listener(id);
-        }
-        if let Some(tick) = state.tick.take() {
-            tick.remove();
-        }
-        unregister_host(state.wake_id);
-        presenter::unregister(state.presenter_id);
-        state.input.shutdown();
-        state.core.borrow_mut().clear();
-        if let Some(targets) = &state.targets {
-            targets.shutdown();
-        }
-        state.attached.view.shutdown();
+        let previous_texture = {
+            let mut state = shared.borrow_mut();
+            if let Some(id) = state.wake_listener.take() {
+                state.source.remove_wake_listener(id);
+            }
+            if let Some(tick) = state.tick.take() {
+                tick.remove();
+            }
+            unregister_host(state.wake_id);
+            presenter::unregister(state.presenter_id);
+            state.input.shutdown();
+            let previous = state.core.borrow_mut().clear();
+            if let Some(targets) = &state.targets {
+                targets.shutdown();
+            }
+            state.attached.view.shutdown();
+            previous
+        };
+        // Drop the replaced texture only after the host and presenter
+        // borrows are released; its finalizer may run the last delivery's
+        // release hook.
+        drop(previous_texture);
     }
 }
 

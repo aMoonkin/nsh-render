@@ -13,14 +13,23 @@ use std::sync::{
 use nsh_platform_linux::gtk4::{gdk, glib, prelude::*};
 use nsh_render_component::CaptureRequest;
 use nsh_render_core::{
-    AlphaMode, DmaBufFrame, EventSink, Frame, FrameDelivery, PhysicalSize, PresentMode,
-    RenderError, RenderEvent, RenderStats, SourceView,
+    AlphaMode, EventSink, Frame, FrameDelivery, PhysicalSize, PresentMode, RenderError,
+    RenderEvent, RenderStats, SourceView,
     protocol::{CaptureCommand, capture_ready_json, events},
 };
 
 use crate::capabilities;
 use crate::capture;
 use crate::widget::RenderWidget;
+
+/// Where one presented frame's capture pixels come from: the delivery's
+/// frame (readback) or the alpha mode of a DMA-BUF whose delivery moved into
+/// its texture's release callback.
+#[derive(Clone, Copy)]
+enum CaptureSource<'a> {
+    Frame(&'a Frame),
+    DmaBuf(AlphaMode),
+}
 
 /// The main-thread presentation state owned by one host.
 pub(crate) struct PresenterCore {
@@ -82,14 +91,15 @@ impl PresenterCore {
         self.render_scale = scale;
     }
 
-    pub(crate) fn clear(&mut self) {
-        self.widget.clear_texture();
+    pub(crate) fn clear(&mut self) -> Option<gdk::Texture> {
         self.captures.clear();
+        self.widget.clear_texture()
     }
 
-    /// Presents one delivered frame on the GTK main thread and drops the
-    /// delivery when done, releasing its credit or slot.
-    pub(crate) fn present(&mut self, mut delivery: FrameDelivery) {
+    /// Presents one delivered frame on the GTK main thread and returns any
+    /// replaced texture so the caller drops it outside its `RefCell` borrow
+    /// (a GTK texture finalizer may run the frame's release hook).
+    pub(crate) fn present(&mut self, delivery: FrameDelivery) -> Option<gdk::Texture> {
         let serial = delivery.serial();
         let generation = delivery.generation();
         let frame_size = delivery.frame.size();
@@ -103,73 +113,91 @@ impl PresenterCore {
             )
         });
         let mut presented = false;
-        let mut deferred: Option<Arc<Mutex<Option<FrameDelivery>>>> = None;
-        match &mut delivery.frame {
-            Frame::Readback(readback) => {
-                let expected = (readback.size.width as usize)
-                    .checked_mul(readback.size.height as usize)
-                    .and_then(|texels| texels.checked_mul(4));
-                let capture_needed = self
-                    .capture_env
-                    .as_ref()
-                    .is_some_and(|capture| capture.wants(serial))
-                    || !self.captures.is_empty();
-                if expected == Some(readback.pixels.len()) {
-                    let owned = if capture_needed {
-                        None
-                    } else {
-                        Some(std::mem::take(&mut readback.pixels))
-                    };
-                    match self.memory_texture(readback.size, readback.pixels.as_slice(), owned) {
-                        Some(texture) => {
-                            self.widget.set_texture(texture);
-                            delivery.confirm_presented();
-                            presented = true;
-                        }
-                        None => {
-                            log::warn!(
-                                "nsh-render-linux: frame {serial} is not a valid {}x{} RGBA8 \
-                                 image",
-                                frame_size.width,
-                                frame_size.height
-                            );
-                            self.present_skipped += 1;
-                        }
-                    }
-                } else {
-                    log::warn!(
-                        "nsh-render-linux: frame {serial} is not a valid {}x{} RGBA8 image",
-                        frame_size.width,
-                        frame_size.height
+        let mut previous = None;
+        let mut capture_source = None;
+        let mut delivery = Some(delivery);
+        let is_dmabuf = matches!(delivery.as_ref(), Some(delivery) if matches!(delivery.frame, Frame::DmaBuf(_)));
+        if is_dmabuf {
+            let delivery = delivery.take().expect("the DMA-BUF delivery");
+            match capabilities::renderer_dmabuf_support(&self.widget) {
+                capabilities::RendererSupport::Unrealized => {
+                    log::debug!(
+                        "nsh-render-linux: frame {serial} arrived before the widget is \
+                         realized; skipping"
                     );
                     self.present_skipped += 1;
+                    drop(delivery);
+                }
+                capabilities::RendererSupport::Unsupported => {
+                    let error = RenderError::unavailable(
+                        "the active GTK renderer cannot composite DMA-BUF textures",
+                    );
+                    drop(delivery);
+                    self.reject_dmabuf(serial, error);
+                }
+                capabilities::RendererSupport::Supported => {
+                    let alpha = match &delivery.frame {
+                        Frame::DmaBuf(frame) => frame.alpha(),
+                        _ => unreachable!("the delivery was matched as a DMA-BUF frame"),
+                    };
+                    match self.dmabuf_texture(delivery) {
+                        Ok(texture) => {
+                            previous = self.widget.set_texture(texture);
+                            presented = true;
+                            capture_source = Some(CaptureSource::DmaBuf(alpha));
+                        }
+                        Err(error) => self.reject_dmabuf(serial, error),
+                    }
                 }
             }
-            Frame::DmaBuf(dmabuf) => {
-                let slot: Arc<Mutex<Option<FrameDelivery>>> = Arc::new(Mutex::new(None));
-                match self.dmabuf_texture(dmabuf, slot.clone()) {
-                    Ok(texture) => {
-                        self.widget.set_texture(texture);
-                        delivery.confirm_presented();
-                        presented = true;
-                        deferred = Some(slot);
-                    }
-                    Err(error) => {
-                        log::warn!("nsh-render-linux: cannot present frame {serial}: {error}");
-                        self.present_skipped += 1;
-                        if !self.dmabuf_rejected {
-                            self.dmabuf_rejected = true;
-                            (self.events)(RenderEvent::Error(error));
-                            if let Some(view) = &self.source_view {
-                                view.dmabuf_unsupported();
+        } else {
+            let delivery = delivery.as_mut().expect("a non-DMA-BUF delivery");
+            match &mut delivery.frame {
+                Frame::Readback(readback) => {
+                    let expected = (readback.size.width as usize)
+                        .checked_mul(readback.size.height as usize)
+                        .and_then(|texels| texels.checked_mul(4));
+                    let capture_needed = self
+                        .capture_env
+                        .as_ref()
+                        .is_some_and(|capture| capture.wants(serial))
+                        || !self.captures.is_empty();
+                    if expected == Some(readback.pixels.len()) {
+                        let owned = if capture_needed {
+                            None
+                        } else {
+                            Some(std::mem::take(&mut readback.pixels))
+                        };
+                        match self.memory_texture(readback.size, readback.pixels.as_slice(), owned)
+                        {
+                            Some(texture) => {
+                                previous = self.widget.set_texture(texture);
+                                delivery.confirm_presented();
+                                presented = true;
+                            }
+                            None => {
+                                log::warn!(
+                                    "nsh-render-linux: frame {serial} is not a valid {}x{} \
+                                     RGBA8 image",
+                                    frame_size.width,
+                                    frame_size.height
+                                );
+                                self.present_skipped += 1;
                             }
                         }
+                    } else {
+                        log::warn!(
+                            "nsh-render-linux: frame {serial} is not a valid {}x{} RGBA8 image",
+                            frame_size.width,
+                            frame_size.height
+                        );
+                        self.present_skipped += 1;
                     }
                 }
-            }
-            _ => {
-                log::warn!("nsh-render-linux: unsupported frame variant");
-                self.present_skipped += 1;
+                _ => {
+                    log::warn!("nsh-render-linux: unsupported frame variant");
+                    self.present_skipped += 1;
+                }
             }
         }
         if presented {
@@ -177,10 +205,28 @@ impl PresenterCore {
                 stats.present_skipped = self.present_skipped;
                 (self.events)(RenderEvent::Stats(stats));
             }
-            self.answer_captures(&delivery.frame, serial);
+            let source = capture_source.unwrap_or_else(|| {
+                CaptureSource::Frame(
+                    &delivery
+                        .as_ref()
+                        .expect("a non-DMA-BUF delivery stays present")
+                        .frame,
+                )
+            });
+            self.answer_captures(source, serial);
         }
-        if let Some(slot) = deferred {
-            *slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(delivery);
+        previous
+    }
+
+    fn reject_dmabuf(&mut self, serial: u64, error: RenderError) {
+        log::warn!("nsh-render-linux: cannot present frame {serial}: {error}");
+        self.present_skipped += 1;
+        if !self.dmabuf_rejected {
+            self.dmabuf_rejected = true;
+            (self.events)(RenderEvent::Error(error));
+            if let Some(view) = &self.source_view {
+                view.dmabuf_unsupported();
+            }
         }
     }
 
@@ -218,96 +264,89 @@ impl PresenterCore {
 
     /// Imports one DMA-BUF frame into a `GdkDmabufTexture`.
     ///
-    /// The duplicated descriptors and the delivery's release hold are kept
-    /// alive in the texture's release callback until GTK finalizes the
-    /// texture, so neither the FDs nor the DMA-BUF slot can be recycled while
-    /// GSK still reads them.
-    fn dmabuf_texture(
-        &self,
-        frame: &DmaBufFrame,
-        deferred: Arc<Mutex<Option<FrameDelivery>>>,
-    ) -> Result<gdk::Texture, RenderError> {
-        let mut fourcc = capabilities::fourcc_for_format(frame.format()).ok_or_else(|| {
-            RenderError::unavailable(format!(
-                "DMA-BUF presentation does not support {:?} frames",
-                frame.format()
-            ))
-        })?;
-        if !capabilities::renderer_supports_dmabuf(&self.widget) {
-            return Err(RenderError::unavailable(
-                "the active GTK renderer cannot composite DMA-BUF textures",
-            ));
-        }
+    /// The delivery itself is kept alive in the texture's release callback
+    /// until GTK finalizes the texture, so its plane descriptors stay open
+    /// while GSK reads them, the worker's slot hold lasts until the layer is
+    /// done, and no duplicate descriptors are retained.
+    fn dmabuf_texture(&self, delivery: FrameDelivery) -> Result<gdk::Texture, RenderError> {
         let display = self.widget.display();
-        if frame.alpha() == AlphaMode::Opaque
-            && let Some(opaque) = capabilities::opaque_fourcc_for_format(frame.format())
-            && capabilities::dmabuf_format_supported(&display, opaque, frame.modifier())
-        {
-            fourcc = opaque;
-        }
-        if !capabilities::dmabuf_format_supported(&display, fourcc, frame.modifier()) {
-            return Err(RenderError::unavailable(format!(
-                "the display does not support DMA-BUF format {fourcc:#010x} with modifier {:#x}",
-                frame.modifier()
-            )));
-        }
-        let planes = frame.planes();
-        let mut keepalive = Vec::with_capacity(planes.len());
-        for plane in planes {
-            let fd = plane.fd().try_clone().map_err(|error| {
-                RenderError::invalid(format!("cannot duplicate DMA-BUF fd: {error}"))
+        let builder = {
+            let Frame::DmaBuf(frame) = &delivery.frame else {
+                return Err(RenderError::invalid(
+                    "dmabuf_texture requires a DMA-BUF frame",
+                ));
+            };
+            let mut fourcc = capabilities::fourcc_for_format(frame.format()).ok_or_else(|| {
+                RenderError::unavailable(format!(
+                    "DMA-BUF presentation does not support {:?} frames",
+                    frame.format()
+                ))
             })?;
-            keepalive.push(fd);
-        }
-        let mut builder = gdk::DmabufTextureBuilder::new()
-            .set_display(&display)
-            .set_width(frame.size().width)
-            .set_height(frame.size().height)
-            .set_fourcc(fourcc)
-            .set_modifier(frame.modifier())
-            .set_n_planes(planes.len() as u32)
-            .set_premultiplied(frame.alpha() == AlphaMode::Premultiplied);
-        for (index, (plane, fd)) in planes.iter().zip(&keepalive).enumerate() {
-            let plane_index = index as u32;
-            builder = builder
-                .set_offset(plane_index, plane.offset())
-                .set_stride(plane_index, plane.stride());
-            // SAFETY: the duplicated descriptor lives in `keepalive`, which
-            // is moved into the texture's release callback below (and
-            // explicitly cleared on build failure), so it stays valid for
-            // the texture's lifetime.
-            builder = unsafe { builder.set_fd(plane_index, fd.as_raw_fd()) };
-        }
-        let descriptors = Arc::new(Mutex::new(Some(keepalive)));
-        let release_descriptors = descriptors.clone();
-        // SAFETY: the builder only borrows the descriptors until the texture
-        // is finalized; the release callback drops them (and the deferred
-        // delivery whose slot hold keeps the DMA-BUF out of the worker's
-        // reuse) only after GTK is done with the texture. A failed build
-        // does not invoke the callback, so the descriptors are explicitly
-        // cleared in the error arm below.
+            if frame.alpha() == AlphaMode::Opaque
+                && let Some(opaque) = capabilities::opaque_fourcc_for_format(frame.format())
+                && capabilities::dmabuf_format_supported(&display, opaque, frame.modifier())
+            {
+                fourcc = opaque;
+            }
+            if !capabilities::dmabuf_format_supported(&display, fourcc, frame.modifier()) {
+                return Err(RenderError::unavailable(format!(
+                    "the display does not support DMA-BUF format {fourcc:#010x} with modifier \
+                     {:#x}",
+                    frame.modifier()
+                )));
+            }
+            let planes = frame.planes();
+            let mut builder = gdk::DmabufTextureBuilder::new()
+                .set_display(&display)
+                .set_width(frame.size().width)
+                .set_height(frame.size().height)
+                .set_fourcc(fourcc)
+                .set_modifier(frame.modifier())
+                .set_n_planes(planes.len() as u32)
+                .set_premultiplied(frame.alpha() == AlphaMode::Premultiplied);
+            for (index, plane) in planes.iter().enumerate() {
+                let plane_index = index as u32;
+                builder = builder
+                    .set_offset(plane_index, plane.offset())
+                    .set_stride(plane_index, plane.stride());
+                // SAFETY: the delivery owns the plane descriptor and is moved
+                // into the texture's release callback below, keeping it open
+                // until GTK is done with the texture.
+                builder = unsafe { builder.set_fd(plane_index, plane.fd().as_raw_fd()) };
+            }
+            builder
+        };
+        let held = Arc::new(Mutex::new(Some(delivery)));
+        let release_held = held.clone();
+        // SAFETY: the builder references the descriptors owned by the
+        // delivery held in `release_held`; GTK notifies the release callback
+        // when it no longer uses them.
         let built = unsafe {
             builder.build_with_release_func(move || {
-                let descriptors = release_descriptors
+                let delivery = release_held
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .take();
-                drop(descriptors);
-                let deferred = deferred
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .take();
-                drop(deferred);
+                drop(delivery);
             })
         };
         match built {
-            Ok(texture) => Ok(texture.upcast()),
+            Ok(texture) => {
+                if let Some(delivery) = held
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_mut()
+                {
+                    delivery.confirm_presented();
+                }
+                Ok(texture)
+            }
             Err(error) => {
-                let descriptors = descriptors
+                let delivery = held
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .take();
-                drop(descriptors);
+                drop(delivery);
                 Err(RenderError::unavailable(format!(
                     "GTK could not import the DMA-BUF frame: {error}"
                 )))
@@ -315,24 +354,29 @@ impl PresenterCore {
         }
     }
 
-    fn capture_now(&self, frame: &Frame) -> Result<capture::CapturedPng, RenderError> {
-        match frame {
-            Frame::Readback(_) => capture::capture_frame(frame, self.alpha),
-            Frame::DmaBuf(dmabuf) => {
-                let texture = self.widget.texture().ok_or_else(|| {
-                    RenderError::invalid("capture: the viewport has no presented texture")
-                })?;
-                capture::capture_texture(&texture, dmabuf.alpha())
-            }
-            _ => Err(RenderError::unavailable(
-                "capture: this frame has no pixels to capture",
-            )),
+    fn capture_dmabuf(&self, alpha: AlphaMode) -> Result<capture::CapturedPng, RenderError> {
+        let texture = self.widget.texture().ok_or_else(|| {
+            RenderError::invalid("capture: the viewport has no presented texture")
+        })?;
+        capture::capture_texture(&texture, alpha)
+    }
+
+    fn capture_now(&self, source: CaptureSource<'_>) -> Result<capture::CapturedPng, RenderError> {
+        match source {
+            CaptureSource::DmaBuf(alpha) => self.capture_dmabuf(alpha),
+            CaptureSource::Frame(frame) => match frame {
+                Frame::Readback(_) => capture::capture_frame(frame, self.alpha),
+                Frame::DmaBuf(dmabuf) => self.capture_dmabuf(dmabuf.alpha()),
+                _ => Err(RenderError::unavailable(
+                    "capture: this frame has no pixels to capture",
+                )),
+            },
         }
     }
 
-    fn answer_captures(&mut self, frame: &Frame, serial: u64) {
+    fn answer_captures(&mut self, source: CaptureSource<'_>, serial: u64) {
         if let Some(capture_env) = self.capture_env.take_if(|capture| capture.wants(serial)) {
-            match self.capture_now(frame) {
+            match self.capture_now(source) {
                 Ok(captured) => match std::fs::write(capture_env.path(), &captured.png) {
                     Ok(()) => log::info!(
                         "nsh-render-linux: wrote the frame capture to {}",
@@ -347,7 +391,7 @@ impl PresenterCore {
         }
         let commands: Vec<CaptureCommand> = std::mem::take(&mut self.captures);
         for command in commands {
-            match self.capture_now(frame) {
+            match self.capture_now(source) {
                 Ok(captured) => {
                     let (path, png) = match &command.path {
                         Some(path) => match std::fs::write(path, &captured.png) {
@@ -382,8 +426,9 @@ impl Drop for PresenterCore {
     fn drop(&mut self) {
         // Clearing the texture here makes the teardown explicit even when
         // another owner still holds a widget clone; the texture's release
-        // callback later releases its descriptors and deferred delivery.
-        self.widget.clear_texture();
+        // callback later releases its descriptors and held delivery.
+        let previous = self.widget.clear_texture();
+        drop(previous);
     }
 }
 
@@ -448,16 +493,13 @@ pub(crate) struct MainThreadPresenter {
 
 impl MainThreadPresenter {
     /// Builds a presenter handle registered under a fresh id for `core`,
-    /// which the host keeps alive as long as it keeps `alive` set.
-    pub(crate) fn new(core: &Rc<RefCell<PresenterCore>>) -> Self {
+    /// which the host keeps alive while `alive` is set.
+    pub(crate) fn new(core: &Rc<RefCell<PresenterCore>>, alive: Arc<AtomicBool>) -> Self {
         let id = NEXT_PRESENTER_ID.fetch_add(1, Ordering::Relaxed);
         PRESENTERS.with(|presenters| {
             presenters.borrow_mut().insert(id, Rc::downgrade(core));
         });
-        Self {
-            id,
-            alive: Arc::new(AtomicBool::new(true)),
-        }
+        Self { id, alive }
     }
 
     /// The registry key removed when the host tears down.
@@ -474,7 +516,8 @@ impl MainThreadPresenter {
         let core =
             PRESENTERS.with(|presenters| presenters.borrow().get(&self.id).and_then(Weak::upgrade));
         if let Some(core) = core {
-            core.borrow_mut().present(delivery);
+            let previous = core.borrow_mut().present(delivery);
+            drop(previous);
         }
     }
 }
@@ -655,7 +698,8 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .take()
                 .expect("the outlet delivered a frame");
-            core.borrow_mut().present(queued);
+            let previous = core.borrow_mut().present(queued);
+            drop(previous);
             assert!(widget.has_texture(), "presenting sets the widget texture");
             let events = events.lock().unwrap_or_else(|e| e.into_inner());
             let (_, stats) = events
@@ -691,6 +735,34 @@ mod tests {
     fn a_rejected_dma_buf_frame_keeps_the_previous_texture_and_reports_an_error() {
         crate::test_support::run(|| {
             let widget = RenderWidget::new();
+            let window = gtk::Window::new();
+            window.set_default_size(2, 2);
+            window.set_child(Some(&widget));
+            window.present();
+            let context = glib::MainContext::default();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let _ = context.iteration(false);
+                if widget.is_mapped()
+                    && widget
+                        .native()
+                        .and_then(|native| native.renderer())
+                        .is_some()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if !widget.is_mapped()
+                || widget
+                    .native()
+                    .and_then(|native| native.renderer())
+                    .is_none()
+            {
+                eprintln!("skipping rejected DMA-BUF test: no realized GTK renderer");
+                window.close();
+                return;
+            }
             let events = Arc::new(Mutex::new(Vec::new()));
             let event_sink = forward_event({
                 let events = events.clone();
@@ -733,7 +805,8 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .take()
                 .expect("a readback delivery");
-            core.borrow_mut().present(queued);
+            let previous = core.borrow_mut().present(queued);
+            drop(previous);
             assert!(widget.has_texture());
 
             let before = events.lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -742,7 +815,7 @@ mod tests {
                 FrameFormat::Rgba8,
                 ColorSpace::Srgb,
                 AlphaMode::Opaque,
-                0,
+                u64::MAX,
                 vec![DmaBufPlane::new(test_fd(), 0, 8)],
             )
             .expect("a valid DMA-BUF frame");
@@ -752,7 +825,8 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .take()
                 .expect("a DMA-BUF delivery");
-            core.borrow_mut().present(queued);
+            let previous = core.borrow_mut().present(queued);
+            drop(previous);
 
             let guard = events.lock().unwrap_or_else(|e| e.into_inner());
             let new_events = &guard[before..];
@@ -786,7 +860,8 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .take()
                 .expect("a readback delivery");
-            core.borrow_mut().present(queued);
+            let previous = core.borrow_mut().present(queued);
+            drop(previous);
             let events = events.lock().unwrap_or_else(|e| e.into_inner());
             let (_, stats) = events
                 .iter()
@@ -795,6 +870,7 @@ mod tests {
                 .expect("frameStats was emitted for the presented frame");
             assert_eq!(stats["presentMode"], "readback");
             assert_eq!(stats["presentSkipped"], 1);
+            window.close();
         });
     }
 
@@ -853,8 +929,10 @@ mod tests {
                 return;
             }
             let fourcc = capabilities::fourcc_for_format(FrameFormat::Rgba8).expect("RGBA8 fourcc");
-            if !capabilities::renderer_supports_dmabuf(&widget)
-                || !capabilities::dmabuf_format_supported(&widget.display(), fourcc, 0)
+            if !matches!(
+                capabilities::renderer_dmabuf_support(&widget),
+                capabilities::RendererSupport::Supported
+            ) || !capabilities::dmabuf_format_supported(&widget.display(), fourcc, 0)
             {
                 eprintln!(
                     "skipping GTK DMA-BUF import test: the active renderer/display cannot \
@@ -916,7 +994,8 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .take()
                 .expect("a DMA-BUF delivery");
-            core.borrow_mut().present(queued);
+            let previous = core.borrow_mut().present(queued);
+            drop(previous);
 
             let events = events.lock().unwrap_or_else(|e| e.into_inner());
             assert!(

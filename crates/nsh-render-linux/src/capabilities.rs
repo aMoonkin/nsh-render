@@ -42,17 +42,30 @@ pub(crate) fn opaque_fourcc_for_format(format: FrameFormat) -> Option<u32> {
 
 /// Whether GTK's active GSK renderer can composite a DMA-BUF texture.
 ///
-/// A widget that is not realized yet (no native, or no renderer) answers
-/// `false`: the host only presents after the widget is mapped.
-pub(crate) fn renderer_supports_dmabuf(widget: &impl IsA<gtk::Widget>) -> bool {
+/// A widget that is not realized yet (no native, or no renderer) is
+/// [`RendererSupport::Unrealized`]: the host skips the frame without
+/// declaring DMA-BUF unsupported. A realized Cairo or Broadway renderer is
+/// [`RendererSupport::Unsupported`] and triggers the presenter's fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RendererSupport {
+    Supported,
+    Unrealized,
+    Unsupported,
+}
+
+pub(crate) fn renderer_dmabuf_support(widget: &impl IsA<gtk::Widget>) -> RendererSupport {
     let Some(native) = widget.native() else {
-        return false;
+        return RendererSupport::Unrealized;
     };
     let Some(renderer) = native.renderer() else {
-        return false;
+        return RendererSupport::Unrealized;
     };
     let name = renderer.type_().name();
-    name != "GskCairoRenderer" && name != "GskBroadwayRenderer"
+    if name != "GskCairoRenderer" && name != "GskBroadwayRenderer" {
+        RendererSupport::Supported
+    } else {
+        RendererSupport::Unsupported
+    }
 }
 
 /// Whether GDK reports `fourcc` with `modifier` as a DMA-BUF format the

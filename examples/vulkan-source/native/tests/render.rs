@@ -1061,7 +1061,7 @@ const DMA_BUF_SYNC_START: u64 = 0 << 2;
 const DMA_BUF_SYNC_END: u64 = 1 << 2;
 /// `DMA_BUF_IOCTL_SYNC` (`_IOW('b', 0, struct dma_buf_sync)`).
 #[cfg(target_os = "linux")]
-const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
+const DMA_BUF_IOCTL_SYNC: libc::Ioctl = 0x4008_6200 as libc::Ioctl;
 
 #[cfg(target_os = "linux")]
 #[repr(C)]
@@ -1104,53 +1104,64 @@ fn a_dmabuf_frame_is_exported_linear_and_holds_the_triangle() {
         }
     };
     assert_eq!(renderer.size(), size);
-    let handoff = renderer
-        .render_dmabuf(std::f32::consts::FRAC_PI_6)
-        .expect("one DMA-BUF frame")
-        .expect("a free DMA-BUF slot");
-    let (frame, release, presented) = handoff.into_hooks();
-    let nsh_render::Frame::DmaBuf(dmabuf) = &frame else {
-        panic!("the handoff carries a DMA-BUF frame");
-    };
-    assert_eq!(dmabuf.modifier(), 0, "the exported plane is DRM linear");
-    assert_eq!(dmabuf.format(), nsh_render::FrameFormat::Rgba8);
+    let frame_count = nsh_render::TARGET_SLOTS + 1;
+    let mut checked_wrapped = false;
+    for index in 0..frame_count {
+        let handoff = renderer
+            .render_dmabuf(std::f32::consts::FRAC_PI_6 + index as f32 * 0.2)
+            .expect("a DMA-BUF frame")
+            .expect("a free DMA-BUF slot");
+        let (frame, release, presented) = handoff.into_hooks();
+        let nsh_render::Frame::DmaBuf(dmabuf) = &frame else {
+            panic!("the handoff carries a DMA-BUF frame");
+        };
+        assert_eq!(dmabuf.modifier(), 0, "the exported plane is DRM linear");
+        assert_eq!(dmabuf.format(), nsh_render::FrameFormat::Rgba8);
 
-    let Some(pixels) = dmabuf_pixels(&frame) else {
-        println!("skipped: exported DMA-BUF memory is not CPU-mappable");
-        return;
-    };
-    assert_eq!(pixels.len(), 96 * 64 * 4, "tightly packed RGBA8");
-    let background: [u8; 4] = pixels[..4].try_into().expect("one RGBA pixel");
-    let centre = (32 * 96 + 48) * 4;
-    assert_ne!(
-        pixels[centre..centre + 4],
-        background,
-        "the triangle is drawn over the clear colour"
-    );
-    let painted = pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|pixel| **pixel != background)
-        .count();
+        let pixels = if index == frame_count - 1 {
+            checked_wrapped = true;
+            match dmabuf_pixels(&frame) {
+                Some(pixels) => Some(pixels),
+                None => {
+                    println!("skipped: exported DMA-BUF memory is not CPU-mappable");
+                    presented();
+                    release();
+                    drop(frame);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        presented();
+        release();
+        drop(frame);
+
+        if let Some(pixels) = pixels {
+            assert_eq!(pixels.len(), 96 * 64 * 4, "tightly packed RGBA8");
+            let background: [u8; 4] = pixels[..4].try_into().expect("one RGBA pixel");
+            let centre = (32 * 96 + 48) * 4;
+            assert_ne!(
+                pixels[centre..centre + 4],
+                background,
+                "the triangle is drawn over the clear colour"
+            );
+            let painted = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| **pixel != background)
+                .count();
+            assert!(
+                painted > (96 * 64) / 20,
+                "the triangle covers a visible share of the wrapped frame ({painted} px)"
+            );
+        }
+    }
     assert!(
-        painted > (96 * 64) / 20,
-        "the triangle covers a visible share of the frame ({painted} px)"
+        checked_wrapped,
+        "the wrapped-around slot was rendered and checked"
     );
-    presented();
-    release();
-    drop(frame);
-
-    // The confirmed slot is protected while another free slot serves the
-    // next frame.
-    let second = renderer
-        .render_dmabuf(std::f32::consts::FRAC_PI_3)
-        .expect("a second DMA-BUF frame")
-        .expect("a free slot after the first delivery");
-    let (frame, release, presented) = second.into_hooks();
-    presented();
-    release();
-    drop(frame);
 }
 
 #[cfg(target_os = "linux")]

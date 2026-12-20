@@ -1,12 +1,12 @@
-//! A shared GTK thread for tests that need an X11 display.
+//! A shared GTK thread for tests that need a display.
 //!
 //! GTK keeps the first thread that initializes it as its main thread, and
 //! Rust's test harness runs tests on arbitrary worker threads. Every GTK
 //! test therefore runs its work on one dedicated thread; without a display
-//! (`DISPLAY` unset, or no X11 server) the jobs return `None` and the test
-//! skips itself rather than failing headlessly. A display variable that is
-//! set but cannot initialize GTK is a test failure, never a silent skip. CI
-//! runs the suite under `xvfb-run -a`.
+//! (`DISPLAY`/`WAYLAND_DISPLAY` unset, or no server) the jobs return `None`
+//! and the test skips itself rather than failing headlessly. A display
+//! variable that is set but cannot initialize GTK is a test failure, never a
+//! silent skip. CI runs the suite under `xvfb-run -a`.
 
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
@@ -32,7 +32,7 @@ pub(crate) fn run<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> 
         thread::Builder::new()
             .name("nsh-render-linux-gtk-test".into())
             .spawn(move || {
-                gtk::gdk::set_allowed_backends("x11");
+                gtk::gdk::set_allowed_backends("x11,wayland");
                 if let Err(error) = gtk::init() {
                     let display_configured = std::env::var_os("DISPLAY")
                         .is_some_and(|display| !display.is_empty())

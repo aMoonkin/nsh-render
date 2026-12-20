@@ -38,7 +38,7 @@ impl<T: Send + 'static> Mailbox<T> {
         present: impl Fn(T) + Send + Sync + 'static,
         schedule: impl Fn(&Arc<Self>) + Send + Sync + 'static,
     ) -> Arc<Self> {
-        Arc::new_cyclic(|_| Self {
+        Arc::new(Self {
             state: Mutex::new(MailboxState {
                 pending: None,
                 scheduled: false,
@@ -73,16 +73,17 @@ impl<T: Send + 'static> Mailbox<T> {
     /// Presents the newest pending item, if one is queued. Runs on the GTK
     /// main context.
     pub(crate) fn flush(&self) {
-        let item = {
+        let (item, discarded) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.scheduled = false;
+            let pending = state.pending.take();
             if state.alive {
-                state.pending.take()
+                (pending, None)
             } else {
-                drop(state.pending.take());
-                None
+                (None, pending)
             }
         };
+        drop(discarded);
         if let Some(item) = item {
             (self.present)(item);
         }

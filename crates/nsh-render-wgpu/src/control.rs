@@ -46,7 +46,6 @@ pub(crate) struct ViewportControl {
     worker_needs_tick: AtomicBool,
     /// The host presenter rejected a DMA-BUF frame (Linux): the worker
     /// rebuilds its target pool on the CPU-readback plan for this view.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     dmabuf_unsupported: AtomicBool,
 }
 
@@ -187,12 +186,10 @@ impl ViewportControl {
 
     /// Records that the host presenter cannot import DMA-BUF frames; the
     /// worker falls back to the CPU-readback pool on its next turn.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn reject_dmabuf(&self) {
         self.dmabuf_unsupported.store(true, Ordering::Release);
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn dmabuf_unsupported(&self) -> bool {
         self.dmabuf_unsupported.load(Ordering::Acquire)
     }

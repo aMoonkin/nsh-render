@@ -261,10 +261,7 @@ fn slot(
     // allocation for it, and the offset is zero.
     if let Err(error) = unsafe { raw.device.bind_image_memory(image, memory, 0) } {
         log::debug!("nsh-render-wgpu: cannot bind DMA-BUF image memory: {error}");
-        unsafe {
-            raw.device.destroy_image(image, None);
-            raw.device.free_memory(memory, None);
-        }
+        release(raw, image, memory);
         return None;
     }
 
@@ -286,10 +283,7 @@ fn slot(
         }
         Err(error) => {
             log::debug!("nsh-render-wgpu: cannot export a DMA-BUF descriptor: {error}");
-            unsafe {
-                raw.device.destroy_image(image, None);
-                raw.device.free_memory(memory, None);
-            }
+            release(raw, image, memory);
             return None;
         }
     };
@@ -330,17 +324,29 @@ fn slot(
         view_formats: Vec::new(),
     };
     // SAFETY: `image` is a single-level, single-layer, single-sample 2D
-    // color image of `layout.wgpu`, backed by `memory`, whose dedicated
-    // allocation wgpu-hal now owns and frees with the image.
+    // color image of `layout.wgpu`, backed by `memory`. The drop callback
+    // owns both handles so they are destroyed whether wgpu adopts the
+    // texture or rejects it before adoption.
+    let cleanup_device = raw.device.clone();
+    let drop_callback: wgpu::hal::DropCallback = Box::new(move || {
+        // SAFETY: `image` and `memory` were created by this device and this
+        // callback runs once when wgpu is done with them.
+        unsafe {
+            cleanup_device.destroy_image(image, None);
+            cleanup_device.free_memory(memory, None);
+        }
+    });
     let hal_texture = unsafe {
         raw.hal.texture_from_raw(
             image,
             &hal_desc,
-            None,
-            wgpu::hal::vulkan::TextureMemory::Dedicated(memory),
+            Some(drop_callback),
+            wgpu::hal::vulkan::TextureMemory::External,
         )
     };
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let out_of_memory_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let internal_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
     // SAFETY: the descriptor matches `hal_texture` and only requests render
     // attachment usage, which the image was created for.
     let texture = unsafe {
@@ -363,7 +369,10 @@ fn slot(
         )
     };
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    if let Some(error) = pollster::block_on(scope.pop()) {
+    let internal_error = pollster::block_on(internal_scope.pop());
+    let out_of_memory_error = pollster::block_on(out_of_memory_scope.pop());
+    let validation_error = pollster::block_on(validation_scope.pop());
+    if let Some(error) = validation_error.or(out_of_memory_error).or(internal_error) {
         log::debug!("nsh-render-wgpu: wgpu rejected the DMA-BUF texture: {error}");
         return None;
     }
@@ -381,6 +390,7 @@ fn slot(
                 offset,
                 stride,
             },
+            released: false,
         },
         submitted_at: None,
         presented_at: None,
@@ -497,7 +507,9 @@ pub(crate) unsafe fn emit_acquire_barrier(
     let external = external_queue_family(hal);
     let barrier = vk::ImageMemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::empty())
-        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+        .dst_access_mask(
+            vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+        )
         .old_layout(vk::ImageLayout::GENERAL)
         .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
         .src_queue_family_index(external)
@@ -516,6 +528,45 @@ pub(crate) unsafe fn emit_acquire_barrier(
             &[],
             &[barrier],
         );
+    }
+}
+
+/// Records a DMA-BUF release (`GENERAL`) or acquire
+/// (`COLOR_ATTACHMENT_OPTIMAL`) barrier into a raw-only command encoder.
+///
+/// wgpu forbids mixing the raw HAL encoding API with the wgpu encoding API
+/// on one [`wgpu::CommandEncoder`], so callers pass an encoder that records
+/// nothing else.
+pub(crate) fn record_barrier(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    image: vk::Image,
+    release: bool,
+) {
+    // SAFETY: this only queries the device backend type; DMA-BUF slots are
+    // only built on a Vulkan device.
+    let hal = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() };
+    let Some(hal) = hal.as_deref() else {
+        return;
+    };
+    // SAFETY: `device` is a live Vulkan device and the encoder belongs to
+    // it; the HAL encoder is only used while `encoder` is exclusively
+    // borrowed, and only raw barrier calls are issued on it. The encoder is
+    // recording and the command buffer handle is passed directly to the
+    // barrier record call; `image` is the live exported texture's Vulkan
+    // image on this device's queue.
+    unsafe {
+        encoder.as_hal_mut::<wgpu::hal::api::Vulkan, _, _>(|hal_encoder| {
+            let Some(hal_encoder) = hal_encoder else {
+                return;
+            };
+            let command = hal_encoder.raw_handle();
+            if release {
+                emit_release_barrier(hal, command, image);
+            } else {
+                emit_acquire_barrier(hal, command, image);
+            }
+        });
     }
 }
 
@@ -662,7 +713,7 @@ mod tests {
         };
         assert_eq!(slots.len(), 2);
         for slot in &slots {
-            let TargetBacking::DmaBuf { export } = &slot.backing else {
+            let TargetBacking::DmaBuf { export, .. } = &slot.backing else {
                 panic!("a DMA-BUF slot carries its export");
             };
             assert_eq!(export.format, FrameFormat::Rgba8);
@@ -694,25 +745,38 @@ mod tests {
         assert!(!pool.facts().zero_copy);
     }
 
-    /// Renders a clear colour into a DMA-BUF-backed slot and reads the same
-    /// pixels back from the exported descriptor's memory, proving that the
-    /// wgpu texture and the exported plane are the same storage.
-    #[test]
-    fn a_dmabuf_slot_renders_into_its_exported_memory() {
-        let cx = test_context();
-        let size = PhysicalSize::new(64, 64);
-        let Some(slots) = slots(&cx.device, size, cx.target_format(), 1) else {
-            eprintln!("DMA-BUF export unavailable on this Vulkan device; skipping the round trip");
-            return;
-        };
-        let slot = &slots[0];
-        let TargetBacking::DmaBuf { export } = &slot.backing else {
-            panic!("a DMA-BUF slot carries its export");
-        };
+    fn slot_image(slot: &TargetSlot) -> vk::Image {
+        // SAFETY: this only queries the device backend's texture type.
+        let hal_texture =
+            unsafe { slot.texture.as_hal::<wgpu::hal::api::Vulkan>() }.expect("Vulkan texture");
+        // SAFETY: the texture is alive and only the raw handle is read.
+        unsafe { hal_texture.raw_handle() }
+    }
+
+    /// Renders one clear frame through the same three-command-buffer pattern
+    /// the worker uses: raw acquire barrier (reuse only), wgpu scene work,
+    /// raw release barrier.
+    fn render_clear_frame(
+        cx: &crate::WgpuContext,
+        slot: &TargetSlot,
+        image: vk::Image,
+        acquire: bool,
+        clear: wgpu::Color,
+    ) {
+        let mut commands = Vec::new();
+        if acquire {
+            let mut encoder = cx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("DMA-BUF acquire"),
+                });
+            record_barrier(&cx.device, &mut encoder, image, false);
+            commands.push(encoder.finish());
+        }
         let mut encoder = cx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("DMA-BUF round trip"),
+                label: Some("DMA-BUF clear"),
             });
         {
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -722,12 +786,7 @@ mod tests {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.25,
-                            g: 0.5,
-                            b: 0.75,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(clear),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -737,15 +796,34 @@ mod tests {
                 multiview_mask: None,
             });
         }
-        cx.queue.submit([encoder.finish()]);
+        encoder.transition_resources(
+            std::iter::empty(),
+            std::iter::once(wgpu::TextureTransition {
+                texture: &slot.texture,
+                selector: None,
+                state: wgpu::TextureUses::COLOR_TARGET,
+            }),
+        );
+        commands.push(encoder.finish());
+        let mut encoder = cx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("DMA-BUF release"),
+            });
+        record_barrier(&cx.device, &mut encoder, image, true);
+        commands.push(encoder.finish());
+        cx.queue.submit(commands);
         cx.device
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("the device completes the frame");
+    }
 
+    fn mapped_pixels(export: &DmaBufExport, size: PhysicalSize) -> Option<Vec<u8>> {
         let width = size.width as usize;
         let height = size.height as usize;
         let offset = export.offset as usize;
-        let length = offset + export.stride as usize * (height - 1) + width * 4;
+        let stride = export.stride as usize;
+        let length = offset + stride * (height - 1) + width * 4;
         // SAFETY: `export.fd` is live and describes the linear image whose
         // memory covers `length` bytes; the mapping is read-only and shared.
         let mapped = unsafe {
@@ -765,7 +843,7 @@ mod tests {
                 Some(libc::EINVAL | libc::EACCES | libc::ENODEV)
             ) {
                 eprintln!("skipping DMA-BUF mmap check: {error}");
-                return;
+                return None;
             }
             panic!("the exported DMA-BUF memory maps: {error}");
         }
@@ -775,30 +853,90 @@ mod tests {
         );
         // SAFETY: `mmap` returned a valid mapping of `length` bytes.
         let bytes = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), length) };
-        let expected = [64_u8, 128, 191, 255];
-        for (actual, expected) in bytes[offset..offset + 4].iter().zip(expected) {
-            assert!(
-                actual.abs_diff(expected) <= 1,
-                "first pixel {actual} differs from the clear colour {expected}"
-            );
-        }
-        let last_row = offset + export.stride as usize * (size.height as usize - 1);
-        for (actual, expected) in bytes[last_row..last_row + 4].iter().zip(expected) {
-            assert!(
-                actual.abs_diff(expected) <= 1,
-                "last-row pixel {actual} differs from the clear colour {expected}"
-            );
+        let mut pixels = vec![0_u8; width * height * 4];
+        for y in 0..height {
+            let start = offset + y * stride;
+            pixels[y * width * 4..(y + 1) * width * 4]
+                .copy_from_slice(&bytes[start..start + width * 4]);
         }
         dmabuf_sync(export.fd.as_raw_fd(), DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
         // SAFETY: unmaps the mapping created above with the same pointer and length.
         assert_eq!(unsafe { libc::munmap(mapped, length) }, 0);
+        Some(pixels)
+    }
+
+    fn assert_clear(pixels: &[u8], expected: [u8; 4]) {
+        let first = &pixels[..4];
+        let last = &pixels[pixels.len() - 4..];
+        for (actual, expected) in first.iter().zip(expected) {
+            assert!(
+                actual.abs_diff(expected) <= 1,
+                "first pixel {first:?} differs from the clear colour {expected}"
+            );
+        }
+        for (actual, expected) in last.iter().zip(expected) {
+            assert!(
+                actual.abs_diff(expected) <= 1,
+                "last-row pixel {last:?} differs from the clear colour {expected}"
+            );
+        }
+    }
+
+    /// Renders a clear colour into a DMA-BUF-backed slot through separate
+    /// acquire/release encoders, reads the pixels back from the exported
+    /// descriptor, and reuses the slot for a second frame to exercise both
+    /// external barriers.
+    #[test]
+    fn a_dmabuf_slot_renders_into_its_exported_memory() {
+        let cx = test_context();
+        let size = PhysicalSize::new(64, 64);
+        let Some(slots) = slots(&cx.device, size, cx.target_format(), 1) else {
+            eprintln!("DMA-BUF export unavailable on this Vulkan device; skipping the round trip");
+            return;
+        };
+        let slot = &slots[0];
+        let TargetBacking::DmaBuf { export, .. } = &slot.backing else {
+            panic!("a DMA-BUF slot carries its export");
+        };
+        let image = slot_image(slot);
+        render_clear_frame(
+            &cx,
+            slot,
+            image,
+            false,
+            wgpu::Color {
+                r: 0.25,
+                g: 0.5,
+                b: 0.75,
+                a: 1.0,
+            },
+        );
+        let Some(first) = mapped_pixels(export, size) else {
+            return;
+        };
+        assert_clear(&first, [64, 128, 191, 255]);
+
+        render_clear_frame(
+            &cx,
+            slot,
+            image,
+            true,
+            wgpu::Color {
+                r: 0.75,
+                g: 0.5,
+                b: 0.25,
+                a: 1.0,
+            },
+        );
+        let second = mapped_pixels(export, size).expect("the reused slot maps");
+        assert_clear(&second, [191, 128, 64, 255]);
     }
 
     const DMA_BUF_SYNC_READ: u64 = 1 << 0;
     const DMA_BUF_SYNC_START: u64 = 0 << 2;
     const DMA_BUF_SYNC_END: u64 = 1 << 2;
     /// `DMA_BUF_IOCTL_SYNC` (`_IOW('b', 0, struct dma_buf_sync)`).
-    const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
+    const DMA_BUF_IOCTL_SYNC: libc::Ioctl = 0x4008_6200 as libc::Ioctl;
 
     #[repr(C)]
     struct DmaBufSync {

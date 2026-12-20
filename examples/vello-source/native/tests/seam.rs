@@ -15,8 +15,8 @@ use nsh_render::{
 use nsh_render_component::gated_frame_sink;
 use nsh_vello_source_native::Vello;
 
-/// The frame the sink accepted: its serial, extent and (on Apple) how many
-/// bright pixels the presented surface holds.
+/// The frame the sink accepted: its serial, extent and how many bright
+/// pixels the presented frame holds (0 where the test does not count them).
 type Seen = Arc<Mutex<Option<(u64, PhysicalSize, usize)>>>;
 
 #[test]

@@ -126,7 +126,10 @@ fn render_on_wgpu() -> Option<Vec<u8>> {
         domain.tick(now, 1.0 / 60.0);
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Ok(Some(pixels))) => break pixels,
-            Ok(Ok(None)) => return None,
+            Ok(Ok(None)) => {
+                handle.shutdown();
+                return None;
+            }
             Ok(Err(error)) => panic!("the wgpu backend delivered no usable frame: {error}"),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if Instant::now() >= deadline {
@@ -256,7 +259,7 @@ const DMA_BUF_SYNC_START: u64 = 0 << 2;
 const DMA_BUF_SYNC_END: u64 = 1 << 2;
 /// `DMA_BUF_IOCTL_SYNC` (`_IOW('b', 0, struct dma_buf_sync)`).
 #[cfg(target_os = "linux")]
-const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
+const DMA_BUF_IOCTL_SYNC: libc::Ioctl = 0x4008_6200 as libc::Ioctl;
 
 #[cfg(target_os = "linux")]
 #[repr(C)]

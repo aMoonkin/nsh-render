@@ -19,6 +19,8 @@ mod imp {
         pub(crate) size: Cell<(i32, i32)>,
         pub(crate) last_scale: Cell<f64>,
         pub(crate) on_resize: RefCell<Option<ResizeCallback>>,
+        pub(crate) scale_signal:
+            RefCell<Option<(glib::WeakRef<gdk::Surface>, glib::SignalHandlerId)>>,
     }
 
     impl Default for RenderWidget {
@@ -28,6 +30,7 @@ mod imp {
                 size: Cell::new((0, 0)),
                 last_scale: Cell::new(1.0),
                 on_resize: RefCell::new(None),
+                scale_signal: RefCell::new(None),
             }
         }
     }
@@ -58,6 +61,14 @@ mod imp {
             let scale = Self::current_scale(&self.obj());
             self.notify_resize(width, height, scale);
         }
+
+        pub(crate) fn disconnect_scale_signal(&self) {
+            if let Some((surface, handler)) = self.scale_signal.borrow_mut().take()
+                && let Some(surface) = surface.upgrade()
+            {
+                surface.disconnect(handler);
+            }
+        }
     }
 
     #[glib::object_subclass]
@@ -85,16 +96,24 @@ mod imp {
         }
 
         fn realize(&self) {
+            self.disconnect_scale_signal();
             self.parent_realize();
             let obj = self.obj();
             if let Some(surface) = obj.native().and_then(|native| native.surface()) {
                 let weak = obj.downgrade();
-                surface.connect_scale_notify(move |_surface| {
+                let handler = surface.connect_scale_notify(move |_surface| {
                     if let Some(obj) = weak.upgrade() {
                         obj.imp().report_scale();
                     }
                 });
+                self.scale_signal
+                    .replace(Some((surface.downgrade(), handler)));
             }
+        }
+
+        fn unrealize(&self) {
+            self.disconnect_scale_signal();
+            self.parent_unrealize();
         }
 
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
@@ -132,16 +151,20 @@ impl RenderWidget {
         widget
     }
 
-    /// Shows `texture` on the next snapshot.
-    pub(crate) fn set_texture(&self, texture: gdk::Texture) {
-        self.imp().texture.replace(Some(texture));
+    /// Shows `texture` on the next snapshot and returns the previous
+    /// texture so the caller can drop it after releasing its own borrows.
+    pub(crate) fn set_texture(&self, texture: gdk::Texture) -> Option<gdk::Texture> {
+        let previous = self.imp().texture.replace(Some(texture));
         self.queue_draw();
+        previous
     }
 
-    /// Releases the displayed texture (teardown).
-    pub(crate) fn clear_texture(&self) {
-        self.imp().texture.replace(None);
+    /// Releases the displayed texture (teardown), returning it so the
+    /// caller can drop it after releasing its own borrows.
+    pub(crate) fn clear_texture(&self) -> Option<gdk::Texture> {
+        let previous = self.imp().texture.replace(None);
         self.queue_draw();
+        previous
     }
 
     /// The texture currently displayed, if any.

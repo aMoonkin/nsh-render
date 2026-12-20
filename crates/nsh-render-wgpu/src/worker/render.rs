@@ -37,42 +37,6 @@ fn dma_buf_image(texture: &wgpu::Texture) -> Option<ash::vk::Image> {
     Some(unsafe { hal_texture.raw_handle() })
 }
 
-/// Records a release (`GENERAL`) or acquire (`COLOR_ATTACHMENT_OPTIMAL`)
-/// barrier for an exported DMA-BUF image into the frame's encoder.
-#[cfg(target_os = "linux")]
-fn record_dma_buf_barrier(
-    device: &wgpu::Device,
-    encoder: &mut wgpu::CommandEncoder,
-    image: ash::vk::Image,
-    release: bool,
-) {
-    // SAFETY: this only queries the device backend type; DMA-BUF slots are
-    // only built on a Vulkan device.
-    let hal = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() };
-    let Some(hal) = hal.as_deref() else {
-        return;
-    };
-    // SAFETY: `device` is a live Vulkan device and the encoder belongs to
-    // it; the HAL encoder is only used while `encoder` is exclusively
-    // borrowed, and only raw barrier calls are issued on it. The encoder is
-    // recording and the command buffer handle is passed directly to the
-    // barrier record call; `image` is the live exported texture's Vulkan
-    // image on this device's queue.
-    unsafe {
-        encoder.as_hal_mut::<wgpu::hal::api::Vulkan, _, _>(|hal_encoder| {
-            let Some(hal_encoder) = hal_encoder else {
-                return;
-            };
-            let command = hal_encoder.raw_handle();
-            if release {
-                crate::present::dmabuf::emit_release_barrier(hal, command, image);
-            } else {
-                crate::present::dmabuf::emit_acquire_barrier(hal, command, image);
-            }
-        });
-    }
-}
-
 impl<S: WgpuScene> Worker<S> {
     /// Emits a stats snapshot: the counters, the last completed diagnostic
     /// second's timings and the live pool's presenter facts.
@@ -145,6 +109,15 @@ impl<S: WgpuScene> Worker<S> {
             }
             match result {
                 Ok(()) => {
+                    #[cfg(target_os = "linux")]
+                    if self.control.dmabuf_unsupported()
+                        && matches!(slot.backing, TargetBacking::DmaBuf { .. })
+                    {
+                        // The presenter rejected DMA-BUF frames; do not
+                        // deliver a completion of the pool that is about to
+                        // be rebuilt as CPU readback.
+                        continue;
+                    }
                     // An Apple surface or a Linux DMA-BUF stays held until
                     // the host's delivery drops: the presenter may hop the
                     // frame to the main queue, and the worker must not render
@@ -241,7 +214,7 @@ impl<S: WgpuScene> Worker<S> {
                             Frame::Surface(unsafe { SharedSurface::from_raw(ptr, slot.size) })
                         }
                         #[cfg(target_os = "linux")]
-                        TargetBacking::DmaBuf { export } => {
+                        TargetBacking::DmaBuf { export, .. } => {
                             let capabilities = generation.cx.capabilities();
                             match export.frame(
                                 slot.size,
@@ -487,24 +460,14 @@ impl<S: WgpuScene> Worker<S> {
         }
         if rebuild {
             let capabilities = generation.cx.capabilities();
-            let built = if self.control.dmabuf_unsupported() {
-                TargetPool::build_with_dmabuf(
-                    &generation.cx.device,
-                    size,
-                    &capabilities,
-                    self.presenter.allow_shared(),
-                    self.options.slots,
-                    false,
-                )
-            } else {
-                TargetPool::build(
-                    &generation.cx.device,
-                    size,
-                    &capabilities,
-                    self.presenter.allow_shared(),
-                    self.options.slots,
-                )
-            };
+            let built = TargetPool::build_with_dmabuf(
+                &generation.cx.device,
+                size,
+                &capabilities,
+                self.presenter.allow_shared(),
+                self.options.slots,
+                !self.control.dmabuf_unsupported(),
+            );
             match built {
                 Ok(pool) => generation.pool = PresentationPool::Owned(pool),
                 Err(error) => {
@@ -574,9 +537,7 @@ impl<S: WgpuScene> Worker<S> {
         let slot = &mut pool.slots[index];
         #[cfg(target_os = "linux")]
         let (dma_buf_image, dma_buf_reuse) = match &slot.backing {
-            TargetBacking::DmaBuf { .. } => {
-                (dma_buf_image(&slot.texture), slot.submitted_at.is_some())
-            }
+            TargetBacking::DmaBuf { released, .. } => (dma_buf_image(&slot.texture), *released),
             _ => (None, false),
         };
         // The GPU must not overwrite a texture the host still shows. The
@@ -606,6 +567,29 @@ impl<S: WgpuScene> Worker<S> {
         }
         self.serial += 1;
         let serial = self.serial;
+        // The raw Vulkan barriers cannot share a command encoder with the
+        // wgpu-encoded scene work (wgpu forbids mixing the two encoding
+        // APIs), so each is its own raw-only command buffer submitted around
+        // the frame.
+        #[cfg(target_os = "linux")]
+        let acquire_cmd = if dma_buf_reuse && let Some(image) = dma_buf_image {
+            let mut acquire =
+                generation
+                    .cx
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("nsh-render DMA-BUF acquire"),
+                    });
+            crate::present::dmabuf::record_barrier(
+                &generation.cx.device,
+                &mut acquire,
+                image,
+                false,
+            );
+            Some(acquire.finish())
+        } else {
+            None
+        };
         let mut encoder =
             generation
                 .cx
@@ -623,10 +607,6 @@ impl<S: WgpuScene> Worker<S> {
             Some(msaa) => (&msaa.view, Some(&slot.view), msaa.sample_count),
             None => (&slot.view, None, 1),
         };
-        #[cfg(target_os = "linux")]
-        if dma_buf_reuse && let Some(image) = dma_buf_image {
-            record_dma_buf_barrier(&generation.cx.device, &mut encoder, image, false);
-        }
         let encode_at = Instant::now();
         {
             // The target borrows the encoder and the generation's readback
@@ -652,10 +632,6 @@ impl<S: WgpuScene> Worker<S> {
             }
         }
         generation.profiler.end_frame(&mut encoder, index);
-        #[cfg(target_os = "linux")]
-        if let Some(image) = dma_buf_image {
-            record_dma_buf_barrier(&generation.cx.device, &mut encoder, image, true);
-        }
         // A target where readback is the only backing makes this pattern
         // irrefutable; the Apple and Windows targets add the others.
         #[allow(irrefutable_let_patterns)]
@@ -715,7 +691,40 @@ impl<S: WgpuScene> Worker<S> {
                 },
             );
         }
+        // The scene may not have touched the target (a no-op render), so
+        // state the surface's expected layout explicitly for wgpu before the
+        // raw release barrier runs on the next command buffer.
+        #[cfg(target_os = "linux")]
+        if matches!(slot.backing, TargetBacking::DmaBuf { .. }) {
+            encoder.transition_resources(
+                std::iter::empty(),
+                std::iter::once(wgpu::TextureTransition {
+                    texture: &slot.texture,
+                    selector: None,
+                    state: wgpu::TextureUses::COLOR_TARGET,
+                }),
+            );
+        }
         let finished = encoder.finish();
+        #[cfg(target_os = "linux")]
+        let release_cmd = if let Some(image) = dma_buf_image {
+            let mut release =
+                generation
+                    .cx
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("nsh-render DMA-BUF release"),
+                    });
+            crate::present::dmabuf::record_barrier(
+                &generation.cx.device,
+                &mut release,
+                image,
+                true,
+            );
+            Some(release.finish())
+        } else {
+            None
+        };
         self.pacing.encode.record(encode_at.elapsed());
         // The device can be lost (or replaced) while the scene records. Do
         // not submit into it or register maps on its buffers: the restart
@@ -729,6 +738,22 @@ impl<S: WgpuScene> Worker<S> {
                 "the device was lost while a frame was recording",
             ));
         }
+        #[cfg(target_os = "linux")]
+        {
+            let mut commands = Vec::with_capacity(3);
+            if let Some(acquire) = acquire_cmd {
+                commands.push(acquire);
+            }
+            commands.push(finished);
+            if let Some(release) = release_cmd {
+                commands.push(release);
+            }
+            generation.cx.queue.submit(commands);
+            if let TargetBacking::DmaBuf { released, .. } = &mut slot.backing {
+                *released = true;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         generation.cx.queue.submit([finished]);
         // The frame is on the queue: the readback copies it carries can be
         // mapped now (wgpu refuses to submit a command buffer that uses a

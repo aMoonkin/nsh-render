@@ -343,8 +343,11 @@ if [ "$PORTABLE" = 1 ]; then
     step "tests (portable)" cargo test -p nsh-render-core \
         -p nsh-render-runtime -p nsh-render-scene -p nsh-render-cpu \
         -p nsh-render-component -p nsh-render-linux \
-        -p nsh-dcc-demo-native -p nsh-minimal-source-native \
+        -p nsh-minimal-source-native \
         -p nsh-vello-source-native -p nsh-vulkan-source-native
+    # The demo's worker tests need a GPU adapter (Metal on macOS, Vulkan on
+    # Linux) that hosted runners do not provide; skip them here.
+    step "tests (portable, demo)" cargo test -p nsh-dcc-demo-native -- --skip worker::
 else
     step "tests" cargo test --workspace
 fi

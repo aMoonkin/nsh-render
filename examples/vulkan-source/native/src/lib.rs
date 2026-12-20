@@ -109,6 +109,11 @@ impl SourceView for VulkanView {
     fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Relaxed);
     }
+
+    #[cfg(target_os = "linux")]
+    fn dmabuf_unsupported(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
 }
 
 /// One view's render loop: when the host owns the target pool, draw into its

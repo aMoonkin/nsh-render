@@ -5,16 +5,16 @@
 //! capture-phase handler lets press, motion and touch events through to a
 //! hosted native widget. Positions are widget-relative logical points.
 //!
-//! Mouse events use `GestureClick` and `EventControllerMotion`, which keep
-//! the pointer grab while a button is held. Pen and touchscreen events are
-//! read from the GDK events through an `EventControllerLegacy` in the
-//! capture phase: a pen reports tool events with pressure and tilt axes, and
-//! a touchscreen reports one pointer per active touch sequence. Pointer ids
-//! follow the contract: the mouse is `PointerId(0)`, the pen `PointerId(1)`
-//! and touch contacts take ids from 2.
+//! Mouse, pen and touchscreen transitions are read from a
+//! `EventControllerLegacy` in the capture phase, which reports each touch
+//! contact as its own sequence and keeps pointer chords intact; an
+//! `EventControllerMotion` handles mouse hover and leave. Positions are
+//! widget-relative logical points. Pointer ids follow the contract: the
+//! mouse is `PointerId(0)`, the pen `PointerId(1)` and touch contacts take
+//! ids from 2.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use nsh_platform_linux::gtk4::{
@@ -197,13 +197,17 @@ pub(crate) struct InputState {
     captured: bool,
     /// The current input-method composition's preedit text, if any.
     marked: Option<String>,
-    /// Hardware keycodes currently held, for repeat detection and modifier
-    /// post-transition state.
-    held_keys: HashSet<u32>,
+    /// Hardware keycodes currently held, mapped to the portable key they
+    /// reported, for repeat detection and modifier post-transition state.
+    held_keys: HashMap<u32, Key>,
     /// The previous cumulative scale and angle of the active pinch/rotate
     /// gesture, for incremental deltas.
     pinch_scale: f64,
     pinch_angle: f64,
+    /// Whether the zoom and rotate sub-gestures are active; the Pinch
+    /// stream emits Begin/End only on the combined inactive/active edge.
+    zoom_active: bool,
+    rotate_active: bool,
 }
 
 impl InputState {
@@ -216,9 +220,11 @@ impl InputState {
             next_touch_pointer: FIRST_TOUCH_POINTER,
             captured: false,
             marked: None,
-            held_keys: HashSet::new(),
+            held_keys: HashMap::new(),
             pinch_scale: 1.0,
             pinch_angle: 0.0,
+            zoom_active: false,
+            rotate_active: false,
         }
     }
 
@@ -618,6 +624,19 @@ impl InputState {
         self.cancel_touches();
         self.cancel_buttons(false);
         self.cancel_buttons(true);
+        if self.zoom_active || self.rotate_active {
+            let position = self.scroll_position();
+            self.zoom_active = false;
+            self.rotate_active = false;
+            self.pinch_scale = 1.0;
+            self.pinch_angle = 0.0;
+            self.send(RenderInput::Pinch {
+                phase: GesturePhase::End,
+                position,
+                magnification: 0.0,
+                rotation: 0.0,
+            });
+        }
     }
 
     /// Where scroll events that carry no position of their own are
@@ -671,7 +690,7 @@ impl InputState {
         key: Key,
         modifiers: Modifiers,
     ) -> (KeyPhase, Modifiers) {
-        let repeated = !self.held_keys.insert(keycode);
+        let repeated = self.held_keys.insert(keycode, key).is_some();
         let phase = if repeated {
             KeyPhase::Repeat
         } else {
@@ -703,11 +722,7 @@ impl InputState {
         if !matches!(key, Key::Shift | Key::Control | Key::Alt | Key::Meta) {
             return modifiers;
         }
-        let still_held = pressed
-            || self
-                .held_keys
-                .iter()
-                .any(|code| key_from_keycode(*code) == Some(key));
+        let still_held = pressed || self.held_keys.values().any(|held| *held == key);
         match key {
             Key::Shift => modifiers.shift = still_held,
             Key::Control => modifiers.control = still_held,
@@ -718,26 +733,47 @@ impl InputState {
         modifiers
     }
 
-    /// Reports one pinch or rotate gesture sample, converting GTK's
-    /// cumulative transition deltas to incremental ratios/degrees.
-    fn gesture_begin(&mut self, position: [f32; 2]) {
+    /// Reports the start of the zoom sub-gesture, emitting the Pinch stream's
+    /// `Begin` only when neither gesture was active.
+    fn gesture_zoom_begin(&mut self, position: [f32; 2]) {
         self.pinch_scale = 1.0;
+        let was_active = self.zoom_active || self.rotate_active;
+        self.zoom_active = true;
+        if !was_active {
+            self.send(RenderInput::Pinch {
+                phase: GesturePhase::Begin,
+                position,
+                magnification: 0.0,
+                rotation: 0.0,
+            });
+        }
+    }
+
+    /// Reports the start of the rotate sub-gesture, emitting the Pinch
+    /// stream's `Begin` only when neither gesture was active.
+    fn gesture_rotate_begin(&mut self, position: [f32; 2]) {
         self.pinch_angle = 0.0;
-        self.send(RenderInput::Pinch {
-            phase: GesturePhase::Begin,
-            position,
-            magnification: 0.0,
-            rotation: 0.0,
-        });
+        let was_active = self.zoom_active || self.rotate_active;
+        self.rotate_active = true;
+        if !was_active {
+            self.send(RenderInput::Pinch {
+                phase: GesturePhase::Begin,
+                position,
+                magnification: 0.0,
+                rotation: 0.0,
+            });
+        }
     }
 
     fn gesture_scale(&mut self, position: [f32; 2], scale: f64) {
-        let magnification = if self.pinch_scale > 0.0 {
-            scale / self.pinch_scale
+        let magnification = if self.pinch_scale > 0.0 && scale.is_finite() && scale > 0.0 {
+            (scale / self.pinch_scale) - 1.0
         } else {
-            1.0
+            0.0
         };
-        self.pinch_scale = scale;
+        if scale.is_finite() && scale > 0.0 {
+            self.pinch_scale = scale;
+        }
         self.send(RenderInput::Pinch {
             phase: GesturePhase::Change,
             position,
@@ -747,7 +783,13 @@ impl InputState {
     }
 
     fn gesture_rotate(&mut self, position: [f32; 2], angle_delta: f64) {
-        let rotation = (angle_delta - self.pinch_angle).to_degrees();
+        let mut delta = (angle_delta - self.pinch_angle) % std::f64::consts::TAU;
+        if delta <= -std::f64::consts::PI {
+            delta += std::f64::consts::TAU;
+        } else if delta > std::f64::consts::PI {
+            delta -= std::f64::consts::TAU;
+        }
+        let rotation = delta.to_degrees();
         self.pinch_angle = angle_delta;
         self.send(RenderInput::Pinch {
             phase: GesturePhase::Change,
@@ -757,13 +799,34 @@ impl InputState {
         });
     }
 
-    fn gesture_end(&mut self, position: [f32; 2]) {
-        self.send(RenderInput::Pinch {
-            phase: GesturePhase::End,
-            position,
-            magnification: 0.0,
-            rotation: 0.0,
-        });
+    fn gesture_zoom_end(&mut self, position: [f32; 2]) {
+        if !self.zoom_active {
+            return;
+        }
+        self.zoom_active = false;
+        if !self.rotate_active {
+            self.send(RenderInput::Pinch {
+                phase: GesturePhase::End,
+                position,
+                magnification: 0.0,
+                rotation: 0.0,
+            });
+        }
+    }
+
+    fn gesture_rotate_end(&mut self, position: [f32; 2]) {
+        if !self.rotate_active {
+            return;
+        }
+        self.rotate_active = false;
+        if !self.zoom_active {
+            self.send(RenderInput::Pinch {
+                phase: GesturePhase::End,
+                position,
+                magnification: 0.0,
+                rotation: 0.0,
+            });
+        }
     }
 }
 
@@ -809,11 +872,19 @@ pub(crate) fn attach(widget: &RenderWidget, updates: Option<UpdateSink>) -> Inpu
     motion.connect_leave({
         let state = state.clone();
         move |controller| {
+            if let Some(event) = controller.current_event()
+                && event.is_pointer_emulated()
+            {
+                return;
+            }
             let modifiers = modifiers_from_state(controller.current_event_state());
             let mut input = state.borrow_mut();
-            input.pointer_left(modifiers);
-            input.cancel_buttons(true);
-            input.pen_leave(modifiers);
+            if mouse_controller_event(controller) {
+                input.pointer_left(modifiers);
+            }
+            if pen_controller_event(controller) {
+                input.pen_leave(modifiers);
+            }
         }
     });
     motion.connect_motion({
@@ -858,15 +929,17 @@ pub(crate) fn attach(widget: &RenderWidget, updates: Option<UpdateSink>) -> Inpu
         let state = state.clone();
         let widget = widget.downgrade();
         move |controller, _sequence| {
-            let position = gesture_position(&widget, controller);
-            state.borrow_mut().gesture_begin(position);
+            let position =
+                gesture_position(&widget, controller, || state.borrow().scroll_position());
+            state.borrow_mut().gesture_zoom_begin(position);
         }
     });
     zoom.connect_scale_changed({
         let state = state.clone();
         let widget = widget.downgrade();
         move |controller, scale| {
-            let position = gesture_position(&widget, controller);
+            let position =
+                gesture_position(&widget, controller, || state.borrow().scroll_position());
             state.borrow_mut().gesture_scale(position, scale);
         }
     });
@@ -874,16 +947,18 @@ pub(crate) fn attach(widget: &RenderWidget, updates: Option<UpdateSink>) -> Inpu
         let state = state.clone();
         let widget = widget.downgrade();
         move |controller, _sequence| {
-            let position = gesture_position(&widget, controller);
-            state.borrow_mut().gesture_end(position);
+            let position =
+                gesture_position(&widget, controller, || state.borrow().scroll_position());
+            state.borrow_mut().gesture_zoom_end(position);
         }
     });
     zoom.connect_cancel({
         let state = state.clone();
         let widget = widget.downgrade();
         move |controller, _sequence| {
-            let position = gesture_position(&widget, controller);
-            state.borrow_mut().gesture_end(position);
+            let position =
+                gesture_position(&widget, controller, || state.borrow().scroll_position());
+            state.borrow_mut().gesture_zoom_end(position);
         }
     });
     widget.add_controller(zoom);
@@ -892,15 +967,17 @@ pub(crate) fn attach(widget: &RenderWidget, updates: Option<UpdateSink>) -> Inpu
         let state = state.clone();
         let widget = widget.downgrade();
         move |controller, _sequence| {
-            let position = gesture_position(&widget, controller);
-            state.borrow_mut().gesture_begin(position);
+            let position =
+                gesture_position(&widget, controller, || state.borrow().scroll_position());
+            state.borrow_mut().gesture_rotate_begin(position);
         }
     });
     rotate.connect_angle_changed({
         let state = state.clone();
         let widget = widget.downgrade();
         move |controller, _angle, angle_delta| {
-            let position = gesture_position(&widget, controller);
+            let position =
+                gesture_position(&widget, controller, || state.borrow().scroll_position());
             state.borrow_mut().gesture_rotate(position, angle_delta);
         }
     });
@@ -908,16 +985,18 @@ pub(crate) fn attach(widget: &RenderWidget, updates: Option<UpdateSink>) -> Inpu
         let state = state.clone();
         let widget = widget.downgrade();
         move |controller, _sequence| {
-            let position = gesture_position(&widget, controller);
-            state.borrow_mut().gesture_end(position);
+            let position =
+                gesture_position(&widget, controller, || state.borrow().scroll_position());
+            state.borrow_mut().gesture_rotate_end(position);
         }
     });
     rotate.connect_cancel({
         let state = state.clone();
         let widget = widget.downgrade();
         move |controller, _sequence| {
-            let position = gesture_position(&widget, controller);
-            state.borrow_mut().gesture_end(position);
+            let position =
+                gesture_position(&widget, controller, || state.borrow().scroll_position());
+            state.borrow_mut().gesture_rotate_end(position);
         }
     });
     widget.add_controller(rotate);
@@ -958,17 +1037,14 @@ pub(crate) fn attach(widget: &RenderWidget, updates: Option<UpdateSink>) -> Inpu
         move |controller, keyval, keycode, modifier_state| {
             let key = key_from_event(keycode, keyval);
             let modifiers = modifiers_from_state(modifier_state);
-            let (phase, modifiers) = state.borrow_mut().key_pressed(keycode, key, modifiers);
+            let (_, modifiers) = state.borrow_mut().key_pressed(keycode, key, modifiers);
             let consumed = controller
                 .current_event()
                 .is_some_and(|event| im.filter_keypress(&event));
-            if !consumed
-                && matches!(phase, KeyPhase::Down | KeyPhase::Repeat)
-                && let Some(text) = printable_text(keyval, modifiers)
-            {
+            if !consumed && let Some(text) = printable_text(keyval, modifiers) {
                 state.borrow_mut().commit_text(&text);
             }
-            if is_focus_key(key) {
+            if consumed || is_focus_key(key) {
                 glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
@@ -1017,19 +1093,23 @@ pub(crate) fn attach(widget: &RenderWidget, updates: Option<UpdateSink>) -> Inpu
 }
 
 /// The position of a gesture controller's current event in widget-logical
-/// coordinates, or the origin when no position is available.
+/// coordinates. A trackpad gesture carries no event position; fall back to
+/// the controller's bounding-box centre and then the last scroll position.
 fn gesture_position(
     widget: &glib::WeakRef<RenderWidget>,
-    controller: &impl EventControllerExt,
+    controller: &(impl EventControllerExt + GestureExt),
+    fallback: impl FnOnce() -> [f32; 2],
 ) -> [f32; 2] {
-    controller
-        .current_event()
-        .and_then(|event| {
-            widget
-                .upgrade()
-                .and_then(|widget| widget_position(&widget, &event))
-        })
-        .unwrap_or([0.0, 0.0])
+    if let Some(event) = controller.current_event()
+        && let Some(widget) = widget.upgrade()
+        && let Some(position) = widget_position(&widget, &event)
+    {
+        return position;
+    }
+    if let Some((x, y)) = controller.bounding_box_center() {
+        return [x as f32, y as f32];
+    }
+    fallback()
 }
 
 /// Handles mouse button chords, pen and touchscreen events read from the
@@ -1224,6 +1304,24 @@ fn mouse_controller_event(controller: &impl EventControllerExt) -> bool {
     controller.current_event_device().is_none_or(|device| {
         is_mouse_source(device.source())
             && !device
+                .device_tool()
+                .is_some_and(|tool| is_pen_tool(tool.tool_type()))
+    })
+}
+
+/// Whether the event behind a controller belongs to a pen.
+fn pen_controller_event(controller: &impl EventControllerExt) -> bool {
+    if let Some(event) = controller.current_event() {
+        if event.is_pointer_emulated() {
+            return false;
+        }
+        if is_pen_event(&event) {
+            return true;
+        }
+    }
+    controller.current_event_device().is_some_and(|device| {
+        device.source() == gdk::InputSource::Pen
+            || device
                 .device_tool()
                 .is_some_and(|tool| is_pen_tool(tool.tool_type()))
     })
@@ -1925,5 +2023,85 @@ mod tests {
         assert!(!is_mouse_source(gdk::InputSource::Touchscreen));
         assert!(!is_mouse_source(gdk::InputSource::TabletPad));
         assert!(!is_mouse_source(gdk::InputSource::Keyboard));
+    }
+
+    fn pinch_events(events: &[RenderInput]) -> Vec<(GesturePhase, f32, f32)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                RenderInput::Pinch {
+                    phase,
+                    magnification,
+                    rotation,
+                    ..
+                } => Some((*phase, *magnification, *rotation)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pinch_magnification_is_zero_at_no_change_and_signed_for_zoom() {
+        let (mut input, events) = recording_state();
+        input.gesture_zoom_begin([1.0, 1.0]);
+        input.gesture_scale([1.0, 1.0], 1.0);
+        input.gesture_scale([1.0, 1.0], 2.0);
+        input.gesture_scale([1.0, 1.0], 1.0);
+        input.gesture_scale([1.0, 1.0], 0.0);
+        input.gesture_zoom_end([1.0, 1.0]);
+        let recorded = recorded(&events);
+        let pinches = pinch_events(&recorded);
+        assert_eq!(pinches[0], (GesturePhase::Begin, 0.0, 0.0));
+        assert_eq!(pinches[1], (GesturePhase::Change, 0.0, 0.0));
+        assert!(pinches[2].1 > 0.0, "a larger scale zooms in");
+        assert!(pinches[3].1 < 0.0, "a smaller scale zooms out");
+        assert_eq!(pinches[4].1, 0.0, "an invalid scale reports no change");
+        assert_eq!(pinches[5], (GesturePhase::End, 0.0, 0.0));
+    }
+
+    #[test]
+    fn simultaneous_zoom_and_rotate_share_one_begin_and_end() {
+        let (mut input, events) = recording_state();
+        input.gesture_zoom_begin([1.0, 2.0]);
+        input.gesture_rotate_begin([1.0, 2.0]);
+        input.gesture_scale([1.0, 2.0], 1.5);
+        input.gesture_rotate([1.0, 2.0], 0.5);
+        input.gesture_zoom_end([1.0, 2.0]);
+        input.gesture_rotate_end([1.0, 2.0]);
+        let pinches = pinch_events(&recorded(&events));
+        let phases: Vec<_> = pinches.iter().map(|(phase, _, _)| *phase).collect();
+        assert_eq!(
+            phases,
+            vec![
+                GesturePhase::Begin,
+                GesturePhase::Change,
+                GesturePhase::Change,
+                GesturePhase::End,
+            ]
+        );
+        assert!(pinches[1].1 > 0.0);
+        assert!(pinches[2].2 > 0.0);
+    }
+
+    #[test]
+    fn rotate_deltas_wrap_across_plus_or_minus_pi() {
+        let (mut input, events) = recording_state();
+        input.gesture_rotate_begin([0.0, 0.0]);
+        input.gesture_rotate([0.0, 0.0], std::f64::consts::PI);
+        input.gesture_rotate([0.0, 0.0], 0.0);
+        input.gesture_rotate([0.0, 0.0], 3.0);
+        input.gesture_rotate([0.0, 0.0], -3.0);
+        input.gesture_rotate_end([0.0, 0.0]);
+        let pinches = pinch_events(&recorded(&events));
+        // +PI stays +180 degrees; the -PI step wraps to +PI instead of -PI.
+        assert!((pinches[1].2 - 180.0).abs() < 1e-3);
+        assert!((pinches[2].2 - 180.0).abs() < 1e-3);
+        // Crossing the branch cut from 3.0 to -3.0 is a small +delta.
+        let expected = (-6.0_f64 + std::f64::consts::TAU).to_degrees() as f32;
+        assert!(
+            (pinches[4].2 - expected).abs() < 1e-3,
+            "wrapped rotation {} != {expected}",
+            pinches[4].2
+        );
     }
 }

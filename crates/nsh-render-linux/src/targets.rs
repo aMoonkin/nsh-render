@@ -1,7 +1,7 @@
 //! The Linux host-owned target pool: CPU pixel slots for stage 2 sources.
 //!
 //! The portable GTK presenter has no shared graphics device to hand a GPU
-//! source, so its first stage 2 backing is a generation of pre-allocated
+//! source, so its first stage 2 backing is a generation of host-owned
 //! RGBA8 `CpuPixels` slots for CPU sources. A source acquires a slot, writes
 //! the granted rows through [`TargetHandle::CpuPixels`] and submits it with
 //! [`TargetSync::Ready`]; the pool routes the slot through the host's
@@ -17,13 +17,12 @@ use std::sync::{
 
 use nsh_render_core::{
     AcquiredTarget, AlphaMode, ColorSpace, Frame, FrameFormat, FrameOutlet, MAX_TARGET_SLOTS,
-    MIN_TARGET_SLOTS, PhysicalSize, RenderError, RenderFrame, SourceCapabilities, TARGET_SLOTS,
-    TargetCompletion, TargetDescription, TargetHandle, TargetHint, TargetLease, TargetSync,
-    Targets,
+    MIN_TARGET_SLOTS, PhysicalSize, RenderError, RenderFrame, TARGET_SLOTS, TargetCompletion,
+    TargetDescription, TargetHandle, TargetHint, TargetLease, TargetSync, Targets,
 };
 
-/// One slot of a generation: a pre-allocated RGBA8 buffer, checked out while
-/// a lease or a queued delivery owns it.
+/// One slot of a generation: a lazily allocated RGBA8 buffer, checked out
+/// while a lease or a queued delivery owns it.
 struct Slot {
     borrowed: AtomicBool,
     pixels: Mutex<Option<Vec<u8>>>,
@@ -106,28 +105,22 @@ pub(crate) struct LinuxTargetPool {
 impl LinuxTargetPool {
     /// Builds a pool for `hint`'s depth at `size` (empty until the widget's
     /// first allocation) with the portable `Rgba8` CPU-pixel grant.
-    pub(crate) fn new(
-        hint: TargetHint,
-        capabilities: SourceCapabilities,
-        outlet: FrameOutlet,
-        alive: Arc<AtomicBool>,
-    ) -> Self {
+    pub(crate) fn new(hint: TargetHint, outlet: FrameOutlet, alive: Arc<AtomicBool>) -> Self {
         let slot_count = if hint.slot_count == 0 {
             TARGET_SLOTS
         } else {
             hint.slot_count
         }
         .clamp(MIN_TARGET_SLOTS, MAX_TARGET_SLOTS);
-        let _ = capabilities;
         Self {
             inner: Arc::new(Inner {
                 outlet,
                 alive,
                 format: FrameFormat::Rgba8,
-                // The source's hint is the request this pool answers: the
-                // granted color space and alpha match what it asked to
-                // author, with `capabilities` as the fallback.
-                color_space: hint.color_space,
+                // The CPU pool is always tightly packed RGBA8 sRGB, matching
+                // the host snapshot layout Windows grants a CPU source; the
+                // alpha mode follows the source's hint.
+                color_space: ColorSpace::Srgb,
                 alpha: hint.alpha,
                 slot_count,
                 state: Mutex::new(PoolState {
@@ -318,9 +311,7 @@ mod tests {
             AlphaMode::Opaque,
             slots,
         );
-        let capabilities = SourceCapabilities::default();
-        let pool =
-            LinuxTargetPool::new(hint, capabilities, outlet, Arc::new(AtomicBool::new(true)));
+        let pool = LinuxTargetPool::new(hint, outlet, Arc::new(AtomicBool::new(true)));
         pool.resize(PhysicalSize::new(4, 2));
         (pool, delivery)
     }
@@ -379,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_grants_the_hints_color_space_and_alpha() {
+    fn the_pool_grants_srgb_and_the_hints_alpha() {
         let delivery: Arc<Mutex<Option<FrameDelivery>>> = Arc::new(Mutex::new(None));
         let outlet = FrameOutlet::new(Arc::new(move |incoming: FrameDelivery| {
             *delivery.lock().unwrap_or_else(|e| e.into_inner()) = Some(incoming);
@@ -390,14 +381,9 @@ mod tests {
             AlphaMode::Premultiplied,
             2,
         );
-        let pool = LinuxTargetPool::new(
-            hint,
-            SourceCapabilities::default(),
-            outlet,
-            Arc::new(AtomicBool::new(true)),
-        );
+        let pool = LinuxTargetPool::new(hint, outlet, Arc::new(AtomicBool::new(true)));
         let description = pool.description();
-        assert_eq!(description.color_space, ColorSpace::Linear);
+        assert_eq!(description.color_space, ColorSpace::Srgb);
         assert_eq!(description.alpha, AlphaMode::Premultiplied);
     }
 }

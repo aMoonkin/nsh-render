@@ -28,6 +28,7 @@ pub(crate) use shared_texture::Handshake;
 #[cfg_attr(not(any(feature = "readback-frames", test)), allow(dead_code))]
 pub(crate) mod readback;
 
+#[cfg_attr(feature = "readback-frames", allow(dead_code))]
 #[cfg(target_os = "linux")]
 pub(crate) mod dmabuf;
 pub(crate) mod host;
@@ -52,7 +53,13 @@ pub(crate) enum TargetBacking {
         surface: objc2_core_foundation::CFRetained<objc2_io_surface::IOSurfaceRef>,
     },
     #[cfg(target_os = "linux")]
-    DmaBuf { export: dmabuf::DmaBufExport },
+    DmaBuf {
+        export: dmabuf::DmaBufExport,
+        /// Whether a previous frame's release barrier left the image in the
+        /// external consumer's `GENERAL` layout, so the next use needs an
+        /// acquire barrier.
+        released: bool,
+    },
     #[cfg(target_os = "windows")]
     SharedTexture {
         /// The pool this target belongs to.
@@ -275,6 +282,7 @@ impl TargetPool {
     /// [`MIN_TARGET_SLOTS`]`..=`[`MAX_TARGET_SLOTS`] is an explicit error,
     /// never a clamped pool that would misreport its own depth in
     /// [`PresenterFacts::pool_slots`].
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn build(
         device: &wgpu::Device,
         size: PhysicalSize,
@@ -442,7 +450,7 @@ impl TargetPool {
     }
 
     /// The plan this pool was built for.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
     pub(crate) fn plan(&self) -> PoolPlan {
         self.plan
     }
@@ -474,14 +482,6 @@ impl TargetPool {
     /// Whether any slot is in flight.
     pub(crate) fn any_in_flight(&self) -> bool {
         self.slots.iter().any(|slot| slot.in_flight)
-    }
-
-    /// Whether any slot is still held by a delivery the presenter has not
-    /// dropped. A pool rebuild waits for this so a delivery holding an
-    /// exported DMA-BUF descriptor is never left behind.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn any_presenter_held(&self) -> bool {
-        self.slots.iter().any(TargetSlot::presenter_holds)
     }
 
     /// Whether slot `index` can carry a new frame right now: not in flight
@@ -628,41 +628,54 @@ mod tests {
 
         use nsh_render_core::FrameFormat;
 
-        let backing = |index: usize| {
-            let (stream, _peer) = UnixStream::pair().expect("socket pair");
-            let fd = stream.as_fd().try_clone_to_owned().expect("duplicate fd");
-            TargetBacking::DmaBuf {
-                export: dmabuf::DmaBufExport {
-                    format: FrameFormat::Rgba8,
-                    modifier: dmabuf::DRM_FORMAT_MOD_LINEAR,
-                    fd,
-                    offset: index as u32,
-                    stride: 16,
-                },
-            }
-        };
-        let slots: Vec<TargetBacking> = (0..4).map(backing).collect();
-        let mut shown = None;
+        let slots: Vec<TargetBacking> = (0..4)
+            .map(|index| {
+                let (stream, _peer) = UnixStream::pair().expect("socket pair");
+                let fd = stream.as_fd().try_clone_to_owned().expect("duplicate fd");
+                TargetBacking::DmaBuf {
+                    export: dmabuf::DmaBufExport {
+                        format: FrameFormat::Rgba8,
+                        modifier: dmabuf::DRM_FORMAT_MOD_LINEAR,
+                        fd,
+                        offset: index as u32,
+                        stride: 16,
+                    },
+                    released: false,
+                }
+            })
+            .collect();
+        let committed = AtomicUsize::new(0);
         let mut sequence = Vec::new();
-        for _ in 0..8 {
-            let index = (0..slots.len())
-                .find(|index| slot_available(&slots[*index], shown, *index))
-                .expect("a free DMA-BUF slot");
-            assert_ne!(shown, Some(index), "the shown slot is never overwritten");
+        for index in [0_usize, 1, 2, 3, 0, 1] {
+            committed.store(index + 1, Ordering::Release);
+            let shown = match committed.load(Ordering::Acquire) {
+                0 => None,
+                slot => Some(slot - 1),
+            };
             sequence.push((index, shown));
-            shown = Some(index);
+            assert_eq!(shown, Some(index));
+            assert!(
+                !slot_available(&slots[index], shown, index),
+                "the committed slot is protected"
+            );
+            for (other, backing) in slots.iter().enumerate() {
+                if other != index {
+                    assert!(
+                        slot_available(backing, shown, other),
+                        "slot {other} is reusable while slot {index} is on screen"
+                    );
+                }
+            }
         }
         assert_eq!(
             sequence,
             vec![
-                (0, None),
-                (1, Some(0)),
-                (2, Some(1)),
-                (3, Some(2)),
-                (0, Some(3)),
-                (1, Some(0)),
-                (2, Some(1)),
-                (3, Some(2)),
+                (0, Some(0)),
+                (1, Some(1)),
+                (2, Some(2)),
+                (3, Some(3)),
+                (0, Some(0)),
+                (1, Some(1)),
             ]
         );
     }

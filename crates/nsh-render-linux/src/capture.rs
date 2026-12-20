@@ -76,7 +76,11 @@ pub(crate) fn capture_texture(
     });
     let (downloaded, stride) = downloader.download_bytes();
     let downloaded: &[u8] = downloaded.as_ref();
-    if stride < tight || downloaded.len() < stride * height as usize {
+    let last_row_end = (height as usize - 1)
+        .checked_mul(stride)
+        .and_then(|offset| offset.checked_add(tight))
+        .ok_or_else(|| RenderError::invalid("capture: the download stride overflows"))?;
+    if stride < tight || downloaded.len() < last_row_end {
         return Err(RenderError::invalid(
             "capture: GDK downloaded an under-sized texture",
         ));

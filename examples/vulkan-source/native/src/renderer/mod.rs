@@ -115,15 +115,23 @@ pub enum Delivery {
     DmaBuf,
 }
 
-/// Selects a free DMA-BUF slot: not held by a delivery and not the slot the
-/// presenter confirmed on screen (stored as `index + 1`, 0 = none).
+/// Selects a free DMA-BUF slot round-robin from `cursor`: not held by a
+/// delivery and not the slot the presenter confirmed on screen (stored as
+/// `index + 1`, 0 = none).
 #[cfg(target_os = "linux")]
 fn select_dmabuf_slot(
     slot_count: usize,
+    cursor: usize,
     shown: usize,
     held: impl Fn(usize) -> bool,
 ) -> Option<usize> {
-    (0..slot_count).find(|&index| !held(index) && shown != index + 1)
+    if slot_count == 0 {
+        return None;
+    }
+    let start = cursor % slot_count;
+    (0..slot_count)
+        .map(|offset| (start + offset) % slot_count)
+        .find(|&index| !held(index) && shown != index + 1)
 }
 
 /// One DMA-BUF target slot: the exported linear image, its attachments and
@@ -277,22 +285,6 @@ struct DeviceCleanup {
     vertex_memory: Option<vk::DeviceMemory>,
 }
 
-impl Default for DeviceCleanup {
-    fn default() -> Self {
-        Self {
-            armed: true,
-            instance: None,
-            device: None,
-            command_pool: None,
-            render_pass: None,
-            pipeline_layout: None,
-            pipeline: None,
-            vertex_buffer: None,
-            vertex_memory: None,
-        }
-    }
-}
-
 impl DeviceCleanup {
     fn new(instance: ash::Instance) -> Self {
         Self {
@@ -322,7 +314,7 @@ impl Drop for DeviceCleanup {
         // not referenced by any submission; children are destroyed before
         // the device and instance they belong to.
         unsafe {
-            if let Some(device) = &self.device {
+            if let Some(device) = self.device.take() {
                 if let Some(pool) = self.command_pool.take() {
                     device.destroy_command_pool(pool, None);
                 }
@@ -341,9 +333,7 @@ impl Drop for DeviceCleanup {
                 if let Some(memory) = self.vertex_memory.take() {
                     device.free_memory(memory, None);
                 }
-                if let Some(device) = self.device.take() {
-                    device.destroy_device(None);
-                }
+                device.destroy_device(None);
             }
             if let Some(instance) = self.instance.take() {
                 instance.destroy_instance(None);
@@ -510,11 +500,13 @@ enum TargetKind {
         next_value: u64,
     },
     /// Three linear DMA-BUF images; the shared `shown` counter is the
-    /// `slot + 1` the presenter confirmed on screen.
+    /// `slot + 1` the presenter confirmed on screen, and `cursor` is the
+    /// next slot for the round-robin scan.
     #[cfg(target_os = "linux")]
     DmaBuf {
         slots: Vec<DmaBufSlot>,
         shown: Arc<AtomicUsize>,
+        cursor: usize,
     },
 }
 
@@ -1175,27 +1167,37 @@ impl VulkanRenderer {
                 "this renderer does not deliver DMA-BUF frames".to_owned(),
             ));
         }
-        let Some((index, needs_acquire, size)) = ({
+        let Some((index, needs_acquire, size, slot_count)) = ({
             let target = self.staged_target()?;
-            let TargetKind::DmaBuf { slots, shown } = &target.kind else {
+            let TargetKind::DmaBuf {
+                slots,
+                shown,
+                cursor,
+            } = &target.kind
+            else {
                 return Err(RendererError(
                     "the target is not a DMA-BUF target".to_owned(),
                 ));
             };
             let shown = shown.load(Ordering::Acquire);
-            select_dmabuf_slot(slots.len(), shown, |index| {
+            select_dmabuf_slot(slots.len(), *cursor, shown, |index| {
                 slots[index].held.load(Ordering::Acquire)
             })
-            .map(|index| (index, slots[index].exported, target.size))
+            .map(|index| (index, slots[index].exported, target.size, slots.len()))
         }) else {
             return Ok(None);
         };
+        if let TargetMode::Owned { target, .. } = &mut self.target_mode
+            && let TargetKind::DmaBuf { cursor, .. } = &mut target.kind
+        {
+            *cursor = (index + 1) % slot_count;
+        }
         self.record(angle, Some(index), needs_acquire)?;
         self.submit()?;
         let TargetMode::Owned { target, .. } = &mut self.target_mode else {
             unreachable!("a stage 1 renderer stays stage 1");
         };
-        let TargetKind::DmaBuf { slots, shown } = &mut target.kind else {
+        let TargetKind::DmaBuf { slots, shown, .. } = &mut target.kind else {
             unreachable!("the target was checked as DMA-BUF above");
         };
         let slot = &mut slots[index];
@@ -1909,8 +1911,18 @@ impl SurfaceSlot {
             .format(format)
             .subresource_range(subresource);
         // SAFETY: the image is live and was created for this view type.
-        let image_view =
-            unsafe { device.create_image_view(&view_info, None) }.map_err(RendererError::from)?;
+        let image_view = match unsafe { device.create_image_view(&view_info, None) } {
+            Ok(view) => view,
+            Err(error) => {
+                // SAFETY: the image and memory were created here and are
+                // unused.
+                unsafe {
+                    device.destroy_image(image, None);
+                    device.free_memory(image_memory, None);
+                }
+                return Err(RendererError::from(error));
+            }
+        };
         let attachments = [image_view];
         let framebuffer_info = vk::FramebufferCreateInfo::default()
             .render_pass(render_pass)
@@ -1919,8 +1931,18 @@ impl SurfaceSlot {
             .height(size.height)
             .layers(1);
         // SAFETY: the attachment matches the render pass's only attachment.
-        let framebuffer = unsafe { device.create_framebuffer(&framebuffer_info, None) }
-            .map_err(RendererError::from)?;
+        let framebuffer = match unsafe { device.create_framebuffer(&framebuffer_info, None) } {
+            Ok(framebuffer) => framebuffer,
+            Err(error) => {
+                // SAFETY: created here and unused.
+                unsafe {
+                    device.destroy_image_view(image_view, None);
+                    device.destroy_image(image, None);
+                    device.free_memory(image_memory, None);
+                }
+                return Err(RendererError::from(error));
+            }
+        };
         Ok(Self {
             surface,
             image,
@@ -2581,6 +2603,7 @@ fn create_dmabuf_target(
     Ok(TargetKind::DmaBuf {
         slots,
         shown: Arc::new(AtomicUsize::new(0)),
+        cursor: 0,
     })
 }
 
@@ -3663,20 +3686,23 @@ mod tests {
     #[test]
     fn dmabuf_slots_protect_the_shown_slot_across_wraparound() {
         let mut shown = 0_usize;
+        let mut cursor = 0_usize;
         let mut sequence = Vec::new();
         for _ in 0..8 {
-            let index = select_dmabuf_slot(4, shown, |_| false).expect("a free slot");
+            let index = select_dmabuf_slot(4, cursor, shown, |_| false).expect("a free slot");
             assert_ne!(shown, index + 1, "the shown slot is never overwritten");
             sequence.push(index);
             shown = index + 1;
+            cursor = (index + 1) % 4;
         }
         // Slots 0..3 fill once, then slot 0 is reusable after the wrap while
         // the confirmed slot stays protected.
         assert_eq!(sequence, vec![0, 1, 2, 3, 0, 1, 2, 3]);
         // A held slot is skipped as well.
-        assert_eq!(select_dmabuf_slot(4, 0, |index| index == 0), Some(1));
-        assert_eq!(select_dmabuf_slot(4, 2, |_| false), Some(0));
-        assert_eq!(select_dmabuf_slot(1, 1, |_| false), None);
+        assert_eq!(select_dmabuf_slot(4, 0, 0, |index| index == 0), Some(1));
+        assert_eq!(select_dmabuf_slot(4, 2, 0, |_| false), Some(2));
+        assert_eq!(select_dmabuf_slot(1, 0, 1, |_| false), None);
+        assert_eq!(select_dmabuf_slot(0, 0, 0, |_| false), None);
     }
 
     #[test]

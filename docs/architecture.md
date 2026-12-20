@@ -994,7 +994,7 @@ Error codes: `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`,
 `renderScale`. `readbackBytes` is the
 presentation copy (0 on a zero-copy path); `sceneReadbackBytes` counts the
 scene's own pick and auxiliary copies. `presentMode` is `iosurface`,
-`sharedTexture`, `dmaBuf`, `webGpuCanvas`, `upload` or `readback`; the target
+`sharedTexture`, `dmaBuf`, `webgpuCanvas`, `upload` or `readback`; the target
 format is
 BGRA8/RGBA8 for SDR and `Rgba16Float` (8 bytes per texel) for HDR.
 

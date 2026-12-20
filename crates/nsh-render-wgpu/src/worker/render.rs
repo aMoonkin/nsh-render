@@ -2,17 +2,18 @@
 
 use std::time::Instant;
 
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
 use std::sync::atomic::Ordering;
 
 #[cfg(any(
     target_vendor = "apple",
     target_os = "windows",
+    target_os = "linux",
     feature = "readback-frames",
     test
 ))]
 use nsh_render_core::Frame;
-#[cfg(any(feature = "readback-frames", test))]
+#[cfg(any(target_os = "linux", feature = "readback-frames", test))]
 use nsh_render_core::RenderFrame;
 #[cfg(target_os = "windows")]
 use nsh_render_core::SharedFrame;
@@ -25,6 +26,16 @@ use super::generation::{PresentationPool, stats_snapshot};
 use crate::present::host::AcquireOutcome;
 use crate::present::{TargetBacking, TargetPool};
 use crate::{RenderEvent, WgpuScene, WgpuTarget};
+
+/// The raw Vulkan image behind a DMA-BUF target texture.
+#[cfg(target_os = "linux")]
+fn dma_buf_image(texture: &wgpu::Texture) -> Option<ash::vk::Image> {
+    // SAFETY: this only queries the device backend's texture type.
+    let hal_texture = unsafe { texture.as_hal::<wgpu::hal::api::Vulkan>() }?;
+    // SAFETY: the raw handle stays valid while the texture is alive; the
+    // caller only reads the handle value and uses it before dropping it.
+    Some(unsafe { hal_texture.raw_handle() })
+}
 
 impl<S: WgpuScene> Worker<S> {
     /// Emits a stats snapshot: the counters, the last completed diagnostic
@@ -43,14 +54,15 @@ impl<S: WgpuScene> Worker<S> {
     /// Delivers completed frames of the current generation and returns the
     /// restart cause when a frame completion failed.
     ///
-    /// A target with no frame representation (Linux, until its presenter
-    /// lands) builds no pool — `build_slots` fails there — so the delivery
-    /// below never runs; the `allow` covers the code that exists only to
-    /// keep this function total on such a build.
+    /// A platform whose presenter only reads frames back (Linux's GTK
+    /// path) builds its readback pool here too, so this function is total
+    /// on every native target; the `allow` keeps any build without a
+    /// target pool covered.
     #[cfg_attr(
         not(any(
             target_vendor = "apple",
             target_os = "windows",
+            target_os = "linux",
             feature = "readback-frames",
             test
         )),
@@ -80,7 +92,7 @@ impl<S: WgpuScene> Worker<S> {
             let PresentationPool::Owned(pool) = &mut generation.pool else {
                 continue;
             };
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(target_vendor = "apple", target_os = "linux"))]
             let commit = pool.commit_handle();
             let Some(slot) = pool.slots.get_mut(index) else {
                 continue;
@@ -97,13 +109,25 @@ impl<S: WgpuScene> Worker<S> {
             }
             match result {
                 Ok(()) => {
-                    // An Apple surface stays held until the host's delivery
-                    // drops: the presenter may hop the frame to the main
-                    // queue, and the worker must not render into the same
-                    // surface before the layer took it.
+                    #[cfg(target_os = "linux")]
+                    if self.control.dmabuf_unsupported()
+                        && matches!(slot.backing, TargetBacking::DmaBuf { .. })
+                    {
+                        // The presenter rejected DMA-BUF frames; do not
+                        // deliver a completion of the pool that is about to
+                        // be rebuilt as CPU readback.
+                        continue;
+                    }
+                    // An Apple surface or a Linux DMA-BUF stays held until
+                    // the host's delivery drops: the presenter may hop the
+                    // frame to the main queue, and the worker must not render
+                    // into the same surface before the layer took it.
                     #[cfg(target_vendor = "apple")]
                     let hold = matches!(slot.backing, TargetBacking::IoSurface { .. })
                         .then(|| slot.hold());
+                    #[cfg(target_os = "linux")]
+                    let hold =
+                        matches!(slot.backing, TargetBacking::DmaBuf { .. }).then(|| slot.hold());
                     // Build this completion's frame from its backing, then
                     // deliver it on the one path all presenters share.
                     let frame = match &slot.backing {
@@ -112,7 +136,11 @@ impl<S: WgpuScene> Worker<S> {
                             buffer,
                             padded_bytes_per_row,
                         } => {
-                            #[cfg(not(any(feature = "readback-frames", test)))]
+                            #[cfg(not(any(
+                                target_os = "linux",
+                                feature = "readback-frames",
+                                test
+                            )))]
                             {
                                 // No readback pool exists in this build: the
                                 // presenter has no CPU-pixel frame to show,
@@ -123,7 +151,7 @@ impl<S: WgpuScene> Worker<S> {
                                      the readback-frames feature"
                                 )
                             }
-                            #[cfg(any(feature = "readback-frames", test))]
+                            #[cfg(any(target_os = "linux", feature = "readback-frames", test))]
                             {
                                 let format = generation.cx.target_format();
                                 let texel = format.block_copy_size(None).unwrap_or(4).max(1);
@@ -185,6 +213,23 @@ impl<S: WgpuScene> Worker<S> {
                             .expect("an IOSurface pointer is never null");
                             Frame::Surface(unsafe { SharedSurface::from_raw(ptr, slot.size) })
                         }
+                        #[cfg(target_os = "linux")]
+                        TargetBacking::DmaBuf { export, .. } => {
+                            let capabilities = generation.cx.capabilities();
+                            match export.frame(
+                                slot.size,
+                                capabilities.color_space,
+                                capabilities.alpha,
+                            ) {
+                                Ok(frame) => Frame::DmaBuf(frame),
+                                Err(error) => {
+                                    if cause.is_none() {
+                                        cause = Some(error);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         #[cfg(target_os = "windows")]
                         TargetBacking::SharedTexture {
                             pool, slot: shared, ..
@@ -206,7 +251,7 @@ impl<S: WgpuScene> Worker<S> {
                     // lease still reports the host's hold. The outlet stamps
                     // the serial; the generation is the one the recovery
                     // path last reported.
-                    #[cfg(target_vendor = "apple")]
+                    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
                     if let Some(hold) = hold {
                         // The slot is reclaimed exactly when the host drops
                         // the delivery, never when `present` merely queued
@@ -216,13 +261,13 @@ impl<S: WgpuScene> Worker<S> {
                             frame,
                             move || drop(hold),
                             move || {
-                                commit.fetch_max(index + 1, Ordering::AcqRel);
+                                commit.store(index + 1, Ordering::Release);
                             },
                         );
                     } else {
                         self.outlet.present(frame);
                     }
-                    #[cfg(not(target_vendor = "apple"))]
+                    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
                     self.outlet.present(frame);
                     let presented_at = Instant::now();
                     if let Some(submitted_at) = submitted_at {
@@ -415,13 +460,15 @@ impl<S: WgpuScene> Worker<S> {
         }
         if rebuild {
             let capabilities = generation.cx.capabilities();
-            match TargetPool::build(
+            let built = TargetPool::build_with_dmabuf(
                 &generation.cx.device,
                 size,
                 &capabilities,
                 self.presenter.allow_shared(),
                 self.options.slots,
-            ) {
+                !self.control.dmabuf_unsupported(),
+            );
+            match built {
                 Ok(pool) => generation.pool = PresentationPool::Owned(pool),
                 Err(error) => {
                     // A native presenter has no readback fallback: report
@@ -431,6 +478,17 @@ impl<S: WgpuScene> Worker<S> {
                 }
             }
             self.schedule.dirty = true;
+        }
+
+        // The host rejected DMA-BUF frames: do not submit more of them
+        // while the fallback rebuild drains the in-flight ones.
+        #[cfg(target_os = "linux")]
+        if self.control.dmabuf_unsupported()
+            && let PresentationPool::Owned(pool) = &generation.pool
+            && matches!(pool.plan(), crate::present::PoolPlan::DmaBuf)
+        {
+            self.schedule.busy_deferred = false;
+            return None;
         }
 
         if !(self.schedule.dirty || self.control.continuous()) {
@@ -477,6 +535,11 @@ impl<S: WgpuScene> Worker<S> {
             return None;
         };
         let slot = &mut pool.slots[index];
+        #[cfg(target_os = "linux")]
+        let (dma_buf_image, dma_buf_reuse) = match &slot.backing {
+            TargetBacking::DmaBuf { released, .. } => (dma_buf_image(&slot.texture), *released),
+            _ => (None, false),
+        };
         // The GPU must not overwrite a texture the host still shows. The
         // selection above already ruled that out on the CPU side; the queue
         // wait states it for the frame itself, and is already satisfied
@@ -504,6 +567,29 @@ impl<S: WgpuScene> Worker<S> {
         }
         self.serial += 1;
         let serial = self.serial;
+        // The raw Vulkan barriers cannot share a command encoder with the
+        // wgpu-encoded scene work (wgpu forbids mixing the two encoding
+        // APIs), so each is its own raw-only command buffer submitted around
+        // the frame.
+        #[cfg(target_os = "linux")]
+        let acquire_cmd = if dma_buf_reuse && let Some(image) = dma_buf_image {
+            let mut acquire =
+                generation
+                    .cx
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("nsh-render DMA-BUF acquire"),
+                    });
+            crate::present::dmabuf::record_barrier(
+                &generation.cx.device,
+                &mut acquire,
+                image,
+                false,
+            );
+            Some(acquire.finish())
+        } else {
+            None
+        };
         let mut encoder =
             generation
                 .cx
@@ -605,7 +691,40 @@ impl<S: WgpuScene> Worker<S> {
                 },
             );
         }
+        // The scene may not have touched the target (a no-op render), so
+        // state the surface's expected layout explicitly for wgpu before the
+        // raw release barrier runs on the next command buffer.
+        #[cfg(target_os = "linux")]
+        if matches!(slot.backing, TargetBacking::DmaBuf { .. }) {
+            encoder.transition_resources(
+                std::iter::empty(),
+                std::iter::once(wgpu::TextureTransition {
+                    texture: &slot.texture,
+                    selector: None,
+                    state: wgpu::TextureUses::COLOR_TARGET,
+                }),
+            );
+        }
         let finished = encoder.finish();
+        #[cfg(target_os = "linux")]
+        let release_cmd = if let Some(image) = dma_buf_image {
+            let mut release =
+                generation
+                    .cx
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("nsh-render DMA-BUF release"),
+                    });
+            crate::present::dmabuf::record_barrier(
+                &generation.cx.device,
+                &mut release,
+                image,
+                true,
+            );
+            Some(release.finish())
+        } else {
+            None
+        };
         self.pacing.encode.record(encode_at.elapsed());
         // The device can be lost (or replaced) while the scene records. Do
         // not submit into it or register maps on its buffers: the restart
@@ -619,6 +738,22 @@ impl<S: WgpuScene> Worker<S> {
                 "the device was lost while a frame was recording",
             ));
         }
+        #[cfg(target_os = "linux")]
+        {
+            let mut commands = Vec::with_capacity(3);
+            if let Some(acquire) = acquire_cmd {
+                commands.push(acquire);
+            }
+            commands.push(finished);
+            if let Some(release) = release_cmd {
+                commands.push(release);
+            }
+            generation.cx.queue.submit(commands);
+            if let TargetBacking::DmaBuf { released, .. } = &mut slot.backing {
+                *released = true;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         generation.cx.queue.submit([finished]);
         // The frame is on the queue: the readback copies it carries can be
         // mapped now (wgpu refuses to submit a command buffer that uses a
@@ -688,6 +823,14 @@ impl<S: WgpuScene> Worker<S> {
             }
             #[cfg(target_vendor = "apple")]
             TargetBacking::IoSurface { .. } => {
+                let wake = wake.clone();
+                generation.cx.queue.on_submitted_work_done(move || {
+                    let _ = mapped.send((index, Instant::now(), Ok(())));
+                    let _ = wake.try_send(super::WorkerMessage::Wake);
+                });
+            }
+            #[cfg(target_os = "linux")]
+            TargetBacking::DmaBuf { .. } => {
                 let wake = wake.clone();
                 generation.cx.queue.on_submitted_work_done(move || {
                     let _ = mapped.send((index, Instant::now(), Ok(())));

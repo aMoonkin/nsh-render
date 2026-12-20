@@ -37,13 +37,14 @@ applications
                             ├─> nsh-render-scene     (wgpu feature)
                             ├─> nsh-render-wgpu      (wgpu feature)
                             ├─> nsh-render-component
+                            ├─> nsh-render-linux
                             ├─> nsh-render-macos
                             ├─> nsh-render-windows
                             └─> nsh-render-web
 
 vendor/nsh  (read-only upstream)
-  └─ nsh-platform-macos / nsh-platform-windows
-        └─ nsh-render-macos / nsh-render-windows
+  └─ nsh-platform-linux / nsh-platform-macos / nsh-platform-windows
+        └─ nsh-render-linux / nsh-render-macos / nsh-render-windows
 
 nsh-render-runtime ──> nsh-render-core
 nsh-render-scene   ──> nsh-render-core
@@ -51,8 +52,8 @@ nsh-render-scene-wgpu ──> nsh-render-core, nsh-render-scene
 nsh-render-wgpu  ──> nsh-render-core, nsh-render-runtime,
                      nsh-render-scene, nsh-render-scene-wgpu
 nsh-render-cpu   ──> nsh-render-core, nsh-render-runtime, nsh-render-scene
-nsh-render-component / nsh-render-macos / nsh-render-windows
-                 ──> nsh-render-core only
+nsh-render-component / nsh-render-linux / nsh-render-macos / nsh-render-windows
+                 ──> nsh-render-core (and nsh-platform-linux for Linux)
 nsh-render-web   ──> nsh-render-core and nsh-render-component (the
                      presenter and the component registry, always);
                      its renderer feature adds nsh-render-runtime,
@@ -75,10 +76,10 @@ nsh-render-web   ──> nsh-render-core and nsh-render-component (the
   `WgpuRuntime<NeutralScene<S>>`; `register_wgpu_scene` is the backend-typed
   escape hatch for a custom `WgpuScene`; `register_renderer` registers a
   bring-your-own-renderer `Renderer` below the scene layer, in the
-  platform's `Components` on macOS and Windows and in the web table on
-  wasm. `components!` is the registration macro: one body at the
+  platform's `Components` on Linux, macOS and Windows and in the web table
+  on wasm. `components!` is the registration macro: one body at the
   application crate's root, taking `&nsh_render::Components` (the
-  platform's registry), expanded into the two per-platform
+  platform's registry), expanded into the three per-platform
   `#[native_components]` entries the generated native hosts call and one
   `__nsh_render_components_web` entry the crate's `#[native_module]`
   calls with its `Registry`, so the crate names no `nsh-platform-*`
@@ -152,10 +153,16 @@ nsh-render-web   ──> nsh-render-core and nsh-render-component (the
   contract, has no vendor, backend or platform dependency, so its logic is
   testable on any machine, and it compiles on WebAssembly — only the
   capture environment variables are native-only.
-- **`nsh-render-macos` / `nsh-render-windows`** own the NSH component, the
-  native view/window, the display side of the presenter, the platform clock
-  and input mapping. Both are generic over `S: Renderer` and register
-  any renderer; they depend on the contract only, never on a backend.
+- **`nsh-render-linux` / `nsh-render-macos` / `nsh-render-windows`** own the
+  NSH component, the native view/window, the display side of the presenter,
+  the platform clock and input mapping. All are generic over `S: Renderer`
+  and register any renderer; they depend on the contract and (through their
+  platform crate) the host toolkit, never on a backend or scene vocabulary.
+  The Linux presenter is the portable GTK 4 path: a leaf `RenderWidget`
+  snapshots a `GdkMemoryTexture`, a coalescing mailbox hops worker frames to
+  the GTK main context, a frame-clock tick callback drives driven sources,
+  and GTK event controllers plus `IMMulticontext` map pointer, scroll, key,
+  focus, text/IME, pen pressure/tilt and multi-touch input.
 - **`nsh-render-web`** is the web host, gated to `target_arch = "wasm32"`.
   Its presenter is the host side of the renderer interface written
   against the contract alone: it attaches one `Renderer` per view, arms a
@@ -199,9 +206,8 @@ on `nsh-render-wgpu`; `nsh-render-scene-wgpu` may depend only on
 (`--no-default-features`) may depend only on `nsh-render-core`, `nsh-render-component` and its wasm support crates
 (`nsh-core`, `png`, `wasm-bindgen`, `web-sys`), never on a renderer crate —
 the web host compiles without the built-in renderer, the same seam the
-native platforms compile through; the component and both
-platform crates must not depend on `nsh-render-runtime`, `nsh-render-scene`
-or any backend; and
+native platforms compile through; the component and platform crates must
+not depend on `nsh-render-runtime`, `nsh-render-scene` or any backend; and
 `nsh-render-component` must not depend on NSH, a platform crate or an
 Objective-C/Win32 binding. A grep over comment-stripped sources proves the
 bridge contract never names the scene vocabulary, and a
@@ -223,8 +229,9 @@ crates/nsh-render-core/src/
                       Modifiers, ButtonMask
   frame.rs            PhysicalSize, RenderFrame, FrameGate
   presenter.rs        Frame, FrameDelivery, FrameLease, FrameOutlet,
-                      FrameSink, SharedSurface, SharedFrame, TexturePool,
-                      AdapterLuid, SharedHandles, TARGET_SLOTS
+                      FrameSink, SharedSurface, SharedFrame, DmaBufFrame,
+                      DmaBufPlane, TexturePool, AdapterLuid, SharedHandles,
+                      TARGET_SLOTS
   event.rs            EventSink, RenderEvent
   source.rs           Renderer, FrameClock, SourceCapabilities,
                       FrameKinds, SourceView, ViewBinding, AttachedView
@@ -279,7 +286,7 @@ crates/nsh-render-wgpu/src/
   present/            TargetPool, TargetSlot, TargetBacking, PresenterFacts,
                       PoolPlan/PoolDecision, host.rs (HostTargets: per-slot
                       import cache, MSAA resolve, completion),
-                      readback/iosurface/shared_texture
+                      readback/iosurface/dmabuf/shared_texture
   gpu_profiler.rs     GpuProfiler: one timestamp query ring per target slot,
                       named pass scopes, opportunistic map collection
   texel_readback.rs   one generation's staging buffers and pending readbacks
@@ -299,6 +306,10 @@ crates/nsh-render-component/src/
                       portable key names -> Key + Modifiers
   pending.rs          PreSpawnQueue (bounded pre-spawn messages)
 
+crates/nsh-render-linux/src/    lib.rs, host.rs, widget.rs, presenter.rs,
+                                input.rs, mailbox.rs, capture.rs, cpu.rs,
+                                capabilities.rs (GSK/GDK DMA-BUF checks),
+                                targets.rs (stage 2 CpuPixels pool)
 crates/nsh-render-macos/src/    lib.rs, host.rs, view.rs, presenter.rs, targets.rs,
                                 mailbox.rs, capture.rs, input.rs, clock.rs
 crates/nsh-render-windows/src/  lib.rs, host.rs, targets.rs, presenter/{mod,stages,shared,readback}.rs,
@@ -391,8 +402,7 @@ not implement demand tracking keeps ticking exactly as before.
 
 A source declares which frame kinds it can produce on this platform and
 view — `FrameKinds::READBACK`, `IOSURFACE`, `SHARED_TEXTURE` and
-`DMA_BUF` (declared for the contract's users; no `Frame` variant carries
-one until the Linux presenter lands) — plus its preferred `PresentMode`,
+`DMA_BUF` (carried by `Frame::DmaBuf` on Linux) — plus its preferred `PresentMode`,
 the preferred representation's `FrameFormat` and the frames' `ColorSpace`.
 `SourceCapabilities::new` stores the set as given: a native GPU source
 declares its platform's zero-copy kind, a CPU source declares `READBACK`,
@@ -502,23 +512,35 @@ order — the same stream the built-in renderer's scenes receive — and a
 source that returns none (`AttachedView::new(view)`) has the host drop
 them.
 
-`Frame` has exactly one variant on a native platform: an opaque Apple
-`SharedSurface` valid for the present call, or a Windows `SharedFrame`
-carrying the pool, slot and produced-fence value. The CPU-pixel variant
-(`Readback`) exists only on the web and under the `readback-frames`
-feature (tests and the software backend), so a native presenter can never
-receive a frame it would have to copy. A GPU source that cannot export
-reports `FEATURE_UNAVAILABLE` instead of falling back.
+`Frame` is one variant per native presenter target: an opaque Apple
+`SharedSurface` valid for the present call, a Windows `SharedFrame`
+carrying the pool, slot and produced-fence value, or on Linux `Frame::DmaBuf`
+(a validated `DmaBufFrame` of DMA-BUF plane descriptors/modifier/format) or
+its portable `Frame::Readback` path (shown through `GdkMemoryTexture`, with
+`presentMode` reported as `Readback` or `Upload`). The wgpu backend on Linux
+produces `Frame::DmaBuf` by exporting a linear-tiling Vulkan image through
+`VK_EXT_external_memory_dma_buf`/`VK_KHR_external_memory_fd` wrapped back with
+`wgpu-hal`, and falls back to its CPU-readback pool when the device cannot
+export; the Linux presenter imports a `Frame::DmaBuf` as a
+`GdkDmabufTexture` when the GSK renderer and display formats support it
+(`presentMode` `DmaBuf`, `readbackBytes` 0). The CPU-pixel
+variant (`Readback`) exists on the web, on Linux, and under the
+`readback-frames` feature (tests and the software backend); Apple and Windows
+production builds drop it unless that test feature is enabled, and a GPU
+source there that cannot export reports `FEATURE_UNAVAILABLE` instead of
+falling back.
 
 A stage 1 CPU source does not construct a platform frame itself: it calls the
 framework's helper — `nsh_render::cpu::surface` on Apple,
-`nsh_render::cpu::shared` on Windows — which writes the pixels into
-presentation memory once and returns the zero-copy frame. The presenter
+`nsh_render::cpu::shared` on Windows, `nsh_render::cpu::frame` on Linux —
+which uploads the pixels once and returns the frame. The presenter
 reports that copy as `PresentMode::Upload` with `readbackBytes` set to the
-frame's bytes; a GPU source's frame reports `iosurface`/`sharedTexture`
-with `readbackBytes` 0. A CPU source attached to a stage 2 host pool skips the
-helper and writes `TargetHandle::CpuPixels` directly (see *Host-owned targets*
-above), so no upload happens at all.
+frame's bytes; a GPU source's frame reports `iosurface`/`sharedTexture`/`dmaBuf`
+with `readbackBytes` 0 (or `Readback` when the Linux wgpu backend falls back
+to CPU readback). A CPU source
+attached to a stage 2 host pool skips the helper and writes
+`TargetHandle::CpuPixels` directly (see *Host-owned targets* above), so no
+upload happens at all.
 
 ### Bringing your own renderer
 
@@ -613,16 +635,22 @@ and `examples/vulkan-source` owns a Vulkan instance and device and draws an
 offscreen image. On macOS it renders into an `IOSurface` imported through
 `VK_EXT_metal_objects` and delivers `Frame::Surface`; on Windows it exports
 the image as a shared D3D12 resource and delivers `Frame::Shared` over its
-own `TexturePool`, with exported D3D12 fences ordering the two devices. When
-the host attaches a Stage 2 pool it instead imports the host's target:
-`IOSurface` on macOS (`VK_EXT_metal_objects`, reporting `TargetSync::Ready`)
-or shared D3D12 texture plus a timeline semaphore imported from the host's
-produced fence on Windows (reporting `TargetCompletion::fence`), from a
-generation-keyed import cache. Both are the GPU shape with no CPU copy.
+own `TexturePool`, with exported D3D12 fences ordering the two devices; on
+Linux it exports a linear image through `VK_EXT_external_memory_dma_buf` /
+`VK_KHR_external_memory_fd` and delivers `Frame::DmaBuf`, using the slot
+release/present hooks of `FrameOutlet::deliver_with_hooks` to keep the
+confirmed slot protected while a frame is in flight. When the host attaches a
+Stage 2 pool it instead imports the host's target: `IOSurface` on macOS
+(`VK_EXT_metal_objects`, reporting `TargetSync::Ready`) or shared D3D12
+texture plus a timeline semaphore imported from the host's produced fence on
+Windows (reporting `TargetCompletion::fence`), from a generation-keyed
+import cache. Those are the GPU shapes with no CPU copy.
 
-Deliberately not in version 1: a `Frame` variant for Linux external
-memory (the `DMA_BUF` kind is declared; the variant arrives with the
-Linux presenter), wide-gamut color spaces beyond extended linear sRGB,
+Deliberately not in version 1: explicit sync-fd handoff for Linux DMA-BUF
+frames (the `Frame::DmaBuf` contract, GTK import path, wgpu producer and
+`vulkan-source` Linux export have landed, while sync-fd handoff and Linux
+Stage 2 DMA-BUF targets remain future work), wide-gamut color spaces beyond
+extended linear sRGB,
 and per-view capability renegotiation after attach. HDR
 (`Rgba16Float`, extended linear sRGB), MSAA, premultiplied alpha and
 `renderScale` are supported where the presenter and adapter carry them.
@@ -637,6 +665,35 @@ display link only for a driven one. The Windows host attaches on the
 first `draw` — the first moment the host adapter's LUID is knowable —
 queues control messages and updates in the bounded pre-attach queue until
 then, and runs its clock thread only for a driven source.
+
+The Linux host (`nsh-render-linux`) is the GTK 4 native component: its
+`RenderWidget` is a leaf GTK widget placed by `NshView` at the view's frame,
+its presenter hops worker frames to the GTK main context through a
+coalescing mailbox, wraps each `RenderFrame` in a `GdkMemoryTexture` and
+snapshots it, and reports `PresentMode::Readback` for a GPU readback or
+`Upload` for a CPU source's `cpu::frame`. A `Frame::DmaBuf` is imported as a
+`GdkDmabufTexture` when the GSK renderer supports DMA-BUF compositing and the
+display advertises its fourcc/modifier (preferring the opaque fourcc for
+opaque frames); the duplicated descriptors and the delivery's slot hold stay
+alive in the texture's release callback until GTK finalizes the texture, the
+frame reports `DmaBuf` with `readbackBytes` 0, and capture downloads through
+`GdkTextureDownloader` in explicit `R8g8b8a8`/`R8g8b8x8`. A rejected import
+reports a capability error once, leaves the previous frame displayed and
+tells the source view to fall back to CPU readback; a wgpu worker rebuilds
+its pool on the readback plan. A driven source is ticked from the widget's
+frame clock while mapped and visible; a clean source (`needs_tick() ==
+false`) stops that callback and a wake listener schedules an idle callback
+to re-arm it. GTK event controllers forward pointer, scroll, key, focus,
+text/IME, pen pressure/tilt, pinch/rotate and multi-touch input; mouse button
+chords and pen/touch edge cases are read from a legacy controller, key
+presses reach the portable `Key` path before the `IMMulticontext` filter, and
+printable keys commit text only when the IM context did not consume them.
+The Linux wgpu target pool prefers a Vulkan-exported linear DMA-BUF
+(`Frame::DmaBuf`, `readbackBytes` 0) when the device supports external memory
+export, and otherwise uses the portable CPU-readback pool (with
+`readbackBytes` reporting the copy); sync-fd handoff and Stage 2 Linux
+DMA-BUF targets remain future work; `LinuxTargetPool` already provides the
+stage 2 `CpuPixels` backing for CPU sources.
 
 The web host keeps the same shape on one thread. Its presenter arms the
 `requestAnimationFrame` loop only while the page is visible, the element is
@@ -937,7 +994,8 @@ Error codes: `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`,
 `renderScale`. `readbackBytes` is the
 presentation copy (0 on a zero-copy path); `sceneReadbackBytes` counts the
 scene's own pick and auxiliary copies. `presentMode` is `iosurface`,
-`sharedTexture`, `dmaBuf`, `upload` or `readback`; the target format is
+`sharedTexture`, `dmaBuf`, `webgpuCanvas`, `upload` or `readback`; the target
+format is
 BGRA8/RGBA8 for SDR and `Rgba16Float` (8 bytes per texel) for HDR.
 
 ## Statistics semantics
@@ -990,6 +1048,16 @@ BGRA8/RGBA8 for SDR and `Rgba16Float` (8 bytes per texel) for HDR.
   input method's committed and marked text all become contract input.
   AppKit's indirect trackpad touches arrive as touch pointers with one
   `PointerId` per contact.
+- **Linux**: GTK 4 (through `nsh-platform-linux`) is the host toolkit; the
+  presenter shows `Frame::Readback` through `GdkMemoryTexture` (`Readback` for
+  a GPU source, `Upload` for a CPU source) and imports `Frame::DmaBuf` through
+  `GdkDmabufTexture` (`DmaBuf`) after checking the GSK renderer and
+  `GdkDmabufFormats`. The CI Linux job installs the GTK 4 / graphics
+  development packages and runs the portable verification suite under
+  `xvfb-run -a`, including `nsh-render-linux`'s tests. The wgpu backend exports
+  linear DMA-BUF targets through Vulkan external memory and falls back to CPU
+  readback; sync-fd handoff and Stage 2 Linux DMA-BUF targets are future work,
+  while the stage 2 `CpuPixels` target pool has landed.
 - **Windows**: the host gives a component no visibility callback. One clock
   thread per device domain paces on `DwmFlush` and ticks while any viewport
   of the domain painted within the last 500 ms. Visibility is therefore a
@@ -1043,7 +1111,7 @@ cargo test -p nsh-render-wgpu --test soak -- --ignored
 
 It sustains three viewports through periodic resize, pick, shared-cache churn
 and two device losses, asserting pool-slot, cache-byte and generation bounds.
-CI exposes it as a `workflow_dispatch` input rather than a scheduled job.
+It is an opt-in local job, not part of the scheduled CI matrix.
 
 On a Windows machine:
 
@@ -1090,14 +1158,14 @@ examples (`dcc-demo`, `minimal-source`, `vello-source`, `vulkan-source`),
 and `scripts/verify.sh` calls it, so an app that would not start fails
 before a push rather than at run time.
 
-`components!` emits its registration entries for macOS, Windows and the web.
+`components!` emits its registration entries for macOS, Windows, Linux and the web.
 On any other target nothing uses the application's own items, and `clippy -D
 warnings` reports them as dead code. An example whose contents are only
 reachable through those entries gates the whole crate,
-`#![cfg(any(target_os = "macos", target_os = "windows", target_arch =
-"wasm32"))]`, the way the platform crates do. The hosted Linux runner is
-what enforces this: no such toolchain is installed on the development Mac, so
-this class of break reaches CI and not the local run.
+`#![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows",
+target_arch = "wasm32"))]`, the way the platform crates do. The hosted Linux
+runner enforces the Linux entries; a Mac-only local run can miss that class
+of break.
 
 ## Review checklist
 

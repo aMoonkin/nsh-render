@@ -10,17 +10,19 @@
 //! D3D12 texture (Windows) into Vulkan and submits the lease back. Otherwise
 //! it keeps the stage 1 model: the source owns presentation memory — an
 //! `IOSurface` imported through `VK_EXT_metal_objects`, handed over as a
-//! Metal-backed `Frame::Surface`, or an exported D3D12 resource and fences
-//! handed over as `Frame::Shared` through its own `TexturePool`. Either way
+//! Metal-backed `Frame::Surface`; an exported D3D12 resource and fences
+//! handed over as `Frame::Shared` through its own `TexturePool`; or on Linux
+//! a linear Vulkan image exported through `VK_EXT_external_memory_dma_buf`
+//! and `VK_KHR_external_memory_fd`, handed over as `Frame::DmaBuf`. Either way
 //! the device stays the application's.
 //!
 //! The crate builds against the facade with no default features, so the
 //! graph holds the bridge contract alone; registration is one `components!`
 //! body. It is a native example: the web host has no path to a Vulkan
-//! device, and the crate compiles empty on targets without one of the two
-//! native presenters.
+//! device, and the crate compiles empty on targets without one of the three
+//! desktop presenters.
 
-#![cfg(any(target_os = "macos", target_os = "windows"))]
+#![cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -29,10 +31,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nsh_core::prelude::*;
+#[cfg(any(target_vendor = "apple", target_os = "windows"))]
+use nsh_render::Frame;
 #[cfg(target_vendor = "apple")]
 use nsh_render::SharedSurface;
 use nsh_render::{
-    AttachedView, Frame, FrameClock, FrameLease, PhysicalSize, RenderError, RenderEvent, Renderer,
+    AttachedView, FrameClock, FrameLease, PhysicalSize, RenderError, RenderEvent, Renderer,
     SourceCapabilities, SourceView, Targets, ViewBinding,
 };
 
@@ -44,8 +48,9 @@ use renderer::VulkanRenderer;
 pub struct Vulkan;
 
 impl Renderer for Vulkan {
-    /// Apple hands the compositor an IOSurface; Windows hands it a shared
-    /// D3D12 texture. Neither frame touches the CPU.
+    /// Apple hands the compositor an IOSurface, Windows a shared D3D12
+    /// texture and Linux an exported linear DMA-BUF. No frame touches the
+    /// CPU.
     #[cfg(target_vendor = "apple")]
     fn capabilities(&self) -> SourceCapabilities {
         SourceCapabilities::iosurface()
@@ -54,6 +59,18 @@ impl Renderer for Vulkan {
     #[cfg(target_os = "windows")]
     fn capabilities(&self) -> SourceCapabilities {
         SourceCapabilities::shared_texture()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn capabilities(&self) -> SourceCapabilities {
+        // This source refuses a CPU-readback fallback, so it declares only
+        // the DMA-BUF kind it can actually deliver.
+        SourceCapabilities::new(
+            nsh_render::FrameKinds::DMA_BUF,
+            nsh_render::PresentMode::DmaBuf,
+            nsh_render::FrameFormat::Rgba8,
+            nsh_render::ColorSpace::Srgb,
+        )
     }
 
     fn clock(&self) -> FrameClock {
@@ -90,6 +107,11 @@ impl SourceView for VulkanView {
     }
 
     fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn dmabuf_unsupported(&self) {
         self.shutdown.store(true, Ordering::Relaxed);
     }
 }
@@ -248,8 +270,8 @@ fn target_adapter_luid(_targets: &Arc<dyn Targets>) -> Option<nsh_render::Adapte
     None
 }
 
-/// Builds the renderer for this platform: Metal-backed surfaces on Apple,
-/// CPU pixels elsewhere.
+/// Builds the renderer for this platform: Metal-backed IOSurfaces on Apple,
+/// shared D3D12 textures on Windows and exported linear DMA-BUFs on Linux.
 #[cfg(target_vendor = "apple")]
 fn new_renderer(size: PhysicalSize) -> Result<VulkanRenderer, renderer::RendererError> {
     VulkanRenderer::new_surface(size)
@@ -258,6 +280,11 @@ fn new_renderer(size: PhysicalSize) -> Result<VulkanRenderer, renderer::Renderer
 #[cfg(target_os = "windows")]
 fn new_renderer(size: PhysicalSize) -> Result<VulkanRenderer, renderer::RendererError> {
     VulkanRenderer::new_shared(size)
+}
+
+#[cfg(target_os = "linux")]
+fn new_renderer(size: PhysicalSize) -> Result<VulkanRenderer, renderer::RendererError> {
+    VulkanRenderer::new_dmabuf(size)
 }
 
 /// Renders one frame and hands it to the host.
@@ -309,6 +336,24 @@ fn deliver(
     Ok(true)
 }
 
+#[cfg(target_os = "linux")]
+fn deliver(
+    binding: &ViewBinding,
+    renderer: &mut VulkanRenderer,
+    lease: FrameLease,
+    _size: PhysicalSize,
+    angle: f32,
+) -> Result<bool, renderer::RendererError> {
+    let Some(handoff) = renderer.render_dmabuf(angle)? else {
+        return Ok(false);
+    };
+    let (frame, release, presented) = handoff.into_hooks();
+    binding
+        .outlet
+        .deliver_with_hooks(lease, frame, release, presented);
+    Ok(true)
+}
+
 /// Reports a renderer failure to the host and stops producing: the demo has
 /// no device-loss recovery.
 fn report(binding: &ViewBinding, error: &renderer::RendererError) {
@@ -325,7 +370,7 @@ fn native(registry: &mut Registry) {
     __nsh_render_components_web(registry);
 }
 
-// One registration body for both native platforms.
+// One registration body for every desktop platform.
 nsh_render::components!(
     fn register(components: &nsh_render::Components) {
         nsh_render::register_renderer(components, "vulkan.viewport", Vulkan);

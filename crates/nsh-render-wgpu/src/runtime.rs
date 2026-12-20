@@ -162,4 +162,8 @@ impl ViewHandle for WgpuHandle {
     fn shutdown(&self) {
         WgpuHandle::shutdown(self);
     }
+
+    fn dmabuf_unsupported(&self) {
+        WgpuHandle::dmabuf_unsupported(self);
+    }
 }

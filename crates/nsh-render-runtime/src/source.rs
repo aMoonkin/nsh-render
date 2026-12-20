@@ -187,6 +187,10 @@ impl<H: ViewHandle> SourceView for RuntimeView<H> {
     fn shutdown(&self) {
         self.0.shutdown();
     }
+
+    fn dmabuf_unsupported(&self) {
+        self.0.dmabuf_unsupported();
+    }
 }
 
 #[cfg(test)]

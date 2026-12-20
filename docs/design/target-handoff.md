@@ -1,8 +1,9 @@
 # Host-owned render targets (stage 2)
 
-Status: **implemented** for macOS, Windows, the CPU backend and the web
-(Phase 2, [roadmap](../roadmap.md) item 16). The host owns the target pool and
-a source renders into a target the host can show:
+Status: **implemented** for Linux (host-owned CPU `CpuPixels` slots), macOS,
+Windows, the CPU backend and the web (Phase 2, [roadmap](../roadmap.md)
+item 16). The host owns the target pool and a source renders into a target
+the host can show:
 
 - **macOS** — `MacTargetPool` hands out `IOSurface` slots from a generation
   pool; a CPU source maps one with `IOSurfaceLock` and writes the granted
@@ -42,7 +43,14 @@ a source renders into a target the host can show:
   imported from the host's produced fence on Windows (submitting
   `TargetCompletion::fence`), from a generation-keyed import cache.
 
-Remaining for later phases: the Linux `Frame::DmaBuf` presenter (Phase 2),
+The Linux GTK readback presenter (`crates/nsh-render-linux`) has landed as
+the portable Linux path, together with a stage 2 `LinuxTargetPool` of
+host-owned `CpuPixels` slots for CPU sources, the `Frame::DmaBuf` contract
+with GTK `GdkDmabufTexture` import and the wgpu backend's Vulkan linear
+DMA-BUF producer (falling back to CPU readback when export is unavailable);
+remaining for later phases: Linux Stage 2 DMA-BUF targets, explicit sync-fd
+handoff and the Vulkan example's Linux host-target import (its stage 1 Linux
+DMA-BUF export has landed) (Phase 2),
 Windows per-view visibility / per-window DPI (upstream), mobile presenters
 (Phase 4), and removal of the stage 1 source-owned compatibility path once
 migration completes (Phase 4).
@@ -128,6 +136,8 @@ pub enum TargetHandle<'a> {
         consumed_fence: *mut c_void,
         next_fence_value: u64,
     },
+    #[cfg(target_arch = "wasm32")]
+    WebCanvas { surface_id: u64 },
     CpuPixels { bytes: &'a mut [u8], padded_bytes_per_row: u32 },
 }
 

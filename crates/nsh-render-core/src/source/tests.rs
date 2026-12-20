@@ -75,6 +75,16 @@ fn the_standard_platforms_have_capability_constructors() {
     assert_eq!(shared_texture.format, FrameFormat::Rgba8);
     assert_eq!(shared_texture.color_space, ColorSpace::Srgb);
 
+    let dmabuf = SourceCapabilities::dma_buf();
+    assert_eq!(
+        dmabuf.kinds,
+        FrameKinds::DMA_BUF.union(FrameKinds::READBACK),
+        "a DMA-BUF source keeps the portable readback fallback"
+    );
+    assert_eq!(dmabuf.preferred, PresentMode::DmaBuf);
+    assert_eq!(dmabuf.format, FrameFormat::Rgba8);
+    assert_eq!(dmabuf.color_space, ColorSpace::Srgb);
+
     let canvas = SourceCapabilities::webgpu_canvas();
     assert_eq!(
         canvas.kinds,

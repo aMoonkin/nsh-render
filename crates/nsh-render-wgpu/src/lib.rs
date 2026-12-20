@@ -527,6 +527,19 @@ impl WgpuHandle {
         self.wake_worker();
     }
 
+    /// Reports that the Linux host presenter could not import a DMA-BUF
+    /// frame (its GSK renderer or display cannot composite the format or
+    /// modifier). The worker rebuilds its target pool as CPU readback on its
+    /// next turn, so the viewport keeps showing frames instead of reporting
+    /// the unavailable path at the display rate. The call is a control
+    /// signal: it never blocks or waits for the worker.
+    pub fn dmabuf_unsupported(&self) {
+        self.control.reject_dmabuf();
+        self.control.request_dirty();
+        self.clock.domain.notify_wake();
+        self.wake_worker();
+    }
+
     fn send(&self, message: WorkerMessage) {
         match self.tx.try_send(message) {
             // An accepted update is counted once, where it is accepted into

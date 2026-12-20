@@ -3,15 +3,20 @@
 //! features, so the graph holds the bridge contract alone; registration
 //! is one `components!` body.
 //!
-//! The same crate compiles for macOS, Windows and the web. On the native
-//! platforms the registration body reaches the platform's component
+//! The same crate compiles for macOS, Windows, Linux and the web. On the
+//! native platforms the registration body reaches the platform's component
 //! registry; on the web it fills `nsh_render::Components`, and the crate's
 //! `#[native_module]` exports the host class TSX mounts.
 //!
 //! Every other target has neither a host nor a registry, so the crate
 //! compiles empty there, like the platform crates.
 
-#![cfg(any(target_os = "macos", target_os = "windows", target_arch = "wasm32"))]
+#![cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_arch = "wasm32"
+))]
 
 use nsh_core::prelude::*;
 
@@ -81,9 +86,9 @@ impl Renderer for Gradient {
 }
 
 /// One frame of the gradient in the platform's presentation form: a
-/// framework upload into an IOSurface or shared texture on the native
-/// platforms, an explicit readback frame on the web. `None` after a failed
-/// upload, which the source reports and skips.
+/// framework upload into an IOSurface or shared texture on macOS and
+/// Windows, a validated readback frame on Linux and the web. `None` after a
+/// failed upload, which the source reports and skips.
 fn frame(view: &GradientView, size: PhysicalSize) -> Option<Frame> {
     let pixels = gradient(size);
     #[cfg(target_vendor = "apple")]
@@ -100,6 +105,16 @@ fn frame(view: &GradientView, size: PhysicalSize) -> Option<Frame> {
     {
         match nsh_render::cpu::shared(size, &pixels) {
             Ok(shared) => Some(Frame::Shared(shared)),
+            Err(error) => {
+                (view.events)(RenderEvent::Error(error));
+                None
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match nsh_render::cpu::frame(size, &pixels) {
+            Ok(frame) => Some(frame),
             Err(error) => {
                 (view.events)(RenderEvent::Error(error));
                 None
@@ -249,7 +264,7 @@ fn native(registry: &mut Registry) {
     __nsh_render_components_web(registry);
 }
 
-// One registration body for macOS, Windows and the web.
+// One registration body for macOS, Windows, Linux and the web.
 nsh_render::components!(
     fn register(components: &nsh_render::Components) {
         nsh_render::register_renderer(components, "app.viewport", Gradient::default());

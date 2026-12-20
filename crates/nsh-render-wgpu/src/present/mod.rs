@@ -16,7 +16,7 @@ use std::{
     time::Instant,
 };
 
-#[cfg(not(any(feature = "readback-frames", test)))]
+#[cfg(not(any(target_os = "linux", feature = "readback-frames", test)))]
 use nsh_render_core::protocol::codes;
 use nsh_render_core::{MAX_TARGET_SLOTS, MIN_TARGET_SLOTS, PhysicalSize, PresentMode, RenderError};
 
@@ -28,6 +28,9 @@ pub(crate) use shared_texture::Handshake;
 #[cfg_attr(not(any(feature = "readback-frames", test)), allow(dead_code))]
 pub(crate) mod readback;
 
+#[cfg_attr(feature = "readback-frames", allow(dead_code))]
+#[cfg(target_os = "linux")]
+pub(crate) mod dmabuf;
 pub(crate) mod host;
 #[cfg(target_vendor = "apple")]
 pub(crate) mod iosurface;
@@ -36,9 +39,10 @@ pub(crate) mod shared_texture;
 /// One target's storage: the GPU texture rendered into, or the adapter
 /// texture it is copied into on presentation.
 pub(crate) enum TargetBacking {
-    /// CPU pixels copied out of a staging buffer. Only a
-    /// `readback-frames` build has this backing; a production native
-    /// presenter shows zero-copy frames only.
+    /// CPU pixels copied out of a staging buffer. Linux's portable GTK
+    /// presenter uses it in production, as do every build under the test
+    /// `readback-frames` feature; Apple and Windows production builds show
+    /// zero-copy frames only.
     #[cfg_attr(not(any(feature = "readback-frames", test)), allow(dead_code))]
     Readback {
         buffer: wgpu::Buffer,
@@ -47,6 +51,14 @@ pub(crate) enum TargetBacking {
     #[cfg(target_vendor = "apple")]
     IoSurface {
         surface: objc2_core_foundation::CFRetained<objc2_io_surface::IOSurfaceRef>,
+    },
+    #[cfg(target_os = "linux")]
+    DmaBuf {
+        export: dmabuf::DmaBufExport,
+        /// Whether a previous frame's release barrier left the image in the
+        /// external consumer's `GENERAL` layout, so the next use needs an
+        /// acquire barrier.
+        released: bool,
     },
     #[cfg(target_os = "windows")]
     SharedTexture {
@@ -67,25 +79,30 @@ impl TargetBacking {
             Self::Readback { .. } => PresentMode::Readback,
             #[cfg(target_vendor = "apple")]
             Self::IoSurface { .. } => PresentMode::IoSurface,
+            #[cfg(target_os = "linux")]
+            Self::DmaBuf { .. } => PresentMode::DmaBuf,
             #[cfg(target_os = "windows")]
             Self::SharedTexture { .. } => PresentMode::SharedTexture,
         }
     }
 
     /// Whether frames on this backing reach the presenter without a CPU
-    /// copy (an Apple IOSurface or a Windows shared D3D12 texture).
+    /// copy (an Apple IOSurface, a Linux DMA-BUF or a Windows shared D3D12
+    /// texture).
     pub(crate) fn zero_copy(&self) -> bool {
         match self {
             Self::Readback { .. } => false,
             #[cfg(target_vendor = "apple")]
             Self::IoSurface { .. } => true,
+            #[cfg(target_os = "linux")]
+            Self::DmaBuf { .. } => true,
             #[cfg(target_os = "windows")]
             Self::SharedTexture { .. } => true,
         }
     }
 
     /// The bytes one presented frame copies from the GPU to the CPU: the
-    /// whole padded target on the readback path, nothing on a shared one.
+    /// whole padded target on the readback path, nothing on a zero-copy one.
     pub(crate) fn readback_bytes(&self, height: u32) -> u64 {
         match self {
             Self::Readback {
@@ -94,6 +111,8 @@ impl TargetBacking {
             } => u64::from(*padded_bytes_per_row) * u64::from(height),
             #[cfg(target_vendor = "apple")]
             Self::IoSurface { .. } => 0,
+            #[cfg(target_os = "linux")]
+            Self::DmaBuf { .. } => 0,
             #[cfg(target_os = "windows")]
             Self::SharedTexture { .. } => 0,
         }
@@ -140,7 +159,10 @@ pub(crate) struct TargetSlot {
 /// lifetime follows the delivery, not the hand-off call: a presenter that
 /// coalesces frames on the main queue (macOS) keeps the slot held until it
 /// actually presented or dropped the frame.
-#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_vendor = "apple", target_os = "linux")),
+    allow(dead_code)
+)]
 pub(crate) struct SlotHold {
     held: Arc<AtomicUsize>,
 }
@@ -153,7 +175,10 @@ impl Drop for SlotHold {
 
 impl TargetSlot {
     /// Claims the slot until the returned hold drops.
-    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux")),
+        allow(dead_code)
+    )]
     pub(crate) fn hold(&self) -> SlotHold {
         self.presenter_held.fetch_add(1, Ordering::AcqRel);
         SlotHold {
@@ -187,6 +212,9 @@ pub(crate) enum PoolPlan {
     /// Apple's IOSurface path; never selected off Apple.
     #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
     IoSurface,
+    /// Linux's Vulkan-exported DMA-BUF path; never selected off Linux.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    DmaBuf,
     /// Windows' shared D3D12 texture path; never selected off Windows.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     SharedTexture,
@@ -242,15 +270,19 @@ pub(crate) struct TargetPool {
 }
 
 impl TargetPool {
-    /// Builds a pool for `size`, preferring `allow_shared` on Windows and
-    /// IOSurfaces on Apple. A production native build has no fallback: a
-    /// platform that cannot build its zero-copy target is an error, not a
-    /// silent CPU readback.
+    /// Builds a pool for `size`, preferring `allow_shared` on Windows,
+    /// IOSurfaces on Apple and Vulkan-exported DMA-BUFs on Linux. On Linux
+    /// the portable GTK presenter can consume CPU readback, so export
+    /// failure or a host rejection falls back to that plan; on Apple and
+    /// Windows a production native build has no fallback: a platform that
+    /// cannot build its zero-copy target is an error, not a silent CPU
+    /// readback.
     ///
     /// `slots` is the pool's depth; a value outside
     /// [`MIN_TARGET_SLOTS`]`..=`[`MAX_TARGET_SLOTS`] is an explicit error,
     /// never a clamped pool that would misreport its own depth in
     /// [`PresenterFacts::pool_slots`].
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn build(
         device: &wgpu::Device,
         size: PhysicalSize,
@@ -258,13 +290,34 @@ impl TargetPool {
         allow_shared: bool,
         slots: usize,
     ) -> Result<Self, RenderError> {
+        Self::build_with_dmabuf(device, size, capabilities, allow_shared, slots, true)
+    }
+
+    /// Builds a pool like [`Self::build`], with DMA-BUF export optionally
+    /// disabled so the Linux worker can fall back to CPU readback when the
+    /// host presenter rejects the exported frames.
+    pub(crate) fn build_with_dmabuf(
+        device: &wgpu::Device,
+        size: PhysicalSize,
+        capabilities: &TargetCapabilities,
+        allow_shared: bool,
+        slots: usize,
+        allow_dmabuf: bool,
+    ) -> Result<Self, RenderError> {
         if !(MIN_TARGET_SLOTS..=MAX_TARGET_SLOTS).contains(&slots) {
             return Err(RenderError::invalid(format!(
                 "the frame-pool depth must be between {MIN_TARGET_SLOTS} and \
                  {MAX_TARGET_SLOTS} slots, not {slots}"
             )));
         }
-        let (mut slots, plan) = Self::build_slots(device, size, capabilities, allow_shared, slots)?;
+        let (mut slots, plan) = Self::build_slots(
+            device,
+            size,
+            capabilities,
+            allow_shared,
+            slots,
+            allow_dmabuf,
+        )?;
         // The presentable backing stays single-sampled; a multisampled pass
         // resolves into it. The attachment matches the granted format and
         // sample count.
@@ -301,13 +354,16 @@ impl TargetPool {
     /// It is independent of the pool borrow, so a frame in flight can carry
     /// it past the worker's turn; a pool rebuilt in the meantime has its own
     /// counter, so a stale confirmation can never mark a new pool's slot.
-    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux")),
+        allow(dead_code)
+    )]
     pub(crate) fn commit_handle(&self) -> Arc<AtomicUsize> {
         self.committed.clone()
     }
 
     #[cfg_attr(
-        not(any(target_vendor = "apple", target_os = "windows")),
+        not(any(target_vendor = "apple", target_os = "windows", target_os = "linux")),
         allow(unused_variables) // no zero-copy slot exists on this target
     )]
     fn build_slots(
@@ -316,6 +372,7 @@ impl TargetPool {
         capabilities: &TargetCapabilities,
         allow_shared: bool,
         slots: usize,
+        allow_dmabuf: bool,
     ) -> Result<(Vec<TargetSlot>, PoolPlan), RenderError> {
         #[cfg(target_os = "windows")]
         if allow_shared
@@ -329,6 +386,8 @@ impl TargetPool {
         }
         #[cfg(not(target_os = "windows"))]
         let _ = allow_shared;
+        #[cfg(any(not(target_os = "linux"), feature = "readback-frames"))]
+        let _ = allow_dmabuf;
         #[cfg(target_vendor = "apple")]
         if matches!(
             capabilities.format,
@@ -341,9 +400,21 @@ impl TargetPool {
             );
             return Ok((slots, PoolPlan::IoSurface));
         }
-        // Tests and the capture diagnostic opt into the CPU-readback pool;
-        // no application build does.
-        #[cfg(any(feature = "readback-frames", test))]
+        // Linux prefers a Vulkan-exported DMA-BUF the GTK compositor can
+        // import without a CPU copy. Without the Vulkan external-memory
+        // extensions (or for a format without a DMA-BUF layout), the
+        // portable GTK presenter falls back to CPU readback; tests and the
+        // capture diagnostic opt into the same readback pool elsewhere.
+        #[cfg(all(target_os = "linux", not(feature = "readback-frames")))]
+        if allow_dmabuf && let Some(slots) = dmabuf::slots(device, size, capabilities.format, slots)
+        {
+            log::info!(
+                "render target presentation: Vulkan DMA-BUF (Linear, {:?})",
+                capabilities.format
+            );
+            return Ok((slots, PoolPlan::DmaBuf));
+        }
+        #[cfg(any(target_os = "linux", feature = "readback-frames", test))]
         {
             log::info!(
                 "render target presentation: asynchronous CPU readback ({:?})",
@@ -354,7 +425,7 @@ impl TargetPool {
                 PoolPlan::Readback,
             ))
         }
-        #[cfg(not(any(feature = "readback-frames", test)))]
+        #[cfg(not(any(target_os = "linux", feature = "readback-frames", test)))]
         {
             let reason = if !matches!(
                 capabilities.format,
@@ -379,7 +450,7 @@ impl TargetPool {
     }
 
     /// The plan this pool was built for.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
     pub(crate) fn plan(&self) -> PoolPlan {
         self.plan
     }
@@ -495,9 +566,9 @@ fn surface_slot_free(shown: Option<usize>, index: usize, in_use: bool) -> bool {
 /// must have left the screen, and a Windows shared slot must have been
 /// consumed by the host's fence.
 fn slot_available(backing: &TargetBacking, shown: Option<usize>, index: usize) -> bool {
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
     let _ = shown;
-    #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
+    #[cfg(not(any(target_vendor = "apple", target_os = "windows", target_os = "linux")))]
     let _ = index;
     match backing {
         TargetBacking::Readback { .. } => true,
@@ -505,6 +576,8 @@ fn slot_available(backing: &TargetBacking, shown: Option<usize>, index: usize) -
         TargetBacking::IoSurface { surface } => {
             surface_slot_free(shown, index, surface.is_in_use())
         }
+        #[cfg(target_os = "linux")]
+        TargetBacking::DmaBuf { .. } => shown != Some(index),
         #[cfg(target_os = "windows")]
         TargetBacking::SharedTexture {
             pool, slot: shared, ..
@@ -547,9 +620,69 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dmabuf_slots_protect_the_shown_slot_across_wraparound() {
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+
+        use nsh_render_core::FrameFormat;
+
+        let slots: Vec<TargetBacking> = (0..4)
+            .map(|index| {
+                let (stream, _peer) = UnixStream::pair().expect("socket pair");
+                let fd = stream.as_fd().try_clone_to_owned().expect("duplicate fd");
+                TargetBacking::DmaBuf {
+                    export: dmabuf::DmaBufExport {
+                        format: FrameFormat::Rgba8,
+                        modifier: dmabuf::DRM_FORMAT_MOD_LINEAR,
+                        fd,
+                        offset: index as u32,
+                        stride: 16,
+                    },
+                    released: false,
+                }
+            })
+            .collect();
+        let committed = AtomicUsize::new(0);
+        let mut sequence = Vec::new();
+        for index in [0_usize, 1, 2, 3, 0, 1] {
+            committed.store(index + 1, Ordering::Release);
+            let shown = match committed.load(Ordering::Acquire) {
+                0 => None,
+                slot => Some(slot - 1),
+            };
+            sequence.push((index, shown));
+            assert_eq!(shown, Some(index));
+            assert!(
+                !slot_available(&slots[index], shown, index),
+                "the committed slot is protected"
+            );
+            for (other, backing) in slots.iter().enumerate() {
+                if other != index {
+                    assert!(
+                        slot_available(backing, shown, other),
+                        "slot {other} is reusable while slot {index} is on screen"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            sequence,
+            vec![
+                (0, Some(0)),
+                (1, Some(1)),
+                (2, Some(2)),
+                (3, Some(3)),
+                (0, Some(0)),
+                (1, Some(1)),
+            ]
+        );
+    }
+
     #[test]
     fn the_presenter_decision_keeps_a_pool_that_is_not_shared() {
-        for current in [PoolPlan::Readback, PoolPlan::IoSurface] {
+        for current in [PoolPlan::Readback, PoolPlan::IoSurface, PoolPlan::DmaBuf] {
             for handshake in [
                 Handshake::Pending,
                 Handshake::Accepted,

@@ -53,10 +53,12 @@ promise:
 ## Bring your own renderer (`Renderer`)
 
 A `Renderer` produces `Frame` values for a view: an IOSurface (`Frame::Surface`)
-on Apple platforms, a shared D3D12 texture (`Frame::Shared`) on Windows, CPU
-pixels (`Frame::Readback`) on the web. A CPU renderer on a native platform goes
-through the framework's one upload — `nsh_render::cpu::surface`, or
-`cpu::shared` on Windows — so its frames present the same way as a GPU engine's.
+on Apple platforms, a shared D3D12 texture (`Frame::Shared`) on Windows, a
+Vulkan-exported DMA-BUF (`Frame::DmaBuf`) or portable CPU pixels
+(`Frame::Readback`) on Linux's GTK presenter, and CPU pixels on the web. A CPU
+renderer goes through the framework's one upload —
+`nsh_render::cpu::surface`, `cpu::shared` on Windows, or `cpu::frame` on Linux —
+so its frames present the same way as a GPU engine's.
 
 The host can also own the target (stage 2). When a presenter attaches a pool,
 `ViewBinding::targets` hands the source an `AcquiredTarget` to render into
@@ -73,8 +75,9 @@ source with one `putImageData` (`PresentMode::Upload`); without a `web.host` the
 presenter keeps the stage 1 `<Image>` + PNG `Blob` URL fallback.
 `examples/minimal-source` and `examples/vello-source` use the CPU slot;
 `examples/vulkan-source` imports the host's IOSurface (macOS) or shared D3D12
-texture (Windows) into its own Vulkan device; and all three fall back to the
-`Frame` path when a host offers no pool. `examples/dcc-demo` mounts one unified
+texture (Windows) into its own Vulkan device, and on Linux exports a linear
+DMA-BUF as `Frame::DmaBuf`; and all three fall back to the `Frame` path when a
+host offers no pool. `examples/dcc-demo` mounts one unified
 `<Viewport>` across macOS, Windows and the web.
 
 The host owns the view and the presenter; the source owns the device, its
@@ -137,15 +140,18 @@ it produces a frame and delivers when the frame is ready:
 let Some(lease) = outlet.acquire() else { continue }; // backpressure
 let pixels = engine.render(size);
 // A CPU engine uses the framework's one upload; a GPU engine hands over its
-// own Frame::Surface (macOS) or Frame::Shared over its TexturePool (Windows).
-let frame = nsh_render::cpu::shared(size, &pixels)?; // macOS: cpu::surface
+// own Frame::Surface (macOS), Frame::Shared over its TexturePool (Windows),
+// or Frame::DmaBuf on Linux (falling back to Frame::Readback).
+let frame = nsh_render::cpu::shared(size, &pixels)?; // macOS: cpu::surface; Linux: cpu::frame
 outlet.deliver(lease, frame);
 ```
 
-A native build has one frame representation per platform. `Frame::Readback`
-exists only on the web or under the test-only `readback-frames` feature, so a
-GPU source that cannot export reports an error instead of quietly reading the
-frame back.
+A native build has one frame representation per presenter target. On Apple
+and Windows `Frame::Readback` exists under the test-only `readback-frames`
+feature and a GPU source that cannot export reports an error instead of
+quietly reading the frame back; on Linux `Frame::DmaBuf` is the preferred
+zero-copy frame when Vulkan can export it, and `Frame::Readback` is the
+portable fallback (reported as `readback`, or `upload` for a CPU source).
 
 ### The contract in detail
 
@@ -163,9 +169,12 @@ frame back.
   own loop: on macOS it renders into an `IOSurface` imported through
   `VK_EXT_metal_objects` and hands the host a Metal-backed `Frame::Surface`; on
   Windows it exports its image as a shared D3D12 resource and delivers
-  `Frame::Shared` with its own `TexturePool`. Either way the compositor shows
-  the frame with no CPU copy, and the device stays the application's. When the
-  host attaches a stage 2 pool it renders into the host's target instead — an
+  `Frame::Shared` with its own `TexturePool`; on Linux it exports a linear
+  Vulkan image through `VK_EXT_external_memory_dma_buf` /
+  `VK_KHR_external_memory_fd` and delivers `Frame::DmaBuf` with slot
+  release/presentation hooks. Either way the compositor shows the frame with
+  no CPU copy, and the device stays the application's. When the host attaches
+  a stage 2 pool it renders into the host's target instead — an
   `IOSurface` on macOS, a shared D3D12 texture ordered by a timeline semaphore
   on Windows — and keeps the same zero-copy shape.
 - **Two clocks.** `FrameClock::Driven` means the host calls
@@ -251,8 +260,9 @@ nsh_render::components!(fn register(components: &nsh_render::Components) {
 });
 ```
 
-The macro stamps the two per-platform `#[native_components(...)]` entries the
-generated hosts call and a web entry the crate's `#[native_module]` calls; the
+The macro stamps the three per-platform `#[native_components(...)]` entries
+the generated hosts call and a web entry the crate's `#[native_module]` calls;
+the
 application names no `nsh-platform-*` crate and imports nothing extra
 (`nsh-core` is already its dependency for `#[native_module]`). On the web,
 `register_scene` wraps the scene in a lazily initialized WebGPU runtime, so one
@@ -369,6 +379,29 @@ every run are in [nsh-bench](https://github.com/aMoonkin/nsh-bench).
   framework (`upload`), while a stage 2 CPU source writes the host's mapped
   `CpuPixels` slot directly and the host adopts it with one
   `UpdateSubresource` (still reported as `upload`).
+- **Linux.** The presenter (`crates/nsh-render-linux`) is built on GTK 4
+  through upstream `nsh-platform-linux`. `Frame::DmaBuf` frames are imported
+  as `GdkDmabufTexture`s when GTK's GSK renderer and the display's
+  `GdkDmabufFormats` support the format/modifier (reported as
+  `PresentMode::DmaBuf`, `readbackBytes` 0, capture downloads the texture on
+  demand). Portable RGBA8 `Frame::Readback` frames are shown in a
+  `GdkMemoryTexture` drawn by the view's widget. The wgpu backend prefers a
+  Vulkan-exported linear DMA-BUF target (`Frame::DmaBuf`, `PresentMode::DmaBuf`,
+  `readbackBytes` 0) when the device supports `VK_EXT_external_memory_dma_buf`
+  and `VK_KHR_external_memory_fd`; otherwise it falls back to its CPU-readback
+  target pool (`PresentMode::Readback`, a CPU source through
+  `nsh_render::cpu::frame` reports `Upload`) and reports the real copy. A
+  stage 2 CPU source renders into host-owned RGBA8 `CpuPixels` slots
+  (`LinuxTargetPool`), skipped by the worker-backed paths. A GTK frame-clock
+  tick callback drives driven sources;
+  a visible but clean source pauses that callback and resumes it when the
+  source's wake listeners fire. GTK event controllers forward pointer, scroll,
+  key, focus and text/IME input (`IMMulticontext` commit/preedit/cancel), pen
+  pressure/tilt and side buttons, and multi-touch contacts (each active
+  sequence gets its own pointer id), and the feature matrix, examples and
+  capture follow the shared host rules.
+  `examples/vulkan-source` now also runs on Linux and delivers `Frame::DmaBuf`.
+  Stage 2 DMA-BUF targets and explicit sync-fd handoff remain future work.
 - **Web.** With an `nsh.json` `web.host`, the page creates a host-owned
   `<canvas>` (`nsh-render.surface`, NSH 0.9 `player.registerComponent`) whose
   visibility is driven by a browser `IntersectionObserver`. The scene
@@ -388,28 +421,41 @@ every run are in [nsh-bench](https://github.com/aMoonkin/nsh-bench).
 Input covers pointers (hover, enter/leave, multi-button chords, capture, pen
 pressure/tilt and multi-touch), modifiers, portable keyboard mapping, scroll,
 pinch/rotation, focus, text/IME (`NSTextInputClient` on macOS, command payloads
-on Windows and web) and camera-generation tags. Runtime picking (point, hover,
-box select, on-demand depth/normal/UV), `frameStats` (including opportunistic
-GPU timestamps and p95 percentiles), revisioned shared resource caching with
-memory budgets, device-loss recovery and zero-copy-safe PNG capture work across
-macOS, Windows and the web.
+on Windows and web) and camera-generation tags. The Linux GTK host forwards
+pointer, scroll, key, focus and text/IME input through GTK event controllers
+and `IMMulticontext`, with pen pressure/tilt on pointer id 1 and each touch
+contact on its own id from 2. Runtime
+picking (point, hover, box select, on-demand depth/normal/UV), `frameStats`
+(including opportunistic GPU timestamps and p95 percentiles), revisioned shared
+resource caching with memory budgets, device-loss recovery and zero-copy-safe
+PNG capture work across macOS, Windows, Linux and the web.
 
 ## Limitations
 
-- **No Linux presenter yet** (planned for Phase 2). `FrameKinds::DMA_BUF` is
-  declared, and upstream `vendor/nsh` ships `nsh-platform-linux`, but no
-  `nsh-render-linux` crate or `Frame::DmaBuf` variant exists yet.
+- **Linux**: the `Frame::DmaBuf` contract, GTK `GdkDmabufTexture` import path
+  and wgpu backend's Vulkan DMA-BUF producer have landed. `crates/nsh-render-linux`
+  presents `Frame::Readback` through GTK 4 (`readback` for a GPU source,
+  `upload` for a CPU source via `nsh_render::cpu::frame`), imports
+  `Frame::DmaBuf` when GSK/display capability allows (`dmaBuf`,
+  `readbackBytes` 0), and offers a stage 2 `LinuxTargetPool` of host-owned
+  `CpuPixels` slots for CPU sources. The wgpu backend exports linear-tiling
+  DMA-BUF targets through Vulkan external memory when the device supports it
+  and otherwise falls back to CPU readback; the Linux Stage 2 DMA-BUF target
+  pool, explicit sync-fd handoff and the Vulkan example's Linux import remain
+  future work, and DMA-BUF compositor import still needs validation on real
+  Linux GPU/compositor hardware.
 - **No mobile targets yet** (planned for Phase 4: iOS via IOSurface/Metal, then
   Android via `AHardwareBuffer`).
-- **Native presenters are strictly zero-copy:** Apple platforms accept
-  `Frame::Surface` (IOSurface), Windows accepts `Frame::Shared` (shared D3D12
-  texture with `TexturePool`); `examples/vulkan-source` demonstrates both and,
-  on macOS and Windows, also the stage 2 host-owned import. CPU sources use
-  `nsh_render::cpu::surface` / `cpu::shared` (the stage 1 single upload,
-  reported as `upload`), or — with a stage 2 host pool — write the host's
-  mapped `CpuPixels` slot directly (the host's one `UpdateSubresource`).
-  `Frame::Readback` exists only on the web or under the test-only
-  `readback-frames` feature, and a native target that cannot export fails
+- **Zero-copy presentation on macOS and Windows is strict:** Apple platforms
+  accept `Frame::Surface` (IOSurface), Windows accepts `Frame::Shared` (shared
+  D3D12 texture with `TexturePool`); `examples/vulkan-source` demonstrates both
+  and, on macOS and Windows, also the stage 2 host-owned import. CPU sources
+  use `nsh_render::cpu::surface` / `cpu::shared` on those platforms (Linux uses
+  `cpu::frame`; all report the single upload as `upload`), or — with a stage 2
+  host pool — write the host's mapped `CpuPixels` slot directly (the host's one
+  `UpdateSubresource`). `Frame::Readback` is the portable Linux GTK path and
+  the web path, and exists under the test-only `readback-frames` feature on
+  Apple/Windows; a native Apple/Windows target that cannot export fails
   explicitly instead of silently reading back.
 - **Starter scene vocabulary scope:** supports flat/Lambert meshes, instanced
   draws, lines, 4× MSAA, HDR, premultiplied alpha and picking/aux queries —
@@ -489,9 +535,9 @@ docs build (including empty-target doc checks), the demo host check, the app
 check, the facade feature matrix, the Windows and wasm cross-checks, the
 standalone web host check, the dependency-direction / vocabulary-free /
 renderer-removable guards and the no-`readback-frames`-in-apps guard. A full run
-is 22 steps, and `cargo test --workspace` runs 354 tests (including
-multi-viewport, resize-storm, loss-storm, Rust↔TS protocol parity and
-throughput regression suites). Each step logs under `target/verify/`.
+is 22 steps, and `cargo test --workspace` runs the multi-viewport,
+resize-storm, loss-storm, Rust↔TS protocol parity and throughput regression
+suites. Each step logs under `target/verify/`.
 
 The app check type-checks and bundles all four examples (`dcc-demo`,
 `minimal-source`, `vello-source`, `vulkan-source`) with the NSH CLI. It finds
@@ -563,8 +609,10 @@ NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo           # log the sce
 GitHub Actions runs this matrix on every pull request and every push to `main`,
 entirely on GitHub-hosted runners:
 
-- **Linux (`ubuntu-latest`)**: `scripts/verify.sh --quick --portable` (format,
-  clippy, portable tests, docs, facade feature matrix, and architecture guards).
+- **Linux (`ubuntu-latest`)**: installs GTK 4 / graphics development packages
+  and runs `xvfb-run -a scripts/verify.sh --quick --portable` (format, clippy,
+  portable tests including `nsh-render-linux`, docs, facade feature matrix, and
+  architecture guards).
 - **Windows (`windows-latest`)**: native tests for all Windows crates (including
   `nsh-render-windows` shared-texture & CPU target pools and `nsh-render-wgpu
   --features readback-frames`) plus `--all-targets` compilation checks.
@@ -586,13 +634,14 @@ entirely on GitHub-hosted runners:
 | `crates/nsh-render-scene-wgpu` | The scene vocabulary recorded on wgpu (storage-buffer instancing, MSAA, on-demand ID/aux targets), shared by native and web |
 | `crates/nsh-render-cpu` | Software backend (color, ID, depth/normal/UV picking) and its golden-image test |
 | `crates/nsh-render-component` | Platform-independent host rules: props, capture, event forwarding, chord/multi-touch pointer adapter, portable keymap; native and web |
+| `crates/nsh-render-linux` | Linux component: GTK 4 native component, `GdkMemoryTexture` readback and `GdkDmabufTexture` DMA-BUF presenter, frame-clock tick callback, GTK input controllers, capture and `cpu::frame` helper |
 | `crates/nsh-render-macos` | macOS component: view, coalescing mailbox presenter, pause-when-clean `CADisplayLink` clock, native input/IME/touch, capture |
 | `crates/nsh-render-windows` | Windows component: DirectComposition & drawn presenters, stage 2 target pools (shared D3D12 and CPU pixels), composed device-loss recovery, D3D11 staging capture, clock thread |
 | `crates/nsh-render-web` | Web host: presenter, `Components` source table, `RenderHost` class, `WebTargetPool` (zero-copy WebGPU canvas + CPU `putImageData`); the `renderer` feature adds lazy WebGPU `WebSceneRuntime`, `device.lost` recovery and WebGPU picking |
 | `examples/dcc-demo` | Full DCC demo: two viewports sharing a scene, TSX controls and live diagnostics |
-| `examples/minimal-source` | Bridge-only app: one viewport, a driven CPU source on macOS, Windows and the web |
+| `examples/minimal-source` | Bridge-only app: one viewport, a driven CPU source on macOS, Windows, Linux and the web |
 | `examples/vello-source` | Bring-your-own CPU vector renderer using `vello_cpu` |
-| `examples/vulkan-source` | Bring-your-own Vulkan engine delivering zero-copy IOSurface (macOS) and shared D3D12 (Windows) frames, including stage 2 host-target imports |
+| `examples/vulkan-source` | Bring-your-own Vulkan engine delivering zero-copy IOSurface (macOS), shared D3D12 (Windows) and linear DMA-BUF (Linux) frames, including stage 2 host-target imports |
 | `ts/render-component.ts` | Shared viewport protocol (verified against `protocol.rs`) and web mount helper, as one module |
 
 ## Documentation

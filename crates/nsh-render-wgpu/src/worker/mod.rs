@@ -18,6 +18,8 @@ use crate::control::ViewportControl;
 use crate::gpu_profiler::GpuProfiler;
 #[cfg(target_os = "windows")]
 use crate::present::PoolDecision;
+#[cfg(target_os = "linux")]
+use crate::present::PoolPlan;
 use crate::present::TargetPool;
 use crate::present::host::HostTargets;
 use crate::texel_readback::TexelReadbackService;
@@ -116,7 +118,6 @@ pub(crate) struct Worker<S> {
     pub(crate) running: bool,
     /// The presenter refused a zero-copy target and this build has no
     /// readback fallback: the error was reported and no new pool is built.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) presenter_failed: bool,
     /// The host's target handle cannot be imported on this backend: the
     /// unsupported error was reported once.
@@ -262,12 +263,13 @@ impl<S: WgpuScene> Worker<S> {
         // generation (and die before its device on a restart).
         let pool = match self.targets.clone() {
             Some(targets) => PresentationPool::Host(HostTargets::new(targets)),
-            None => PresentationPool::Owned(TargetPool::build(
+            None => PresentationPool::Owned(TargetPool::build_with_dmabuf(
                 &cx.device,
                 pool_size,
                 &capabilities,
                 self.presenter.allow_shared(),
                 self.options.slots,
+                !self.control.dmabuf_unsupported(),
             )?),
         };
         let zero_copy = pool.facts().zero_copy;
@@ -413,6 +415,62 @@ impl<S: WgpuScene> Worker<S> {
         }
     }
 
+    /// Rebuilds a Linux DMA-BUF pool as CPU readback after the host
+    /// presenter reported that it cannot import the exported frames. The
+    /// rebuild waits until every submitted frame has drained, so no exported
+    /// descriptor is torn down while the worker still uses it.
+    fn maintain_linux_pool(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            if self.presenter_failed || !self.control.dmabuf_unsupported() {
+                return;
+            }
+            let Some((plan, in_flight, size, capabilities)) = (|| {
+                let generation = self.generation.as_ref()?;
+                let PresentationPool::Owned(pool) = &generation.pool else {
+                    return None;
+                };
+                Some((
+                    pool.plan(),
+                    pool.any_in_flight(),
+                    pool.size(),
+                    generation.cx.capabilities(),
+                ))
+            })() else {
+                return;
+            };
+            if plan != PoolPlan::DmaBuf || in_flight {
+                return;
+            }
+            log::warn!(
+                "render worker of domain {}: the presenter rejected DMA-BUF frames; \
+                 rebuilding the target pool as CPU readback",
+                self.domain.id()
+            );
+            let Some(generation) = self.generation.as_mut() else {
+                return;
+            };
+            match TargetPool::build_with_dmabuf(
+                &generation.cx.device,
+                size,
+                &capabilities,
+                false,
+                self.options.slots,
+                false,
+            ) {
+                Ok(pool) => {
+                    generation.pool = PresentationPool::Owned(pool);
+                    self.schedule.dirty = true;
+                    self.control.request_dirty();
+                }
+                Err(error) => {
+                    (self.event_sink)(RenderEvent::Error(error));
+                    self.presenter_failed = true;
+                }
+            }
+        }
+    }
+
     fn iterate(&mut self) {
         if self.shutdown.load(Ordering::Acquire) {
             self.running = false;
@@ -428,6 +486,7 @@ impl<S: WgpuScene> Worker<S> {
         }
         self.maintain_shared_pool();
         self.sync_control();
+        self.maintain_linux_pool();
         let wake = self.wake_at();
         let message = match wake.as_ref() {
             Some(wake) => self
@@ -461,6 +520,10 @@ impl<S: WgpuScene> Worker<S> {
         // state, not a message: act on it before rendering, so the frame is
         // drawn at the extent and scale the handle last published.
         self.sync_control();
+        // The presenter may have rejected DMA-BUF frames while this turn was
+        // blocked: rebuild the pool before the owed tick renders, so the
+        // first fallback frame is not dropped.
+        self.maintain_linux_pool();
         if let Some(generation) = self.generation.as_ref() {
             let updates = self.updates.drain();
             if !updates.is_empty() {

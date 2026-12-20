@@ -12,9 +12,11 @@
 //!   (imported with `VK_EXT_metal_objects`), or — on Windows — a shared D3D12
 //!   resource the host opens through its NT handle
 //!   (`VK_KHR_external_memory_win32`), ordered by exported D3D12 fences
-//!   (`VK_KHR_external_semaphore_win32`).
+//!   (`VK_KHR_external_semaphore_win32`); on Linux a linear image exported
+//!   through `VK_EXT_external_memory_dma_buf` / `VK_KHR_external_memory_fd`
+//!   and handed over as `Frame::DmaBuf`.
 //! - **Stage 2** — the host owns the target pool. [`VulkanRenderer::new_for_targets`]
-//!   imports the platform object behind each acquired [`TargetHandle`] and
+//!   imports the platform object behind each acquired [`nsh_render::TargetHandle`] and
 //!   [`VulkanRenderer::render_host_target`] draws into it; the cache that
 //!   makes those imports cheap lives in the private `host_targets` module.
 //!
@@ -28,10 +30,14 @@
 use std::fmt;
 
 use ash::vk;
-use nsh_render::{
-    AcquiredTarget, AdapterLuid, FrameFormat, PhysicalSize, TargetCompletion, TargetHandle,
-};
+#[cfg(any(target_vendor = "apple", target_os = "windows"))]
+use nsh_render::TargetHandle;
+use nsh_render::{AcquiredTarget, AdapterLuid, FrameFormat, PhysicalSize, TargetCompletion};
 
+// Linux stage 2 host-target import is not wired yet; the cache stays
+// compiled so the Apple/Windows helpers and the future Linux import share
+// one shape.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 mod host_targets;
 
 use host_targets::HostTargetsCache;
@@ -58,6 +64,20 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+
+#[cfg(target_os = "linux")]
+use nsh_render::{AlphaMode, ColorSpace, DmaBufFrame, DmaBufPlane, Frame, TARGET_SLOTS};
+#[cfg(target_os = "linux")]
+use std::os::fd::{FromRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+/// The DRM format modifier for row-major (linear) memory.
+#[cfg(target_os = "linux")]
+const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
 /// SPIR-V for the two stages, compiled from the GLSL beside them
 /// (`--target-env vulkan1.2`). Committed so the crate needs no shader
@@ -90,6 +110,109 @@ pub enum Delivery {
     /// A shared D3D12 texture the presenter opens through NT handles.
     #[cfg(target_os = "windows")]
     Shared,
+    /// A linear Vulkan image exported as a DMA-BUF the GTK presenter imports.
+    #[cfg(target_os = "linux")]
+    DmaBuf,
+}
+
+/// Selects a free DMA-BUF slot round-robin from `cursor`: not held by a
+/// delivery and not the slot the presenter confirmed on screen (stored as
+/// `index + 1`, 0 = none).
+#[cfg(target_os = "linux")]
+fn select_dmabuf_slot(
+    slot_count: usize,
+    cursor: usize,
+    shown: usize,
+    held: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    if slot_count == 0 {
+        return None;
+    }
+    let start = cursor % slot_count;
+    (0..slot_count)
+        .map(|offset| (start + offset) % slot_count)
+        .find(|&index| !held(index) && shown != index + 1)
+}
+
+/// One DMA-BUF target slot: the exported linear image, its attachments and
+/// the slot state shared with the presentation hooks.
+#[cfg(target_os = "linux")]
+struct DmaBufSlot {
+    image: vk::Image,
+    image_memory: vk::DeviceMemory,
+    image_view: vk::ImageView,
+    framebuffer: vk::Framebuffer,
+    /// The exported DMA-BUF descriptor, kept open while the slot exists.
+    fd: OwnedFd,
+    offset: u32,
+    stride: u32,
+    /// Whether a delivered frame still holds this slot.
+    held: Arc<AtomicBool>,
+    /// Whether a frame has been submitted from this slot (its image is in
+    /// the external `GENERAL` layout and needs an acquire barrier to reuse).
+    exported: bool,
+}
+
+/// Releases a DMA-BUF slot when a handoff is dropped without its hooks being
+/// taken.
+#[cfg(target_os = "linux")]
+struct DmaBufHold(Option<Arc<AtomicBool>>);
+
+#[cfg(target_os = "linux")]
+impl DmaBufHold {
+    fn disarm(mut self) -> Option<Arc<AtomicBool>> {
+        self.0.take()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DmaBufHold {
+    fn drop(&mut self) {
+        if let Some(held) = self.0.take() {
+            held.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// One DMA-BUF frame plus the source-side slot state its delivery hooks
+/// update. The hooks let the renderer reclaim a slot exactly when the host
+/// drops the delivery and keep the confirmed on-screen slot out of reuse.
+#[cfg(target_os = "linux")]
+pub struct DmaBufHandoff {
+    frame: Frame,
+    slot: usize,
+    held: DmaBufHold,
+    shown: Arc<AtomicUsize>,
+}
+
+#[cfg(target_os = "linux")]
+impl DmaBufHandoff {
+    /// Splits the handoff into the frame and the `(release, presented)`
+    /// hooks for [`nsh_render::FrameOutlet::deliver_with_hooks`].
+    pub fn into_hooks(
+        self,
+    ) -> (
+        Frame,
+        impl FnOnce() + Send + 'static,
+        impl FnOnce() + Send + 'static,
+    ) {
+        let Self {
+            frame,
+            slot,
+            held,
+            shown,
+        } = self;
+        let held = held.disarm();
+        let release = move || {
+            if let Some(held) = held {
+                held.store(false, Ordering::Release);
+            }
+        };
+        let presented = move || {
+            shown.store(slot + 1, Ordering::Release);
+        };
+        (frame, release, presented)
+    }
 }
 
 /// One surface-backed frame ready for the host: the live `IOSurfaceRef` and
@@ -144,6 +267,78 @@ impl std::error::Error for RendererError {}
 impl From<vk::Result> for RendererError {
     fn from(result: vk::Result) -> Self {
         Self(format!("Vulkan call failed: {result:?}"))
+    }
+}
+
+/// Destroys the Vulkan handles created so far when a renderer constructor
+/// returns early with an error. On success the constructor sets `armed` to
+/// `false` before moving the handles into the renderer.
+struct DeviceCleanup {
+    armed: bool,
+    instance: Option<ash::Instance>,
+    device: Option<ash::Device>,
+    command_pool: Option<vk::CommandPool>,
+    render_pass: Option<vk::RenderPass>,
+    pipeline_layout: Option<vk::PipelineLayout>,
+    pipeline: Option<vk::Pipeline>,
+    vertex_buffer: Option<vk::Buffer>,
+    vertex_memory: Option<vk::DeviceMemory>,
+}
+
+impl DeviceCleanup {
+    fn new(instance: ash::Instance) -> Self {
+        Self {
+            armed: true,
+            instance: Some(instance),
+            device: None,
+            command_pool: None,
+            render_pass: None,
+            pipeline_layout: None,
+            pipeline: None,
+            vertex_buffer: None,
+            vertex_memory: None,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DeviceCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // SAFETY: every handle below was created by these devices and is
+        // not referenced by any submission; children are destroyed before
+        // the device and instance they belong to.
+        unsafe {
+            if let Some(device) = self.device.take() {
+                if let Some(pool) = self.command_pool.take() {
+                    device.destroy_command_pool(pool, None);
+                }
+                if let Some(pipeline) = self.pipeline.take() {
+                    device.destroy_pipeline(pipeline, None);
+                }
+                if let Some(layout) = self.pipeline_layout.take() {
+                    device.destroy_pipeline_layout(layout, None);
+                }
+                if let Some(render_pass) = self.render_pass.take() {
+                    device.destroy_render_pass(render_pass, None);
+                }
+                if let Some(buffer) = self.vertex_buffer.take() {
+                    device.destroy_buffer(buffer, None);
+                }
+                if let Some(memory) = self.vertex_memory.take() {
+                    device.free_memory(memory, None);
+                }
+                device.destroy_device(None);
+            }
+            if let Some(instance) = self.instance.take() {
+                instance.destroy_instance(None);
+            }
+        }
     }
 }
 
@@ -304,13 +499,22 @@ enum TargetKind {
         /// The value the next submitted frame signals.
         next_value: u64,
     },
+    /// Three linear DMA-BUF images; the shared `shown` counter is the
+    /// `slot + 1` the presenter confirmed on screen, and `cursor` is the
+    /// next slot for the round-robin scan.
+    #[cfg(target_os = "linux")]
+    DmaBuf {
+        slots: Vec<DmaBufSlot>,
+        shown: Arc<AtomicUsize>,
+        cursor: usize,
+    },
 }
 
 impl Target {
     /// The framebuffer a frame records into: the readback image, or the
     /// surface slot named by `surface`.
     fn framebuffer(&self, surface: Option<usize>) -> Result<vk::Framebuffer, RendererError> {
-        #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
+        #[cfg(not(any(target_vendor = "apple", target_os = "windows", target_os = "linux")))]
         let _ = surface;
         match &self.kind {
             TargetKind::Readback { framebuffer, .. } => Ok(*framebuffer),
@@ -324,6 +528,11 @@ impl Target {
                 .and_then(|index| slots.get(index))
                 .map(|slot| slot.framebuffer)
                 .ok_or_else(|| RendererError("no shared slot was selected".to_owned())),
+            #[cfg(target_os = "linux")]
+            TargetKind::DmaBuf { slots, .. } => surface
+                .and_then(|index| slots.get(index))
+                .map(|slot| slot.framebuffer)
+                .ok_or_else(|| RendererError("no DMA-BUF slot was selected".to_owned())),
         }
     }
 
@@ -338,6 +547,8 @@ impl Target {
             TargetKind::Surface { .. } => None,
             #[cfg(target_os = "windows")]
             TargetKind::Shared { .. } => None,
+            #[cfg(target_os = "linux")]
+            TargetKind::DmaBuf { .. } => None,
         }
     }
 }
@@ -383,6 +594,8 @@ pub struct VulkanRenderer {
     physical_device: vk::PhysicalDevice,
     device: ash::Device,
     queue: vk::Queue,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    queue_family: u32,
     command_pool: vk::CommandPool,
     render_pass: vk::RenderPass,
     pipeline_layout: vk::PipelineLayout,
@@ -417,6 +630,14 @@ impl VulkanRenderer {
         Self::new_with(size, Delivery::Shared)
     }
 
+    /// Brings up an instance, a device and a DMA-BUF target of `size`: frames
+    /// are handed to the GTK presenter as exported linear Vulkan images with
+    /// no CPU copy.
+    #[cfg(target_os = "linux")]
+    pub fn new_dmabuf(size: PhysicalSize) -> Result<Self, RendererError> {
+        Self::new_with(size, Delivery::DmaBuf)
+    }
+
     fn new_with(size: PhysicalSize, delivery: Delivery) -> Result<Self, RendererError> {
         if size.is_empty() {
             return Err(RendererError("a zero-sized target has no image".to_owned()));
@@ -427,19 +648,31 @@ impl VulkanRenderer {
         let entry = unsafe { ash::Entry::load() }
             .map_err(|error| RendererError(format!("no Vulkan loader: {error}")))?;
         let instance = create_instance(&entry)?;
+        let mut cleanup = DeviceCleanup::new(instance.clone());
 
         // SAFETY: `instance` is live and owns every physical device listed.
-        let physical_device = unsafe { instance.enumerate_physical_devices() }
-            .map_err(RendererError::from)?
-            .into_iter()
-            .find(|device| target_format(&instance, *device, delivery).is_some())
-            .ok_or_else(|| {
-                RendererError(format!(
-                    "no Vulkan device with a {delivery:?} colour-attachment target"
-                ))
-            })?;
-        let format = target_format(&instance, physical_device, delivery)
-            .ok_or_else(|| RendererError("the device lost its target format".to_owned()))?;
+        let devices =
+            unsafe { instance.enumerate_physical_devices() }.map_err(RendererError::from)?;
+        let mut selected = None;
+        for device in devices {
+            if graphics_queue_family(&instance, device).is_err() {
+                continue;
+            }
+            if delivery_requires_linux_dmabuf(delivery)
+                && !has_linux_dmabuf_extensions(&instance, device)
+            {
+                continue;
+            }
+            if let Some(format) = target_format(&instance, device, delivery) {
+                selected = Some((device, format));
+                break;
+            }
+        }
+        let (physical_device, format) = selected.ok_or_else(|| {
+            RendererError(format!(
+                "no Vulkan device with a {delivery:?} colour-attachment target"
+            ))
+        })?;
 
         let queue_family = graphics_queue_family(&instance, physical_device)?;
         #[cfg(target_vendor = "apple")]
@@ -450,11 +683,16 @@ impl VulkanRenderer {
         let need_windows_external = delivery == Delivery::Shared;
         #[cfg(not(target_os = "windows"))]
         let need_windows_external = false;
+        #[cfg(target_os = "linux")]
+        let need_linux_external = delivery == Delivery::DmaBuf;
+        #[cfg(not(target_os = "linux"))]
+        let need_linux_external = false;
         let enabled_extensions = collect_device_extensions(
             &instance,
             physical_device,
             need_apple_metal,
             need_windows_external,
+            need_linux_external,
         )?;
         // SAFETY: the create info names one queue family of the physical
         // device and extensions it advertises.
@@ -465,18 +703,29 @@ impl VulkanRenderer {
             &enabled_extensions,
             false,
         )?;
+        cleanup.device = Some(device.clone());
         // SAFETY: the device was just created with this queue family.
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         let command_pool = create_command_pool(&device, queue_family)?;
+        cleanup.command_pool = Some(command_pool);
 
-        let render_pass = create_render_pass(&device, format)?;
+        let final_layout = match delivery {
+            Delivery::Readback => vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            _ => vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        };
+        let render_pass = create_render_pass(&device, format, final_layout)?;
+        cleanup.render_pass = Some(render_pass);
         let pipeline_layout = create_pipeline_layout(&device)?;
+        cleanup.pipeline_layout = Some(pipeline_layout);
         let pipeline = create_pipeline(&device, render_pass, pipeline_layout)?;
+        cleanup.pipeline = Some(pipeline);
 
         let (vertex_buffer, vertex_memory) = upload_vertices(&instance, physical_device, &device)?;
+        cleanup.vertex_buffer = Some(vertex_buffer);
+        cleanup.vertex_memory = Some(vertex_memory);
         let fence = create_fence(&device)?;
 
-        let target = Target::new(
+        let target = match Target::new(
             &instance,
             physical_device,
             &device,
@@ -485,7 +734,16 @@ impl VulkanRenderer {
             format,
             size,
             delivery,
-        )?;
+        ) {
+            Ok(target) => target,
+            Err(error) => {
+                // SAFETY: the fence was created here and no submission uses
+                // it.
+                unsafe { device.destroy_fence(fence, None) };
+                return Err(error);
+            }
+        };
+        cleanup.disarm();
 
         Ok(Self {
             _entry: entry,
@@ -493,6 +751,7 @@ impl VulkanRenderer {
             physical_device,
             device,
             queue,
+            queue_family,
             command_pool,
             render_pass,
             pipeline_layout,
@@ -527,6 +786,7 @@ impl VulkanRenderer {
         let entry = unsafe { ash::Entry::load() }
             .map_err(|error| RendererError(format!("no Vulkan loader: {error}")))?;
         let instance = create_instance(&entry)?;
+        let mut cleanup = DeviceCleanup::new(instance.clone());
 
         let physical_device = host_target_physical_device(&instance, vulkan_format, adapter_luid)?;
 
@@ -536,6 +796,7 @@ impl VulkanRenderer {
             physical_device,
             cfg!(target_vendor = "apple"),
             cfg!(target_os = "windows"),
+            false,
         )?;
         #[cfg(target_os = "windows")]
         verify_timeline_semaphore(&instance, physical_device)?;
@@ -549,15 +810,26 @@ impl VulkanRenderer {
             &enabled_extensions,
             timeline,
         )?;
+        cleanup.device = Some(device.clone());
         // SAFETY: the device was just created with this queue family.
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         let command_pool = create_command_pool(&device, queue_family)?;
+        cleanup.command_pool = Some(command_pool);
 
-        let render_pass = create_render_pass(&device, vulkan_format)?;
+        let render_pass = create_render_pass(
+            &device,
+            vulkan_format,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        )?;
+        cleanup.render_pass = Some(render_pass);
         let pipeline_layout = create_pipeline_layout(&device)?;
+        cleanup.pipeline_layout = Some(pipeline_layout);
         let pipeline = create_pipeline(&device, render_pass, pipeline_layout)?;
+        cleanup.pipeline = Some(pipeline);
 
         let (vertex_buffer, vertex_memory) = upload_vertices(&instance, physical_device, &device)?;
+        cleanup.vertex_buffer = Some(vertex_buffer);
+        cleanup.vertex_memory = Some(vertex_memory);
         let host = HostTargetsCache::new(
             &instance,
             physical_device,
@@ -565,6 +837,7 @@ impl VulkanRenderer {
             command_pool,
             vulkan_format,
         )?;
+        cleanup.disarm();
 
         Ok(Self {
             _entry: entry,
@@ -572,6 +845,7 @@ impl VulkanRenderer {
             physical_device,
             device,
             queue,
+            queue_family,
             command_pool,
             render_pass,
             pipeline_layout,
@@ -671,7 +945,7 @@ impl VulkanRenderer {
                 "this renderer delivers surfaces, not CPU pixels".to_owned(),
             ));
         }
-        self.record(angle, None)?;
+        self.record(angle, None, false)?;
         self.submit()?;
         self.read_pixels()
     }
@@ -697,7 +971,7 @@ impl VulkanRenderer {
         let Some(slot) = self.free_surface_slot() else {
             return Ok(None);
         };
-        self.record(angle, Some(slot))?;
+        self.record(angle, Some(slot), false)?;
         self.submit()?;
         if let TargetMode::Owned { last_surface, .. } = &mut self.target_mode {
             *last_surface = Some(slot);
@@ -847,7 +1121,7 @@ impl VulkanRenderer {
             )
         };
 
-        self.record(angle, Some(index))?;
+        self.record(angle, Some(index), false)?;
         self.submit()?;
         // The frame's writes completed with the fence wait above; signalling
         // the host's fence now is what lets it draw the frame.
@@ -872,6 +1146,86 @@ impl VulkanRenderer {
             slot: index,
             value,
             size,
+        }))
+    }
+
+    /// Draws one triangle at `angle` into a free DMA-BUF slot and returns the
+    /// frame plus the delivery hooks that free and confirm the slot.
+    ///
+    /// A slot held by an undelivered frame or confirmed as the one on screen
+    /// is never rendered into; when every slot is busy the frame is refused
+    /// (`Ok(None)`).
+    #[cfg(target_os = "linux")]
+    pub fn render_dmabuf(&mut self, angle: f32) -> Result<Option<DmaBufHandoff>, RendererError> {
+        let TargetMode::Owned { delivery, .. } = &self.target_mode else {
+            return Err(RendererError(
+                "this renderer draws into host-owned targets".to_owned(),
+            ));
+        };
+        if *delivery != Delivery::DmaBuf {
+            return Err(RendererError(
+                "this renderer does not deliver DMA-BUF frames".to_owned(),
+            ));
+        }
+        let Some((index, needs_acquire, size, slot_count)) = ({
+            let target = self.staged_target()?;
+            let TargetKind::DmaBuf {
+                slots,
+                shown,
+                cursor,
+            } = &target.kind
+            else {
+                return Err(RendererError(
+                    "the target is not a DMA-BUF target".to_owned(),
+                ));
+            };
+            let shown = shown.load(Ordering::Acquire);
+            select_dmabuf_slot(slots.len(), *cursor, shown, |index| {
+                slots[index].held.load(Ordering::Acquire)
+            })
+            .map(|index| (index, slots[index].exported, target.size, slots.len()))
+        }) else {
+            return Ok(None);
+        };
+        if let TargetMode::Owned { target, .. } = &mut self.target_mode
+            && let TargetKind::DmaBuf { cursor, .. } = &mut target.kind
+        {
+            *cursor = (index + 1) % slot_count;
+        }
+        self.record(angle, Some(index), needs_acquire)?;
+        self.submit()?;
+        let TargetMode::Owned { target, .. } = &mut self.target_mode else {
+            unreachable!("a stage 1 renderer stays stage 1");
+        };
+        let TargetKind::DmaBuf { slots, shown, .. } = &mut target.kind else {
+            unreachable!("the target was checked as DMA-BUF above");
+        };
+        let slot = &mut slots[index];
+        // The submission released the image to GENERAL; mark it exported
+        // before any fallible frame construction so the next reuse acquires
+        // it back from the external consumer.
+        slot.exported = true;
+        let frame_format = frame_format_for(self.format)?;
+        let fd = slot.fd.try_clone().map_err(|error| {
+            RendererError(format!("cannot duplicate the DMA-BUF descriptor: {error}"))
+        })?;
+        let frame = DmaBufFrame::new(
+            size,
+            frame_format,
+            ColorSpace::Srgb,
+            AlphaMode::Opaque,
+            DRM_FORMAT_MOD_LINEAR,
+            vec![DmaBufPlane::new(fd, slot.offset, slot.stride)],
+        )
+        .map_err(|error| RendererError(format!("invalid DMA-BUF frame: {error}")))?;
+        slot.held.store(true, Ordering::Release);
+        let held = slot.held.clone();
+        let shown = shown.clone();
+        Ok(Some(DmaBufHandoff {
+            frame: Frame::DmaBuf(frame),
+            slot: index,
+            held: DmaBufHold(Some(held)),
+            shown,
         }))
     }
 
@@ -924,9 +1278,16 @@ impl VulkanRenderer {
 
     /// Records the frame into the current command buffer.
     ///
-    /// `surface` names the IOSurface slot a surface target renders into;
-    /// a readback target ignores it and copies the image out instead.
-    fn record(&self, angle: f32, surface: Option<usize>) -> Result<(), RendererError> {
+    /// `surface` names the IOSurface or DMA-BUF slot the frame renders
+    /// into; a readback target ignores it and copies the image out instead.
+    /// `acquire_external` emits the acquire barrier for a DMA-BUF slot being
+    /// reused after a previous frame released it to the external consumer.
+    fn record(
+        &self,
+        angle: f32,
+        surface: Option<usize>,
+        acquire_external: bool,
+    ) -> Result<(), RendererError> {
         let target = self.staged_target()?;
         let size = target.size;
         let (width, height) = (size.width, size.height);
@@ -934,8 +1295,32 @@ impl VulkanRenderer {
         let framebuffer = target.framebuffer(surface)?;
         let readback = target.readback_image();
         let draw = self.draw_pipeline();
+        #[cfg(target_os = "linux")]
+        let dmabuf_image = match &target.kind {
+            TargetKind::DmaBuf { slots, .. } => surface
+                .and_then(|index| slots.get(index))
+                .map(|slot| slot.image),
+            _ => None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = acquire_external;
 
-        record_triangle_pass(&self.device, command, draw, framebuffer, size, angle)?;
+        record_triangle_pass_with(
+            &self.device,
+            command,
+            draw,
+            framebuffer,
+            size,
+            angle,
+            |device, command| {
+                #[cfg(target_os = "linux")]
+                if acquire_external && let Some(image) = dmabuf_image {
+                    emit_dmabuf_acquire_barrier(device, command, image, self.queue_family);
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = (device, command);
+            },
+        )?;
 
         // A surface frame is shown straight from the image; only the
         // readback target copies it into a host-visible buffer.
@@ -994,6 +1379,10 @@ impl VulkanRenderer {
                     .map_err(RendererError::from)?;
             }
         } else {
+            #[cfg(target_os = "linux")]
+            if let Some(image) = dmabuf_image {
+                emit_dmabuf_release_barrier(&self.device, command, image, self.queue_family);
+            }
             // SAFETY: the command buffer is recording.
             unsafe {
                 self.device
@@ -1061,6 +1450,7 @@ impl VulkanRenderer {
     /// the submission is waited on here and reported ready; on Windows the
     /// host's produced fence is signalled and its value reported, so the
     /// presentation side waits on the GPU.
+    #[cfg_attr(target_os = "linux", allow(unreachable_code, unused_variables))]
     pub fn render_host_target(
         &mut self,
         target: &mut AcquiredTarget,
@@ -1132,7 +1522,11 @@ impl VulkanRenderer {
                 "this renderer owns its target; its format is fixed".to_owned(),
             ));
         }
-        let render_pass = create_render_pass(&self.device, vulkan_format)?;
+        let render_pass = create_render_pass(
+            &self.device,
+            vulkan_format,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        )?;
         let pipeline = match create_pipeline(&self.device, render_pass, self.pipeline_layout) {
             Ok(pipeline) => pipeline,
             Err(error) => {
@@ -1218,87 +1612,154 @@ impl Target {
         };
         let command = allocate_command_buffer(device, command_pool)?;
 
-        let kind = match delivery {
-            Delivery::Readback => {
-                let (image, image_memory) = create_image(
-                    instance,
-                    physical_device,
-                    device,
-                    extent,
-                    format,
-                    vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
-                )?;
-                let subresource = vk::ImageSubresourceRange::default()
-                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                    .base_mip_level(0)
-                    .level_count(1)
-                    .base_array_layer(0)
-                    .layer_count(1);
-                let view_info = vk::ImageViewCreateInfo::default()
-                    .image(image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(format)
-                    .subresource_range(subresource);
-                // SAFETY: the image is live and was created for this view type.
-                let image_view = unsafe { device.create_image_view(&view_info, None) }
-                    .map_err(RendererError::from)?;
-
-                let attachments = [image_view];
-                let framebuffer_info = vk::FramebufferCreateInfo::default()
-                    .render_pass(render_pass)
-                    .attachments(&attachments)
-                    .width(size.width)
-                    .height(size.height)
-                    .layers(1);
-                // SAFETY: the attachment matches the render pass's only
-                // attachment.
-                let framebuffer = unsafe { device.create_framebuffer(&framebuffer_info, None) }
-                    .map_err(RendererError::from)?;
-
-                let bytes = size.width as u64 * size.height as u64 * 4;
-                let (readback, readback_memory) = create_buffer(
-                    instance,
-                    physical_device,
-                    device,
-                    bytes,
-                    vk::BufferUsageFlags::TRANSFER_DST,
-                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                )?;
-                TargetKind::Readback {
-                    image,
-                    image_memory,
-                    image_view,
-                    framebuffer,
-                    readback,
-                    readback_memory,
-                }
-            }
-            #[cfg(target_vendor = "apple")]
-            Delivery::Surface => {
-                let mut slots = Vec::with_capacity(3);
-                for _ in 0..3 {
-                    slots.push(SurfaceSlot::new(
+        let kind = match (|| -> Result<TargetKind, RendererError> {
+            Ok(match delivery {
+                Delivery::Readback => {
+                    let (image, image_memory) = create_image(
                         instance,
                         physical_device,
                         device,
-                        render_pass,
                         extent,
                         format,
-                        size,
-                    )?);
+                        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+                    )?;
+                    let subresource = vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .base_mip_level(0)
+                        .level_count(1)
+                        .base_array_layer(0)
+                        .layer_count(1);
+                    let view_info = vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(subresource);
+                    // SAFETY: the image is live and was created for this view type.
+                    let image_view = match unsafe { device.create_image_view(&view_info, None) } {
+                        Ok(view) => view,
+                        Err(error) => {
+                            // SAFETY: the image owns no other references.
+                            unsafe {
+                                device.destroy_image(image, None);
+                                device.free_memory(image_memory, None);
+                            }
+                            return Err(RendererError::from(error));
+                        }
+                    };
+
+                    let attachments = [image_view];
+                    let framebuffer_info = vk::FramebufferCreateInfo::default()
+                        .render_pass(render_pass)
+                        .attachments(&attachments)
+                        .width(size.width)
+                        .height(size.height)
+                        .layers(1);
+                    // SAFETY: the attachment matches the render pass's only
+                    // attachment.
+                    let framebuffer =
+                        match unsafe { device.create_framebuffer(&framebuffer_info, None) } {
+                            Ok(framebuffer) => framebuffer,
+                            Err(error) => {
+                                // SAFETY: created here and unused.
+                                unsafe {
+                                    device.destroy_image_view(image_view, None);
+                                    device.destroy_image(image, None);
+                                    device.free_memory(image_memory, None);
+                                }
+                                return Err(RendererError::from(error));
+                            }
+                        };
+
+                    let bytes = size.width as u64 * size.height as u64 * 4;
+                    let (readback, readback_memory) = match create_buffer(
+                        instance,
+                        physical_device,
+                        device,
+                        bytes,
+                        vk::BufferUsageFlags::TRANSFER_DST,
+                        vk::MemoryPropertyFlags::HOST_VISIBLE
+                            | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    ) {
+                        Ok(buffer) => buffer,
+                        Err(error) => {
+                            // SAFETY: created here and unused.
+                            unsafe {
+                                device.destroy_framebuffer(framebuffer, None);
+                                device.destroy_image_view(image_view, None);
+                                device.destroy_image(image, None);
+                                device.free_memory(image_memory, None);
+                            }
+                            return Err(error);
+                        }
+                    };
+                    TargetKind::Readback {
+                        image,
+                        image_memory,
+                        image_view,
+                        framebuffer,
+                        readback,
+                        readback_memory,
+                    }
                 }
-                TargetKind::Surface { slots }
+                #[cfg(target_vendor = "apple")]
+                Delivery::Surface => {
+                    let mut slots = Vec::with_capacity(3);
+                    for _ in 0..3 {
+                        match SurfaceSlot::new(
+                            instance,
+                            physical_device,
+                            device,
+                            render_pass,
+                            extent,
+                            format,
+                            size,
+                        ) {
+                            Ok(slot) => slots.push(slot),
+                            Err(error) => {
+                                for slot in &slots {
+                                    // SAFETY: created here and unused.
+                                    unsafe {
+                                        device.destroy_framebuffer(slot.framebuffer, None);
+                                        device.destroy_image_view(slot.image_view, None);
+                                        device.destroy_image(slot.image, None);
+                                        device.free_memory(slot.image_memory, None);
+                                    }
+                                }
+                                return Err(error);
+                            }
+                        }
+                    }
+                    TargetKind::Surface { slots }
+                }
+                #[cfg(target_os = "windows")]
+                Delivery::Shared => create_shared_target(
+                    instance,
+                    physical_device,
+                    device,
+                    render_pass,
+                    extent,
+                    format,
+                    size,
+                )?,
+                #[cfg(target_os = "linux")]
+                Delivery::DmaBuf => create_dmabuf_target(
+                    instance,
+                    physical_device,
+                    device,
+                    render_pass,
+                    extent,
+                    format,
+                    size,
+                )?,
+            })
+        })() {
+            Ok(kind) => kind,
+            Err(error) => {
+                // SAFETY: the command buffer was allocated here and is
+                // unused; the pool owns it.
+                unsafe { device.free_command_buffers(command_pool, &[command]) };
+                return Err(error);
             }
-            #[cfg(target_os = "windows")]
-            Delivery::Shared => create_shared_target(
-                instance,
-                physical_device,
-                device,
-                render_pass,
-                extent,
-                format,
-                size,
-            )?,
         };
 
         Ok(Self {
@@ -1340,6 +1801,21 @@ pub(crate) fn record_triangle_pass(
     size: PhysicalSize,
     angle: f32,
 ) -> Result<(), RendererError> {
+    record_triangle_pass_with(device, command, draw, framebuffer, size, angle, |_, _| {})
+}
+
+/// [`record_triangle_pass`] with a hook that records work between beginning
+/// the command buffer and starting the render pass (an external-memory
+/// acquire barrier, for example).
+pub(crate) fn record_triangle_pass_with(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    draw: DrawPipeline,
+    framebuffer: vk::Framebuffer,
+    size: PhysicalSize,
+    angle: f32,
+    before_pass: impl FnOnce(&ash::Device, vk::CommandBuffer),
+) -> Result<(), RendererError> {
     let (width, height) = (size.width, size.height);
 
     // SAFETY: the command buffer is not recording; the pool was created with
@@ -1354,6 +1830,7 @@ pub(crate) fn record_triangle_pass(
             .begin_command_buffer(command, &begin)
             .map_err(RendererError::from)?;
     }
+    before_pass(device, command);
 
     let clear_values = [vk::ClearValue {
         color: vk::ClearColorValue {
@@ -1434,8 +1911,18 @@ impl SurfaceSlot {
             .format(format)
             .subresource_range(subresource);
         // SAFETY: the image is live and was created for this view type.
-        let image_view =
-            unsafe { device.create_image_view(&view_info, None) }.map_err(RendererError::from)?;
+        let image_view = match unsafe { device.create_image_view(&view_info, None) } {
+            Ok(view) => view,
+            Err(error) => {
+                // SAFETY: the image and memory were created here and are
+                // unused.
+                unsafe {
+                    device.destroy_image(image, None);
+                    device.free_memory(image_memory, None);
+                }
+                return Err(RendererError::from(error));
+            }
+        };
         let attachments = [image_view];
         let framebuffer_info = vk::FramebufferCreateInfo::default()
             .render_pass(render_pass)
@@ -1444,8 +1931,18 @@ impl SurfaceSlot {
             .height(size.height)
             .layers(1);
         // SAFETY: the attachment matches the render pass's only attachment.
-        let framebuffer = unsafe { device.create_framebuffer(&framebuffer_info, None) }
-            .map_err(RendererError::from)?;
+        let framebuffer = match unsafe { device.create_framebuffer(&framebuffer_info, None) } {
+            Ok(framebuffer) => framebuffer,
+            Err(error) => {
+                // SAFETY: created here and unused.
+                unsafe {
+                    device.destroy_image_view(image_view, None);
+                    device.destroy_image(image, None);
+                    device.free_memory(image_memory, None);
+                }
+                return Err(RendererError::from(error));
+            }
+        };
         Ok(Self {
             surface,
             image,
@@ -1491,7 +1988,47 @@ fn target_format(
         // A shared D3D12 texture is RGBA8 and D2D reads it directly.
         #[cfg(target_os = "windows")]
         Delivery::Shared => graphics_format(instance, physical_device),
+        #[cfg(target_os = "linux")]
+        Delivery::DmaBuf => dmabuf_format(instance, physical_device),
     }
+}
+
+/// The DMA-BUF presentation format: RGBA8, linear tiling, exportable through
+/// `VK_EXT_external_memory_dma_buf`.
+#[cfg(target_os = "linux")]
+fn dmabuf_format(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+) -> Option<vk::Format> {
+    // SAFETY: `physical_device` belongs to `instance`.
+    let api_version =
+        unsafe { instance.get_physical_device_properties(physical_device) }.api_version;
+    if api_version < vk::API_VERSION_1_1 {
+        return None;
+    }
+    let format = vk::Format::R8G8B8A8_UNORM;
+    let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default()
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let info = vk::PhysicalDeviceImageFormatInfo2::default()
+        .format(format)
+        .ty(vk::ImageType::TYPE_2D)
+        .tiling(vk::ImageTiling::LINEAR)
+        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        .push_next(&mut external);
+    let mut properties = vk::ExternalImageFormatProperties::default();
+    let mut out = vk::ImageFormatProperties2::default().push_next(&mut properties);
+    // SAFETY: `physical_device` belongs to `instance` and both chained
+    // structures are fully initialised.
+    let supported = unsafe {
+        instance.get_physical_device_image_format_properties2(physical_device, &info, &mut out)
+    }
+    .is_ok();
+    (supported
+        && properties
+            .external_memory_properties
+            .external_memory_features
+            .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE))
+    .then_some(format)
 }
 
 /// The IOSurface presentation format: BGRA8, the layout Core Animation
@@ -1654,10 +2191,10 @@ pub(crate) fn create_surface_image_from_raw(
     };
     // SAFETY: the allocation satisfies the image's requirements.
     if let Err(error) = unsafe { device.bind_image_memory(image, memory, 0) } {
-        // SAFETY: both objects were created here and are not in use.
+        // SAFETY: destroy the image before freeing its memory.
         unsafe {
-            device.free_memory(memory, None);
             device.destroy_image(image, None);
+            device.free_memory(memory, None);
         }
         return Err(RendererError::from(error));
     }
@@ -1794,14 +2331,294 @@ fn create_shared_image(
     };
     // SAFETY: the allocation satisfies the image's requirements.
     if let Err(error) = unsafe { device.bind_image_memory(image, memory, 0) } {
-        // SAFETY: both objects were created here and are not in use.
+        // SAFETY: destroy the image before freeing its memory.
         unsafe {
-            device.free_memory(memory, None);
             device.destroy_image(image, None);
+            device.free_memory(memory, None);
         }
         return Err(RendererError::from(error));
     }
     Ok((image, memory))
+}
+
+#[cfg(target_os = "linux")]
+impl DmaBufSlot {
+    /// Creates one linear external-memory image, exports its DMA-BUF
+    /// descriptor and builds its framebuffer. A failure frees whatever this
+    /// slot created.
+    fn new(
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        device: &ash::Device,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent3D,
+        format: vk::Format,
+        size: PhysicalSize,
+    ) -> Result<Self, RendererError> {
+        let (image, image_memory, fd, offset, stride) =
+            create_dmabuf_image(instance, physical_device, device, extent, format)?;
+        let subresource = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .base_mip_level(0)
+            .level_count(1)
+            .base_array_layer(0)
+            .layer_count(1);
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(subresource);
+        // SAFETY: the image is live and was created for this view type.
+        let image_view = match unsafe { device.create_image_view(&view_info, None) } {
+            Ok(view) => view,
+            Err(error) => {
+                // SAFETY: both objects were created here and are unused.
+                unsafe {
+                    device.destroy_image(image, None);
+                    device.free_memory(image_memory, None);
+                }
+                return Err(RendererError::from(error));
+            }
+        };
+        let attachments = [image_view];
+        let framebuffer_info = vk::FramebufferCreateInfo::default()
+            .render_pass(render_pass)
+            .attachments(&attachments)
+            .width(size.width)
+            .height(size.height)
+            .layers(1);
+        // SAFETY: the attachment matches the render pass's only attachment.
+        let framebuffer = match unsafe { device.create_framebuffer(&framebuffer_info, None) } {
+            Ok(framebuffer) => framebuffer,
+            Err(error) => {
+                // SAFETY: created here and unused.
+                unsafe {
+                    device.destroy_image_view(image_view, None);
+                    device.destroy_image(image, None);
+                    device.free_memory(image_memory, None);
+                }
+                return Err(RendererError::from(error));
+            }
+        };
+        Ok(Self {
+            image,
+            image_memory,
+            image_view,
+            framebuffer,
+            fd,
+            offset,
+            stride,
+            held: Arc::new(AtomicBool::new(false)),
+            exported: false,
+        })
+    }
+}
+
+/// Creates one RGBA8 linear-tiled image whose dedicated memory is exportable
+/// as a DMA-BUF descriptor, and returns the descriptor and plane layout.
+#[cfg(target_os = "linux")]
+fn create_dmabuf_image(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    extent: vk::Extent3D,
+    format: vk::Format,
+) -> Result<(vk::Image, vk::DeviceMemory, OwnedFd, u32, u32), RendererError> {
+    let mut external = vk::ExternalMemoryImageCreateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let create_info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(extent)
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::LINEAR)
+        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .push_next(&mut external);
+    // SAFETY: the create info is fully initialised and names the DMA-BUF
+    // external memory handle type.
+    let image = unsafe { device.create_image(&create_info, None) }.map_err(RendererError::from)?;
+    // SAFETY: the image was just created by this device.
+    let requirements = unsafe { device.get_image_memory_requirements(image) };
+    let memory_type = match find_memory_type(
+        instance,
+        physical_device,
+        requirements.memory_type_bits,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )
+    .or_else(|_| {
+        find_memory_type(
+            instance,
+            physical_device,
+            requirements.memory_type_bits,
+            vk::MemoryPropertyFlags::empty(),
+        )
+    }) {
+        Ok(memory_type) => memory_type,
+        Err(error) => {
+            // SAFETY: the image was created here and owns no memory.
+            unsafe { device.destroy_image(image, None) };
+            return Err(error);
+        }
+    };
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    let mut export = vk::ExportMemoryAllocateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let allocate_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements.size)
+        .memory_type_index(memory_type)
+        .push_next(&mut dedicated)
+        .push_next(&mut export);
+    // SAFETY: the requirements came from this image, the type from the
+    // device, and the allocation is dedicated and exportable.
+    let memory = match unsafe { device.allocate_memory(&allocate_info, None) } {
+        Ok(memory) => memory,
+        Err(error) => {
+            // SAFETY: the image was created here and owns no memory.
+            unsafe { device.destroy_image(image, None) };
+            return Err(RendererError::from(error));
+        }
+    };
+    // SAFETY: the allocation satisfies the image's requirements.
+    if let Err(error) = unsafe { device.bind_image_memory(image, memory, 0) } {
+        // SAFETY: destroy the image before the memory it uses.
+        unsafe {
+            device.destroy_image(image, None);
+            device.free_memory(memory, None);
+        }
+        return Err(RendererError::from(error));
+    }
+    let external_memory_fd = ash::khr::external_memory_fd::Device::new(instance, device);
+    let fd_info = vk::MemoryGetFdInfoKHR::default()
+        .memory(memory)
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    // SAFETY: a live, exportable, dedicated allocation this slot owns.
+    let raw_fd = match unsafe { external_memory_fd.get_memory_fd(&fd_info) } {
+        Ok(fd) => fd,
+        Err(error) => {
+            // SAFETY: the objects were created here and are unused.
+            unsafe {
+                device.destroy_image(image, None);
+                device.free_memory(memory, None);
+            }
+            return Err(RendererError::from(error));
+        }
+    };
+    if raw_fd < 0 {
+        // SAFETY: the objects were created here and are unused.
+        unsafe {
+            device.destroy_image(image, None);
+            device.free_memory(memory, None);
+        }
+        return Err(RendererError(
+            "vkGetMemoryFdKHR returned an invalid descriptor".to_owned(),
+        ));
+    }
+    // SAFETY: vkGetMemoryFdKHR returned a new non-negative descriptor owned
+    // here on success.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let subresource = vk::ImageSubresource {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        mip_level: 0,
+        array_layer: 0,
+    };
+    // SAFETY: the image is live, linear and has one color subresource.
+    let plane = unsafe { device.get_image_subresource_layout(image, subresource) };
+    let offset = match u32::try_from(plane.offset) {
+        Ok(offset) => offset,
+        Err(_) => {
+            // SAFETY: the descriptor closes with `fd`; destroy the image
+            // before freeing its memory.
+            unsafe {
+                device.destroy_image(image, None);
+                device.free_memory(memory, None);
+            }
+            return Err(RendererError(
+                "the DMA-BUF plane offset exceeds 32 bits".to_owned(),
+            ));
+        }
+    };
+    let stride = match u32::try_from(plane.row_pitch) {
+        Ok(stride) => stride,
+        Err(_) => {
+            // SAFETY: the descriptor closes with `fd`; destroy the image
+            // before freeing its memory.
+            unsafe {
+                device.destroy_image(image, None);
+                device.free_memory(memory, None);
+            }
+            return Err(RendererError(
+                "the DMA-BUF row pitch exceeds 32 bits".to_owned(),
+            ));
+        }
+    };
+    let min_stride = extent.width.saturating_mul(4);
+    if stride < min_stride {
+        // SAFETY: the descriptor closes with `fd`; destroy the image before
+        // freeing its memory.
+        unsafe {
+            device.destroy_image(image, None);
+            device.free_memory(memory, None);
+        }
+        return Err(RendererError(format!(
+            "the DMA-BUF row pitch {stride} is shorter than {min_stride}"
+        )));
+    }
+    Ok((image, memory, fd, offset, stride))
+}
+
+/// Builds the DMA-BUF target: a ring of exported linear images and the
+/// shared counter naming the slot confirmed on screen.
+#[cfg(target_os = "linux")]
+fn create_dmabuf_target(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    render_pass: vk::RenderPass,
+    extent: vk::Extent3D,
+    format: vk::Format,
+    size: PhysicalSize,
+) -> Result<TargetKind, RendererError> {
+    let mut slots = Vec::with_capacity(TARGET_SLOTS);
+    for _ in 0..TARGET_SLOTS {
+        match DmaBufSlot::new(
+            instance,
+            physical_device,
+            device,
+            render_pass,
+            extent,
+            format,
+            size,
+        ) {
+            Ok(slot) => slots.push(slot),
+            Err(error) => {
+                destroy_dmabuf_slots(device, &slots);
+                return Err(error);
+            }
+        }
+    }
+    Ok(TargetKind::DmaBuf {
+        slots,
+        shown: Arc::new(AtomicUsize::new(0)),
+        cursor: 0,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn destroy_dmabuf_slots(device: &ash::Device, slots: &[DmaBufSlot]) {
+    // SAFETY: the caller guarantees no submission references them and the
+    // device owns every handle.
+    unsafe {
+        for slot in slots {
+            device.destroy_framebuffer(slot.framebuffer, None);
+            device.destroy_image_view(slot.image_view, None);
+            device.destroy_image(slot.image, None);
+            device.free_memory(slot.image_memory, None);
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -2042,6 +2859,139 @@ fn graphics_format(
         })
 }
 
+/// Releases an exported DMA-BUF image from this device's queue family into
+/// the external consumer in `GENERAL` layout, flushing the render writes.
+#[cfg(target_os = "linux")]
+fn emit_dmabuf_release_barrier(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    image: vk::Image,
+    queue_family: u32,
+) {
+    let barrier = vk::ImageMemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+        .dst_access_mask(vk::AccessFlags::empty())
+        .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .src_queue_family_index(queue_family)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+        .image(image)
+        .subresource_range(dmabuf_subresource_range());
+    // SAFETY: `command` is recording and owns `image`'s previous render
+    // pass; the barrier transitions it for the external consumer.
+    unsafe {
+        device.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            std::slice::from_ref(&barrier),
+        );
+    }
+}
+
+/// Acquires an exported DMA-BUF image back from the external consumer into
+/// this device's queue family in `COLOR_ATTACHMENT_OPTIMAL` layout.
+#[cfg(target_os = "linux")]
+fn emit_dmabuf_acquire_barrier(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    image: vk::Image,
+    queue_family: u32,
+) {
+    let barrier = vk::ImageMemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::empty())
+        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+        .old_layout(vk::ImageLayout::GENERAL)
+        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+        .dst_queue_family_index(queue_family)
+        .image(image)
+        .subresource_range(dmabuf_subresource_range());
+    // SAFETY: `command` is recording; the barrier acquires the external
+    // image for this queue family before the render pass writes it.
+    unsafe {
+        device.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            std::slice::from_ref(&barrier),
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn dmabuf_subresource_range() -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .base_mip_level(0)
+        .level_count(1)
+        .base_array_layer(0)
+        .layer_count(1)
+}
+
+/// Whether a delivery mode needs Linux DMA-BUF external memory support.
+fn delivery_requires_linux_dmabuf(delivery: Delivery) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        delivery == Delivery::DmaBuf
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = delivery;
+        false
+    }
+}
+
+/// Whether `physical_device` advertises both Linux DMA-BUF external-memory
+/// extensions before any DMA-BUF format query uses them.
+#[cfg(target_os = "linux")]
+fn has_linux_dmabuf_extensions(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+) -> bool {
+    // SAFETY: `physical_device` belongs to `instance`.
+    let Ok(available) =
+        (unsafe { instance.enumerate_device_extension_properties(physical_device) })
+    else {
+        return false;
+    };
+    let has = |name: &std::ffi::CStr| {
+        available.iter().any(|extension| {
+            extension
+                .extension_name_as_c_str()
+                .is_ok_and(|advertised| advertised == name)
+        })
+    };
+    has(ash::khr::external_memory_fd::NAME) && has(ash::ext::external_memory_dma_buf::NAME)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn has_linux_dmabuf_extensions(
+    _instance: &ash::Instance,
+    _physical_device: vk::PhysicalDevice,
+) -> bool {
+    false
+}
+
+/// The contract frame format for a Vulkan target format.
+#[cfg(target_os = "linux")]
+fn frame_format_for(format: vk::Format) -> Result<FrameFormat, RendererError> {
+    match format {
+        vk::Format::R8G8B8A8_UNORM => Ok(FrameFormat::Rgba8),
+        vk::Format::B8G8R8A8_UNORM => Ok(FrameFormat::Bgra8),
+        other => Err(RendererError(format!(
+            "Vulkan format {} has no DMA-BUF frame format",
+            other.as_raw()
+        ))),
+    }
+}
+
 /// Creates the instance with the portability enumeration the macOS loader
 /// needs. Both the extension and the flag are required together.
 fn create_instance(entry: &ash::Entry) -> Result<ash::Instance, RendererError> {
@@ -2106,6 +3056,7 @@ fn collect_device_extensions(
     physical_device: vk::PhysicalDevice,
     need_apple_metal: bool,
     need_windows_external: bool,
+    need_linux_external: bool,
 ) -> Result<Vec<*const std::ffi::c_char>, RendererError> {
     // SAFETY: `physical_device` came from this instance; the returned
     // extension list belongs to it.
@@ -2152,10 +3103,28 @@ fn collect_device_extensions(
             enabled.push(name.as_ptr());
         }
     }
+    #[cfg(target_os = "linux")]
+    if need_linux_external {
+        for name in [
+            ash::khr::external_memory_fd::NAME,
+            ash::ext::external_memory_dma_buf::NAME,
+        ] {
+            if !has(name) {
+                return Err(RendererError(format!(
+                    "the Vulkan device does not support {}: a DMA-BUF frame cannot be \
+                     exported, and this source does not fall back to a CPU readback",
+                    name.to_string_lossy()
+                )));
+            }
+            enabled.push(name.as_ptr());
+        }
+    }
     #[cfg(not(target_vendor = "apple"))]
     let _ = need_apple_metal;
     #[cfg(not(target_os = "windows"))]
     let _ = need_windows_external;
+    #[cfg(not(target_os = "linux"))]
+    let _ = need_linux_external;
     Ok(enabled)
 }
 
@@ -2335,21 +3304,41 @@ fn create_buffer(
         unsafe { device.create_buffer(&create_info, None) }.map_err(RendererError::from)?;
     // SAFETY: the buffer was just created by this device.
     let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-    let memory_type = find_memory_type(
+    let memory_type = match find_memory_type(
         instance,
         physical_device,
         requirements.memory_type_bits,
         properties,
-    )?;
+    ) {
+        Ok(memory_type) => memory_type,
+        Err(error) => {
+            // SAFETY: the buffer was created here and owns no memory.
+            unsafe { device.destroy_buffer(buffer, None) };
+            return Err(error);
+        }
+    };
     let allocate_info = vk::MemoryAllocateInfo::default()
         .allocation_size(requirements.size)
         .memory_type_index(memory_type);
     // SAFETY: the requirements came from this buffer and the type was
     // picked from the device's own memory types.
-    let memory =
-        unsafe { device.allocate_memory(&allocate_info, None) }.map_err(RendererError::from)?;
+    let memory = match unsafe { device.allocate_memory(&allocate_info, None) } {
+        Ok(memory) => memory,
+        Err(error) => {
+            // SAFETY: the buffer was created here and owns no memory.
+            unsafe { device.destroy_buffer(buffer, None) };
+            return Err(RendererError::from(error));
+        }
+    };
     // SAFETY: the allocation satisfies the buffer's requirements.
-    unsafe { device.bind_buffer_memory(buffer, memory, 0) }.map_err(RendererError::from)?;
+    if let Err(error) = unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
+        // SAFETY: both objects were created here and are not in use.
+        unsafe {
+            device.destroy_buffer(buffer, None);
+            device.free_memory(memory, None);
+        }
+        return Err(RendererError::from(error));
+    }
     Ok((buffer, memory))
 }
 
@@ -2378,21 +3367,41 @@ fn create_image(
     let image = unsafe { device.create_image(&create_info, None) }.map_err(RendererError::from)?;
     // SAFETY: the image was just created by this device.
     let requirements = unsafe { device.get_image_memory_requirements(image) };
-    let memory_type = find_memory_type(
+    let memory_type = match find_memory_type(
         instance,
         physical_device,
         requirements.memory_type_bits,
         vk::MemoryPropertyFlags::DEVICE_LOCAL,
-    )?;
+    ) {
+        Ok(memory_type) => memory_type,
+        Err(error) => {
+            // SAFETY: the image was created here and owns no memory.
+            unsafe { device.destroy_image(image, None) };
+            return Err(error);
+        }
+    };
     let allocate_info = vk::MemoryAllocateInfo::default()
         .allocation_size(requirements.size)
         .memory_type_index(memory_type);
     // SAFETY: the requirements came from this image and the type was picked
     // from the device's own memory types.
-    let memory =
-        unsafe { device.allocate_memory(&allocate_info, None) }.map_err(RendererError::from)?;
+    let memory = match unsafe { device.allocate_memory(&allocate_info, None) } {
+        Ok(memory) => memory,
+        Err(error) => {
+            // SAFETY: the image was created here and owns no memory.
+            unsafe { device.destroy_image(image, None) };
+            return Err(RendererError::from(error));
+        }
+    };
     // SAFETY: the allocation satisfies the image's requirements.
-    unsafe { device.bind_image_memory(image, memory, 0) }.map_err(RendererError::from)?;
+    if let Err(error) = unsafe { device.bind_image_memory(image, memory, 0) } {
+        // SAFETY: destroy the image before freeing the memory it uses.
+        unsafe {
+            device.destroy_image(image, None);
+            device.free_memory(memory, None);
+        }
+        return Err(RendererError::from(error));
+    }
     Ok((image, memory))
 }
 
@@ -2414,10 +3423,21 @@ fn upload_vertices(
     // SAFETY: the buffer is host-visible and exactly `bytes` long;
     // `TRIANGLE` is `repr(C)` and fully initialised, so its bytes are valid
     // vertex data. The mapping is unmapped before the buffer is used.
+    let pointer = match unsafe { device.map_memory(memory, 0, bytes, vk::MemoryMapFlags::empty()) }
+    {
+        Ok(pointer) => pointer,
+        Err(error) => {
+            // SAFETY: both objects were created here and are unused.
+            unsafe {
+                device.destroy_buffer(buffer, None);
+                device.free_memory(memory, None);
+            }
+            return Err(RendererError::from(error));
+        }
+    };
+    // SAFETY: `pointer` is the live mapping of `bytes` bytes just returned
+    // by `vkMapMemory`; the source range is the initialised vertex array.
     unsafe {
-        let pointer = device
-            .map_memory(memory, 0, bytes, vk::MemoryMapFlags::empty())
-            .map_err(RendererError::from)?;
         std::ptr::copy_nonoverlapping(
             TRIANGLE.as_ptr().cast::<u8>(),
             pointer.cast::<u8>(),
@@ -2428,11 +3448,13 @@ fn upload_vertices(
     Ok((buffer, memory))
 }
 
-/// The single-attachment render pass: clear, draw, and leave the image
-/// ready for the transfer.
+/// The single-attachment render pass: clear, draw, and leave the image in
+/// `final_layout` — `TRANSFER_SRC_OPTIMAL` for a readback target and
+/// `COLOR_ATTACHMENT_OPTIMAL` for a presented surface or exported DMA-BUF.
 fn create_render_pass(
     device: &ash::Device,
     format: vk::Format,
+    final_layout: vk::ImageLayout,
 ) -> Result<vk::RenderPass, RendererError> {
     let attachment = vk::AttachmentDescription::default()
         .format(format)
@@ -2442,7 +3464,7 @@ fn create_render_pass(
         .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
         .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
         .initial_layout(vk::ImageLayout::UNDEFINED)
-        .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        .final_layout(final_layout);
     let color_attachment = vk::AttachmentReference::default()
         .attachment(0)
         .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
@@ -2452,9 +3474,7 @@ fn create_render_pass(
         .color_attachments(&color_attachments);
     let attachments = [attachment];
     let subpasses = [subpass];
-    // Entering the render pass and leaving it to the transfer are the two
-    // points where the layout changes; both need a dependency.
-    let dependencies = [
+    let mut dependencies = vec![
         vk::SubpassDependency::default()
             .src_subpass(vk::SUBPASS_EXTERNAL)
             .dst_subpass(0)
@@ -2462,14 +3482,18 @@ fn create_render_pass(
             .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
             .src_access_mask(vk::AccessFlags::empty())
             .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
-        vk::SubpassDependency::default()
-            .src_subpass(0)
-            .dst_subpass(vk::SUBPASS_EXTERNAL)
-            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-            .dst_stage_mask(vk::PipelineStageFlags::TRANSFER)
-            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-            .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
     ];
+    if final_layout == vk::ImageLayout::TRANSFER_SRC_OPTIMAL {
+        dependencies.push(
+            vk::SubpassDependency::default()
+                .src_subpass(0)
+                .dst_subpass(vk::SUBPASS_EXTERNAL)
+                .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                .dst_stage_mask(vk::PipelineStageFlags::TRANSFER)
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
+        );
+    }
     let create_info = vk::RenderPassCreateInfo::default()
         .attachments(&attachments)
         .subpasses(&subpasses)
@@ -2648,7 +3672,85 @@ unsafe fn destroy_target(device: &ash::Device, command_pool: vk::CommandPool, ta
                 device.destroy_semaphore(*produced, None);
                 device.destroy_semaphore(*consumed, None);
             }
+            #[cfg(target_os = "linux")]
+            TargetKind::DmaBuf { slots, .. } => destroy_dmabuf_slots(device, slots),
         }
         device.free_command_buffers(command_pool, &[target.command]);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dmabuf_slots_protect_the_shown_slot_across_wraparound() {
+        let mut shown = 0_usize;
+        let mut cursor = 0_usize;
+        let mut sequence = Vec::new();
+        for _ in 0..8 {
+            let index = select_dmabuf_slot(4, cursor, shown, |_| false).expect("a free slot");
+            assert_ne!(shown, index + 1, "the shown slot is never overwritten");
+            sequence.push(index);
+            shown = index + 1;
+            cursor = (index + 1) % 4;
+        }
+        // Slots 0..3 fill once, then slot 0 is reusable after the wrap while
+        // the confirmed slot stays protected.
+        assert_eq!(sequence, vec![0, 1, 2, 3, 0, 1, 2, 3]);
+        // A held slot is skipped as well.
+        assert_eq!(select_dmabuf_slot(4, 0, 0, |index| index == 0), Some(1));
+        assert_eq!(select_dmabuf_slot(4, 2, 0, |_| false), Some(2));
+        assert_eq!(select_dmabuf_slot(1, 0, 1, |_| false), None);
+        assert_eq!(select_dmabuf_slot(0, 0, 0, |_| false), None);
+    }
+
+    #[test]
+    fn a_dropped_dmabuf_handoff_releases_its_slot() {
+        use std::os::fd::AsFd;
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let fd = stream.as_fd().try_clone_to_owned().expect("duplicate fd");
+        let frame = DmaBufFrame::new(
+            PhysicalSize::new(1, 1),
+            FrameFormat::Rgba8,
+            ColorSpace::Srgb,
+            AlphaMode::Opaque,
+            DRM_FORMAT_MOD_LINEAR,
+            vec![DmaBufPlane::new(fd, 0, 4)],
+        )
+        .expect("a valid frame");
+        let held = Arc::new(AtomicBool::new(true));
+        let handoff = DmaBufHandoff {
+            frame: Frame::DmaBuf(frame),
+            slot: 0,
+            held: DmaBufHold(Some(held.clone())),
+            shown: Arc::new(AtomicUsize::new(0)),
+        };
+        drop(handoff);
+        assert!(!held.load(Ordering::Acquire));
+
+        let held = Arc::new(AtomicBool::new(true));
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let fd = stream.as_fd().try_clone_to_owned().expect("duplicate fd");
+        let frame = DmaBufFrame::new(
+            PhysicalSize::new(1, 1),
+            FrameFormat::Rgba8,
+            ColorSpace::Srgb,
+            AlphaMode::Opaque,
+            DRM_FORMAT_MOD_LINEAR,
+            vec![DmaBufPlane::new(fd, 0, 4)],
+        )
+        .expect("a valid frame");
+        let handoff = DmaBufHandoff {
+            frame: Frame::DmaBuf(frame),
+            slot: 2,
+            held: DmaBufHold(Some(held.clone())),
+            shown: Arc::new(AtomicUsize::new(0)),
+        };
+        let (_frame, release, presented) = handoff.into_hooks();
+        presented();
+        assert!(held.load(Ordering::Acquire));
+        release();
+        assert!(!held.load(Ordering::Acquire));
     }
 }

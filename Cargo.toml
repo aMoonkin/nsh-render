@@ -8,6 +8,7 @@ members = [
     "crates/nsh-render-scene-wgpu",
     "crates/nsh-render-wgpu",
     "crates/nsh-render-component",
+    "crates/nsh-render-linux",
     "crates/nsh-render-macos",
     "crates/nsh-render-web",
     "crates/nsh-render-windows",
@@ -44,6 +45,7 @@ web-sys = { version = "0.3", features = ["CanvasRenderingContext2d", "Document",
 wgpu = { version = "29.0.4", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12", "metal", "vulkan", "gles"] }
 
 nsh-core = { path = "vendor/nsh/crates/nsh-core" }
+nsh-platform-linux = { path = "vendor/nsh/crates/nsh-platform-linux", default-features = false }
 nsh-platform-macos = { path = "vendor/nsh/crates/nsh-platform-macos", default-features = false }
 nsh-platform-windows = { path = "vendor/nsh/crates/nsh-platform-windows", default-features = false }
 nsh-render = { path = "crates/nsh-render" }

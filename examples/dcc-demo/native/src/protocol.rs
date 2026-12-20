@@ -4,7 +4,12 @@
 
 /// The component `App.tsx` declares with `nativeComponent` on desktop and
 /// the source name the web registry carries on wasm.
-#[cfg(any(target_os = "macos", target_os = "windows", target_arch = "wasm32"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_arch = "wasm32"
+))]
 pub(crate) const COMPONENT: &str = "dcc.viewport";
 
 /// The prop that runs or pauses the turntable.

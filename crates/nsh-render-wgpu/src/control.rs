@@ -44,6 +44,9 @@ pub(crate) struct ViewportControl {
     /// can stop ticking this worker while it has nothing to do. It starts
     /// `true`: a fresh worker owes its first frame.
     worker_needs_tick: AtomicBool,
+    /// The host presenter rejected a DMA-BUF frame (Linux): the worker
+    /// rebuilds its target pool on the CPU-readback plan for this view.
+    dmabuf_unsupported: AtomicBool,
 }
 
 impl ViewportControl {
@@ -61,6 +64,7 @@ impl ViewportControl {
             reset_request: AtomicBool::new(false),
             reset_epoch: AtomicU64::new(0),
             worker_needs_tick: AtomicBool::new(true),
+            dmabuf_unsupported: AtomicBool::new(false),
         }
     }
 
@@ -178,5 +182,15 @@ impl ViewportControl {
     /// platform clock).
     pub(crate) fn set_worker_needs_tick(&self, needs: bool) -> bool {
         !self.worker_needs_tick.swap(needs, Ordering::AcqRel) && needs
+    }
+
+    /// Records that the host presenter cannot import DMA-BUF frames; the
+    /// worker falls back to the CPU-readback pool on its next turn.
+    pub(crate) fn reject_dmabuf(&self) {
+        self.dmabuf_unsupported.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn dmabuf_unsupported(&self) -> bool {
+        self.dmabuf_unsupported.load(Ordering::Acquire)
     }
 }

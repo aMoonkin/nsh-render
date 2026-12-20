@@ -11,7 +11,7 @@
 //! delivered frame (size and a pixel checksum): the demo's own probe for
 //! `nsh run`, where the host's stdout is not the terminal.
 
-#![cfg(any(target_os = "macos", target_os = "windows"))]
+#![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -220,9 +220,8 @@ fn write_rows(
 }
 
 /// Writes the rasterised pixels into presentation memory through the
-/// framework's one upload: an IOSurface on Apple, a shared texture on
-/// Windows. A failure is reported and stops the loop, never downgraded to a
-/// readback.
+/// framework's upload: an IOSurface on Apple, a shared texture on Windows,
+/// a validated readback frame on Linux.
 fn upload(view: &VelloView, size: PhysicalSize, pixels: &[u8]) -> Option<Frame> {
     #[cfg(target_vendor = "apple")]
     {
@@ -238,6 +237,16 @@ fn upload(view: &VelloView, size: PhysicalSize, pixels: &[u8]) -> Option<Frame> 
     {
         match nsh_render::cpu::shared(size, pixels) {
             Ok(shared) => Some(Frame::Shared(shared)),
+            Err(error) => {
+                (view.events)(RenderEvent::Error(error));
+                None
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match nsh_render::cpu::frame(size, pixels) {
+            Ok(frame) => Some(frame),
             Err(error) => {
                 (view.events)(RenderEvent::Error(error));
                 None
@@ -341,7 +350,7 @@ fn native(registry: &mut Registry) {
     let _ = registry;
 }
 
-// One registration body for both native platforms.
+// One registration body for the native platforms.
 nsh_render::components!(
     fn register(components: &nsh_render::Components) {
         nsh_render::register_renderer(components, "vello.viewport", Vello);

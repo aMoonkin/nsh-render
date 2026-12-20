@@ -366,7 +366,7 @@ NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo           # 输出指�
 | `examples/dcc-demo` | 完整交互示例：包含 TSX 工作区与 `native/` 下的 Rust 渲染 crate |
 | `examples/minimal-source` | 最小跨平台桥接示例：单个视口搭配 `Driven` 模式的 CPU 渐变源，支持 macOS、Windows、Linux 与 web |
 | `examples/vello-source` | 自带 CPU 矢量渲染器示例（基于 `vello_cpu`） |
-| `examples/vulkan-source` | 自带 Vulkan 引擎示例，零拷贝交付 IOSurface（macOS）、共享 D3D12 纹理（Windows）与线性 DMA-BUF（Linux）帧，并支持 Stage 2 宿主目标导入 |
+| `examples/vulkan-source` | 自带 Vulkan 引擎示例，零拷贝交付 IOSurface（macOS）、共享 D3D12 纹理（Windows）与 DMA-BUF（Linux，优先使用显示通告的 DRM modifier 并线性回退，设备支持时附带显式 sync-fd）帧，并支持 Stage 2 宿主目标导入 |
 | `ts/render-component.ts` | 跨应用共享的视口协议声明（与 `protocol.rs` 自动校验一致）与 web 挂载辅助模块 |
 
 ## 延伸文档

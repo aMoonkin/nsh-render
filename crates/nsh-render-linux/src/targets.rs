@@ -1485,6 +1485,13 @@ mod tests {
             time::{Duration, Instant},
         };
 
+        struct DoneGuard<'a>(&'a AtomicBool);
+        impl Drop for DoneGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
         let pool = &pool;
         let done = AtomicBool::new(false);
         let operations = AtomicUsize::new(0);
@@ -1526,10 +1533,13 @@ mod tests {
                 }));
             }
 
+            // Even an unexpected panic in the resizer must stop the
+            // workers, or `thread::scope` would wait on them forever.
+            let _done = DoneGuard(&done);
             barrier.wait();
             assert_eq!(pool.description().size, sizes[0]);
             for index in 0..resizes {
-                let size = sizes[index % sizes.len()];
+                let size = sizes[(index + 1) % sizes.len()];
                 let before = pool.description();
                 assert_ne!(
                     size, before.size,

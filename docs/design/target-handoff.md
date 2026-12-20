@@ -207,12 +207,12 @@ pub trait Renderer {
 
 `FrameOutlet` stays for pushing sources that keep their own pool; a source
 with `targets` renders into the host's slots and calls
-`AcquiredTarget::submit`. The existing `Frame::Surface`/`Frame::Shared`
-variants remain as the compatibility path until every presenter owns a pool.
-The platform hosts build a `MacTargetPool` / `WindowsTargetPool` from the
-source's `target_hint` (falling back to the platform default) and attach it;
-a host with no pool leaves `targets` `None` and the source keeps the stage 1
-path.
+`AcquiredTarget::submit`. The existing `Frame::Surface`/`Frame::Shared`/
+`Frame::DmaBuf` variants remain as the compatibility path until every
+presenter owns a pool. The platform hosts build a `MacTargetPool` /
+`WindowsTargetPool` / `LinuxTargetPool` from the source's `target_hint`
+(falling back to the platform default) and attach it; a host with no pool
+leaves `targets` `None` and the source keeps the stage 1 path.
 
 ## 3. Completion: who waits for the GPU
 

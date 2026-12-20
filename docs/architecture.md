@@ -316,6 +316,21 @@ crates/nsh-render-windows/src/  lib.rs, host.rs, targets.rs, presenter/{mod,stag
                                 composed.rs, clock.rs, capture.rs
 crates/nsh-render-web/src/      lib.rs (crate documentation, re-exports;
                                 empty off wasm32)
+                                options.rs (WebOptions: the frame pool
+                                depth and device-recovery bounds that
+                                WebSceneRuntime::request_with takes; the
+                                range check runs off wasm32)
+                                targets.rs (WebTargetPool policy: one
+                                host-owned <canvas> per GPU source or an
+                                RGBA8 buffer for a CPU source, target
+                                extent and stats helpers)
+                                targets/wasm.rs (browser canvas registry,
+                                WebTargetPool and its leases) and
+                                targets/tests.rs (host policy tests)
+                                canvas_surface.rs (CanvasSurface: the
+                                WebGPU <canvas> surface on the shared
+                                device, 4x MSAA resolve, presentation and
+                                capture)
                                 borrow.rs (re-entrancy-safe RefCell borrow
                                 helper for rAF ticks)
                                 png.rs (portable RGBA PNG encoder with
@@ -653,10 +668,12 @@ offscreen image. On macOS it renders into an `IOSurface` imported through
 `VK_EXT_metal_objects` and delivers `Frame::Surface`; on Windows it exports
 the image as a shared D3D12 resource and delivers `Frame::Shared` over its
 own `TexturePool`, with exported D3D12 fences ordering the two devices; on
-Linux it exports a linear image through `VK_EXT_external_memory_dma_buf` /
-`VK_KHR_external_memory_fd` and delivers `Frame::DmaBuf`, using the slot
-release/present hooks of `FrameOutlet::deliver_with_hooks` to keep the
-confirmed slot protected while a frame is in flight. When the host attaches a
+Linux it exports the image through `VK_EXT_external_memory_dma_buf` /
+`VK_KHR_external_memory_fd` using display-advertised DRM modifiers with a
+linear fallback (attaching an explicit `SYNC_FD` when supported) and
+delivers `Frame::DmaBuf`, using the slot release/present hooks of
+`FrameOutlet::deliver_with_hooks` to keep the confirmed slot protected
+while a frame is in flight. When the host attaches a
 Stage 2 pool it instead imports the host's target: `IOSurface` on macOS
 (`VK_EXT_metal_objects`, reporting `TargetSync::Ready`), shared D3D12
 texture plus a timeline semaphore imported from the host's produced fence on
@@ -926,8 +943,8 @@ A worker distinguishes four lifetimes:
    the device they belong to. Do not reorder those fields. Dropping the
    generation also cancels the context's background resource creations.
 4. **The target pool** holds `TARGET_SLOTS` slots built for one `PoolPlan`
-   (readback, IOSurface or shared texture). A slot is picked only when it is
-   not in flight, no unpresented delivery holds it and the presenter
+   (readback, IOSurface, shared texture or DMA-BUF). A slot is picked only
+   when it is not in flight, no unpresented delivery holds it and the presenter
    released it: a readback slot is free once its completion was collected,
    an Apple surface once it is neither the slot the presenter last
    *confirmed* on screen (a merely queued delivery does not count) nor

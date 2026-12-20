@@ -175,10 +175,12 @@ portable fallback (reported as `readback`, or `upload` for a CPU source).
   own loop: on macOS it renders into an `IOSurface` imported through
   `VK_EXT_metal_objects` and hands the host a Metal-backed `Frame::Surface`; on
   Windows it exports its image as a shared D3D12 resource and delivers
-  `Frame::Shared` with its own `TexturePool`; on Linux it exports a linear
-  Vulkan image through `VK_EXT_external_memory_dma_buf` /
-  `VK_KHR_external_memory_fd` and delivers `Frame::DmaBuf` with slot
-  release/presentation hooks. Either way the compositor shows the frame with
+  `Frame::Shared` with its own `TexturePool`; on Linux it exports a Vulkan
+  image through `VK_EXT_external_memory_dma_buf` /
+  `VK_KHR_external_memory_fd`, choosing display-advertised DRM modifiers
+  with a linear fallback (and attaching an explicit `SYNC_FD` when
+  supported), and delivers `Frame::DmaBuf` with slot release/presentation
+  hooks. Either way the compositor shows the frame with
   no CPU copy, and the device stays the application's. When the host attaches
   a stage 2 pool it renders into the host's target instead — an
   `IOSurface` on macOS, a shared D3D12 texture ordered by a timeline semaphore

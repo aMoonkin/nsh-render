@@ -502,9 +502,10 @@ actually received. The wgpu backend no longer falls back to a readback pool:
 a target it cannot export is `FEATURE_UNAVAILABLE`. `SourceCapabilities::new`
 keeps the caller's kinds instead of unioning `READBACK`, so a declaration
 names only what the source produces. `examples/vulkan-source` demonstrates
-both GPU paths (and, when the host attaches a pool, the Stage 2 host-owned
-path on macOS and Windows), and `examples/minimal-source` /
-`examples/vello-source` use the CPU helper.
+both GPU paths — `IOSurface`, shared D3D12 and Linux `Frame::DmaBuf` — and,
+when the host attaches a pool, the Stage 2 host-owned path on macOS,
+Windows and Linux (including Stage 2 DMA-BUF import), and
+`examples/minimal-source` / `examples/vello-source` use the CPU helper.
 
 **What remains.** Stage 2 host-owned targets have landed (item 16): a CPU
 source attached to a host pool writes the mapped slot directly, so the upload
@@ -752,11 +753,13 @@ props, shared `onError`/`onFrameStats` events, generated TypeScript
 declarations, a capture API and a reset/recovery API.
 
 **Today.** `components!` in `crates/nsh-render` lets an application declare
-one registration body at the crate root and expands to the macOS and Windows
-`#[native_components(...)]` entries plus `__nsh_render_components_web` for
-wasm, without naming any `nsh-platform-*` crate. `register_scene`,
+one registration body at the crate root and expands to the macOS, Windows
+and Linux `#[native_components(...)]` entries plus
+`__nsh_render_components_web` for wasm, without naming any `nsh-platform-*`
+crate. `register_scene`,
 `register_wgpu_scene` and `register_renderer` are all wired through it
-(`register_renderer` works on macOS, Windows and web). `ts/render-component.ts`
+(`register_renderer` works on macOS, Windows, Linux and web).
+`ts/render-component.ts`
 provides the shared `renderComponent` TSX helper — merging the host's
 `paused`/`frameRate`/`renderScale` props and all seven host events
 (`deviceReady`, `deviceRecovered`, `overloadRecovered`, `targetChanged`,
@@ -767,8 +770,8 @@ environment-variable capture.
 
 `register_scene` now works on the web too: the facade wraps the neutral
 scene in `PlainWebScene` over a lazily constructed `WebSceneRuntime`, so one
-registration body compiles on macOS, Windows and wasm. (`dcc-demo` still
-keeps a separate `WebHost` on wasm only for its camera-status readout and
+registration body compiles on macOS, Windows, Linux and wasm. (`dcc-demo`
+still keeps a separate `WebHost` on wasm only for its camera-status readout and
 placeholder selection, not for registration.)
 
 The declaration layer is generated and checked:
@@ -776,9 +779,9 @@ The declaration layer is generated and checked:
 events, commands and stats block that `ts/render-component.ts` embeds
 verbatim, and a workspace test fails when the file drifts. The public
 capture and reset/recovery APIs have landed too: `commands::CAPTURE` returns
-PNG bytes or writes a path through `captureReady` on macOS, Windows and the
-web without `readback-frames`; `SourceView::reset`/`recover` and the shared
-`reset`/`recover` host commands are public, with the wgpu worker's reset
+PNG bytes or writes a path through `captureReady` on macOS, Windows, Linux
+and the web without `readback-frames`; `SourceView::reset`/`recover` and the
+shared `reset`/`recover` host commands are public, with the wgpu worker's reset
 non-blocking even on a full update channel.
 
 **Remaining.** None in the Phase 1 scope. All three host props
@@ -879,10 +882,11 @@ viewports, the stall valve, and `Wake` reaching a hidden worker.
 `nsh-render-cpu` renders the neutral vocabulary into a committed golden image,
 and `crates/nsh-render-wgpu/tests/{neutral_parity,pick_parity}.rs` verify both
 rendered pixels and picking parity against the real wgpu runtime.
-`scripts/smoke-macos.sh` and `scripts/smoke-web.sh` exercise the real macOS
-and headless Chrome CDP paths end-to-end, and the six-stack integration
-benchmark (`docs/design/render-integration-benchmark-results.md`) establishes
-the first cross-stack performance baseline on macOS and Windows.
+`scripts/smoke-macos.sh`, `scripts/smoke-windows.ps1`,
+`scripts/smoke-linux.sh` and `scripts/smoke-web.sh` exercise the real macOS,
+Windows, Linux and headless Chrome CDP paths end-to-end, and the six-stack
+integration benchmark (`docs/design/render-integration-benchmark-results.md`)
+establishes the first cross-stack performance baseline on macOS and Windows.
 
 The Phase 1 stress suites now run with the workspace tests:
 `worker/tests/multi_viewport.rs` drives four viewports on one device domain
@@ -956,8 +960,8 @@ native handle (`IOSurfaceRef`, `ID3D12Resource`, mapped `CpuPixels`, or the web
 `TargetHandle::WebCanvas` surface), and submits a `TargetCompletion` with its
 fence and generation.
 
-**Today.** Stage 2 is implemented on macOS, Windows, the CPU backend and the
-web:
+**Today.** Stage 2 is implemented on macOS, Windows, Linux, the CPU backend
+and the web:
 
 - **Contract** (`nsh-render-core/src/targets.rs`): `Targets`,
   `TargetDescription`, `TargetHint`, `AcquiredTarget`, `TargetHandle`,

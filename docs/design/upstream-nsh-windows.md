@@ -19,7 +19,7 @@ The changes are independent and can be submitted as one PR or two:
 
 ### Problem
 
-`DrawCx::placement` (`crates/nsh-platform-windows/src/render.rs:397-435`)
+`DrawCx::placement` (`crates/nsh-platform-windows/src/render.rs:397-437`)
 already converts a view's points into window pixels using the drawing
 window's own scale:
 
@@ -37,7 +37,7 @@ fn placement(&self, m: Mat4, size: (f32, f32), radii: [f32; 4]) -> Option<Placem
 }
 ```
 
-`Placement` (`crates/nsh-platform-windows/src/compose.rs:79-96`) reports the
+`Placement` (`crates/nsh-platform-windows/src/compose.rs:78-95`) reports the
 matrix, pixel size, clip, corner radii and opacity, but not the scale `s`
 that produced them. A component that renders at physical resolution therefore
 has to guess its window's DPI. `crates/nsh-render-windows/src/composed.rs`
@@ -86,8 +86,10 @@ already in scope at line 398:
 `crates/nsh-platform-windows/src/compose.rs` tests — add `scale: 1.0` to the
 two by-value literals (`card()` around line 779 and
 `places_bounds_at_the_translation` around line 877); the `..card()` literal
-at line 861 inherits it unchanged. Only these three in-crate literals exist
-(`rg "Placement \{" crates/nsh-platform-windows/src`). Because `Placement` is
+at line 861 inherits it unchanged. Only these three test literals exist
+in-crate (in addition to `render.rs:430`;
+`rg "Placement \{" crates/nsh-platform-windows/src` lists them). Because
+`Placement` is
 `#[non_exhaustive]`, out-of-crate callers cannot construct it literally, so
 the field addition is source-compatible. Suggested assertions:
 
@@ -106,15 +108,22 @@ fn a_placement_carries_the_scale_it_was_computed_with() {
 ### `nsh-render-windows` follow-up (already designed; applied after upstream)
 
 `crates/nsh-render-windows/src/composed.rs` uses `at.scale` directly and
-deletes the `EnumWindows` fallback and its imports:
+deletes the `EnumWindows` fallback and every import only it or `window_scale`
+used (`HWND`, `LPARAM` and `BOOL` included):
 
 ```diff
+-    windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0},
++    windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
+@@
 -    windows::Win32::System::Threading::{GetCurrentProcessId, WaitForSingleObject},
 -    windows::Win32::UI::HiDpi::GetDpiForWindow,
 -    windows::Win32::UI::WindowsAndMessaging::{
 -        EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
 -    },
 +    windows::Win32::System::Threading::WaitForSingleObject,
+@@
+-    windows::core::{BOOL, Error as WindowsError, IUnknown, Interface},
++    windows::core::{Error as WindowsError, IUnknown, Interface},
 ```
 
 Delete `pub(crate) fn window_scale() -> f32` (currently lines 98-124 of
@@ -148,9 +157,9 @@ from its Direct2D context (`ID2D1DeviceContext::GetDpi`) and needs no change.
 On Windows a composed component (`NativeComponent::composed() == true`, which
 includes the `nsh-render-windows` presenter) learns where its view was placed
 through `NativeComponent::placed(Option<Placement>)`
-(`crates/nsh-platform-windows/src/native.rs:188-192`). When a window is
+(`crates/nsh-platform-windows/src/native.rs:189-191`). When a window is
 minimized or hidden, `Surface::release_surface`
-(`crates/nsh-platform-windows/src/surface.rs:1259-1282`) and
+(`crates/nsh-platform-windows/src/surface.rs:1259-1281`) and
 `app_window::release_surface`
 (`crates/nsh-platform-windows/src/app_window.rs:825-847`) drop swap chains
 and detach composition layers, but never clear the window's `composed` list.
@@ -188,10 +197,10 @@ when their window becomes unpaintable.
          cancel_retry(self.hwnd(), &self.retry_count, &self.retry_armed);
 ```
 
-`composed_placed` (`surface.rs:2098-2123`) replaces the window's `composed`
+`composed_placed` (`surface.rs:2098-2125`) replaces the window's `composed`
 list with the empty list, so every old item's
 `Hosted::compose_at_in(owner, None)` runs; `ComponentItem::compose_at_in`
-(`native.rs:1028-1041`) calls `component.placed(None)`. Passing the
+(`native.rs:1028-1042`) calls `component.placed(None)`. Passing the
 composition also calls `Composition::arrange(&[], &[])`, which removes the
 visuals from the root and commits, so no stale component visual remains while
 the window is hidden. On restore the next frame's `composed_placed` supplies
@@ -229,7 +238,7 @@ it is gone.
 #### 2. `NativeComponent::visibility_changed` and `ComponentItem::visible`
 
 `crates/nsh-platform-windows/src/native.rs` — add a defaulted callback right
-after `placed` on `NativeComponent` (`native.rs:140-193`):
+after `placed` on `NativeComponent` (`native.rs:140-253`):
 
 ```diff
      fn placed(&mut self, at: Option<crate::Placement>) {
@@ -273,19 +282,49 @@ Add the transition helper on `ComponentItem`:
 impl ComponentItem {
     /// Tells the component whether its window is visible and paintable,
     /// once per transition. Repeated hide/show notifications are idempotent.
+    ///
+    /// Leaves the recorded state untouched when the component has not been
+    /// installed yet or is borrowed by app code right now (a prop/command
+    /// callback may re-enter the surface): the component is brought in line
+    /// when it is installed (`native::component`) or on the next transition.
     pub(crate) fn set_visible(&self, visible: bool) {
-        if self.visible.replace(visible) == visible {
+        if self.visible.get() == visible {
             return;
         }
-        let mut slot = self.component.borrow_mut();
+        let Ok(mut slot) = self.component.try_borrow_mut() else {
+            return;
+        };
         let Some(mut component) = slot.take() else {
             return;
         };
         drop(slot);
+        self.visible.set(visible);
         component.visibility_changed(visible);
         *self.component.borrow_mut() = Some(component);
     }
 }
+```
+
+A component constructed while its window is already hidden starts visible,
+so `native::component` (`native.rs:648-677`) must catch it up from
+`item.visible` before installing it:
+
+```diff
+-    let made = factory(ComponentContext {
++    let mut made = factory(ComponentContext {
+         id: view.id(),
+         control,
+         surface: surface.key(),
+         ui: surface.ui_thread(),
+     });
+@@
+     item.composes.set(made.composed());
++    // A component made while its window is hidden starts visible; tell it
++    // the hide it missed before installing it.
++    if !item.visible.get() {
++        made.visibility_changed(false);
++    }
+     *item.component.borrow_mut() = Some(made);
 ```
 
 Add a crate helper in `native.rs` that routes a window's paintability to the
@@ -296,10 +335,14 @@ components hosted in that window:
 /// in it. Called after the surface/window visibility state changes; the
 /// `ComponentItem::visible` cell keeps repeated calls idempotent.
 pub(crate) fn visibility_changed(surface: &Surface, owner: HWND, visible: bool) {
-    let items: Vec<Rc<ComponentItem>> = {
-        let hosts = surface.native.hosts.borrow();
-        hosts.values().filter_map(Host::component).collect()
+    let Ok(hosts) = surface.native.hosts.try_borrow() else {
+        return;
     };
+    let items: Vec<Rc<ComponentItem>> = hosts
+        .values()
+        .filter_map(Host::component)
+        .collect();
+    drop(hosts);
     for item in items {
         let in_owner = item
             .view
@@ -324,9 +367,13 @@ Wire it at the two places that already compute a window's paintability:
 - `crates/nsh-platform-windows/src/app_window.rs` — `sync_visibility`
   (`app_window.rs:793-820`) already loops every opened app window and reads
   `is_paintable(w.hwnd)`. While borrowing `surface.windows`, collect
-  `(w.hwnd, paintable)` for each opened window; after `drop(windows)` call
-  `crate::native::visibility_changed(surface, hwnd, paintable)` for each
-  before/alongside the existing release/invalidate loops. (Do not call it
+  `(w.hwnd, paintable)` for each opened window. After `drop(windows)`, run
+  the existing `for window in to_release { release_surface(&window); }` and
+  `for window in to_invalidate { invalidate(&window); }` loops first, then
+  call `crate::native::visibility_changed(surface, hwnd, paintable)` for
+  each collected window. Running those loops first guarantees
+  `placed(None)` (from `release_surface`) always precedes
+  `visibility_changed(false)` on secondary windows too. (Do not call it
   while `surface.windows` is borrowed: `hwnd_showing` reads that list.)
 
 Suggested upstream tests: add `visible: Cell::new(true)` to the `native.rs`

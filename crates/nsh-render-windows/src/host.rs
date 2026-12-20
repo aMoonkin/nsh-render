@@ -1235,6 +1235,13 @@ impl<S: Renderer> NativeComponent for WindowsHost<S> {
     }
 
     fn draw(&self, dc: &ID2D1DeviceContext, size: (f32, f32)) {
+        // A window routed to the drawn path is on screen and paintable:
+        // restore visibility even if an earlier `placed(None)` hid it.
+        report_visibility(
+            &self.reported_visible,
+            self.attached.borrow().as_ref(),
+            true,
+        );
         // The window is painting: the source's clock keeps ticking for
         // [`IDLE`].
         if let Some(clock) = &self.clock {

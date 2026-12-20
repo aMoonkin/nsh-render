@@ -250,12 +250,11 @@ impl ViewObservation {
 fn frame_sink(observed: &Arc<ViewObservation>, retain: bool) -> FrameSink {
     let observed = observed.clone();
     Arc::new(move |delivery: FrameDelivery| {
-        lock(&observed.deliveries).push(DeliveryRecord {
+        let record = DeliveryRecord {
             serial: delivery.serial(),
             generation: delivery.generation(),
             size: delivery.size(),
-        });
-        observed.delivered.fetch_add(1, Ordering::SeqCst);
+        };
         if retain {
             let previous = lock(&observed.retained).replace(delivery);
             if previous.is_some() {
@@ -263,6 +262,8 @@ fn frame_sink(observed: &Arc<ViewObservation>, retain: bool) -> FrameSink {
             }
             drop(previous);
         }
+        lock(&observed.deliveries).push(record);
+        observed.delivered.fetch_add(1, Ordering::SeqCst);
     })
 }
 
@@ -347,7 +348,7 @@ fn assert_stats_bounded(rigs: &[ViewportRig], max_generation: u64) {
                 "viewport {index} leaked an in-flight slot: {snapshot:?}"
             );
             assert!(
-                snapshot.generation >= 1 && snapshot.generation <= max_generation,
+                (1..=max_generation).contains(&snapshot.generation),
                 "viewport {index} reported an unexpected generation: {snapshot:?}"
             );
             assert!(
@@ -361,6 +362,11 @@ fn assert_stats_bounded(rigs: &[ViewportRig], max_generation: u64) {
                 "viewport {index} target bytes disagree with the extent: {snapshot:?}"
             );
         }
+        let seen = rig.observed.deliveries();
+        assert!(
+            seen.windows(2).all(|pair| pair[0].serial < pair[1].serial),
+            "viewport {index} delivered frames out of serial order: {seen:?}"
+        );
     }
 }
 
@@ -405,35 +411,54 @@ fn dmabuf_format_fallback_and_rejection_keep_sibling_viewports_isolated() {
 
     let generation_before = domain.current_generation();
     assert_eq!(generation_before, 1);
-    let viewport0_delivered = rigs[0].observed.delivered();
     let sibling_delivered = rigs[1].observed.delivered();
     let sibling_renders = rigs[1].scene.renders.load(Ordering::SeqCst);
     let viewport0_setups = rigs[0].scene.setups.load(Ordering::SeqCst);
     let viewport0_teardowns = rigs[0].scene.teardowns.load(Ordering::SeqCst);
+    let sibling_setups = rigs[1].scene.setups.load(Ordering::SeqCst);
+    let sibling_teardowns = rigs[1].scene.teardowns.load(Ordering::SeqCst);
 
     assert!(
         rigs[0].handle.fallback_dmabuf_format(FrameFormat::Bgra8),
         "the worker accepted the DMA-BUF format fallback"
     );
     wait_until(
-        "viewport 0 to rebuild and render after the format fallback",
+        "viewport 0 to rebuild after the format fallback while the sibling renders on",
         Duration::from_secs(20),
         || {
             tick_clock(&domain, &mut now);
             rigs[0].scene.setups.load(Ordering::SeqCst) > viewport0_setups
                 && rigs[0].scene.teardowns.load(Ordering::SeqCst) > viewport0_teardowns
-                && rigs[0].observed.delivered() > viewport0_delivered
                 && rigs[1].observed.delivered() > sibling_delivered
                 && rigs[1].scene.renders.load(Ordering::SeqCst) > sibling_renders
-                && rigs[0]
-                    .observed
-                    .latest_stats()
-                    .is_some_and(|stats| stats.generation == 1)
                 && rigs[1]
                     .observed
                     .latest_stats()
                     .is_some_and(|stats| stats.generation == 1)
         },
+    );
+    let post_fallback_delivered = rigs[0].observed.delivered();
+    wait_until(
+        "viewport 0 to deliver a frame after its format fallback rebuild",
+        Duration::from_secs(20),
+        || {
+            tick_clock(&domain, &mut now);
+            rigs[0].observed.delivered() > post_fallback_delivered
+                && rigs[0]
+                    .observed
+                    .latest_stats()
+                    .is_some_and(|stats| stats.generation == 1)
+        },
+    );
+    assert_eq!(
+        rigs[1].scene.setups.load(Ordering::SeqCst),
+        sibling_setups,
+        "the format fallback must not rebuild the sibling's scene"
+    );
+    assert_eq!(
+        rigs[1].scene.teardowns.load(Ordering::SeqCst),
+        sibling_teardowns,
+        "the format fallback must not tear down the sibling's scene"
     );
     // The fallback rebuilt only viewport 0's generation on the existing
     // shared device: the domain's device generation never advanced and the
@@ -646,7 +671,10 @@ fn dmabuf_wraparound_resize_storm_and_recovery_keep_slots_bounded() {
         Duration::from_secs(30),
         || {
             tick_clock(&domain, &mut now);
-            rigs.iter().all(|rig| rig.observed.delivered() > 12)
+            rigs.iter().all(|rig| {
+                rig.observed.delivered() > 12
+                    && rig.observed.retained_replaced.load(Ordering::SeqCst) >= 12
+            })
         },
     );
     for (index, rig) in rigs.iter().enumerate() {

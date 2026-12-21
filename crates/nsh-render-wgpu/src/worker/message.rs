@@ -32,4 +32,9 @@ pub(crate) enum WorkerMessage {
     /// channel when it has room; a full channel routes it through the
     /// control plane's reset epoch instead.
     Reset,
+    /// The Linux presenter could not import a DMA-BUF of the current format
+    /// and asks the worker to switch to a different SDR format before
+    /// giving up on DMA-BUF.
+    #[cfg(target_os = "linux")]
+    FallbackDmaBufFormat(nsh_render_core::FrameFormat),
 }

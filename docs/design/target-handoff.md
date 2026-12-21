@@ -1,9 +1,9 @@
 # Host-owned render targets (stage 2)
 
-Status: **implemented** for Linux (host-owned CPU `CpuPixels` slots), macOS,
-Windows, the CPU backend and the web (Phase 2, [roadmap](../roadmap.md)
-item 16). The host owns the target pool and a source renders into a target
-the host can show:
+Status: **implemented** for Linux (host-owned CPU `CpuPixels` and DMA-BUF
+slots), macOS, Windows, the CPU backend and the web (Phase 2,
+[roadmap](../roadmap.md) item 16). The host owns the target pool and a source
+renders into a target the host can show:
 
 - **macOS** — `MacTargetPool` hands out `IOSurface` slots from a generation
   pool; a CPU source maps one with `IOSurfaceLock` and writes the granted
@@ -18,11 +18,26 @@ the host can show:
   writes the granted rows directly and the host uploads the slot with one
   synchronous `UpdateSubresource`). The source's preferred presentation mode
   picks the backing.
+- **Linux** — `LinuxTargetPool` backs a CPU source with RGBA8 `CpuPixels`
+  slots and a DMA-BUF-capable GPU source with `TargetHandle::DmaBuf` slots.
+  DMA-BUF slots are allocated through dynamically loaded `libgbm.so.1` on a
+  DRM render node (using `gbm_bo_create_with_modifiers2` for display-advertised
+  modifiers, with a linear fallback) or through `/dev/udmabuf` as a headless
+  linear fallback when no render node is available; a source acquires a slot,
+  imports the granted plane descriptors, and submits with `TargetSync::Ready`
+  or a Linux `TargetSync::SyncFd`. The pool duplicates and validates the slot's
+  plane descriptors into a `DmaBufFrame` and forwards any sync fd through the
+  host's `FrameOutlet`. The slot stays leased until the delivery carrying the
+  frame is released by the presenter.
 - **`nsh-render-wgpu`** — `HostTargets` adapts any `Targets` pool for one
   device generation: a per-slot import cache (`(size, format, sample_count)`
   keyed, rebuilt on a `pool_generation` bump), an MSAA render attachment that
   resolves into the single-sampled host target, and a non-blocking completion
-  channel.
+  channel. On Linux it imports host DMA-BUF planes into a `wgpu::Texture`
+  through Vulkan external memory (`VK_EXT_external_memory_dma_buf` /
+  `VK_KHR_external_memory_fd`), honoring DRM modifiers when
+  `VK_EXT_image_drm_format_modifier` is enabled, with acquire/release barriers
+  and optional sync-fd completion.
 - **`nsh-render-cpu`** — a CPU source writes `TargetHandle::CpuPixels`
   directly through `write_pixels_into_target`, rejecting an under-sized
   mapping or a source frame whose length is not exactly the granted extent.
@@ -39,19 +54,27 @@ the host can show:
   render into `ViewBinding::targets` when the host attaches one, and keep the
   stage 1 `FrameOutlet` path otherwise. `vulkan-source` imports the host's
   `IOSurface` through `VK_EXT_metal_objects` on macOS (submitting
-  `TargetSync::Ready`) and the shared D3D12 texture plus a timeline semaphore
+  `TargetSync::Ready`), the shared D3D12 texture plus a timeline semaphore
   imported from the host's produced fence on Windows (submitting
-  `TargetCompletion::fence`), from a generation-keyed import cache.
+  `TargetCompletion::fence`), and on Linux the `TargetHandle::DmaBuf` plane
+  descriptors into its own Vulkan image memory with explicit DRM-modifier
+  plane layouts, release/acquire barriers and sync-fd export when the device
+  supports external signal semaphores (falling back to `TargetSync::Ready`),
+  from a generation-keyed import cache.
 
-The Linux GTK readback presenter (`crates/nsh-render-linux`) has landed as
-the portable Linux path, together with a stage 2 `LinuxTargetPool` of
-host-owned `CpuPixels` slots for CPU sources, the `Frame::DmaBuf` contract
-with GTK `GdkDmabufTexture` import and the wgpu backend's Vulkan linear
-DMA-BUF producer (falling back to CPU readback when export is unavailable);
-remaining for later phases: Linux Stage 2 DMA-BUF targets, explicit sync-fd
-handoff and the Vulkan example's Linux host-target import (its stage 1 Linux
-DMA-BUF export has landed) (Phase 2),
-Windows per-view visibility / per-window DPI (upstream), mobile presenters
+The Linux GTK presenter (`crates/nsh-render-linux`) provides the portable
+`Frame::Readback` path, GTK `GdkDmabufTexture` import for `Frame::DmaBuf`
+with explicit sync-fd attachment (`DMA_BUF_IOCTL_IMPORT_SYNC_FILE`, polling
+fallback) and RGBA8/BGRA8 format fallback negotiation. The wgpu backend's
+Vulkan DMA-BUF producer supports display-advertised modifiers with a linear
+fallback and falls back to CPU readback when export is unavailable; the
+host-owned `LinuxTargetPool` serves both `CpuPixels` slots and
+`TargetHandle::DmaBuf` slots via `libgbm.so.1` or `/dev/udmabuf`. Headless
+Xvfb + lavapipe CI exercises the Linux CPU/DMA-BUF pools, `HostTargets` import
+and `vulkan-source` Linux import; real GPU Wayland/X11 compositor validation
+remains the final hardware-only check. Still remaining for later phases:
+Windows per-view visibility / per-window DPI (upstream, spec in
+[upstream-nsh-windows.md](upstream-nsh-windows.md)), mobile presenters
 (Phase 4), and removal of the stage 1 source-owned compatibility path once
 migration completes (Phase 4).
 
@@ -136,6 +159,12 @@ pub enum TargetHandle<'a> {
         consumed_fence: *mut c_void,
         next_fence_value: u64,
     },
+    #[cfg(target_os = "linux")]
+    DmaBuf {
+        planes: [Option<TargetDmaBufPlane<'a>>; 4],
+        plane_count: usize,
+        modifier: u64,
+    },
     #[cfg(target_arch = "wasm32")]
     WebCanvas { surface_id: u64 },
     CpuPixels { bytes: &'a mut [u8], padded_bytes_per_row: u32 },
@@ -145,7 +174,8 @@ pub enum TargetHandle<'a> {
 pub struct TargetCompletion {
     /// The source's device generation (a presenter drops stale ones).
     pub source_generation: u64,
-    pub sync: TargetSync,       // Ready, or a Windows FenceValue
+    /// Ready, a Windows fence value, or a Linux sync fd.
+    pub sync: TargetSync,
 }
 
 /// The host's pool-side lease lifecycle; a source never implements this.
@@ -177,12 +207,12 @@ pub trait Renderer {
 
 `FrameOutlet` stays for pushing sources that keep their own pool; a source
 with `targets` renders into the host's slots and calls
-`AcquiredTarget::submit`. The existing `Frame::Surface`/`Frame::Shared`
-variants remain as the compatibility path until every presenter owns a pool.
-The platform hosts build a `MacTargetPool` / `WindowsTargetPool` from the
-source's `target_hint` (falling back to the platform default) and attach it;
-a host with no pool leaves `targets` `None` and the source keeps the stage 1
-path.
+`AcquiredTarget::submit`. The existing `Frame::Surface`/`Frame::Shared`/
+`Frame::DmaBuf` variants remain as the compatibility path until every
+presenter owns a pool. The platform hosts build a `MacTargetPool` /
+`WindowsTargetPool` / `LinuxTargetPool` from the source's `target_hint`
+(falling back to the platform default) and attach it; a host with no pool
+leaves `targets` `None` and the source keeps the stage 1 path.
 
 ## 3. Completion: who waits for the GPU
 
@@ -244,6 +274,25 @@ identical to the shared path. This is what makes `nsh-render-windows` a
 Stage 2 host for CPU sources on Windows; `minimal-source` and `vello-source`
 use it, and `examples/vulkan-source` exercises the shared-texture backing.
 
+### Linux / DMA-BUF
+
+`LinuxTargetPool` accepts `TargetSync::Ready` or `TargetSync::SyncFd` for a
+DMA-BUF slot (the CPU `CpuPixels` backing accepts only `Ready`). On submit it
+duplicates the slot's plane descriptors and validates them into a
+`DmaBufFrame` (forwarding the sync fd when one was supplied) and routes the
+frame through the worker's `FrameOutlet`; the slot remains leased via the
+generation pool until the delivery is dropped by the presenter. A GPU
+producer (`nsh-render-wgpu`, or `vulkan-source` on Linux) exports its Vulkan
+signal semaphore as a `SYNC_FD` through `VK_KHR_external_semaphore_fd` and
+reports `TargetSync::SyncFd`, falling back to waiting for its local fence and
+reporting `TargetSync::Ready` when external semaphore export is unavailable.
+The GTK presenter imports the sync fd on each DMA-BUF plane with
+`DMA_BUF_IOCTL_IMPORT_SYNC_FILE` (or polls the fd with a bounded timeout when
+the ioctl is unavailable), keeping the slot's descriptors and hold alive in
+the `GdkDmabufTexture` release callback until GTK finalizes the texture. The
+worker's `HostTargets` adapter performs Vulkan external acquire/release
+barriers around the imported image when a slot is reused.
+
 ### Web / WebGPU
 
 `GPUCanvasContext::getCurrentTexture()` gives the texture the browser
@@ -295,19 +344,24 @@ only the `nsh-render-wgpu` adapter and the platform presenters changed.
    `TargetLease`, `ViewBinding::targets` and `Renderer::target_hint` live in
    `nsh-render-core`. `Frame::Surface`/`Shared` and `FrameOutlet` are
    untouched; the change is additive.
-2. **Host presenters — landed.** macOS (`MacTargetPool`) and Windows
-   (`WindowsTargetPool`) build a pool from the source's hint (platform default
-   otherwise), attach it, and accept `AcquiredTarget::submit` as an
-   alternative to a delivered `Frame`. They reuse the stage 1 slot rules. On
-   Windows the source's preferred mode picks the shared-texture backing (GPU)
-   or the `CpuPixels` backing (CPU). Both backings and the shared-texture
-   import path have run on real Windows hardware — an RTX 5070 alongside an
-   AMD Radeon iGPU — including a live `dcc-demo` capture.
+2. **Host presenters — landed.** macOS (`MacTargetPool`), Windows
+   (`WindowsTargetPool`) and Linux (`LinuxTargetPool`) build a pool from the
+   source's hint (platform default otherwise), attach it, and accept
+   `AcquiredTarget::submit` as an alternative to a delivered `Frame`. They
+   reuse the stage 1 slot rules. On Windows the source's preferred mode picks
+   the shared-texture backing (GPU) or the `CpuPixels` backing (CPU); on Linux
+   `LinuxTargetPool` grants `CpuPixels` or `TargetHandle::DmaBuf` slots via
+   `libgbm.so.1` or `/dev/udmabuf`. Both Windows backings and the
+   shared-texture import path have run on real Windows hardware — an RTX 5070
+   alongside an AMD Radeon iGPU — including a live `dcc-demo` capture; the
+   Linux pools and their import paths are exercised under headless Xvfb +
+   lavapipe CI.
 3. **Built-in backend — landed.** `nsh-render-wgpu`'s worker wraps
    `binding.targets` in `HostTargets` when present and otherwise keeps its own
    pool. `HostTargets` caches one import per slot, rebuilds it when the host's
-   `pool_generation` moves, and resolves MSAA into the single-sampled host
-   target.
+   `pool_generation` moves, resolves MSAA into the single-sampled host
+   target, and imports Linux DMA-BUF planes through Vulkan external memory
+   (with DRM modifier support and external acquire/release barriers).
 4. **CPU helper — landed.** `cpu::surface`/`cpu::shared` remain the stage 1
    fallback; with a host target a CPU source writes `TargetHandle::CpuPixels`
    directly. `nsh-render-cpu` rejects an under-sized mapping and a source
@@ -317,10 +371,14 @@ only the `nsh-render-wgpu` adapter and the platform presenters changed.
    `examples/vello-source` consume `ViewBinding::targets`; the latter also
    checks the acquired extent against the frame it rendered before copying.
    `examples/vulkan-source` imports the host target into Vulkan: an
-   `IOSurface` through `VK_EXT_metal_objects` on macOS (`TargetSync::Ready`)
-   and a shared D3D12 texture plus a timeline semaphore imported from the
-   host's produced fence on Windows (`TargetCompletion::fence`). All three
-   keep the stage 1 path when no pool is attached.
+   `IOSurface` through `VK_EXT_metal_objects` on macOS (`TargetSync::Ready`),
+   a shared D3D12 texture plus a timeline semaphore imported from the host's
+   produced fence on Windows (`TargetCompletion::fence`), and on Linux the
+   `TargetHandle::DmaBuf` planes into a Vulkan image imported with
+   `VK_KHR_external_memory_fd` (`DMA_BUF_EXT`), explicit DRM-modifier layouts
+   and release/acquire barriers, submitting `TargetSync::SyncFd` when external
+   signal semaphores are supported (else `TargetSync::Ready`). All three keep
+   the stage 1 path when no pool is attached.
 6. **Web — landed.** `WebTargetPool` attaches to the page's
    `nsh-render.surface` canvas. A GPU source resolves
    `TargetHandle::WebCanvas { surface_id }` with the public

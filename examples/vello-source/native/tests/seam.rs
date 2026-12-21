@@ -95,7 +95,8 @@ struct MockState {
 #[derive(Clone)]
 struct Submission {
     size: PhysicalSize,
-    completion: TargetCompletion,
+    source_generation: u64,
+    sync_ready: bool,
     pixels: Vec<u8>,
     padded: u32,
 }
@@ -203,9 +204,12 @@ impl TargetLease for MockLease {
 
     fn submit(self: Box<Self>, completion: TargetCompletion) -> Result<(), RenderError> {
         let this = *self;
+        let source_generation = completion.source_generation;
+        let sync_ready = matches!(&completion.sync, TargetSync::Ready);
         lock(&this.inner.submissions).push(Submission {
             size: this.size,
-            completion,
+            source_generation,
+            sync_ready,
             pixels: this.storage.clone().unwrap_or_default(),
             padded: this.padded,
         });
@@ -259,12 +263,11 @@ fn the_vello_source_writes_into_a_stage_two_cpu_pool() {
         size.width * 4 + extra,
         "the source honours the slot's stride"
     );
-    assert_eq!(
-        submission.completion,
-        TargetCompletion::ready(1),
+    assert_eq!(submission.source_generation, 1);
+    assert!(
+        submission.sync_ready,
         "Vello finishes synchronously and reports it ready"
     );
-    assert!(matches!(submission.completion.sync, TargetSync::Ready));
     assert_eq!(
         outlet_calls.load(Ordering::SeqCst),
         0,

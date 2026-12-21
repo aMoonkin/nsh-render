@@ -39,6 +39,9 @@
 use ash::vk;
 use nsh_render::{PhysicalSize, TargetCompletion};
 
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+
 #[cfg(target_vendor = "apple")]
 use std::ffi::c_void;
 #[cfg(target_vendor = "apple")]
@@ -49,9 +52,13 @@ use std::ffi::c_void;
 
 #[cfg(target_vendor = "apple")]
 use super::create_surface_image_from_raw;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use super::find_memory_type;
-use super::{DrawPipeline, RendererError, allocate_command_buffer, record_triangle_pass};
+#[cfg(not(target_os = "linux"))]
+use super::record_triangle_pass;
+use super::{DrawPipeline, RendererError, allocate_command_buffer};
+#[cfg(target_os = "linux")]
+use super::{emit_dmabuf_acquire_barrier, emit_dmabuf_release_barrier, record_triangle_pass_with};
 
 /// The device generation this source reports on every completion. One
 /// renderer instance is one generation; a rebuilt host pool does not
@@ -67,6 +74,10 @@ struct ImportedSlot {
     memory: vk::DeviceMemory,
     image_view: vk::ImageView,
     framebuffer: vk::Framebuffer,
+    /// Linux: whether a release barrier left the image in the external
+    /// consumer's `GENERAL` layout, so the next render needs an acquire.
+    #[cfg(target_os = "linux")]
+    released: bool,
 }
 
 /// The stage 2 import cache and the one command buffer/fence pair that
@@ -92,18 +103,42 @@ pub(crate) struct HostTargetsCache {
     /// view of it.
     #[cfg(target_os = "windows")]
     produced_semaphore: Option<vk::Semaphore>,
+    /// Linux: the queue family this cache's command buffer submits on.
+    #[cfg(target_os = "linux")]
+    queue_family: u32,
+    /// Linux: whether `VK_EXT_queue_family_foreign` is enabled, selecting
+    /// the foreign family for external acquire/release barriers.
+    #[cfg(target_os = "linux")]
+    queue_family_foreign: bool,
+    /// Linux: whether `VK_EXT_image_drm_format_modifier` is enabled.
+    #[cfg(target_os = "linux")]
+    image_drm_format_modifier: bool,
+    /// Linux: whether exported SYNC_FD semaphores are supported.
+    #[cfg(target_os = "linux")]
+    sync_fd_supported: bool,
+    /// Linux: semaphores signalled by submissions whose sync fds were
+    /// exported; destroyed after the next fence wait, format switch or
+    /// teardown (never while their submission may still reference them).
+    #[cfg(target_os = "linux")]
+    pending_semaphores: Vec<vk::Semaphore>,
     /// Whether a submission still uses the command buffer and local fence.
     in_flight: bool,
 }
 
 impl HostTargetsCache {
     /// Allocates the one stage 2 command buffer and its local fence.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         instance: &ash::Instance,
         physical_device: vk::PhysicalDevice,
         device: &ash::Device,
         command_pool: vk::CommandPool,
         format: vk::Format,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] queue_family: u32,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] queue_family_foreign: bool,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+        image_drm_format_modifier: bool,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] sync_fd_supported: bool,
     ) -> Result<Self, RendererError> {
         let command = allocate_command_buffer(device, command_pool)?;
         // SAFETY: the fence belongs to this device and starts unsignalled.
@@ -126,6 +161,16 @@ impl HostTargetsCache {
             slots: Vec::new(),
             #[cfg(target_os = "windows")]
             produced_semaphore: None,
+            #[cfg(target_os = "linux")]
+            queue_family,
+            #[cfg(target_os = "linux")]
+            queue_family_foreign,
+            #[cfg(target_os = "linux")]
+            image_drm_format_modifier,
+            #[cfg(target_os = "linux")]
+            sync_fd_supported,
+            #[cfg(target_os = "linux")]
+            pending_semaphores: Vec::new(),
             in_flight: false,
         })
     }
@@ -320,10 +365,237 @@ impl HostTargetsCache {
         };
         // SAFETY: the allocation satisfies the image's requirements.
         if let Err(error) = unsafe { device.bind_image_memory(image, memory, 0) } {
-            // SAFETY: both objects were created here and are not in use.
+            // SAFETY: both objects were created here and are not in use;
+            // destroy the image before freeing its memory.
             unsafe {
-                device.free_memory(memory, None);
                 device.destroy_image(image, None);
+                device.free_memory(memory, None);
+            }
+            return Err(RendererError::from(error));
+        }
+        self.store_slot(device, render_pass, slot, size, image, memory)
+    }
+
+    /// Imports a Linux host DMA-BUF lease into `slot` as a Vulkan image.
+    ///
+    /// The lease borrows its plane descriptors: a duplicate is made before
+    /// `vkAllocateMemory` (which takes ownership of the descriptor on
+    /// success) and closed explicitly if the import fails.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_linux_slot(
+        &mut self,
+        device: &ash::Device,
+        render_pass: vk::RenderPass,
+        slot: usize,
+        size: PhysicalSize,
+        planes: &[Option<nsh_render::TargetDmaBufPlane<'_>>; 4],
+        plane_count: usize,
+        modifier: u64,
+    ) -> Result<(), RendererError> {
+        if self.slot_matches(slot, size) {
+            return Ok(());
+        }
+        if plane_count == 0 || plane_count > 4 {
+            return Err(RendererError(format!(
+                "the host granted {plane_count} DMA-BUF planes; at most four are supported"
+            )));
+        }
+        if modifier != 0 && !self.image_drm_format_modifier {
+            return Err(RendererError(
+                "the host granted a tiled DMA-BUF modifier but \
+                 VK_EXT_image_drm_format_modifier is unavailable"
+                    .to_owned(),
+            ));
+        }
+        if !self.image_drm_format_modifier && plane_count != 1 {
+            return Err(RendererError(
+                "the host granted a multi-plane DMA-BUF without \
+                 VK_EXT_image_drm_format_modifier"
+                    .to_owned(),
+            ));
+        }
+        let mut layouts = Vec::with_capacity(plane_count);
+        let mut first_fd = None;
+        let mut first_stat = None;
+        for (index, slot) in planes.iter().take(plane_count).enumerate() {
+            let Some(plane) = *slot else {
+                return Err(RendererError(
+                    "the host DMA-BUF handle is missing a plane".to_owned(),
+                ));
+            };
+            if index == 0 {
+                let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+                // SAFETY: `plane.fd` is a live descriptor and `stat` is a
+                // valid output buffer for fstat.
+                if unsafe { libc::fstat(plane.fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+                    return Err(RendererError(
+                        "cannot fstat the host DMA-BUF descriptor".to_owned(),
+                    ));
+                }
+                // SAFETY: fstat succeeded, so `stat` is initialised.
+                first_stat = Some(unsafe { stat.assume_init() });
+                first_fd = Some(plane.fd);
+            } else if plane_count > 1 {
+                let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+                // SAFETY: `plane.fd` is a live descriptor and `stat` is a
+                // valid output buffer for fstat.
+                if unsafe { libc::fstat(plane.fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+                    return Err(RendererError(
+                        "cannot fstat the host DMA-BUF descriptor".to_owned(),
+                    ));
+                }
+                // SAFETY: fstat succeeded, so `stat` is initialised.
+                let stat = unsafe { stat.assume_init() };
+                let first = first_stat.as_ref().ok_or_else(|| {
+                    RendererError("the host DMA-BUF has no first plane".to_owned())
+                })?;
+                if stat.st_dev != first.st_dev || stat.st_ino != first.st_ino {
+                    return Err(RendererError(format!(
+                        "the host DMA-BUF plane {index} is a disjoint buffer; disjoint \
+                         multi-plane imports are not supported"
+                    )));
+                }
+            }
+            layouts.push((plane.offset, plane.stride));
+        }
+        let Some(first_fd) = first_fd else {
+            return Err(RendererError(
+                "the host DMA-BUF handle has no plane".to_owned(),
+            ));
+        };
+        let owned_fd = first_fd.try_clone_to_owned().map_err(|error| {
+            RendererError(format!("cannot duplicate the host DMA-BUF fd: {error}"))
+        })?;
+        let extent = extent_of(size);
+        let image = if self.image_drm_format_modifier {
+            let mut external = vk::ExternalMemoryImageCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let plane_layouts: Vec<vk::SubresourceLayout> = layouts
+                .iter()
+                .map(|&(offset, stride)| {
+                    vk::SubresourceLayout::default()
+                        .offset(u64::from(offset))
+                        .row_pitch(u64::from(stride))
+                })
+                .collect();
+            let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+                .drm_format_modifier(modifier)
+                .plane_layouts(&plane_layouts);
+            let create_info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(self.format)
+                .extent(extent)
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .push_next(&mut external)
+                .push_next(&mut explicit);
+            // SAFETY: the create info is fully initialised and the explicit
+            // plane layouts outlive the call.
+            unsafe { device.create_image(&create_info, None) }.map_err(RendererError::from)?
+        } else {
+            let mut external = vk::ExternalMemoryImageCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let create_info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(self.format)
+                .extent(extent)
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::LINEAR)
+                .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .push_next(&mut external);
+            // SAFETY: the create info is fully initialised.
+            let image =
+                unsafe { device.create_image(&create_info, None) }.map_err(RendererError::from)?;
+            // A linear Vulkan image implies a row pitch: reject a host plane
+            // whose stride or offset the driver cannot represent.
+            let subresource = vk::ImageSubresource {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                array_layer: 0,
+            };
+            // SAFETY: `image` is a live linear color image of this device.
+            let layout = unsafe { device.get_image_subresource_layout(image, subresource) };
+            let (offset, stride) = layouts[0];
+            if layout.offset != u64::from(offset) || layout.row_pitch != u64::from(stride) {
+                // SAFETY: the image owns no memory yet.
+                unsafe { device.destroy_image(image, None) };
+                return Err(RendererError(format!(
+                    "the host plane layout {offset}/{stride} does not match the Vulkan linear \
+                     layout {}/{}",
+                    layout.offset, layout.row_pitch
+                )));
+            }
+            image
+        };
+        // SAFETY: the image was just created by this device.
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        let external_memory_fd = ash::khr::external_memory_fd::Device::new(&self.instance, device);
+        let mut fd_properties = vk::MemoryFdPropertiesKHR::default();
+        // SAFETY: `owned_fd` is a live DMA-BUF descriptor and the extension
+        // is enabled on this device.
+        if let Err(error) = unsafe {
+            external_memory_fd.get_memory_fd_properties(
+                vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+                owned_fd.as_raw_fd(),
+                &mut fd_properties,
+            )
+        } {
+            // SAFETY: the image owns no memory yet.
+            unsafe { device.destroy_image(image, None) };
+            return Err(RendererError(format!(
+                "cannot query the host DMA-BUF fd properties: {error}"
+            )));
+        }
+        let compatible = requirements.memory_type_bits & fd_properties.memory_type_bits;
+        let memory_type = match self.import_memory_type(compatible) {
+            Ok(memory_type) => memory_type,
+            Err(error) => {
+                // SAFETY: the image owns no memory yet.
+                unsafe { device.destroy_image(image, None) };
+                return Err(error);
+            }
+        };
+        let raw_fd = owned_fd.into_raw_fd();
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let mut import = vk::ImportMemoryFdInfoKHR::default()
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+            .fd(raw_fd);
+        let allocate_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type)
+            .push_next(&mut dedicated)
+            .push_next(&mut import);
+        // SAFETY: the allocation imports the duplicated host fd into a
+        // dedicated allocation for this image; on success Vulkan owns the
+        // fd, on failure we reclaim and close the duplicate below.
+        let memory = match unsafe { device.allocate_memory(&allocate_info, None) } {
+            Ok(memory) => memory,
+            Err(error) => {
+                // SAFETY: a failed import leaves the duplicated fd owned
+                // here.
+                let _ = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+                // SAFETY: the image owns no memory.
+                unsafe { device.destroy_image(image, None) };
+                return Err(RendererError::from(error));
+            }
+        };
+        // SAFETY: the allocation satisfies the image's requirements.
+        if let Err(error) = unsafe { device.bind_image_memory(image, memory, 0) } {
+            // SAFETY: both were created here and are not in use; the image
+            // dies before its memory.
+            unsafe {
+                device.destroy_image(image, None);
+                device.free_memory(memory, None);
             }
             return Err(RendererError::from(error));
         }
@@ -345,10 +617,10 @@ impl HostTargetsCache {
                 Ok(attachments) => attachments,
                 Err(error) => {
                     // SAFETY: the image and memory were created here and are
-                    // not in use.
+                    // not in use; destroy the image before freeing its memory.
                     unsafe {
-                        device.free_memory(memory, None);
                         device.destroy_image(image, None);
+                        device.free_memory(memory, None);
                     }
                     return Err(error);
                 }
@@ -367,6 +639,8 @@ impl HostTargetsCache {
             memory,
             image_view,
             framebuffer,
+            #[cfg(target_os = "linux")]
+            released: false,
         });
         Ok(())
     }
@@ -402,7 +676,7 @@ impl HostTargetsCache {
     /// Picks a memory type from the driver-reported intersection, preferring
     /// device-local memory and falling back to whatever remains (so WARP and
     /// integrated adapters work too).
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     fn import_memory_type(&self, type_bits: u32) -> Result<u32, RendererError> {
         find_memory_type(
             &self.instance,
@@ -438,21 +712,63 @@ impl HostTargetsCache {
         angle: f32,
         signal_value: Option<u64>,
     ) -> Result<TargetCompletion, RendererError> {
-        // Reusing the command buffer requires the previous submission to be
-        // done; the host's slot rules are independent of this local gate.
+        // Reusing the command buffer (and resetting `self.fence`) requires
+        // the previous submission to be done; the host's own slot-release
+        // rules are separate and do not replace this local wait.
         if self.in_flight {
             // SAFETY: a fence this cache signalled in an earlier submit.
             unsafe { device.wait_for_fences(&[self.fence], true, u64::MAX) }
                 .map_err(RendererError::from)?;
             self.in_flight = false;
         }
+        #[cfg(target_os = "linux")]
+        self.destroy_pending_semaphores(device);
         // SAFETY: the fence is unsignalled after the wait above, or was
         // created unsignalled and never used.
         unsafe { device.reset_fences(&[self.fence]) }.map_err(RendererError::from)?;
 
         let framebuffer = self.framebuffer(slot)?;
         let command = self.command;
+        #[cfg(target_os = "linux")]
+        let (linux_image, linux_released) = {
+            let imported = self
+                .slots
+                .get(slot)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| RendererError("host target slot was not imported".to_owned()))?;
+            (imported.image, imported.released)
+        };
+        #[cfg(not(target_os = "linux"))]
         record_triangle_pass(device, command, draw, framebuffer, self.size, angle)?;
+        #[cfg(target_os = "linux")]
+        {
+            record_triangle_pass_with(
+                device,
+                command,
+                draw,
+                framebuffer,
+                self.size,
+                angle,
+                |device, command| {
+                    if linux_released {
+                        emit_dmabuf_acquire_barrier(
+                            device,
+                            command,
+                            linux_image,
+                            self.queue_family,
+                            self.queue_family_foreign,
+                        );
+                    }
+                },
+            )?;
+            emit_dmabuf_release_barrier(
+                device,
+                command,
+                linux_image,
+                self.queue_family,
+                self.queue_family_foreign,
+            );
+        }
         // SAFETY: the command buffer is recording and the render pass ended.
         unsafe {
             device
@@ -487,7 +803,79 @@ impl HostTargetsCache {
             self.in_flight = true;
             Ok(TargetCompletion::fence(SOURCE_GENERATION, value))
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        {
+            let _ = signal_value;
+            if self.sync_fd_supported
+                && let Some(semaphore) = super::create_sync_semaphore(device)
+            {
+                let signal_semaphores = [semaphore];
+                let submit = vk::SubmitInfo::default()
+                    .command_buffers(&command_buffers)
+                    .signal_semaphores(&signal_semaphores);
+                // SAFETY: the command buffer is recorded and the semaphore
+                // was created exportable as SYNC_FD on this device.
+                if let Err(error) =
+                    unsafe { device.queue_submit(queue, std::slice::from_ref(&submit), self.fence) }
+                {
+                    // SAFETY: the semaphore was created here and no
+                    // submission references it.
+                    unsafe { device.destroy_semaphore(semaphore, None) };
+                    return Err(RendererError::from(error));
+                }
+                if let Some(imported) = self.slots.get_mut(slot).and_then(Option::as_mut) {
+                    imported.released = true;
+                }
+                if let Some(sync_fd) =
+                    super::export_sync_semaphore_fd(&self.instance, device, semaphore)
+                {
+                    self.pending_semaphores.push(semaphore);
+                    self.in_flight = true;
+                    return Ok(TargetCompletion::sync_fd(SOURCE_GENERATION, sync_fd));
+                }
+                // Export failed: wait for this submission, reset the fence
+                // and destroy the semaphore, then report ready.
+                // SAFETY: `self.fence` was signalled by the submission above.
+                let waited = unsafe { device.wait_for_fences(&[self.fence], true, u64::MAX) };
+                if let Err(error) = waited {
+                    // The wait failed (device lost or timeout): make sure no
+                    // submission still references the semaphore before
+                    // destroying it, and do not reset the fence.
+                    // SAFETY: waiting for idle either completes the work or
+                    // leaves the device lost, in both cases no queued
+                    // submission can still access the semaphore.
+                    let _ = unsafe { device.device_wait_idle() };
+                    // SAFETY: no queued work references the semaphore.
+                    unsafe { device.destroy_semaphore(semaphore, None) };
+                    return Err(RendererError::from(error));
+                }
+                let reset = unsafe { device.reset_fences(&[self.fence]) };
+                // SAFETY: the submission completed after the fence wait, so
+                // no work references the semaphore.
+                unsafe { device.destroy_semaphore(semaphore, None) };
+                reset.map_err(RendererError::from)?;
+                return Ok(TargetCompletion::ready(SOURCE_GENERATION));
+            }
+            let submit = vk::SubmitInfo::default().command_buffers(&command_buffers);
+            // SAFETY: the command buffer is recorded; the fence is waited on
+            // on this render thread before the lease is submitted.
+            unsafe {
+                device
+                    .queue_submit(queue, std::slice::from_ref(&submit), self.fence)
+                    .map_err(RendererError::from)?;
+                if let Some(imported) = self.slots.get_mut(slot).and_then(Option::as_mut) {
+                    imported.released = true;
+                }
+                device
+                    .wait_for_fences(&[self.fence], true, u64::MAX)
+                    .map_err(RendererError::from)?;
+                device
+                    .reset_fences(&[self.fence])
+                    .map_err(RendererError::from)?;
+            }
+            Ok(TargetCompletion::ready(SOURCE_GENERATION))
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             let _ = signal_value;
             let submit = vk::SubmitInfo::default().command_buffers(&command_buffers);
@@ -519,7 +907,20 @@ impl HostTargetsCache {
             // SAFETY: the caller guarantees no submission references it.
             unsafe { device.destroy_semaphore(semaphore, None) };
         }
+        #[cfg(target_os = "linux")]
+        self.destroy_pending_semaphores(device);
         self.in_flight = false;
+    }
+
+    /// Destroys semaphores signalled by earlier exports whose GPU work is
+    /// complete.
+    #[cfg(target_os = "linux")]
+    fn destroy_pending_semaphores(&mut self, device: &ash::Device) {
+        for semaphore in self.pending_semaphores.drain(..) {
+            // SAFETY: the caller waited on the submission's fence (or for
+            // the device to idle), so nothing references the semaphore.
+            unsafe { device.destroy_semaphore(semaphore, None) };
+        }
     }
 
     /// Destroys the imports, the command buffer and the local fence.

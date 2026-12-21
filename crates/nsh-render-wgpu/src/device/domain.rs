@@ -1,5 +1,7 @@
 //! The shared device domain: identity, state and lifecycle.
 
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
 use std::sync::{
     Arc, Condvar, Mutex, OnceLock,
     atomic::{AtomicU64, Ordering},
@@ -40,6 +42,13 @@ pub(crate) struct DomainInner {
     /// provisionally at creation and re-resolved from the adapter's real
     /// formats before the first device is handed out.
     pub(crate) grant: Mutex<CapabilityGrant>,
+    /// The presenter's preferred SDR target format, set before the device is
+    /// created or updated on a late DMA-BUF format fallback.
+    pub(crate) sdr_format: Mutex<Option<FrameFormat>>,
+    /// The display-advertised DRM format modifiers keyed by frame format,
+    /// set by a Linux presenter before attach.
+    #[cfg(target_os = "linux")]
+    pub(crate) dmabuf_modifiers: Mutex<HashMap<FrameFormat, Vec<u64>>>,
     pub(crate) state: Mutex<DomainState>,
     pub(crate) ready: Condvar,
     pub(crate) resources: Mutex<ResourceCache>,
@@ -81,6 +90,10 @@ pub(crate) struct SharedDevice {
     /// The target formats and sample counts the adapter can render.
     pub(crate) support: capabilities::TargetSupport,
     pub(crate) generation: u64,
+    /// Serialises queue submissions on Linux so a queued external signal
+    /// semaphore cannot be stolen by a sibling worker's submission.
+    #[cfg(target_os = "linux")]
+    pub(crate) submit_lock: Arc<Mutex<()>>,
 }
 
 /// The capabilities a domain grants, and why each requested one was
@@ -103,6 +116,7 @@ impl WgpuDeviceDomain {
             options.target,
             options.max_side,
             capabilities::TargetSupport::platform(),
+            None,
         );
         let memory_budget = options.memory_budget;
         Self {
@@ -114,6 +128,9 @@ impl WgpuDeviceDomain {
                     capabilities,
                     downgrades,
                 }),
+                sdr_format: Mutex::new(None),
+                #[cfg(target_os = "linux")]
+                dmabuf_modifiers: Mutex::new(HashMap::new()),
                 state: Mutex::new(DomainState::Empty),
                 ready: Condvar::new(),
                 resources: Mutex::new(ResourceCache::new(memory_budget)),
@@ -229,8 +246,79 @@ impl WgpuDeviceDomain {
         &self.inner.options
     }
 
+    /// Resolves the target capabilities from `support` and this worker's
+    /// preferred SDR format, falling back to the domain's hint.
+    fn resolve_capabilities_with(
+        &self,
+        support: capabilities::TargetSupport,
+        preferred_sdr: Option<FrameFormat>,
+    ) -> (TargetCapabilities, Vec<&'static str>) {
+        let preferred_sdr = preferred_sdr.or_else(|| *lock(&self.inner.sdr_format));
+        capabilities::resolve(
+            self.inner.options.target,
+            self.inner.options.max_side,
+            support,
+            preferred_sdr,
+        )
+    }
+
+    /// Hints the preferred SDR target format. A device already created
+    /// re-resolves its grant against the adapter's real formats; the next
+    /// worker `establish` observes the new format. Non-SDR formats are
+    /// ignored so a host target cannot clobber the SDR preference.
+    ///
+    /// Lock order is `state -> sdr_format -> grant` everywhere, matching
+    /// `acquire`.
+    pub fn prefer_target_format(&self, format: FrameFormat) {
+        if !matches!(format, FrameFormat::Rgba8 | FrameFormat::Bgra8) {
+            return;
+        }
+        let state = lock(&self.inner.state);
+        let mut sdr_format = lock(&self.inner.sdr_format);
+        *sdr_format = Some(format);
+        let resolved = match &*state {
+            DomainState::Ready(shared) => Some(capabilities::resolve(
+                self.inner.options.target,
+                self.inner.options.max_side,
+                shared.support,
+                Some(format),
+            )),
+            _ => None,
+        };
+        if let Some((capabilities, downgrades)) = resolved {
+            *lock(&self.inner.grant) = CapabilityGrant {
+                capabilities,
+                downgrades,
+            };
+        }
+    }
+
+    /// Hints the DRM format modifiers the Linux display advertises for
+    /// DMA-BUF import, in preference order. Each format keeps its own list.
+    #[cfg(target_os = "linux")]
+    pub fn prefer_dmabuf_modifiers(&self, format: FrameFormat, modifiers: &[u64]) {
+        lock(&self.inner.dmabuf_modifiers).insert(format, modifiers.to_vec());
+    }
+
+    /// The display-advertised modifiers stored for `format`, or an empty
+    /// slice when none were supplied for it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn dmabuf_modifiers_for(&self, format: FrameFormat) -> Vec<u64> {
+        lock(&self.inner.dmabuf_modifiers)
+            .get(&format)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// The generation of the domain's current device (0 before the first).
-    pub(crate) fn current_generation(&self) -> u64 {
+    ///
+    /// The generation names the shared device the domain's workers render
+    /// on: it advances only when a new device is created, never when one
+    /// worker rebuilds its presentation pool or switches formats on the
+    /// existing device. It is exposed for diagnostics and integration
+    /// tests that assert a worker-local recovery did not destroy the
+    /// device its siblings share.
+    pub fn current_generation(&self) -> u64 {
         self.inner.generation.load(Ordering::Acquire)
     }
 
@@ -264,10 +352,22 @@ impl WgpuDeviceDomain {
     /// domain still on the caller's generation transitions to `Creating` and
     /// this call builds the next generation. Concurrent callers wait: exactly
     /// one of them creates the new device.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn acquire(
         &self,
         previous_generation: u64,
         event_sink: EventSink,
+    ) -> Result<WgpuContext, RenderError> {
+        self.acquire_preferred(previous_generation, event_sink, None)
+    }
+
+    /// Acquires a context like [`Self::acquire`], resolving this worker's
+    /// capabilities with `preferred_sdr` when one is given.
+    pub(crate) fn acquire_preferred(
+        &self,
+        previous_generation: u64,
+        event_sink: EventSink,
+        preferred_sdr: Option<FrameFormat>,
     ) -> Result<WgpuContext, RenderError> {
         let mut state = lock(&self.inner.state);
         loop {
@@ -277,7 +377,9 @@ impl WgpuDeviceDomain {
                     if shared.generation > previous_generation
                         && !self.device_lost_since(shared.generation)
                     {
-                        return Ok(self.context_for(shared, event_sink));
+                        let (capabilities, downgrades) =
+                            self.resolve_capabilities_with(shared.support, preferred_sdr);
+                        return Ok(self.context_for(shared, event_sink, capabilities, downgrades));
                     }
                     *state = DomainState::Creating;
                     break;
@@ -317,14 +419,11 @@ impl WgpuDeviceDomain {
                 // The adapter exists now: resolve the preference against
                 // what it can really render. The worker reports any gap as
                 // one `targetChanged` after this first establish.
-                let (capabilities, downgrades) = capabilities::resolve(
-                    self.inner.options.target,
-                    self.inner.options.max_side,
-                    shared.support,
-                );
+                let (capabilities, downgrades) =
+                    self.resolve_capabilities_with(shared.support, preferred_sdr);
                 *lock(&self.inner.grant) = CapabilityGrant {
                     capabilities,
-                    downgrades,
+                    downgrades: downgrades.clone(),
                 };
                 let generation = self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
                 shared.generation = generation;
@@ -366,7 +465,7 @@ impl WgpuDeviceDomain {
                     shared.adapter.backend,
                     shared.adapter.name,
                 );
-                Ok(self.context_for(&shared, event_sink))
+                Ok(self.context_for(&shared, event_sink, capabilities, downgrades))
             }
             Err(error) => {
                 *state = DomainState::Failed(error.clone());
@@ -376,13 +475,46 @@ impl WgpuDeviceDomain {
         }
     }
 
-    fn context_for(&self, shared: &SharedDevice, event_sink: EventSink) -> WgpuContext {
+    /// Returns a context on the current healthy shared device without
+    /// replacing it, resolved with this worker's preferred SDR format. When
+    /// the device is lost or missing, falls back to [`Self::acquire_preferred`].
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn reacquire_shared(
+        &self,
+        previous_generation: u64,
+        event_sink: EventSink,
+        preferred_sdr: Option<FrameFormat>,
+    ) -> Result<WgpuContext, RenderError> {
+        {
+            let state = lock(&self.inner.state);
+            if let DomainState::Ready(shared) = &*state
+                && !self.device_lost_since(shared.generation)
+            {
+                let (capabilities, downgrades) =
+                    self.resolve_capabilities_with(shared.support, preferred_sdr);
+                return Ok(self.context_for(shared, event_sink, capabilities, downgrades));
+            }
+        }
+        self.acquire_preferred(previous_generation, event_sink, preferred_sdr)
+    }
+
+    fn context_for(
+        &self,
+        shared: &SharedDevice,
+        event_sink: EventSink,
+        granted: TargetCapabilities,
+        downgrades: Vec<&'static str>,
+    ) -> WgpuContext {
         WgpuContext {
             device: shared.device.clone(),
             queue: shared.queue.clone(),
             adapter: shared.adapter.clone(),
             adapter_luid: shared.adapter_luid,
             generation: shared.generation,
+            #[cfg(target_os = "linux")]
+            submit_lock: shared.submit_lock.clone(),
+            granted,
+            downgrades,
             domain: self.clone(),
             event_sink,
             scale_factor: Arc::new(std::sync::atomic::AtomicU32::new(1.0_f32.to_bits())),

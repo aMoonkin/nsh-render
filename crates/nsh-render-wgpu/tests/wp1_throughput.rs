@@ -247,6 +247,13 @@ fn device() -> (wgpu::Device, wgpu::Queue) {
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..Default::default()
     }))
+    .or_else(|_| {
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: true,
+            compatible_surface: None,
+        }))
+    })
     .expect("a wgpu adapter");
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("wp1 test device"),

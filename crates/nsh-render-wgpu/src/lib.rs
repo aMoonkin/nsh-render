@@ -65,7 +65,7 @@ use std::{
 };
 
 use crossbeam_channel::{Sender, TrySendError};
-use nsh_render_core::{PhysicalSize, RenderError, RenderUpdate, protocol::codes};
+use nsh_render_core::{FrameFormat, PhysicalSize, RenderError, RenderUpdate, protocol::codes};
 use nsh_render_runtime::{ReadbackRequest, ReadbackResult};
 
 use control::ViewportControl;
@@ -401,8 +401,10 @@ impl WgpuHandle {
         if continuous {
             self.control.request_dirty();
             self.clock.domain.notify_wake();
-            self.wake_worker();
         }
+        // Switching off must also wake a worker blocked on its channel so it
+        // publishes the clean state and lets the clock settle.
+        self.wake_worker();
     }
 
     /// Reports whether the viewport is visible. While it is not, the
@@ -538,6 +540,34 @@ impl WgpuHandle {
         self.control.request_dirty();
         self.clock.domain.notify_wake();
         self.wake_worker();
+    }
+
+    /// Reports that the Linux presenter could not import a DMA-BUF of its
+    /// current format and asks the worker to switch to `alternate` before
+    /// giving up on DMA-BUF. Returns `true` when the request reached the
+    /// worker.
+    pub fn fallback_dmabuf_format(&self, alternate: FrameFormat) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            if !matches!(alternate, FrameFormat::Rgba8 | FrameFormat::Bgra8) {
+                return false;
+            }
+            self.control.request_dirty();
+            let accepted = self
+                .tx
+                .try_send(WorkerMessage::FallbackDmaBufFormat(alternate))
+                .is_ok();
+            if accepted {
+                self.clock.domain.notify_wake();
+                self.wake_worker();
+            }
+            accepted
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = alternate;
+            false
+        }
     }
 
     fn send(&self, message: WorkerMessage) {

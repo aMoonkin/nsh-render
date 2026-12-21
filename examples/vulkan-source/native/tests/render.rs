@@ -119,7 +119,7 @@ fn a_surface_frame_is_metal_backed_and_holds_the_triangle() {
 fn the_source_declares_iosurface_frames() {
     use nsh_render::{FrameKinds, PresentMode, Renderer};
 
-    let capabilities = nsh_vulkan_source_native::Vulkan.capabilities();
+    let capabilities = nsh_vulkan_source_native::Vulkan::default().capabilities();
     assert!(
         capabilities.kinds.contains(FrameKinds::IOSURFACE),
         "the source offers IOSurface frames: {:?}",
@@ -440,7 +440,7 @@ mod stage2_apple {
             .expect("one host frame");
         assert_eq!(completion.source_generation, 1);
         assert!(
-            matches!(completion.sync, TargetSync::Ready),
+            matches!(&completion.sync, TargetSync::Ready),
             "an IOSurface target is ready before submit returns"
         );
         target.submit(completion).expect("submitted");
@@ -461,6 +461,414 @@ mod stage2_apple {
         assert_eq!(completion.source_generation, 1);
         target.submit(completion).expect("submitted");
         assert_triangle(&pool.pixels(slot, second), second);
+    }
+}
+
+/// Stage 2 on Linux: a `/dev/udmabuf`-backed `Targets` pool hands real
+/// DMA-BUF descriptors to the Vulkan renderer, which imports each slot into
+/// a Vulkan image, draws the triangle and submits the lease back with a
+/// ready or explicit-sync-fd completion.
+#[cfg(target_os = "linux")]
+mod stage2_linux {
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::{Arc, Mutex};
+
+    use nsh_render::{
+        AcquiredTarget, AlphaMode, ColorSpace, FrameFormat, PhysicalSize, RenderError,
+        TargetCompletion, TargetDescription, TargetDmaBufPlane, TargetHandle, TargetLease,
+        TargetSync, Targets,
+    };
+    use nsh_vulkan_source_native::renderer::{VulkanRenderer, vulkan_available};
+
+    const UDMABUF_CREATE: libc::Ioctl = 0x4018_7542 as libc::Ioctl;
+    const UDMABUF_FLAGS_CLOEXEC: u32 = 0x01;
+
+    #[repr(C)]
+    struct UdmabufCreate {
+        memfd: u32,
+        flags: u32,
+        offset: u64,
+        size: u64,
+    }
+
+    fn page_size() -> usize {
+        // SAFETY: a plain query of the process's page size.
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if size > 0 { size as usize } else { 4096 }
+    }
+
+    fn udmabuf_fd(size: PhysicalSize) -> Option<OwnedFd> {
+        let stride = size.width * 4;
+        let tight = stride as usize * size.height as usize;
+        let page = page_size();
+        let len = tight.checked_add(page - 1)? / page * page;
+        // SAFETY: a static NUL-terminated path; open returns a new fd or -1.
+        let udmabuf =
+            unsafe { libc::open(c"/dev/udmabuf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if udmabuf < 0 {
+            return None;
+        }
+        // SAFETY: `udmabuf` is a fresh descriptor owned here.
+        let udmabuf = unsafe { OwnedFd::from_raw_fd(udmabuf) };
+        // SAFETY: static NUL-terminated name and valid memfd flags.
+        let memfd = unsafe {
+            libc::memfd_create(
+                c"nsh-vulkan-stage2-test".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if memfd < 0 {
+            return None;
+        }
+        // SAFETY: `memfd` is a fresh descriptor owned here.
+        let memfd = unsafe { OwnedFd::from_raw_fd(memfd) };
+        // SAFETY: `memfd` is live; ftruncate sizes the backing file.
+        if unsafe { libc::ftruncate(memfd.as_raw_fd(), len as libc::off_t) } != 0 {
+            return None;
+        }
+        // SAFETY: `memfd` is live; sealing shrink pins the size for udmabuf.
+        if unsafe { libc::fcntl(memfd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) } < 0 {
+            return None;
+        }
+        let create = UdmabufCreate {
+            memfd: memfd.as_raw_fd() as u32,
+            flags: UDMABUF_FLAGS_CLOEXEC,
+            offset: 0,
+            size: len as u64,
+        };
+        // SAFETY: `udmabuf` is open and `create` is a valid UDMABUF_CREATE.
+        let dmabuf = unsafe { libc::ioctl(udmabuf.as_raw_fd(), UDMABUF_CREATE, &create) };
+        if dmabuf < 0 {
+            return None;
+        }
+        // SAFETY: the ioctl returned a new owned descriptor.
+        Some(unsafe { OwnedFd::from_raw_fd(dmabuf) })
+    }
+
+    struct Slot {
+        fd: OwnedFd,
+        stride: u32,
+        borrowed: bool,
+    }
+
+    struct PoolState {
+        description: TargetDescription,
+        slots: Vec<Slot>,
+    }
+
+    struct PoolInner {
+        state: Mutex<PoolState>,
+        submissions: Mutex<Vec<(u64, bool)>>,
+    }
+
+    struct Pool {
+        inner: Arc<PoolInner>,
+    }
+
+    impl Pool {
+        fn new(size: PhysicalSize, slot_count: usize) -> Option<Self> {
+            let description = TargetDescription::new(
+                1,
+                size,
+                FrameFormat::Rgba8,
+                ColorSpace::Srgb,
+                AlphaMode::Opaque,
+                1,
+                slot_count,
+            );
+            let slots = Self::slots(size, slot_count)?;
+            Some(Self {
+                inner: Arc::new(PoolInner {
+                    state: Mutex::new(PoolState { description, slots }),
+                    submissions: Mutex::new(Vec::new()),
+                }),
+            })
+        }
+
+        fn slots(size: PhysicalSize, count: usize) -> Option<Vec<Slot>> {
+            let stride = size.width.checked_mul(4)?;
+            (0..count)
+                .map(|_| {
+                    Some(Slot {
+                        fd: udmabuf_fd(size)?,
+                        stride,
+                        borrowed: false,
+                    })
+                })
+                .collect()
+        }
+
+        fn resize(&self, size: PhysicalSize) -> bool {
+            let mut state = self.inner.state.lock().expect("pool state");
+            let generation = state.description.pool_generation + 1;
+            let Some(slots) = Self::slots(size, state.description.slot_count) else {
+                return false;
+            };
+            state.description.pool_generation = generation;
+            state.description.size = size;
+            state.slots = slots;
+            true
+        }
+
+        fn slot_fd(&self, generation: u64, slot: usize) -> Option<(OwnedFd, u32)> {
+            let state = self.inner.state.lock().expect("pool state");
+            if state.description.pool_generation != generation {
+                return None;
+            }
+            let slot = state.slots.get(slot)?;
+            Some((slot.fd.try_clone().ok()?, slot.stride))
+        }
+    }
+
+    impl Targets for Pool {
+        fn description(&self) -> TargetDescription {
+            self.inner.state.lock().expect("pool state").description
+        }
+
+        fn acquire(&self) -> Option<AcquiredTarget> {
+            let mut state = self.inner.state.lock().expect("pool state");
+            let slot = state.slots.iter().position(|slot| !slot.borrowed)?;
+            let fd = state.slots[slot].fd.try_clone().ok()?;
+            state.slots[slot].borrowed = true;
+            let generation = state.description.pool_generation;
+            let size = state.description.size;
+            let stride = state.slots[slot].stride;
+            drop(state);
+            Some(AcquiredTarget::new(
+                generation,
+                slot,
+                size,
+                Box::new(Lease {
+                    inner: self.inner.clone(),
+                    slot,
+                    generation,
+                    size,
+                    stride,
+                    fd,
+                }),
+            ))
+        }
+    }
+
+    struct Lease {
+        inner: Arc<PoolInner>,
+        slot: usize,
+        generation: u64,
+        size: PhysicalSize,
+        stride: u32,
+        fd: OwnedFd,
+    }
+
+    impl Lease {
+        fn finish(&self) {
+            let mut state = self.inner.state.lock().expect("pool state");
+            if state.description.pool_generation == self.generation
+                && let Some(slot) = state.slots.get_mut(self.slot)
+            {
+                slot.borrowed = false;
+            }
+        }
+    }
+
+    impl TargetLease for Lease {
+        fn handle(&mut self) -> TargetHandle<'_> {
+            let mut planes = [None; 4];
+            planes[0] = Some(TargetDmaBufPlane {
+                fd: self.fd.as_fd(),
+                offset: 0,
+                stride: self.stride,
+            });
+            TargetHandle::DmaBuf {
+                planes,
+                plane_count: 1,
+                modifier: 0,
+            }
+        }
+
+        fn submit(self: Box<Self>, completion: TargetCompletion) -> Result<(), RenderError> {
+            let sync_fd = matches!(&completion.sync, TargetSync::SyncFd(_));
+            let _ = self.size;
+            self.inner
+                .submissions
+                .lock()
+                .expect("submissions")
+                .push((completion.source_generation, sync_fd));
+            self.finish();
+            Ok(())
+        }
+
+        fn release(self: Box<Self>) {
+            self.finish();
+        }
+    }
+
+    fn mapped_slot_pixels(fd: &OwnedFd, size: PhysicalSize, stride: u32) -> Option<Vec<u8>> {
+        let width = size.width as usize;
+        let height = size.height as usize;
+        let stride = stride as usize;
+        let length = stride * height;
+        // SAFETY: `fd` is a live udmabuf descriptor covering `length` bytes.
+        let mapped = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                length,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return None;
+        }
+        super::dmabuf_sync(
+            fd.as_raw_fd(),
+            super::DMA_BUF_SYNC_START | super::DMA_BUF_SYNC_READ,
+        );
+        // SAFETY: `mmap` returned a readable mapping of `length` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), length) };
+        let mut pixels = vec![0_u8; width * height * 4];
+        for y in 0..height {
+            pixels[y * width * 4..(y + 1) * width * 4]
+                .copy_from_slice(&bytes[y * stride..y * stride + width * 4]);
+        }
+        super::dmabuf_sync(
+            fd.as_raw_fd(),
+            super::DMA_BUF_SYNC_END | super::DMA_BUF_SYNC_READ,
+        );
+        // SAFETY: unmaps the mapping created above.
+        assert_eq!(unsafe { libc::munmap(mapped, length) }, 0);
+        Some(pixels)
+    }
+
+    fn assert_triangle(pixels: &[u8], size: PhysicalSize) {
+        assert_eq!(pixels.len(), size.width as usize * size.height as usize * 4);
+        let background: [u8; 4] = pixels[..4].try_into().expect("one RGBA pixel");
+        let centre =
+            ((size.height as usize / 2) * size.width as usize + size.width as usize / 2) * 4;
+        assert_ne!(
+            pixels[centre..centre + 4],
+            background,
+            "the triangle is drawn over the clear colour"
+        );
+        let painted = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| **pixel != background)
+            .count();
+        assert!(
+            painted > (size.width as usize * size.height as usize) / 20,
+            "the triangle covers a visible share of the frame ({painted} px)"
+        );
+    }
+
+    #[test]
+    fn host_targets_import_dmabuf_slots_and_render_pixels() {
+        if !vulkan_available() {
+            println!("skipped: no Vulkan loader");
+            return;
+        }
+        let first = PhysicalSize::new(64, 64);
+        let Some(pool) = Pool::new(first, 2) else {
+            println!("skipped: /dev/udmabuf is unavailable");
+            return;
+        };
+        let pool = Arc::new(pool);
+        let targets: Arc<dyn Targets> = pool.clone();
+        let mut renderer = match VulkanRenderer::new_for_targets(FrameFormat::Rgba8, None) {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                println!("skipped: no DMA-BUF-capable Vulkan host target device ({error})");
+                return;
+            }
+        };
+
+        let mut first_slot = None;
+        let mut first_had_sync_fd = false;
+        for frame_index in 0..3 {
+            let mut target = targets.acquire().expect("a slot in generation 1");
+            let slot = target.slot_index();
+            let generation = target.pool_generation();
+            assert_eq!(generation, 1);
+            let angle = std::f32::consts::FRAC_PI_6 + frame_index as f32 * 0.2;
+            let completion = match renderer.render_host_target(&mut target, angle) {
+                Ok(completion) => completion,
+                Err(error) => {
+                    if frame_index == 0 {
+                        println!(
+                            "skipped: the Vulkan driver rejected the /dev/udmabuf host target \
+                             ({error})"
+                        );
+                        return;
+                    }
+                    panic!("follow-up host target frame failed: {error}");
+                }
+            };
+            assert_eq!(completion.source_generation, 1);
+            assert!(
+                matches!(&completion.sync, TargetSync::Ready | TargetSync::SyncFd(_)),
+                "a Linux host target reports ready or an explicit sync fd"
+            );
+            let had_sync_fd = matches!(&completion.sync, TargetSync::SyncFd(_));
+            if let TargetSync::SyncFd(fd) = &completion.sync {
+                assert!(
+                    super::poll_sync_fd(fd.as_raw_fd(), 5_000).expect("poll the sync fd"),
+                    "the host target sync fd timed out"
+                );
+            }
+            target.submit(completion).expect("submitted");
+            if frame_index == 0 {
+                first_slot = Some(slot);
+                first_had_sync_fd = had_sync_fd;
+            }
+        }
+        {
+            let submissions = pool.inner.submissions.lock().expect("submissions");
+            assert!(
+                submissions.len() >= 3,
+                "three generation-1 frames were submitted: {submissions:?}"
+            );
+            assert_eq!(submissions[0].0, 1);
+            assert_eq!(submissions[0].1, first_had_sync_fd);
+            for &(source_generation, _) in &submissions[..3] {
+                assert_eq!(source_generation, 1);
+            }
+        }
+        let generation = 1;
+        let slot = first_slot.expect("the first frame's slot");
+        let (fd, stride) = pool.slot_fd(generation, slot).expect("the slot fd");
+        let Some(pixels) = mapped_slot_pixels(&fd, first, stride) else {
+            println!("skipped: the udmabuf target is not CPU-mappable");
+            return;
+        };
+        assert_triangle(&pixels, first);
+
+        let second = PhysicalSize::new(64, 80);
+        assert!(pool.resize(second), "the pool resizes");
+        assert_eq!(targets.description().pool_generation, 2);
+        assert_eq!(targets.description().size, second);
+        let mut target = targets.acquire().expect("a slot in generation 2");
+        let slot = target.slot_index();
+        let generation = target.pool_generation();
+        assert_eq!(generation, 2);
+        let completion = renderer
+            .render_host_target(&mut target, std::f32::consts::FRAC_PI_3)
+            .expect("one resized host frame");
+        assert_eq!(completion.source_generation, 1);
+        if let TargetSync::SyncFd(fd) = &completion.sync {
+            assert!(
+                super::poll_sync_fd(fd.as_raw_fd(), 5_000).expect("poll the resized sync fd"),
+                "the resized host target sync fd timed out"
+            );
+        }
+        target.submit(completion).expect("submitted");
+        let (fd, stride) = pool.slot_fd(generation, slot).expect("the new slot fd");
+        let Some(pixels) = mapped_slot_pixels(&fd, second, stride) else {
+            println!("skipped: the resized udmabuf target is not CPU-mappable");
+            return;
+        };
+        assert_triangle(&pixels, second);
     }
 }
 
@@ -950,9 +1358,10 @@ mod stage2_windows {
             .render_host_target(&mut target, std::f32::consts::FRAC_PI_6)
             .expect("one host frame");
         assert_eq!(completion.source_generation, 1);
-        let TargetSync::FenceValue(value) = completion.sync else {
+        let TargetSync::FenceValue(value) = &completion.sync else {
             panic!("a Windows host target reports the produced fence value");
         };
+        let value = *value;
         target.submit(completion).expect("submitted");
 
         let produced = pool
@@ -976,9 +1385,10 @@ mod stage2_windows {
         let completion = renderer
             .render_host_target(&mut target, std::f32::consts::FRAC_PI_3)
             .expect("one resized host frame");
-        let TargetSync::FenceValue(value) = completion.sync else {
+        let TargetSync::FenceValue(value) = &completion.sync else {
             panic!("a Windows host target reports the produced fence value");
         };
+        let value = *value;
         target.submit(completion).expect("submitted");
 
         let produced = pool.produced_of(generation).expect("the new fence");
@@ -1005,7 +1415,16 @@ fn dmabuf_pixels(frame: &nsh_render::Frame) -> Option<Vec<u8>> {
     let nsh_render::Frame::DmaBuf(frame) = frame else {
         panic!("expected a DMA-BUF frame");
     };
-    assert_eq!(frame.format(), nsh_render::FrameFormat::Rgba8);
+    assert!(matches!(
+        frame.format(),
+        nsh_render::FrameFormat::Rgba8 | nsh_render::FrameFormat::Bgra8
+    ));
+    if let Some(sync_fd) = frame.sync_fd() {
+        assert!(
+            poll_sync_fd(sync_fd.as_raw_fd(), 5_000).expect("poll the frame's sync fd"),
+            "the frame's explicit sync fd timed out"
+        );
+    }
     let plane = &frame.planes()[0];
     let size = frame.size();
     let width = size.width as usize;
@@ -1088,6 +1507,58 @@ fn dmabuf_sync(fd: std::os::fd::RawFd, flags: u64) {
     }
 }
 
+/// Polls `sync_fd` for readability (`POLLIN`), retrying on `EINTR` against
+/// one deadline. Returns `Ok(true)` when signalled and `Ok(false)` on
+/// timeout.
+#[cfg(target_os = "linux")]
+fn poll_sync_fd(fd: std::os::fd::RawFd, timeout_ms: i32) -> std::io::Result<bool> {
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(u64::try_from(timeout_ms.max(0)).unwrap_or(0));
+    let mut pollfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let now = std::time::Instant::now();
+        let remaining = if now >= deadline {
+            0
+        } else {
+            i32::try_from(deadline.saturating_duration_since(now).as_millis().max(1))
+                .unwrap_or(i32::MAX)
+        };
+        pollfd.revents = 0;
+        // SAFETY: `pollfd` is a valid one-element poll array.
+        let result = unsafe { libc::poll(&mut pollfd, 1, remaining) };
+        if result > 0 {
+            if pollfd.revents & libc::POLLNVAL != 0 {
+                return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+            }
+            if pollfd.revents & libc::POLLERR != 0 {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
+            if pollfd.revents & libc::POLLIN != 0 {
+                return Ok(true);
+            }
+            if remaining == 0 {
+                return Ok(false);
+            }
+            continue;
+        }
+        if result == 0 {
+            return Ok(false);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            continue;
+        }
+        return Err(error);
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_dmabuf_frame_is_exported_linear_and_holds_the_triangle() {
@@ -1116,7 +1587,10 @@ fn a_dmabuf_frame_is_exported_linear_and_holds_the_triangle() {
             panic!("the handoff carries a DMA-BUF frame");
         };
         assert_eq!(dmabuf.modifier(), 0, "the exported plane is DRM linear");
-        assert_eq!(dmabuf.format(), nsh_render::FrameFormat::Rgba8);
+        assert!(matches!(
+            dmabuf.format(),
+            nsh_render::FrameFormat::Rgba8 | nsh_render::FrameFormat::Bgra8
+        ));
 
         let pixels = if index == frame_count - 1 {
             checked_wrapped = true;
@@ -1169,7 +1643,7 @@ fn a_dmabuf_frame_is_exported_linear_and_holds_the_triangle() {
 fn the_source_declares_dmabuf_frames() {
     use nsh_render::{FrameKinds, PresentMode, Renderer};
 
-    let capabilities = nsh_vulkan_source_native::Vulkan.capabilities();
+    let capabilities = nsh_vulkan_source_native::Vulkan::default().capabilities();
     assert!(
         capabilities.kinds.contains(FrameKinds::DMA_BUF),
         "the source offers DMA-BUF frames: {:?}",

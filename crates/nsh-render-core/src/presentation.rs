@@ -33,7 +33,7 @@ pub enum PresentMode {
 /// A CPU readback frame ([`crate::RenderFrame`]) is always
 /// [`FrameFormat::Rgba8`]; the variants exist so a source can declare the
 /// layout of a zero-copy representation a host has to open.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum FrameFormat {
     /// One byte per channel, red first: the portable readback layout.

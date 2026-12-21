@@ -21,12 +21,14 @@ use nsh_render_component::{
     forward_event, gated_frame_sink,
 };
 use nsh_render_core::{
-    AttachedView, FrameClock, FrameDelivery, FrameKinds, FrameOutlet, MIN_TARGET_SLOTS,
-    PhysicalSize, PresentMode, RenderEvent, RenderUpdate, Renderer, Targets, ViewBinding,
+    AttachedView, FrameClock, FrameDelivery, FrameFormat, FrameKinds, FrameOutlet,
+    MIN_TARGET_SLOTS, PhysicalSize, PresentMode, RenderEvent, RenderUpdate, Renderer, Targets,
+    ViewBinding,
     protocol::{CaptureCommand, commands},
 };
 use serde_json::Value as JsonValue;
 
+use crate::capabilities;
 use crate::input::{self, InputHandle};
 use crate::mailbox::Mailbox;
 use crate::presenter::{self, MainThreadPresenter, PresenterCore};
@@ -117,8 +119,16 @@ impl<S: Renderer> Shared<S> {
         self.last_resize = Some(key);
         // Rebuild the host-owned pool before the source hears the new size,
         // so its next acquire reports the new extent.
-        if let Some(targets) = &self.targets {
-            targets.resize(physical);
+        if let Some(targets) = &self.targets
+            && let Err(error) = targets.resize(physical)
+        {
+            let dmabuf = targets.is_dmabuf();
+            if dmabuf {
+                self.core.borrow_mut().reject_dmabuf_from_pool(error);
+            } else {
+                self.core.borrow().report(RenderEvent::Error(error));
+            }
+            targets.shutdown();
         }
         self.attached.view.set_scale_factor(effective);
         self.attached.view.resize(physical);
@@ -285,7 +295,7 @@ impl<S: Renderer> LinuxHost<S> {
     ) -> Self {
         let widget = RenderWidget::new();
         let capabilities = source.capabilities();
-        let hint = source.target_hint();
+        let raw_hint = source.target_hint();
         let alive = Arc::new(AtomicBool::new(true));
         let event_sink = forward_event(emit);
         let reporter = source.reports_frame_stats();
@@ -293,10 +303,36 @@ impl<S: Renderer> LinuxHost<S> {
         // A CPU source's pixels are presented in the alpha its host-owned
         // pool grants; other frames follow the source declaration.
         let alpha = if uses_target_pool {
-            hint.alpha
+            raw_hint.alpha
         } else {
             capabilities.alpha
         };
+        let hint = raw_hint.with_alpha(alpha);
+        // Hint the source before attach: the display's preferred format and
+        // modifier list let a zero-copy source render something GTK can
+        // import without a format negotiation round-trip.
+        let display = widget.display();
+        let offers_dmabuf = capabilities.kinds.contains(FrameKinds::DMA_BUF);
+        let dmabuf_format = offers_dmabuf
+            .then(|| capabilities::preferred_dmabuf_format(&display, alpha))
+            .flatten();
+        let dmabuf_modifiers = dmabuf_format
+            .map(|format| capabilities::supported_dmabuf_modifiers(&display, format, alpha))
+            .unwrap_or_default();
+        if offers_dmabuf {
+            // Both SDR formats get their own display modifier list so a late
+            // RGBA8 <-> BGRA8 fallback keeps the display's modifiers.
+            for format in [FrameFormat::Rgba8, FrameFormat::Bgra8] {
+                if capabilities::display_supports_dmabuf_format(&display, format, alpha) {
+                    let modifiers =
+                        capabilities::supported_dmabuf_modifiers(&display, format, alpha);
+                    source.prefer_dmabuf_modifiers(format, &modifiers);
+                }
+            }
+            if let Some(format) = dmabuf_format {
+                source.prefer_target_format(format);
+            }
+        }
         let core = Rc::new(RefCell::new(PresenterCore::new(
             widget.clone(),
             event_sink.clone(),
@@ -326,10 +362,44 @@ impl<S: Renderer> LinuxHost<S> {
         let outlet = FrameOutlet::with_credits(frame_sink, credits);
         // A CPU source (its portable readback declaration and no worker
         // statistics of its own) renders straight into the host's CPU-pixel
-        // slots; the wgpu worker keeps its own readback pool until a GPU
-        // target backing (DMA-BUF) exists.
-        let targets =
-            uses_target_pool.then(|| LinuxTargetPool::new(hint, outlet.clone(), alive.clone()));
+        // slots. A GPU source that offers DMA-BUF renders into host-owned
+        // DMA-BUF slots when the display advertises a supported format and an
+        // allocator is available; otherwise it stays on stage 1 (its own
+        // pool).
+        let targets = if offers_dmabuf {
+            // A format advertised only with `DRM_FORMAT_MOD_INVALID` has an
+            // empty modifier list; never build a DMA-BUF pool for it.
+            if dmabuf_modifiers.is_empty() {
+                None
+            } else {
+                capabilities::fourcc_for_format(hint.format).and_then(|_| {
+                    dmabuf_format.and_then(|format| {
+                        let fourcc =
+                            capabilities::preferred_fourcc_for_format(&display, format, alpha)
+                                .unwrap_or(capabilities::fourcc_for_format(format)?);
+                        LinuxTargetPool::try_new_dmabuf(
+                            hint,
+                            format,
+                            alpha,
+                            fourcc,
+                            &dmabuf_modifiers,
+                            outlet.clone(),
+                        )
+                    })
+                })
+            }
+        } else if uses_target_pool {
+            Some(LinuxTargetPool::new(hint, outlet.clone()))
+        } else {
+            None
+        };
+        if let Some(pool) = &targets
+            && pool.is_dmabuf()
+        {
+            let pool = pool.clone();
+            core.borrow_mut()
+                .set_dmabuf_rejection_listener(Arc::new(move || pool.shutdown()));
+        }
         let binding_targets: Option<Arc<dyn Targets>> = targets
             .clone()
             .map(|pool| Arc::new(pool) as Arc<dyn Targets>);
@@ -550,7 +620,8 @@ mod tests {
 
     use nsh_platform_linux::gtk4::{self as gtk, glib};
     use nsh_render_core::{
-        SourceCapabilities, SourceView, TargetCompletion, TargetHandle, protocol::events,
+        Frame, RenderFrame, SourceCapabilities, SourceView, TargetCompletion, TargetHandle,
+        protocol::events,
     };
 
     use super::*;
@@ -560,6 +631,7 @@ mod tests {
 
     struct CpuSource {
         targets: Mutex<Option<Arc<dyn Targets>>>,
+        outlet: Mutex<Option<FrameOutlet>>,
         ticks: AtomicUsize,
         needs_tick: AtomicBool,
         clean_after_tick: bool,
@@ -571,6 +643,7 @@ mod tests {
         fn new(clean_after_tick: bool) -> Self {
             Self {
                 targets: Mutex::new(None),
+                outlet: Mutex::new(None),
                 ticks: AtomicUsize::new(0),
                 needs_tick: AtomicBool::new(true),
                 clean_after_tick,
@@ -615,6 +688,7 @@ mod tests {
 
         fn attach(&self, binding: ViewBinding) -> AttachedView {
             *self.targets.lock().unwrap_or_else(|e| e.into_inner()) = binding.targets.clone();
+            *self.outlet.lock().unwrap_or_else(|e| e.into_inner()) = Some(binding.outlet.clone());
             AttachedView::new(Arc::new(CpuView))
         }
 
@@ -767,6 +841,63 @@ mod tests {
             drop(events);
             drop(host);
             window.close();
+        });
+    }
+
+    #[test]
+    fn shutting_down_the_target_pool_keeps_the_host_alive_and_presents_readback_frames() {
+        crate::test_support::run(|| {
+            let events = Arc::new(Mutex::new(Vec::<(String, JsonValue)>::new()));
+            let source = Arc::new(CpuSource::new(true));
+            let host = LinuxHost::with_emitter(
+                {
+                    let events = events.clone();
+                    move |name: &str, data: JsonValue| {
+                        events
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((name.to_owned(), data));
+                    }
+                },
+                source.clone(),
+            );
+            let targets = host
+                .shared
+                .borrow()
+                .targets
+                .clone()
+                .expect("the host owns a CPU target pool");
+            targets.shutdown();
+            assert!(
+                host.alive.load(Ordering::Acquire),
+                "shutting down the target pool must not flip the host's alive flag"
+            );
+            assert!(
+                targets.acquire().is_none(),
+                "a shut-down pool grants no slots"
+            );
+            let outlet = source
+                .outlet
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .expect("the source was attached to the host's outlet");
+            let size = PhysicalSize::new(4, 2);
+            outlet.present(Frame::Readback(RenderFrame::new(vec![0x7F; 32], size)));
+            let context = glib::MainContext::default();
+            assert!(
+                pump_until(&context, || {
+                    events
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .any(|(name, data)| {
+                            name == events::FRAME_STATS && data["presentMode"] == "readback"
+                        })
+                }),
+                "readback frames still present through the outlet after pool shutdown"
+            );
+            drop(host);
         });
     }
 

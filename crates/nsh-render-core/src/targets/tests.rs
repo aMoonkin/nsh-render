@@ -10,11 +10,42 @@ const WIDTH: u32 = 2;
 const HEIGHT: u32 = 2;
 const ROW_BYTES: u32 = WIDTH * 4;
 
+/// A cloneable summary of what a lease submitted, so tests can inspect it
+/// after the completion (which owns a possible sync fd) is dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubmittedSync {
+    Ready,
+    #[cfg(target_os = "windows")]
+    Fence(u64),
+    #[cfg(target_os = "linux")]
+    SyncFd,
+}
+
+impl From<&TargetSync> for SubmittedSync {
+    fn from(sync: &TargetSync) -> Self {
+        match sync {
+            TargetSync::Ready => Self::Ready,
+            #[cfg(target_os = "windows")]
+            TargetSync::FenceValue(value) => Self::Fence(*value),
+            #[cfg(target_os = "linux")]
+            TargetSync::SyncFd(_) => Self::SyncFd,
+        }
+    }
+}
+
+/// One submitted frame, reduced to cloneable data.
+#[derive(Clone)]
+struct Submitted {
+    source_generation: u64,
+    sync: SubmittedSync,
+    pixels: Vec<u8>,
+}
+
 /// The state a [`TestPool`] shares with the leases it hands out.
 struct PoolState {
     description: Mutex<TargetDescription>,
     free: Mutex<Vec<bool>>,
-    submitted: Mutex<Vec<(TargetCompletion, Vec<u8>)>>,
+    submitted: Mutex<Vec<Submitted>>,
     released: AtomicUsize,
 }
 
@@ -57,7 +88,7 @@ impl TestPool {
             .pool_generation += 1;
     }
 
-    fn submitted(&self) -> Vec<(TargetCompletion, Vec<u8>)> {
+    fn submitted(&self) -> Vec<Submitted> {
         self.state
             .submitted
             .lock()
@@ -121,7 +152,11 @@ impl TargetLease for TestLease {
             .submitted
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((completion, self.bytes.clone()));
+            .push(Submitted {
+                source_generation: completion.source_generation,
+                sync: SubmittedSync::from(&completion.sync),
+                pixels: self.bytes.clone(),
+            });
         self.state.free.lock().unwrap_or_else(|e| e.into_inner())[self.slot] = true;
         Ok(())
     }
@@ -146,7 +181,8 @@ fn submitting_reports_the_completion_and_never_releases() {
     assert_eq!(pool.released(), 0, "a submitted target is not released");
     let submitted = pool.submitted();
     assert_eq!(submitted.len(), 1);
-    assert_eq!(submitted[0].0, completion);
+    assert_eq!(submitted[0].source_generation, 7);
+    assert_eq!(submitted[0].sync, SubmittedSync::Ready);
     // The submitted slot is available again.
     assert!(pool.acquire().is_some());
 }
@@ -192,7 +228,7 @@ fn cpu_pixel_writes_survive_into_submit() {
         .expect("the lease submits");
 
     let submitted = pool.submitted();
-    let pixels = &submitted[0].1;
+    let pixels = &submitted[0].pixels;
     assert_eq!(pixels[0], 0xab);
     assert_eq!(pixels[1], 0xcd);
     assert_eq!(pixels[pixels.len() - 1], 0xef);
@@ -281,14 +317,64 @@ fn target_hint_builders_override_every_field() {
 fn target_completion_constructors_report_their_sync() {
     let ready = TargetCompletion::ready(3);
     assert_eq!(ready.source_generation, 3);
-    assert_eq!(ready.sync, TargetSync::Ready);
+    assert!(matches!(ready.sync, TargetSync::Ready));
 
     #[cfg(target_os = "windows")]
     {
         let fence = TargetCompletion::fence(3, 9);
         assert_eq!(fence.source_generation, 3);
-        assert_eq!(fence.sync, TargetSync::FenceValue(9));
+        assert!(matches!(fence.sync, TargetSync::FenceValue(9)));
     }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsFd;
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = stream.as_fd().try_clone_to_owned().unwrap();
+        let completion = TargetCompletion::sync_fd(3, fd);
+        assert_eq!(completion.source_generation, 3);
+        assert!(matches!(completion.sync, TargetSync::SyncFd(_)));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_dmabuf_target_handle_reports_its_planes_and_modifier() {
+    use std::os::fd::AsFd;
+    let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let fd = stream.as_fd().try_clone_to_owned().unwrap();
+    let handle = TargetHandle::DmaBuf {
+        planes: [
+            Some(TargetDmaBufPlane {
+                fd: fd.as_fd(),
+                offset: 0,
+                stride: 16,
+            }),
+            None,
+            None,
+            None,
+        ],
+        plane_count: 1,
+        modifier: 0x1234,
+    };
+    match &handle {
+        TargetHandle::DmaBuf {
+            planes,
+            plane_count,
+            modifier,
+        } => {
+            assert_eq!(*plane_count, 1);
+            assert_eq!(*modifier, 0x1234);
+            let plane = planes[0].expect("the first plane");
+            assert_eq!(plane.offset, 0);
+            assert_eq!(plane.stride, 16);
+        }
+        _ => panic!("expected a DMA-BUF handle"),
+    }
+    let text = format!("{handle:?}");
+    assert!(text.contains("DmaBuf"), "{text}");
+    assert!(text.contains("plane_count: 1"), "{text}");
+    assert!(text.contains("modifier: 4660"), "{text}");
 }
 
 #[test]

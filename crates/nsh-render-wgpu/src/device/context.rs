@@ -26,6 +26,19 @@ pub struct WgpuContext {
     /// bumped on every device restart; contexts, target pools and frames of
     /// an older generation are stale and must be rebuilt or dropped.
     pub generation: u64,
+    /// Serialises queue submissions on Linux so a queued external signal
+    /// semaphore cannot be stolen by a sibling worker's submission. Code
+    /// that queues an external signal semaphore must hold this lock across
+    /// `add_signal_semaphore` and `queue.submit`; Linux scenes submitting
+    /// ordinary work use [`WgpuContext::submit_commands`] instead.
+    #[cfg(target_os = "linux")]
+    pub(crate) submit_lock: Arc<std::sync::Mutex<()>>,
+    /// The final-target capabilities this context grants, snapshotted when
+    /// the context was created so another viewport's preference change cannot
+    /// mutate this worker's target format mid-generation.
+    pub(super) granted: TargetCapabilities,
+    /// Why each requested capability was downgraded for this context.
+    pub(super) downgrades: Vec<&'static str>,
     pub(super) domain: WgpuDeviceDomain,
     pub(super) event_sink: EventSink,
     /// The viewport's logical-to-physical scale, as `f32` bits.
@@ -47,21 +60,50 @@ impl WgpuContext {
         self.adapter_luid
     }
 
-    /// The final-target capabilities the domain grants
-    /// (`WgpuDeviceDomain::capabilities`).
+    /// The final-target capabilities this context was established with.
     pub fn capabilities(&self) -> TargetCapabilities {
-        self.domain.capabilities()
+        self.granted
     }
 
-    /// The final target format: the granted capabilities' format
-    /// (`WgpuDeviceDomain::target_format`).
+    /// The final target format: the granted capabilities' format.
     pub fn target_format(&self) -> wgpu::TextureFormat {
-        self.domain.target_format()
+        self.granted.format
     }
 
     /// The final target's granted sample count (1: no MSAA).
     pub fn sample_count(&self) -> u32 {
-        self.domain.capabilities().sample_count
+        self.granted.sample_count
+    }
+
+    /// Why each requested target capability was downgraded for this context.
+    pub(crate) fn downgrades(&self) -> &[&'static str] {
+        &self.downgrades
+    }
+
+    /// Submits `command_buffers` while holding the Linux queue submit lock,
+    /// so a pending external signal semaphore cannot be stolen by another
+    /// worker's submission.
+    #[cfg(target_os = "linux")]
+    pub fn submit_commands<I>(&self, command_buffers: I)
+    where
+        I: IntoIterator<Item = wgpu::CommandBuffer>,
+    {
+        let _guard = self
+            .submit_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.queue.submit(command_buffers);
+    }
+
+    /// The display-advertised DRM format modifiers for `format`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn dmabuf_modifiers(&self, format: wgpu::TextureFormat) -> Vec<u64> {
+        let frame_format = match format {
+            wgpu::TextureFormat::Rgba8Unorm => nsh_render_core::FrameFormat::Rgba8,
+            wgpu::TextureFormat::Bgra8Unorm => nsh_render_core::FrameFormat::Bgra8,
+            _ => return Vec::new(),
+        };
+        self.domain.dmabuf_modifiers_for(frame_format)
     }
 
     /// Emits an application event to the platform adapter.

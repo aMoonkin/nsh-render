@@ -3,7 +3,7 @@
 
 use std::{marker::PhantomData, sync::Arc};
 
-use nsh_render_core::{EventSink, FrameOutlet, PhysicalSize, RenderUpdate, Targets};
+use nsh_render_core::{EventSink, FrameFormat, FrameOutlet, PhysicalSize, RenderUpdate, Targets};
 use nsh_render_runtime::{Runtime, ViewHandle};
 
 use crate::{WgpuDeviceDomain, WgpuHandle, WgpuScene};
@@ -112,6 +112,15 @@ impl<S: WgpuScene> Runtime for WgpuRuntime<S> {
         self.domain.force_device_lost()
     }
 
+    fn prefer_target_format(&self, format: FrameFormat) {
+        self.domain.prefer_target_format(format);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prefer_dmabuf_modifiers(&self, format: FrameFormat, modifiers: &[u64]) {
+        self.domain.prefer_dmabuf_modifiers(format, modifiers);
+    }
+
     #[cfg(target_os = "windows")]
     fn pin_adapter(&self, luid: AdapterLuid) -> AdapterLuid {
         self.domain.pin_adapter(luid)
@@ -165,5 +174,9 @@ impl ViewHandle for WgpuHandle {
 
     fn dmabuf_unsupported(&self) {
         WgpuHandle::dmabuf_unsupported(self);
+    }
+
+    fn fallback_dmabuf_format(&self, alternate: FrameFormat) -> bool {
+        WgpuHandle::fallback_dmabuf_format(self, alternate)
     }
 }

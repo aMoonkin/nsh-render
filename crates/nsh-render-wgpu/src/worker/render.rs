@@ -24,8 +24,84 @@ use nsh_render_core::{RenderError, TargetCompletion, protocol::codes};
 use super::Worker;
 use super::generation::{PresentationPool, stats_snapshot};
 use crate::present::host::AcquireOutcome;
+#[cfg(target_os = "linux")]
+use crate::present::host::HostFrame;
 use crate::present::{TargetBacking, TargetPool};
 use crate::{RenderEvent, WgpuScene, WgpuTarget};
+
+/// The three error scopes that wrap one Linux queue submit (including any
+/// queued external signal semaphore), so a rejected submission is observed
+/// instead of being swallowed by the uncaptured-error handler.
+#[cfg(target_os = "linux")]
+struct SubmitScopes {
+    validation: wgpu::ErrorScopeGuard,
+    out_of_memory: wgpu::ErrorScopeGuard,
+    internal: wgpu::ErrorScopeGuard,
+}
+
+#[cfg(target_os = "linux")]
+impl SubmitScopes {
+    fn push(device: &wgpu::Device) -> Self {
+        Self {
+            validation: device.push_error_scope(wgpu::ErrorFilter::Validation),
+            out_of_memory: device.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
+            internal: device.push_error_scope(wgpu::ErrorFilter::Internal),
+        }
+    }
+
+    /// Pops the scopes and returns whether the submission was accepted.
+    fn pop_ok(self) -> bool {
+        let internal = pollster::block_on(self.internal.pop());
+        let out_of_memory = pollster::block_on(self.out_of_memory.pop());
+        let validation = pollster::block_on(self.validation.pop());
+        if let Some(error) = validation.or(out_of_memory).or(internal) {
+            log::warn!("nsh-render-wgpu: queue submission was rejected: {error}");
+            false
+        } else {
+            true
+        }
+    }
+}
+
+/// Returns whether `index` names a submission the queue accepted.
+///
+/// `DeviceError::Lost` is never inserted into wgpu's error scopes, so a
+/// submit into a lost/destroyed device still yields clean scopes; polling
+/// the returned submission index reports `WrongSubmissionIndex` in that case
+/// (or panics when the device handle is gone). A zero timeout only checks
+/// the index without waiting for the GPU.
+#[cfg(target_os = "linux")]
+fn submission_accepted(
+    device: &wgpu::Device,
+    index: wgpu::SubmissionIndex,
+    scopes: SubmitScopes,
+) -> bool {
+    scopes.pop_ok()
+        && !matches!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                device.poll(wgpu::PollType::Wait {
+                    submission_index: Some(index),
+                    timeout: Some(std::time::Duration::ZERO),
+                })
+            })),
+            Ok(Err(wgpu::PollError::WrongSubmissionIndex(..))) | Err(_)
+        )
+}
+
+/// Submits `commands` on `queue`, capturing wgpu validation, OOM and internal
+/// errors instead of letting the uncaptured-error handler log them unseen.
+/// Returns `false` when the submission was rejected (in which case the HAL
+/// queue never consumed any pending signal semaphore).
+#[cfg(target_os = "linux")]
+fn submit_checked(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    commands: Vec<wgpu::CommandBuffer>,
+) -> bool {
+    let scopes = SubmitScopes::push(device);
+    let index = queue.submit(commands);
+    submission_accepted(device, index, scopes)
+}
 
 /// The raw Vulkan image behind a DMA-BUF target texture.
 #[cfg(target_os = "linux")]
@@ -98,6 +174,12 @@ impl<S: WgpuScene> Worker<S> {
                 continue;
             };
             slot.in_flight = false;
+            #[cfg(target_os = "linux")]
+            let direct_presented = slot.direct_presented;
+            #[cfg(target_os = "linux")]
+            {
+                slot.direct_presented = false;
+            }
             let submitted_at = slot.submitted_at;
             if let Some(submitted_at) = submitted_at {
                 self.pacing
@@ -116,6 +198,20 @@ impl<S: WgpuScene> Worker<S> {
                         // The presenter rejected DMA-BUF frames; do not
                         // deliver a completion of the pool that is about to
                         // be rebuilt as CPU readback.
+                        continue;
+                    }
+                    #[cfg(target_os = "linux")]
+                    if direct_presented {
+                        // The frame was already handed to the presenter with
+                        // its explicit sync fd at submission. The completion
+                        // only marks the GPU work done and reports the one
+                        // authoritative stats snapshot.
+                        self.stats.displayed += 1;
+                        (self.event_sink)(RenderEvent::Stats(stats_snapshot(
+                            self.stats,
+                            self.timings,
+                            Some(live),
+                        )));
                         continue;
                     }
                     // An Apple surface or a Linux DMA-BUF stays held until
@@ -460,6 +556,10 @@ impl<S: WgpuScene> Worker<S> {
         }
         if rebuild {
             let capabilities = generation.cx.capabilities();
+            #[cfg(target_os = "linux")]
+            let dmabuf_modifiers = generation.cx.dmabuf_modifiers(capabilities.format);
+            #[cfg(not(target_os = "linux"))]
+            let dmabuf_modifiers: Vec<u64> = Vec::new();
             let built = TargetPool::build_with_dmabuf(
                 &generation.cx.device,
                 size,
@@ -467,6 +567,7 @@ impl<S: WgpuScene> Worker<S> {
                 self.presenter.allow_shared(),
                 self.options.slots,
                 !self.control.dmabuf_unsupported(),
+                &dmabuf_modifiers,
             );
             match built {
                 Ok(pool) => generation.pool = PresentationPool::Owned(pool),
@@ -534,6 +635,8 @@ impl<S: WgpuScene> Worker<S> {
             self.schedule.dirty = true;
             return None;
         };
+        #[cfg(target_os = "linux")]
+        let commit = pool.commit_handle();
         let slot = &mut pool.slots[index];
         #[cfg(target_os = "linux")]
         let (dma_buf_image, dma_buf_reuse) = match &slot.backing {
@@ -739,6 +842,16 @@ impl<S: WgpuScene> Worker<S> {
             ));
         }
         #[cfg(target_os = "linux")]
+        let mut pending_semaphore: Option<(
+            std::sync::Arc<crate::present::dmabuf::SemaphoreReaper>,
+            u64,
+            ash::vk::Semaphore,
+        )> = None;
+        #[cfg(target_os = "linux")]
+        let mut semaphore_submitted = false;
+        #[cfg(target_os = "linux")]
+        let mut submitted = false;
+        #[cfg(target_os = "linux")]
         {
             let mut commands = Vec::with_capacity(3);
             if let Some(acquire) = acquire_cmd {
@@ -748,8 +861,67 @@ impl<S: WgpuScene> Worker<S> {
             if let Some(release) = release_cmd {
                 commands.push(release);
             }
-            generation.cx.queue.submit(commands);
-            if let TargetBacking::DmaBuf { released, .. } = &mut slot.backing {
+            let mut commands = Some(commands);
+            if dma_buf_image.is_some()
+                && let Some(reaper) = generation.semaphore_reaper.clone()
+                && let Some(semaphore) =
+                    crate::present::dmabuf::create_export_semaphore(&generation.cx.device)
+            {
+                let semaphore_id = reaper.hold(semaphore);
+                let accepted = {
+                    let _guard = generation
+                        .cx
+                        .submit_lock
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    let scopes = SubmitScopes::push(&generation.cx.device);
+                    let accepted = crate::present::dmabuf::add_queue_signal_semaphore(
+                        &generation.cx.queue,
+                        semaphore,
+                    );
+                    if accepted && let Some(commands) = commands.take() {
+                        let index = generation.cx.queue.submit(commands);
+                        submitted = submission_accepted(&generation.cx.device, index, scopes);
+                        if submitted {
+                            pending_semaphore = Some((reaper.clone(), semaphore_id, semaphore));
+                        } else {
+                            // Flush the queued signal semaphore with an empty
+                            // submit so Vulkan legitimately signals it; the
+                            // completion callback releases it. No sync fd is
+                            // exported from a rejected frame.
+                            let flush_scopes = SubmitScopes::push(&generation.cx.device);
+                            let flush_index = generation.cx.queue.submit(Vec::new());
+                            if submission_accepted(&generation.cx.device, flush_index, flush_scopes)
+                            {
+                                let release_reaper = reaper.clone();
+                                generation.cx.queue.on_submitted_work_done(move || {
+                                    release_reaper.release(semaphore_id);
+                                });
+                            }
+                            // A lost or still-failing device keeps the
+                            // semaphore in `reaper` until
+                            // `DeviceGeneration::drop`.
+                        }
+                    } else {
+                        let _ = scopes.pop_ok();
+                    }
+                    accepted
+                };
+                if !accepted {
+                    reaper.release(semaphore_id);
+                } else if submitted {
+                    semaphore_submitted = true;
+                }
+            }
+            if let Some(commands) = commands.take() {
+                let _guard = generation
+                    .cx
+                    .submit_lock
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                submitted = submit_checked(&generation.cx.device, &generation.cx.queue, commands);
+            }
+            if submitted && let TargetBacking::DmaBuf { released, .. } = &mut slot.backing {
                 *released = true;
             }
         }
@@ -788,12 +960,64 @@ impl<S: WgpuScene> Worker<S> {
             self.schedule.rate_start = Some(now);
         }
         self.schedule.dirty = false;
-        if !self.diagnostics.forced_loss_fired
-            && self.diagnostics.force_device_lost_at == Some(serial)
-        {
-            self.diagnostics.forced_loss_fired = true;
-            log::warn!("NSH_RENDER_FORCE_DEVICE_LOST: destroying the device at frame {serial}");
-            generation.cx.device.destroy();
+        // Linux explicit sync: when the submitted semaphore exported a
+        // SYNC_FD, hand the frame to the presenter immediately with that
+        // fence attached; the completion callback below still runs to
+        // release the semaphore and clear `in_flight` before slot reuse.
+        // An already-signalled semaphore (fd == -1) means the GPU work is
+        // done, so the frame presents ready without a sync fd.
+        #[cfg(target_os = "linux")]
+        if semaphore_submitted && let Some((_, _, semaphore)) = &pending_semaphore {
+            use crate::present::dmabuf::SyncFdExport;
+            let sync_fd =
+                match crate::present::dmabuf::export_sync_fd(&generation.cx.device, *semaphore) {
+                    SyncFdExport::Fd(fd) => Some(Some(fd)),
+                    SyncFdExport::AlreadySignaled => Some(None),
+                    SyncFdExport::Failed => {
+                        log::debug!(
+                            "render worker of domain {}: SYNC_FD export failed; presenting after \
+                         GPU completion without explicit sync",
+                            self.domain.id()
+                        );
+                        None
+                    }
+                };
+            if let Some(sync_fd) = sync_fd
+                && let TargetBacking::DmaBuf { export, .. } = &slot.backing
+            {
+                let capabilities = generation.cx.capabilities();
+                match export.frame(slot.size, capabilities.color_space, capabilities.alpha) {
+                    Ok(frame) => {
+                        let frame = match sync_fd {
+                            Some(fd) => frame.with_sync_fd(fd),
+                            None => frame,
+                        };
+                        let held = slot.hold();
+                        let presented_at = Instant::now();
+                        self.outlet
+                            .present_with_hooks(Frame::DmaBuf(frame), move || drop(held), {
+                                let commit = commit.clone();
+                                move || {
+                                    commit.store(index + 1, Ordering::Release);
+                                }
+                            });
+                        if let Some(submitted_at) = slot.submitted_at {
+                            self.pacing
+                                .present
+                                .record(presented_at.saturating_duration_since(submitted_at));
+                        }
+                        slot.presented_at = Some(presented_at);
+                        slot.direct_presented = true;
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "render worker of domain {}: cannot build the sync DMA-BUF frame: \
+                             {error}",
+                            self.domain.id()
+                        );
+                    }
+                }
+            }
         }
         let mapped = generation.completed_tx.clone();
         let wake = self.wake.clone();
@@ -832,7 +1056,11 @@ impl<S: WgpuScene> Worker<S> {
             #[cfg(target_os = "linux")]
             TargetBacking::DmaBuf { .. } => {
                 let wake = wake.clone();
+                let pending = pending_semaphore;
                 generation.cx.queue.on_submitted_work_done(move || {
+                    if let Some((reaper, semaphore_id, _semaphore)) = pending {
+                        reaper.release(semaphore_id);
+                    }
                     let _ = mapped.send((index, Instant::now(), Ok(())));
                     let _ = wake.try_send(super::WorkerMessage::Wake);
                 });
@@ -845,6 +1073,15 @@ impl<S: WgpuScene> Worker<S> {
                     let _ = wake.try_send(super::WorkerMessage::Wake);
                 });
             }
+        }
+        // The frame is handed off: destroy the device at the diagnostic
+        // frame, matching stage 2's post-handoff ordering.
+        if !self.diagnostics.forced_loss_fired
+            && self.diagnostics.force_device_lost_at == Some(serial)
+        {
+            self.diagnostics.forced_loss_fired = true;
+            log::warn!("NSH_RENDER_FORCE_DEVICE_LOST: destroying the device at frame {serial}");
+            generation.cx.device.destroy();
         }
         // No submit-time stats: the presented frame's completion emits the
         // one authoritative snapshot, so a host serializes `frameStats`
@@ -861,6 +1098,11 @@ impl<S: WgpuScene> Worker<S> {
     /// completion callback exactly like the worker-pool path; the lease is
     /// returned to the host when the completion is collected.
     fn render_host_frame(&mut self, now: f64, queued_at: Instant) -> Option<RenderError> {
+        #[cfg(target_os = "linux")]
+        if self.control.dmabuf_unsupported() {
+            self.schedule.busy_deferred = false;
+            return None;
+        }
         let size = self.control.size();
         if !self.control.visible() || size.is_empty() {
             self.stats.skipped_invisible += 1;
@@ -955,6 +1197,29 @@ impl<S: WgpuScene> Worker<S> {
         };
         let size = frame.size;
         let generation = self.generation.as_mut()?;
+        #[cfg(target_os = "linux")]
+        let host_image = dma_buf_image(&frame.texture);
+        #[cfg(target_os = "linux")]
+        let host_acquire = if frame.released.load(Ordering::Acquire)
+            && let Some(image) = host_image
+        {
+            let mut acquire =
+                generation
+                    .cx
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("nsh-render host DMA-BUF acquire"),
+                    });
+            crate::present::dmabuf::record_barrier(
+                &generation.cx.device,
+                &mut acquire,
+                image,
+                false,
+            );
+            Some(acquire.finish())
+        } else {
+            None
+        };
         self.serial += 1;
         let serial = self.serial;
         let mut encoder =
@@ -1017,7 +1282,40 @@ impl<S: WgpuScene> Worker<S> {
                 },
             );
         }
+        #[cfg(target_os = "linux")]
+        if host_image.is_some() {
+            // The scene may not have touched the target; state the imported
+            // texture's expected layout for wgpu before the raw release
+            // barrier runs in its own command buffer.
+            encoder.transition_resources(
+                std::iter::empty(),
+                std::iter::once(wgpu::TextureTransition {
+                    texture: &frame.texture,
+                    selector: None,
+                    state: wgpu::TextureUses::COLOR_TARGET,
+                }),
+            );
+        }
         let finished = encoder.finish();
+        #[cfg(target_os = "linux")]
+        let host_release = if let Some(image) = host_image {
+            let mut release =
+                generation
+                    .cx
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("nsh-render host DMA-BUF release"),
+                    });
+            crate::present::dmabuf::record_barrier(
+                &generation.cx.device,
+                &mut release,
+                image,
+                true,
+            );
+            Some(release.finish())
+        } else {
+            None
+        };
         self.pacing.encode.record(encode_at.elapsed());
         // The device can be lost (or replaced) while the scene records. Do
         // not submit into it: the restart owns the next turn and dropping
@@ -1032,9 +1330,112 @@ impl<S: WgpuScene> Worker<S> {
         }
         // Windows hands the lease back on this turn (there is no completion
         // round-trip), so presentation is timed here: submit → fence signal
-        // → lease returned.
-        #[cfg(target_os = "windows")]
+        // → lease returned. Linux captures the submit timestamp before
+        // `queue.submit`, matching the frame's actual submission time.
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         let submitted_at = Instant::now();
+        #[cfg(target_os = "linux")]
+        let mut host_pending_semaphore: Option<(
+            std::sync::Arc<crate::present::dmabuf::SemaphoreReaper>,
+            u64,
+            ash::vk::Semaphore,
+        )> = None;
+        #[cfg(target_os = "linux")]
+        let mut host_semaphore_submitted = false;
+        #[cfg(target_os = "linux")]
+        let mut host_submitted = false;
+        #[cfg(target_os = "linux")]
+        let mut host_sync_export: Option<crate::present::dmabuf::SyncFdExport> = None;
+        #[cfg(target_os = "linux")]
+        {
+            let mut commands = Vec::with_capacity(3);
+            if let Some(acquire) = host_acquire {
+                commands.push(acquire);
+            }
+            commands.push(finished);
+            if let Some(release) = host_release {
+                commands.push(release);
+            }
+            let mut commands = Some(commands);
+            if host_image.is_some()
+                && let Some(reaper) = generation.semaphore_reaper.clone()
+                && let Some(semaphore) =
+                    crate::present::dmabuf::create_export_semaphore(&generation.cx.device)
+            {
+                let semaphore_id = reaper.hold(semaphore);
+                let accepted = {
+                    let _guard = generation
+                        .cx
+                        .submit_lock
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    let scopes = SubmitScopes::push(&generation.cx.device);
+                    let accepted = crate::present::dmabuf::add_queue_signal_semaphore(
+                        &generation.cx.queue,
+                        semaphore,
+                    );
+                    if accepted && let Some(commands) = commands.take() {
+                        let index = generation.cx.queue.submit(commands);
+                        host_submitted = submission_accepted(&generation.cx.device, index, scopes);
+                        if host_submitted {
+                            host_pending_semaphore =
+                                Some((reaper.clone(), semaphore_id, semaphore));
+                        } else {
+                            // Flush the queued signal semaphore with an empty
+                            // submit so Vulkan legitimately signals it; the
+                            // completion callback releases it. No sync fd is
+                            // exported from a rejected frame.
+                            let flush_scopes = SubmitScopes::push(&generation.cx.device);
+                            let flush_index = generation.cx.queue.submit(Vec::new());
+                            if submission_accepted(&generation.cx.device, flush_index, flush_scopes)
+                            {
+                                let release_reaper = reaper.clone();
+                                generation.cx.queue.on_submitted_work_done(move || {
+                                    release_reaper.release(semaphore_id);
+                                });
+                            }
+                            // A lost or still-failing device keeps the
+                            // semaphore in `reaper` until
+                            // `DeviceGeneration::drop`.
+                        }
+                    } else {
+                        let _ = scopes.pop_ok();
+                    }
+                    accepted
+                };
+                if !accepted {
+                    reaper.release(semaphore_id);
+                } else if host_submitted {
+                    host_semaphore_submitted = true;
+                }
+            }
+            if let Some(commands) = commands.take() {
+                let _guard = generation
+                    .cx
+                    .submit_lock
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                host_submitted =
+                    submit_checked(&generation.cx.device, &generation.cx.queue, commands);
+            }
+            if host_submitted && host_image.is_some() {
+                frame.released.store(true, Ordering::Release);
+            }
+            if host_semaphore_submitted && let Some((_, _, semaphore)) = &host_pending_semaphore {
+                use crate::present::dmabuf::SyncFdExport;
+                let exported =
+                    crate::present::dmabuf::export_sync_fd(&generation.cx.device, *semaphore);
+                if matches!(exported, SyncFdExport::Failed) {
+                    log::debug!(
+                        "render worker of domain {}: host SYNC_FD export failed; falling back \
+                         to completion-based presentation",
+                        self.domain.id()
+                    );
+                }
+                host_sync_export = Some(exported);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         generation.cx.queue.submit([finished]);
         // The frame is on the queue: the readback copies it carries can be
         // mapped now. A completed map wakes this worker.
@@ -1086,7 +1487,7 @@ impl<S: WgpuScene> Worker<S> {
             self.pacing.present.record(submitted_at.elapsed());
             self.stats.displayed += 1;
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             // Stash the lease under a fresh flight id and wake the worker when
             // the GPU finishes; nothing here blocks on the host.
@@ -1094,6 +1495,76 @@ impl<S: WgpuScene> Worker<S> {
                 return None;
             };
             host.submit(&generation.cx.queue, frame, &self.wake);
+        }
+        #[cfg(target_os = "linux")]
+        let mut linux_sync_presented = false;
+        #[cfg(target_os = "linux")]
+        {
+            use crate::present::dmabuf::SyncFdExport;
+            let direct_sync = match host_sync_export.take() {
+                Some(SyncFdExport::Fd(fd)) => Some(Some(fd)),
+                Some(SyncFdExport::AlreadySignaled) => Some(None),
+                Some(SyncFdExport::Failed) | None => None,
+            };
+            let mut frame = Some(frame);
+            if let Some(sync_fd) = direct_sync
+                && let Some(host_frame) = frame.take()
+            {
+                let source_generation = generation.cx.generation;
+                let HostFrame {
+                    target,
+                    texture: texture_keepalive,
+                    _msaa_texture: msaa_keepalive,
+                    ..
+                } = host_frame;
+                let reaper = host_pending_semaphore
+                    .take()
+                    .map(|(reaper, semaphore_id, _semaphore)| (reaper, semaphore_id));
+                let host_pending = match &generation.pool {
+                    PresentationPool::Host(host) => host.pending_sync(),
+                    PresentationPool::Owned(_) => return None,
+                };
+                host_pending.fetch_add(1, Ordering::AcqRel);
+                let pending_cb = host_pending.clone();
+                let wake = self.wake.clone();
+                generation.cx.queue.on_submitted_work_done(move || {
+                    if let Some((reaper, semaphore_id)) = reaper {
+                        reaper.release(semaphore_id);
+                    }
+                    drop(texture_keepalive);
+                    drop(msaa_keepalive);
+                    pending_cb.fetch_sub(1, Ordering::AcqRel);
+                    let _ = wake.try_send(super::WorkerMessage::Wake);
+                });
+                let completion = match sync_fd {
+                    Some(sync_fd) => TargetCompletion::sync_fd(source_generation, sync_fd),
+                    None => TargetCompletion::ready(source_generation),
+                };
+                match target.submit(completion) {
+                    Ok(()) => {
+                        self.pacing.present.record(submitted_at.elapsed());
+                        self.stats.displayed += 1;
+                        linux_sync_presented = true;
+                    }
+                    Err(error) => {
+                        // The lease was consumed; the keepalive callback
+                        // still releases the semaphore and textures when the
+                        // GPU work completes.
+                        return Some(error);
+                    }
+                }
+            }
+            if let Some(frame) = frame {
+                if let Some((reaper, semaphore_id, _semaphore)) = host_pending_semaphore.take() {
+                    generation.cx.queue.on_submitted_work_done(move || {
+                        reaper.release(semaphore_id);
+                    });
+                }
+                let PresentationPool::Host(host) = &mut generation.pool else {
+                    return None;
+                };
+                host.submit(&generation.cx.queue, frame, &self.wake);
+            }
         }
         // The bookkeeping every submitted frame shares, whichever platform
         // took the hand-off above.
@@ -1119,6 +1590,10 @@ impl<S: WgpuScene> Worker<S> {
         // when the completion is collected.
         #[cfg(target_os = "windows")]
         self.emit_stats();
+        #[cfg(target_os = "linux")]
+        if linux_sync_presented {
+            self.emit_stats();
+        }
         None
     }
 }

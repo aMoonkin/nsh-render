@@ -115,6 +115,10 @@ pub(crate) struct DeviceGeneration {
     /// same reason as the pool and the readback service: its query sets and
     /// buffers belong to the device and must die before it.
     pub(crate) profiler: GpuProfiler,
+    /// Linux: exported external sync semaphores kept alive until their
+    /// submission completes (or the generation is dropped after an idle).
+    #[cfg(target_os = "linux")]
+    pub(crate) semaphore_reaper: Option<std::sync::Arc<crate::present::dmabuf::SemaphoreReaper>>,
     pub(crate) cx: WgpuContext,
     pub(crate) established: Instant,
     pub(crate) completed_tx: Sender<Completion>,
@@ -150,6 +154,23 @@ impl Drop for DeviceGeneration {
         // gone has no scene to serve: mark it cancelled so the completion is
         // discarded instead of cached for a dead worker.
         self.cx.cancel_async();
+        #[cfg(target_os = "linux")]
+        if let Some(reaper) = &self.semaphore_reaper
+            && reaper.has_pending()
+        {
+            // An in-flight submission may still reference the semaphores.
+            // Do not call vkDeviceWaitIdle: sibling workers share this
+            // VkDevice/VkQueue and may be submitting concurrently. Polling
+            // waits safely and fires on_submitted_work_done callbacks that
+            // release their semaphores; anything still held (for example
+            // after device loss) is destroyed below.
+            // wgpu 29 panics inside `poll` on `VK_ERROR_DEVICE_LOST`
+            // (`handle_error_fatal`); a drop must never unwind from here.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = self.cx.device.poll(wgpu::PollType::wait_indefinitely());
+            }));
+            reaper.destroy_all();
+        }
     }
 }
 

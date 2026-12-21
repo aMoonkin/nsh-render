@@ -29,6 +29,8 @@
 //! stage 1 pools already enforce.
 
 use std::fmt;
+#[cfg(target_os = "linux")]
+use std::os::fd::{BorrowedFd, OwnedFd};
 #[cfg(target_vendor = "apple")]
 use std::ptr::NonNull;
 
@@ -178,6 +180,22 @@ impl TargetHint {
     }
 }
 
+/// One DMA-BUF plane of a host-owned Linux target.
+///
+/// The descriptor is borrowed from the host's slot: a source must duplicate
+/// it before handing it to an API that takes ownership, and must not retain
+/// it beyond the acquired target's lifetime.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy)]
+pub struct TargetDmaBufPlane<'a> {
+    /// The plane's DMA-BUF file descriptor.
+    pub fd: BorrowedFd<'a>,
+    /// The byte offset of the plane's first row.
+    pub offset: u32,
+    /// The byte stride between consecutive rows.
+    pub stride: u32,
+}
+
 /// The platform object a source imports as its render target.
 ///
 /// The contract names the handle opaquely: a source casts it to the object
@@ -185,6 +203,19 @@ impl TargetHint {
 /// pass at most; a source must not retain the pixels or pointers beyond it.
 #[non_exhaustive]
 pub enum TargetHandle<'a> {
+    /// A Linux DMA-BUF the source imports into a Vulkan image.
+    ///
+    /// Up to four plane descriptors are stored in `planes`; the first
+    /// `plane_count` entries are the live planes.
+    #[cfg(target_os = "linux")]
+    DmaBuf {
+        /// Up to four plane descriptors (first `plane_count` entries are `Some`).
+        planes: [Option<TargetDmaBufPlane<'a>>; 4],
+        /// How many leading entries of `planes` are live.
+        plane_count: usize,
+        /// The DRM format modifier describing the buffer's memory layout.
+        modifier: u64,
+    },
     /// An Apple IOSurface the source imports into a Metal texture.
     #[cfg(target_vendor = "apple")]
     IoSurface(NonNull<std::ffi::c_void>),
@@ -236,6 +267,16 @@ impl fmt::Debug for TargetHandle<'_> {
     /// Prints the handle's shape, never the pixel bytes.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(target_os = "linux")]
+            Self::DmaBuf {
+                plane_count,
+                modifier,
+                ..
+            } => f
+                .debug_struct("DmaBuf")
+                .field("plane_count", plane_count)
+                .field("modifier", modifier)
+                .finish_non_exhaustive(),
             #[cfg(target_vendor = "apple")]
             Self::IoSurface(surface) => f.debug_tuple("IoSurface").field(surface).finish(),
             #[cfg(target_os = "windows")]
@@ -269,7 +310,7 @@ impl fmt::Debug for TargetHandle<'_> {
 }
 
 /// The signal a presenter waits on before showing a submitted target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum TargetSync {
     /// The source finished rendering before [`AcquiredTarget::submit`]
@@ -278,10 +319,14 @@ pub enum TargetSync {
     /// A Windows fence value the presenter waits on before compositing.
     #[cfg(target_os = "windows")]
     FenceValue(u64),
+    /// A Linux sync file descriptor signalled when the frame's GPU work
+    /// completes.
+    #[cfg(target_os = "linux")]
+    SyncFd(OwnedFd),
 }
 
 /// What a source reports when it submits a target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub struct TargetCompletion {
     /// The source's device generation that drew the frame. A presenter drops
@@ -307,6 +352,16 @@ impl TargetCompletion {
         Self {
             source_generation,
             sync: TargetSync::FenceValue(value),
+        }
+    }
+
+    /// Reports a target whose GPU work the presenter must wait on through an
+    /// explicit Linux sync file descriptor.
+    #[cfg(target_os = "linux")]
+    pub fn sync_fd(source_generation: u64, sync_fd: OwnedFd) -> Self {
+        Self {
+            source_generation,
+            sync: TargetSync::SyncFd(sync_fd),
         }
     }
 }

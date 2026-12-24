@@ -11,14 +11,14 @@ use nsh_platform_macos::{
     },
     objc2_app_kit::{NSTouchTypeMask, NSView},
 };
+use nsh_render_apple::RetainedSurface;
 use nsh_render_component::{CaptureRequest, HostProp, forward_event, gated_frame_sink};
 use nsh_render_core::{
-    AlphaMode, AttachedView, ColorSpace, Frame, FrameDelivery, FrameOutlet, RenderEvent,
-    RenderUpdate, Renderer, Targets, ViewBinding,
+    AlphaMode, AttachedView, ColorSpace, FrameDelivery, FrameOutlet, RenderEvent, RenderUpdate,
+    Renderer, Targets, ViewBinding,
     protocol::{CaptureCommand, commands},
 };
-use objc2_core_foundation::{CFRetained, CGRect};
-use objc2_io_surface::IOSurfaceRef;
+use objc2_core_foundation::CGRect;
 use objc2_quartz_core::{CADynamicRangeHigh, CADynamicRangeStandard, kCAGravityResize};
 use serde_json::Value as JsonValue;
 
@@ -33,43 +33,7 @@ use crate::view::{NativeRenderView, NativeRenderViewIvars, extent, resize};
 struct QueuedDelivery {
     delivery: FrameDelivery,
     /// Dropped after the delivery, so the surface outlives the presentation.
-    _retained: Option<RetainedSurface>,
-}
-
-/// An IOSurface retained by the host before a delivery is queued.
-///
-/// The producer keeps its surface alive across `frame_sink`, but a resize
-/// or a device recovery may drop the target pool while this delivery is
-/// still on the main queue. Retaining the surface here — before
-/// `frame_sink` returns — makes that drop harmless: the queued frame's
-/// surface stays valid until the delivery is presented or discarded.
-struct RetainedSurface {
-    /// Held only for its release on drop: the surface must outlive the
-    /// queued delivery, nothing reads it in between.
-    _surface: CFRetained<IOSurfaceRef>,
-}
-
-// SAFETY: an IOSurface is reference counted and `CFRetain`/`CFRelease` are
-// thread-safe. The raw pointer is only handed to the layer on the main
-// queue; moving the retained reference between threads changes nothing
-// about the surface's lifetime.
-unsafe impl Send for RetainedSurface {}
-// SAFETY: the same reasoning: shared access only reads the retained pointer.
-unsafe impl Sync for RetainedSurface {}
-
-impl RetainedSurface {
-    /// Retains the frame's surface, when it carries one.
-    fn of(frame: &Frame) -> Option<Self> {
-        let Frame::Surface(surface) = frame else {
-            return None;
-        };
-        // SAFETY: the producer kept the surface alive for the present call
-        // that is in progress; retaining it now keeps it alive past the
-        // producer's own release, however long the delivery is queued.
-        Some(Self {
-            _surface: unsafe { CFRetained::retain(surface.as_ptr().cast::<IOSurfaceRef>()) },
-        })
-    }
+    retained: Option<RetainedSurface>,
 }
 
 pub(crate) struct MacHost {
@@ -131,6 +95,7 @@ impl MacHost {
             event_sink.clone(),
             reports_stats,
             capabilities.format.bytes_per_texel(),
+            capabilities.alpha,
         );
         // The worker posts the newest frame and returns at once; the main
         // queue drains it. A synchronous hop would block the worker (and
@@ -138,7 +103,9 @@ impl MacHost {
         let mailbox = CoalescingMailbox::new(
             {
                 let presenter = presenter.clone();
-                move |queued: QueuedDelivery| presenter.clone().present(queued.delivery)
+                move |queued: QueuedDelivery| {
+                    presenter.clone().present(queued.delivery, queued.retained)
+                }
             },
             |mailbox| {
                 let mailbox = mailbox.clone();
@@ -152,10 +119,7 @@ impl MacHost {
                 // on resize or device loss can never free a surface whose
                 // delivery is still queued.
                 let retained = RetainedSurface::of(&delivery.frame);
-                mailbox.post(QueuedDelivery {
-                    delivery,
-                    _retained: retained,
-                });
+                mailbox.post(QueuedDelivery { delivery, retained });
             }
         });
         let (size, scale) = extent(&view);

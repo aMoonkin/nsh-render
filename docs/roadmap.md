@@ -69,8 +69,8 @@ verified against the code: **done**, **partial**, **not started** or
 - **Phase 2 — Medium term (v0.3): BYOR Stage 2 architecture & desktop
   completeness.**
   - Stage 2 host-owned render targets (`docs/design/target-handoff.md`,
-    item 16) have landed additively via `ViewBinding::targets` on macOS
-    (`MacTargetPool` + `IOSurface` + CPU `IOSurfaceLock`), Windows
+    item 16) have landed additively via `ViewBinding::targets` on macOS and
+    iOS (`AppleTargetPool` + `IOSurface` + CPU `IOSurfaceLock`), Windows
     (`WindowsTargetPool`: D3D11↔D3D12 shared textures and fences for GPU
     sources, pre-allocated RGBA8 `CpuPixels` + `UpdateSubresource` for CPU
     sources), Linux (`LinuxTargetPool`: host-owned RGBA8 `CpuPixels` slots and
@@ -139,7 +139,7 @@ verified against the code: **done**, **partial**, **not started** or
 | 14 | Automated verification (stress, soak, throughput regression) | P2 | **partial** (Linux DMA-BUF stress/soak landed; multi-config perf baselines open) | Phase 1+ |
 | 15 | Built-in scene throughput and driven pacing | P2 | **done** | Phase 1 |
 | 16 | Host-owned render targets (Stage 2) & BYOR ecosystem | P3 | **partial** (macOS + iOS Apple targets + Windows shared/CPU + Linux CPU/DMA-BUF + web Route C landed, CPU/DMA-BUF on headless Linux CI and Windows on real hardware; `vulkan-source` Stage 2 on the desktop hosts; Windows per-view visibility / per-window DPI ([upstream spec](design/upstream-nsh-windows.md)), real Linux GPU/compositor validation, Android & Stage 1 removal/1.0 freeze remain) | Phase 2 / Phase 3 / Phase 4 |
-| 17 | Mobile presenters (iOS and Android) | P3 | **partial** (iOS presenter landed: shared `nsh-render-apple` core, Stage 2 `IOSurface` targets, `CADisplayLink` clock with background pause, UIKit touch/Pencil/gesture/keyboard input; Android remains) | Phase 4 |
+| 17 | Mobile presenters (iOS and Android) | P3 | **partial** (iOS presenter landed: shared `nsh-render-apple` core, Stage 2 `IOSurface` targets, `CADisplayLink` clock with background pause, UIKit touch/Pencil/gesture/keyboard input (cross-checked on sim/device; real sim/device run remains); Android remains) | Phase 4 |
 
 ## Target structure
 
@@ -209,7 +209,7 @@ the IOSurface path performs no per-frame CPU readback or pixel copy (`0.06 ms`
 median handoff for an external Vulkan IOSurface in the benchmark).
 
 **Remaining.** None in the Phase 1 scope. The main-queue hand-off is now a
-coalescing mailbox (`crates/nsh-render-macos/src/mailbox.rs`): the worker
+coalescing mailbox (`crates/nsh-render-apple/src/mailbox.rs`): the worker
 posts the newest delivery and returns, a superseded delivery drops and
 releases its slot at once, the IOSurface is retained before the sink
 returns, and the component drains the mailbox on teardown. A visible but
@@ -754,12 +754,12 @@ props, shared `onError`/`onFrameStats` events, generated TypeScript
 declarations, a capture API and a reset/recovery API.
 
 **Today.** `components!` in `crates/nsh-render` lets an application declare
-one registration body at the crate root and expands to the macOS, Windows
-and Linux `#[native_components(...)]` entries plus
+one registration body at the crate root and expands to the Linux, macOS, iOS
+and Windows `#[native_components(...)]` entries plus
 `__nsh_render_components_web` for wasm, without naming any `nsh-platform-*`
 crate. `register_scene`,
 `register_wgpu_scene` and `register_renderer` are all wired through it
-(`register_renderer` works on macOS, Windows, Linux and web).
+(`register_renderer` works on Linux, macOS, iOS, Windows and web).
 `ts/render-component.ts`
 provides the shared `renderComponent` TSX helper — merging the host's
 `paused`/`frameRate`/`renderScale` props and all seven host events
@@ -771,7 +771,7 @@ environment-variable capture.
 
 `register_scene` now works on the web too: the facade wraps the neutral
 scene in `PlainWebScene` over a lazily constructed `WebSceneRuntime`, so one
-registration body compiles on macOS, Windows, Linux and wasm. (`dcc-demo`
+registration body compiles on Linux, macOS, iOS, Windows and wasm. (`dcc-demo`
 still keeps a separate `WebHost` on wasm only for its camera-status readout and
 placeholder selection, not for registration.)
 
@@ -867,9 +867,9 @@ performance baselines (one versus four viewports, 1080p and 4K, on-demand
 versus continuous, zero-copy versus readback, UI responsiveness with a busy
 GPU, CPU/GPU/memory and frame-pool high-water marks).
 
-**Today.** `scripts/verify.sh` runs a 22-step local matrix (format, clippy
+**Today.** `scripts/verify.sh` runs a 27-step local matrix (format, clippy
 with `-D warnings`, the workspace tests, docs, demo host check, facade feature
-matrix, Windows and wasm cross-checks, dependency-direction and
+matrix, Windows, wasm and iOS cross-checks, dependency-direction and
 vocabulary-free guards, no-`readback-frames`-in-apps guard, and app packaging
 checks for all four examples). Unit and integration tests cover queue coalescing, overflow and
 ordering (`crates/nsh-render-core/src/update.rs`), concurrent device and
@@ -961,8 +961,8 @@ native handle (`IOSurfaceRef`, `ID3D12Resource`, mapped `CpuPixels`, or the web
 `TargetHandle::WebCanvas` surface), and submits a `TargetCompletion` with its
 fence and generation.
 
-**Today.** Stage 2 is implemented on macOS, Windows, Linux, the CPU backend
-and the web:
+**Today.** Stage 2 is implemented on macOS and iOS (through the shared Apple
+core), Windows, Linux, the CPU backend and the web:
 
 - **Contract** (`nsh-render-core/src/targets.rs`): `Targets`,
   `TargetDescription`, `TargetHint`, `AcquiredTarget`, `TargetHandle`,
@@ -970,7 +970,7 @@ and the web:
   `ViewBinding::targets` and `Renderer::target_hint`. Linux adds
   `TargetHandle::DmaBuf` and `TargetSync::SyncFd`. The stage 1 `FrameOutlet`
   and `Frame::Surface`/`Frame::Shared` paths remain untouched.
-- **macOS** (`MacTargetPool`): generation pools of `IOSurface` slots; a CPU
+- **macOS / iOS** (`AppleTargetPool`): generation pools of `IOSurface` slots; a CPU
   source maps one with `IOSurfaceLock` and writes BGRA8 rows directly. The
   worker reports completion off the main thread through
   `queue.on_submitted_work_done`; the coalescing mailbox presents the target

@@ -17,15 +17,15 @@ nsh-render-core.workspace = true
 [target.'cfg(target_os = "ios")'.dependencies]
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
+libc = "0.2"
 log.workspace = true
 nsh-platform-ios.workspace = true
 nsh-render-apple.workspace = true
 nsh-render-component.workspace = true
 objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSArray", "NSDictionary", "NSGeometry", "NSNotification", "NSObject", "NSOperation", "NSRange", "NSRunLoop", "NSSet", "NSString", "NSValue"] }
-objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-core-foundation", "IOSurfaceRef", "IOSurfaceTypes", "libc"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSArray", "NSNotification", "NSObject", "NSRunLoop", "NSSet", "NSString"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-core-graphics", "CADisplayLink", "CAFrameRateRange", "CALayer", "CATransaction", "CABase"] }
 objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
     "std",
@@ -47,12 +47,13 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
     "UIResponder",
     "UIScreen",
     "UIScene",
+    "UISceneDefinitions",
     "UITouch",
     "UITraitCollection",
     "UIView",
     "UIWindow",
+    "UIWindowScene",
 ] }
-png.workspace = true
 serde_json.workspace = true
 
 [features]

@@ -38,8 +38,8 @@ applications
                             ├─> nsh-render-wgpu      (wgpu feature)
                             ├─> nsh-render-component
                             ├─> nsh-render-linux
-                            ├─> nsh-render-macos
-                            ├─> nsh-render-ios  ──> nsh-render-apple (Apple only)
+                            ├─> nsh-render-macos ──> nsh-render-apple (Apple only)
+                            ├─> nsh-render-ios   ──> nsh-render-apple (Apple only)
                             ├─> nsh-render-windows
                             └─> nsh-render-web
 
@@ -55,6 +55,8 @@ nsh-render-wgpu  ──> nsh-render-core, nsh-render-runtime,
 nsh-render-cpu   ──> nsh-render-core, nsh-render-runtime, nsh-render-scene
 nsh-render-component / nsh-render-linux / nsh-render-macos / nsh-render-ios /
 nsh-render-windows ──> nsh-render-core (and their platform crate)
+nsh-render-macos / nsh-render-ios ──> nsh-render-apple (and Apple system
+                                          frameworks only)
 nsh-render-apple ──> nsh-render-core (and Apple system frameworks only)
 nsh-render-web   ──> nsh-render-core and nsh-render-component (the
                      presenter and the component registry, always);
@@ -1122,6 +1124,24 @@ BGRA8/RGBA8 for SDR and `Rgba16Float` (8 bytes per texel) for HDR.
   input method's committed and marked text all become contract input.
   AppKit's indirect trackpad touches arrive as touch pointers with one
   `PointerId` per contact.
+- **iOS**: the presenter (`crates/nsh-render-ios`) shares `nsh-render-apple`
+  with macOS and shows host-owned `IOSurface`s through a UIKit `UIView`'s
+  `CALayer.contents`. Each view has its own `CADisplayLink`, created from the
+  view's window screen when it has one (so an external display ticks at its own
+  rate) with the ProMotion range and an 80 Hz floor. Scene and application
+  lifecycle notifications pause the link and report the viewport hidden at once
+  on resign-active or background; while the view is in a scene only its own
+  scene's notifications count, and without a scene the application's do. The
+  layer is opaque for an opaque target and asks for extended dynamic range for
+  an HDR one (the iOS 26 `preferredDynamicRange` constants are resolved
+  dynamically; iOS 17–18 uses `wantsExtendedDynamicRangeContent`). Links also
+  pause when the source is clean. Input is native: direct touches, Apple Pencil
+  pressure and normalized tilt (`-1..1`), pinch, hover, indirect scroll and
+  hardware `UIKey` presses, with unhandled presses forwarded to the responder
+  chain; indirect pointers map to the mouse on `PointerId(0)` with button masks
+  and pointer capture for mouse and pencil drags. Capture uses the shared
+  IOSurface path plus a UIKit layer-tree capture with the target's alpha mode
+  applied.
 - **Linux**: GTK 4 (through `nsh-platform-linux`) is the host toolkit; the
   presenter shows `Frame::Readback` through `GdkMemoryTexture` (`Readback` for
   a GPU source, `Upload` for a CPU source) and imports `Frame::DmaBuf` through
@@ -1173,13 +1193,17 @@ BGRA8/RGBA8 for SDR and `Rgba16Float` (8 bytes per texel) for HDR.
 
 Run `scripts/verify.sh` for the full local matrix (format, clippy with
 `-D warnings`, workspace tests, docs, the demo host, the facade feature
-matrix, Windows and wasm cross-checks, the demo wasm check, the
+matrix, Windows, wasm and iOS cross-checks — the iOS checks skip cleanly
+without Xcode's iOS SDK and both Rust targets — the demo wasm check, the
 dependency-direction check — which also enforces that no platform or
 component crate depends on the hosting contract, the scene vocabulary or a
 backend — the comment-stripped vocabulary grep over the bridge contract,
 and the no-features facade graph check). Every step logs under
 `target/verify/` and any failure exits non-zero.
-`scripts/verify.sh --quick` runs the host-only subset.
+`scripts/verify.sh --quick` runs the host-only subset. The macOS CI job runs
+the iOS simulator/device cross-checks (simulator and device clippy, simulator
+tests clippy, the `readback-frames` feature check and simulator docs) plus the
+Apple shared core and macOS host tests.
 
 The worker's stress and regression suites run with the workspace tests on a
 machine with a GPU adapter (macOS locally, Windows in CI, and Linux in CI
@@ -1271,14 +1295,15 @@ examples (`dcc-demo`, `minimal-source`, `vello-source`, `vulkan-source`),
 and `scripts/verify.sh` calls it, so an app that would not start fails
 before a push rather than at run time.
 
-`components!` emits its registration entries for macOS, Windows, Linux and the web.
+`components!` emits its registration entries for Linux, macOS, iOS, Windows and the web.
 On any other target nothing uses the application's own items, and `clippy -D
 warnings` reports them as dead code. An example whose contents are only
 reachable through those entries gates the whole crate,
-`#![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows",
-target_arch = "wasm32"))]`, the way the platform crates do. The hosted Linux
-runner enforces the Linux entries; a Mac-only local run can miss that class
-of break.
+`#![cfg(any(target_os = "linux", target_os = "macos", target_os = "ios",
+target_os = "windows", target_arch = "wasm32"))]`, the way the platform crates
+do. The hosted Linux runner enforces the Linux entries and the macOS job
+cross-checks the iOS entries; a Mac-only local run can miss that class of
+break.
 
 ## Review checklist
 

@@ -7,20 +7,22 @@
 //! [`nsh_render_core::PresentMode::Upload`], not as a GPU readback.
 //!
 //! The returned [`SharedSurface`] borrows a surface this module keeps alive
-//! for a few frames: the presenter's present call is synchronous, and the
-//! layer retains the surface it shows, so a small ring is enough to cover a
-//! frame that is still on screen.
+//! for a few frames: the host's frame sink synchronously retains the surface
+//! into the queued delivery before presentation runs asynchronously on the
+//! main queue, so a small ring covers the gap until that retain plus any
+//! frame the layer is still showing.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
 use nsh_render_core::{ColorSpace, FrameFormat, PhysicalSize, RenderError, SharedSurface};
 
-use crate::iosurface::{OwnedSurface, SurfaceLayout};
+use crate::iosurface::{OwnedSurface, SurfaceLayout, SurfaceLockGuard};
 
-/// How many recently written surfaces stay retained. The presenter presents
-/// synchronously and the layer retains what it shows, so a handful covers
-/// every frame still reachable.
+/// How many recently written surfaces stay retained. The host retains each
+/// surface synchronously in its frame sink when the frame is queued, before
+/// the main-queue presentation runs; the ring covers the call and any frame
+/// the layer still shows.
 const KEPT_SURFACES: usize = 8;
 
 thread_local! {
@@ -34,7 +36,7 @@ thread_local! {
 /// # Errors
 ///
 /// When `rgba` is not exactly `width * height * 4` bytes, or the surface
-/// cannot be allocated.
+/// cannot be allocated or mapped.
 pub fn surface(size: PhysicalSize, rgba: &[u8]) -> Result<SharedSurface, RenderError> {
     let expected = (size.width as usize)
         .checked_mul(size.height as usize)
@@ -50,18 +52,43 @@ pub fn surface(size: PhysicalSize, rgba: &[u8]) -> Result<SharedSurface, RenderE
     }
 
     let surface = create_surface(size)?;
-    let stride = surface.bytes_per_row() as usize;
-    let width = size.width as usize;
-    let height = size.height as usize;
-    let base = surface.base_address();
-    // SAFETY: the surface is this call's, its allocation covers
-    // `stride * height` bytes, and the source buffer has
-    // `width * height * 4` bytes (checked above). Core Animation reads the
-    // surface only after the presenter sets it as layer contents.
-    unsafe {
+    {
+        let mut guard = SurfaceLockGuard::write(surface.as_ref())?;
+        let width = size.width as usize;
+        let height = size.height as usize;
+        let row_bytes = width
+            .checked_mul(4)
+            .ok_or_else(|| RenderError::invalid("the frame row overflows usize"))?;
+        if width == 0
+            || height == 0
+            || guard.width() != width
+            || guard.height() != height
+            || guard.bytes_per_element() != 4
+        {
+            return Err(RenderError::invalid(format!(
+                "the IOSurface layout does not match the {}x{} CPU frame",
+                size.width, size.height
+            )));
+        }
+        let stride = guard.bytes_per_row();
+        if stride < row_bytes {
+            return Err(RenderError::invalid(format!(
+                "the IOSurface row stride {stride} is shorter than {row_bytes} bytes"
+            )));
+        }
+        let last_end = height
+            .checked_sub(1)
+            .and_then(|rows| rows.checked_mul(stride))
+            .and_then(|offset| offset.checked_add(row_bytes))
+            .ok_or_else(|| RenderError::invalid("the frame extent overflows usize"))?;
+        if guard.alloc_size() < last_end {
+            return Err(RenderError::invalid(
+                "the IOSurface allocation is shorter than the frame",
+            ));
+        }
         for row in 0..height {
             let source = &rgba[row * width * 4..row * width * 4 + width * 4];
-            let destination = std::slice::from_raw_parts_mut(base.add(row * stride), width * 4);
+            let destination = guard.row_mut(row);
             for (source, destination) in source
                 .as_chunks::<4>()
                 .0
@@ -78,8 +105,8 @@ pub fn surface(size: PhysicalSize, rgba: &[u8]) -> Result<SharedSurface, RenderE
     }
 
     let ptr = surface.ptr();
-    // Keep the surface alive past the presenter's synchronous present call,
-    // releasing the oldest once the ring is full.
+    // Keep the surface alive past the synchronous frame-sink retain, releasing
+    // the oldest once the ring is full.
     KEPT.with(|kept| {
         let mut kept = kept.borrow_mut();
         kept.push_back(surface);
@@ -87,8 +114,8 @@ pub fn surface(size: PhysicalSize, rgba: &[u8]) -> Result<SharedSurface, RenderE
             kept.pop_front();
         }
     });
-    // SAFETY: the surface lives in the ring above, and the presenter's
-    // present call is synchronous.
+    // SAFETY: the surface lives in the ring above, and the host's frame sink
+    // retains it synchronously before main-queue presentation runs.
     Ok(unsafe { SharedSurface::uploaded(ptr, size) })
 }
 
@@ -102,7 +129,10 @@ fn create_surface(size: PhysicalSize) -> Result<OwnedSurface, RenderError> {
 
 #[cfg(test)]
 mod tests {
+    use objc2_io_surface::{IOSurfaceLockOptions, IOSurfaceRef};
+
     use super::*;
+    use crate::iosurface::SurfaceLockGuard as Guard;
 
     #[test]
     fn a_cpu_frame_is_a_bgra_surface_of_the_requested_extent() {
@@ -116,25 +146,77 @@ mod tests {
 
         // Read the surface back: the helper stores BGRA8, so red and blue
         // are swapped relative to the RGBA8 input.
+        // SAFETY: the CPU ring keeps the surface alive for this test.
         let surface = unsafe {
             frame
                 .as_ptr()
                 .cast::<objc2_io_surface::IOSurfaceRef>()
                 .as_ref()
         };
-        let options = objc2_io_surface::IOSurfaceLockOptions::ReadOnly;
+        let options = IOSurfaceLockOptions::ReadOnly;
         let mut seed = 0_u32;
         // SAFETY: a live surface this helper owns, locked read-only.
         let locked = unsafe { surface.lock(options, &mut seed) };
         assert_eq!(locked, 0, "IOSurface lock failed with {locked}");
         let row = surface.bytes_per_row();
         let base = surface.base_address().as_ptr().cast::<u8>();
+        // SAFETY: the read-only lock is held and the first row is in bounds.
         let first = unsafe { std::slice::from_raw_parts(base, 4) };
         assert_eq!(first, [3, 2, 0, 255], "the first pixel is BGRA8");
         assert!(row >= 16, "the row stride covers four BGRA8 texels");
         // SAFETY: matching unlock of the lock taken above.
         let unlocked = unsafe { surface.unlock(options, &mut seed) };
         assert_eq!(unlocked, 0, "IOSurface unlock failed with {unlocked}");
+    }
+
+    #[test]
+    fn a_padded_odd_width_frame_keeps_every_row_in_place() {
+        let size = PhysicalSize::new(3, 3);
+        let mut rgba = vec![0_u8; 3 * 3 * 4];
+        for (index, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            pixel.copy_from_slice(&[
+                (index * 10 + 1) as u8,
+                (index * 10 + 2) as u8,
+                (index * 10 + 3) as u8,
+                255,
+            ]);
+        }
+        let frame = surface(size, &rgba).expect("an IOSurface-backed CPU frame");
+        assert_eq!(frame.size(), size);
+        // SAFETY: the CPU ring keeps the surface alive for this test.
+        let raw = unsafe { frame.as_ptr().cast::<IOSurfaceRef>().as_ref() };
+        assert!(raw.bytes_per_row() >= 12, "an odd 3-texel row is padded");
+        let guard = Guard::read(raw).expect("a read lock");
+        assert_eq!(guard.width(), 3);
+        assert_eq!(guard.height(), 3);
+        for (row, source) in rgba.as_chunks::<12>().0.iter().enumerate() {
+            let stored = guard.row(row);
+            for (input, output) in source
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(stored.as_chunks::<4>().0)
+            {
+                assert_eq!(output, &[input[2], input[1], input[0], input[3]]);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_frames_are_rejected() {
+        for size in [
+            PhysicalSize::new(0, 0),
+            PhysicalSize::new(4, 0),
+            PhysicalSize::new(0, 4),
+        ] {
+            let Err(error) = surface(size, &[]) else {
+                panic!("{size:?} is not a renderable frame");
+            };
+            assert_eq!(
+                error.code,
+                nsh_render_core::protocol::codes::INVALID_OPERATION
+            );
+        }
     }
 
     #[test]

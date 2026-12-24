@@ -88,9 +88,9 @@ struct MockTargets {
 impl MockTargets {
     /// A two-generation pool at `size` granting `slot_count` slots.
     ///
-    /// Like [`MacTargetPool`](nsh_render_macos), the grant is always
-    /// single-sampled: an IOSurface has no multisampled storage, so the
-    /// worker's negotiated sample count decides the render pass.
+    /// Like `AppleTargetPool`, the grant is always single-sampled: an
+    /// IOSurface has no multisampled storage, so the worker's negotiated
+    /// sample count decides the render pass.
     fn new(size: PhysicalSize, slot_count: usize) -> Self {
         let description = TargetDescription::new(
             1,

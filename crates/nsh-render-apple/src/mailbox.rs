@@ -50,7 +50,7 @@ impl<T: Send + 'static> CoalescingMailbox<T> {
         present: impl Fn(T) + Send + Sync + 'static,
         schedule: impl Fn(&Arc<Self>) + Send + Sync + 'static,
     ) -> Arc<Self> {
-        Arc::new_cyclic(|_| Self {
+        Arc::new(Self {
             pending: Mutex::new(None),
             scheduled: AtomicBool::new(false),
             alive: AtomicBool::new(true),
@@ -117,7 +117,7 @@ mod tests {
         ptr::NonNull,
         sync::{
             Arc, Mutex,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicU64, AtomicUsize, Ordering},
         },
     };
 
@@ -201,5 +201,136 @@ mod tests {
         // A post after shutdown is dropped at once.
         outlet.present(frame());
         assert_eq!(outlet.in_flight(), 0);
+    }
+
+    #[test]
+    fn an_empty_flush_is_a_no_op() {
+        let presented = Arc::new(AtomicUsize::new(0));
+        let scheduled = Arc::new(AtomicUsize::new(0));
+        let mailbox: Arc<CoalescingMailbox<u64>> = CoalescingMailbox::new(
+            {
+                let presented = presented.clone();
+                move |_| {
+                    presented.fetch_add(1, Ordering::AcqRel);
+                }
+            },
+            {
+                let scheduled = scheduled.clone();
+                move |_| {
+                    scheduled.fetch_add(1, Ordering::AcqRel);
+                }
+            },
+        );
+        mailbox.flush();
+        mailbox.flush();
+        assert_eq!(presented.load(Ordering::Acquire), 0);
+        assert_eq!(scheduled.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_flush_can_reenter_with_a_new_post() {
+        let presented = Arc::new(Mutex::new(Vec::new()));
+        let scheduled = Arc::new(AtomicUsize::new(0));
+        let slot: Arc<Mutex<Option<Arc<CoalescingMailbox<u64>>>>> = Arc::new(Mutex::new(None));
+        let mailbox = CoalescingMailbox::new(
+            {
+                let presented = presented.clone();
+                let slot = slot.clone();
+                move |value: u64| {
+                    presented
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(value);
+                    if value == 1 {
+                        let mailbox = slot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone()
+                            .expect("the mailbox exists while it flushes");
+                        mailbox.post(2);
+                    }
+                }
+            },
+            {
+                let scheduled = scheduled.clone();
+                move |_| {
+                    scheduled.fetch_add(1, Ordering::AcqRel);
+                }
+            },
+        );
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(mailbox.clone());
+
+        mailbox.post(1);
+        assert_eq!(scheduled.load(Ordering::Acquire), 1);
+        mailbox.flush();
+        assert_eq!(
+            *presented.lock().unwrap_or_else(|e| e.into_inner()),
+            [1],
+            "the re-entrant post is queued rather than presented re-entrantly"
+        );
+        assert_eq!(
+            scheduled.load(Ordering::Acquire),
+            2,
+            "the re-entrant post schedules the next drain"
+        );
+        mailbox.flush();
+        assert_eq!(
+            *presented.lock().unwrap_or_else(|e| e.into_inner()),
+            [1, 2],
+            "the next drain presents the re-entrant post"
+        );
+    }
+
+    #[test]
+    fn posts_flushes_and_shutdown_are_thread_safe() {
+        let presented = Arc::new(AtomicUsize::new(0));
+        let last = Arc::new(AtomicU64::new(0));
+        let scheduled = Arc::new(AtomicUsize::new(0));
+        let mailbox: Arc<CoalescingMailbox<u64>> = CoalescingMailbox::new(
+            {
+                let presented = presented.clone();
+                let last = last.clone();
+                move |value: u64| {
+                    presented.fetch_add(1, Ordering::AcqRel);
+                    last.store(value, Ordering::Release);
+                }
+            },
+            {
+                let scheduled = scheduled.clone();
+                move |_| {
+                    scheduled.fetch_add(1, Ordering::AcqRel);
+                }
+            },
+        );
+        const THREADS: usize = 4;
+        const POSTS: u64 = 200;
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let mailbox = mailbox.clone();
+                scope.spawn(move || {
+                    for index in 0..POSTS {
+                        mailbox.post(thread as u64 * POSTS + index + 1);
+                    }
+                });
+            }
+            for _ in 0..(THREADS as u64 * POSTS * 2) {
+                mailbox.flush();
+            }
+        });
+        mailbox.post(u64::MAX);
+        mailbox.flush();
+        assert_eq!(last.load(Ordering::Acquire), u64::MAX);
+        assert!(presented.load(Ordering::Acquire) > 0);
+        assert!(scheduled.load(Ordering::Acquire) > 0);
+
+        mailbox.shutdown();
+        let after_shutdown = presented.load(Ordering::Acquire);
+        mailbox.post(1);
+        mailbox.flush();
+        assert_eq!(
+            presented.load(Ordering::Acquire),
+            after_shutdown,
+            "nothing is presented after shutdown"
+        );
     }
 }

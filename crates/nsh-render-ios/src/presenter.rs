@@ -10,14 +10,17 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use nsh_render_apple::RetainedSurface;
+use nsh_render_apple::capture::png_from_retained;
 use nsh_render_core::{
-    EventSink, Frame, FrameDelivery, PresentMode, RenderEvent, RenderStats, SharedSurface,
+    AlphaMode, EventSink, Frame, FrameDelivery, PresentMode, RenderEvent, RenderStats,
+    SharedSurface,
     protocol::{CaptureCommand, capture_ready_json, events},
 };
 use objc2::{DefinedClass, rc::Retained, runtime::AnyObject};
 use objc2_quartz_core::CATransaction;
 
-use crate::capture::{capture_frame, png_from_surface};
+use crate::capture::capture_frame;
 use crate::view::NativeRenderView;
 
 /// Runs `f` inside a Core Animation transaction that disables implicit
@@ -47,6 +50,8 @@ pub(crate) struct MainThreadPresenter {
     /// The granted target's bytes per texel, for `targetBytes` (4 for SDR,
     /// 8 for an HDR half-float surface).
     bytes_per_texel: u32,
+    /// The presented target's alpha mode, for capture normalization.
+    alpha: AlphaMode,
 }
 
 impl MainThreadPresenter {
@@ -55,6 +60,7 @@ impl MainThreadPresenter {
         events: EventSink,
         reports_stats: bool,
         bytes_per_texel: u32,
+        alpha: AlphaMode,
     ) -> Self {
         Self {
             address: view as *const NativeRenderView as usize,
@@ -63,6 +69,7 @@ impl MainThreadPresenter {
             captures: Arc::new(Mutex::new(Vec::new())),
             reports_stats,
             bytes_per_texel,
+            alpha,
         }
     }
 
@@ -81,24 +88,21 @@ impl MainThreadPresenter {
         (self.events)(event);
     }
 
-    pub(crate) fn present(self, delivery: FrameDelivery) {
+    pub(crate) fn present(self, delivery: FrameDelivery, retained: Option<RetainedSurface>) {
         // The frame sink already gated the generation; a queued delivery
         // can still outlive the component, so the liveness check stays.
         if !self.alive.load(Ordering::Acquire) {
             return;
         }
-        // SAFETY: this method only runs on the main queue. The component owns
-        // the view until its Drop sets `alive` false on that same thread, so a
-        // queued presentation can never dereference the view after teardown.
-        let view = unsafe { &*(self.address as *const NativeRenderView) };
-        present(
-            view,
-            delivery,
-            &self.events,
-            &self.captures,
-            self.reports_stats,
-            self.bytes_per_texel,
-        );
+        // SAFETY: the liveness check above runs on the main queue, where the
+        // component drops and sets `alive` false; the address names the view
+        // that host owns. Retaining it here keeps the view alive across every
+        // event callback below, even if one re-entrantly unmounts the host.
+        let Some(view) = (unsafe { Retained::retain(self.address as *mut NativeRenderView) })
+        else {
+            return;
+        };
+        present(&self, &view, delivery, retained);
     }
 }
 
@@ -109,12 +113,10 @@ unsafe impl Send for MainThreadPresenter {}
 unsafe impl Sync for MainThreadPresenter {}
 
 fn present(
+    presenter: &MainThreadPresenter,
     view: &NativeRenderView,
     mut delivery: FrameDelivery,
-    events: &EventSink,
-    captures: &Mutex<Vec<CaptureCommand>>,
-    reports_stats: bool,
-    bytes_per_texel: u32,
+    retained: Option<RetainedSurface>,
 ) {
     let serial = delivery.serial();
     // The delivery is borrowed here and dropped at the end of the call:
@@ -140,49 +142,63 @@ fn present(
         // reaches this point.
         delivery.confirm_presented();
     }
-    if reports_stats {
+    if presenter.reports_stats {
         emit_stats(
-            events,
+            &presenter.events,
             &delivery,
             serial,
             size,
-            bytes_per_texel,
+            presenter.bytes_per_texel,
             view.ivars().render_scale.get(),
         );
     }
-    answer_captures(&delivery.frame, captures, events);
+    answer_captures(
+        &delivery.frame,
+        retained.as_ref(),
+        presenter.alpha,
+        &presenter.captures,
+        &presenter.events,
+    );
+    // The event and capture callbacks above can re-entrantly unmount the
+    // host; the view is retained for this call, but a dead host has no
+    // capture request left to match.
+    if !presenter.alive.load(Ordering::Acquire) {
+        return;
+    }
     let capture = view
         .ivars()
         .capture
         .borrow_mut()
         .take_if(|capture| capture.wants(serial));
     if let Some(capture) = capture {
-        capture_window(view, capture.path());
-    }
-}
-
-/// Encodes one presented frame: the IOSurface directly when it carries one,
-/// else the shared frame capture (a readback frame under the test feature).
-fn capture_presented(
-    frame: &Frame,
-) -> Result<crate::capture::CapturedPng, nsh_render_core::RenderError> {
-    match frame {
-        Frame::Surface(surface) => png_from_surface(surface),
-        _ => capture_frame(frame),
+        capture_window(view, capture.path(), presenter.alpha);
     }
 }
 
 /// Answers every queued capture from the frame the layer just took.
 ///
-/// The surface is still alive (the delivery is borrowed for this call), so
-/// a zero-copy frame is captured from the exact pixels that were shown.
-fn answer_captures(frame: &Frame, captures: &Mutex<Vec<CaptureCommand>>, sink: &EventSink) {
+/// The surface is still alive (the delivery and its retained surface are
+/// borrowed for this call), so a zero-copy frame is captured from the exact
+/// pixels that were shown.
+fn answer_captures(
+    frame: &Frame,
+    retained: Option<&RetainedSurface>,
+    alpha: AlphaMode,
+    captures: &Mutex<Vec<CaptureCommand>>,
+    sink: &EventSink,
+) {
     let commands: Vec<CaptureCommand> = {
         let mut captures = captures.lock().unwrap_or_else(|e| e.into_inner());
         captures.drain(..).collect()
     };
     for command in commands {
-        match capture_presented(frame) {
+        let captured = match (frame, retained) {
+            (Frame::Surface(_), Some(retained)) => png_from_retained(retained, alpha),
+            // SAFETY: the delivery and its retained surface keep the frame's
+            // surface alive for this call.
+            _ => unsafe { capture_frame(frame, alpha) },
+        };
+        match captured {
             Ok(captured) => {
                 let (path, png) = match &command.path {
                     Some(path) => match std::fs::write(path, &captured.png) {
@@ -213,8 +229,8 @@ fn answer_captures(frame: &Frame, captures: &Mutex<Vec<CaptureCommand>>, sink: &
 }
 
 /// The `NSH_RENDER_CAPTURE` dump: the view's layer tree, written to `path`.
-fn capture_window(view: &NativeRenderView, path: &std::path::Path) {
-    match crate::capture::capture_window(view) {
+fn capture_window(view: &NativeRenderView, path: &std::path::Path, alpha: AlphaMode) {
+    match crate::capture::capture_window(view, alpha) {
         Ok(png) => match std::fs::write(path, png) {
             Ok(()) => log::info!("wrote UIKit capture to {}", path.display()),
             Err(error) => log::warn!("cannot write {}: {error}", path.display()),

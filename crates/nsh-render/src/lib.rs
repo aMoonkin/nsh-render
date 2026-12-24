@@ -65,28 +65,42 @@ pub use nsh_render_macos as native;
 #[cfg(target_os = "windows")]
 pub use nsh_render_windows as native;
 
-/// The framework's one copy for a CPU source.
+/// The framework's one copy for a CPU source on macOS.
 ///
 /// A source that renders on the CPU hands tightly packed RGBA8 pixels to
-/// `cpu::surface` (macOS and iOS), `cpu::shared` (Windows) or `cpu::frame`
-/// (Linux) and presents the returned frame. The framework writes the pixels
-/// into presentation memory once; [`nsh_render_core::PresentMode::Upload`]
+/// `cpu::surface` and presents the returned frame. The framework writes the
+/// pixels into an IOSurface once; [`nsh_render_core::PresentMode::Upload`]
 /// and `readbackBytes` report that copy.
 #[cfg(target_os = "macos")]
 pub mod cpu {
     pub use nsh_render_macos::cpu::*;
 }
-/// The framework's one copy for a CPU source; see the macOS `cpu` module.
+/// The framework's one copy for a CPU source on iOS.
+///
+/// A source that renders on the CPU hands tightly packed RGBA8 pixels to
+/// `cpu::surface` and presents the returned frame. The framework writes the
+/// pixels into an IOSurface once; [`nsh_render_core::PresentMode::Upload`]
+/// and `readbackBytes` report that copy.
 #[cfg(target_os = "ios")]
 pub mod cpu {
     pub use nsh_render_ios::cpu::*;
 }
-/// The framework's one copy for a CPU source; see the Apple `cpu` module.
+/// The framework's one copy for a CPU source on Linux.
+///
+/// A source that renders on the CPU hands tightly packed RGBA8 pixels to
+/// `cpu::frame` and presents the returned frame. The framework writes the
+/// pixels into a CPU buffer once; [`nsh_render_core::PresentMode::Upload`]
+/// and `readbackBytes` report that copy.
 #[cfg(target_os = "linux")]
 pub mod cpu {
     pub use nsh_render_linux::cpu::*;
 }
-/// The framework's one copy for a CPU source; see the Apple `cpu` module.
+/// The framework's one copy for a CPU source on Windows.
+///
+/// A source that renders on the CPU hands tightly packed RGBA8 pixels to
+/// `cpu::shared` and presents the returned frame. The framework writes the
+/// pixels into a shared texture once; [`nsh_render_core::PresentMode::Upload`]
+/// and `readbackBytes` report that copy.
 #[cfg(target_os = "windows")]
 pub mod cpu {
     pub use nsh_render_windows::cpu::*;
@@ -95,19 +109,20 @@ pub mod cpu {
 #[cfg(target_arch = "wasm32")]
 pub use nsh_render_web as web;
 
+/// The iOS component registry: what a [`components!`] body fills.
 #[cfg(target_os = "ios")]
 pub use nsh_render_ios::Components;
-/// The platform's component registry: what a [`components!`] body fills.
-///
-/// The Linux, macOS, iOS and Windows registries come from their platform
-/// crates; on the web it is `nsh_render_web::Components`, the source table
-/// behind the `RenderHost` class the app's `#[native_module]` exports.
+/// The Linux component registry: what a [`components!`] body fills.
 #[cfg(target_os = "linux")]
 pub use nsh_render_linux::Components;
+/// The macOS component registry: what a [`components!`] body fills.
 #[cfg(target_os = "macos")]
 pub use nsh_render_macos::Components;
+/// The web component registry: the source table behind the `RenderHost`
+/// class the app's `#[native_module]` exports.
 #[cfg(target_arch = "wasm32")]
 pub use nsh_render_web::Components;
+/// The Windows component registry: what a [`components!`] body fills.
 #[cfg(target_os = "windows")]
 pub use nsh_render_windows::Components;
 

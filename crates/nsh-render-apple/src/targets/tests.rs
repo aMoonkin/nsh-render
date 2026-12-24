@@ -273,6 +273,10 @@ fn cpu_mode_maps_the_surface_in_the_granted_format() {
     let Frame::Surface(surface) = &delivery.frame else {
         panic!("a target presents as an IOSurface");
     };
+    assert!(
+        surface.is_uploaded(),
+        "a CPU target reports as the framework's upload, matching Linux and Windows"
+    );
     // SAFETY: the delivery holds the surface for this call.
     let raw = unsafe { surface.as_ptr().cast::<IOSurfaceRef>().as_ref() };
     assert_eq!(
@@ -387,4 +391,108 @@ fn shutdown_stops_handing_out_and_presenting_slots() {
 /// The bytes a packed row of `width` four-byte texels occupies.
 fn width_bytes(width: u32) -> usize {
     width as usize * 4
+}
+
+#[test]
+fn slot_count_is_clamped_to_the_contract_range() {
+    let capabilities = SourceCapabilities::iosurface();
+    let cases = [
+        (0, TARGET_SLOTS),
+        (1, MIN_TARGET_SLOTS),
+        (MAX_TARGET_SLOTS + 1, MAX_TARGET_SLOTS),
+    ];
+    for (requested, expected) in cases {
+        let hint = TargetHint::new(
+            FrameFormat::Bgra8,
+            ColorSpace::Srgb,
+            AlphaMode::Opaque,
+            requested,
+        );
+        let harness = Harness::new(hint, capabilities, PhysicalSize::new(4, 2));
+        assert_eq!(
+            harness.pool.description().slot_count,
+            expected,
+            "requested slot count {requested} clamps to {expected}"
+        );
+    }
+}
+
+#[test]
+fn a_zero_sized_pool_starts_empty_and_allocates_later() {
+    let hint = TargetHint::new(
+        FrameFormat::Bgra8,
+        ColorSpace::Srgb,
+        AlphaMode::Opaque,
+        TARGET_SLOTS,
+    );
+    let harness = Harness::new(
+        hint,
+        SourceCapabilities::iosurface(),
+        PhysicalSize::new(0, 0),
+    );
+    let description = harness.pool.description();
+    assert!(description.size.is_empty());
+    assert!(harness.pool.acquire().is_none());
+
+    harness.pool.resize(PhysicalSize::new(4, 2));
+    let target = harness
+        .pool
+        .acquire()
+        .expect("a real extent allocates slots");
+    assert_eq!(target.size(), PhysicalSize::new(4, 2));
+}
+
+#[test]
+fn a_same_size_resize_is_a_no_op_and_shutdown_keeps_the_pool_empty() {
+    let harness = Harness::gpu(MIN_TARGET_SLOTS, FrameFormat::Bgra8, ColorSpace::Srgb);
+    let before = harness.pool.description();
+    harness.pool.resize(before.size);
+    let after = harness.pool.description();
+    assert_eq!(
+        after.pool_generation, before.pool_generation,
+        "a same-size resize preserves the pool generation"
+    );
+
+    harness.pool.shutdown();
+    let shut_down = harness.pool.description();
+    harness.pool.resize(PhysicalSize::new(16, 12));
+    let resized = harness.pool.description();
+    assert_eq!(
+        resized.pool_generation, shut_down.pool_generation,
+        "a resize after shutdown allocates nothing"
+    );
+    assert_eq!(resized.size, shut_down.size);
+    assert!(harness.pool.acquire().is_none());
+}
+
+#[test]
+fn an_in_use_iosurface_is_not_reacquired() {
+    let harness = Harness::gpu(MIN_TARGET_SLOTS, FrameFormat::Bgra8, ColorSpace::Srgb);
+    let first = harness.pool.acquire().expect("the first slot");
+    let first_slot = first.slot_index();
+    let second = harness.pool.acquire().expect("the second slot");
+    let second_slot = second.slot_index();
+    assert_ne!(first_slot, second_slot);
+    drop(second);
+
+    let mut first = first;
+    let TargetHandle::IoSurface(ptr) = first.handle() else {
+        panic!("a zero-copy source is handed an IOSurface");
+    };
+    // SAFETY: the lease keeps the generation's surface alive.
+    let raw = unsafe { ptr.cast::<IOSurfaceRef>().as_ref() };
+    raw.increment_use_count();
+    drop(first);
+
+    // The marked slot is still in use, so only the other free slot is
+    // handed out; once both are unavailable the pool yields nothing.
+    let other = harness.pool.acquire().expect("the other free slot");
+    assert_eq!(other.slot_index(), second_slot);
+    assert_ne!(other.slot_index(), first_slot);
+    assert!(harness.pool.acquire().is_none());
+    drop(other);
+
+    raw.decrement_use_count();
+    let reused = harness.pool.acquire().expect("the freed slot returns");
+    assert_eq!(reused.slot_index(), first_slot);
 }

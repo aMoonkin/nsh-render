@@ -8,7 +8,7 @@
 //! fallback for a non-surface frame render the view's own layer tree with
 //! `CALayer.renderInContext:` into a premultiplied RGBA bitmap context.
 
-use nsh_render_core::RenderError;
+use nsh_render_core::{AlphaMode, RenderError};
 use objc2_core_foundation::CGFloat;
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo,
@@ -16,9 +16,9 @@ use objc2_core_graphics::{
 };
 use objc2_ui_kit::{UITraitEnvironment, UIView};
 
-pub(crate) use nsh_render_apple::capture::{
-    CapturedPng, capture_frame, encode_png, png_from_surface,
-};
+#[cfg(test)]
+pub(crate) use nsh_render_apple::capture::{CapturedPng, png_from_surface};
+pub(crate) use nsh_render_apple::capture::{apply_alpha_mode, capture_frame, encode_png};
 
 /// Renders the view's layer tree to a PNG at the view's effective scale.
 ///
@@ -26,7 +26,10 @@ pub(crate) use nsh_render_apple::capture::{
 /// (the format Core Graphics and Core Animation both use natively). UIKit's
 /// layer coordinates are y-down while a bitmap context is y-up, so the
 /// context's CTM is flipped before rendering, giving a top-row-first image.
-pub(crate) fn capture_window(view: &UIView) -> Result<Vec<u8>, RenderError> {
+/// The caller's alpha mode normalizes the result like the frame capture:
+/// premultiplied pixels are un-premultiplied (PNG carries straight alpha) and
+/// an opaque target forces every alpha byte to 255.
+pub(crate) fn capture_window(view: &UIView, alpha: AlphaMode) -> Result<Vec<u8>, RenderError> {
     let bounds = view.bounds();
     let logical_width = bounds.size.width;
     let logical_height = bounds.size.height;
@@ -98,6 +101,7 @@ pub(crate) fn capture_window(view: &UIView) -> Result<Vec<u8>, RenderError> {
         CGContext::translate_ctm(Some(&context), -bounds.origin.x, -bounds.origin.y);
         layer.renderInContext(&context);
     }
+    apply_alpha_mode(&mut pixels, alpha);
     encode_png(pixel_width as u32, pixel_height as u32, &pixels)
 }
 
@@ -123,9 +127,13 @@ mod tests {
         // The presenter's capture path uses all three shared helpers; naming
         // them here keeps the re-exports part of the compiled test surface
         // of the simulator/device builds.
-        let _: fn(&nsh_render_core::SharedSurface) -> Result<CapturedPng, RenderError> =
-            png_from_surface;
-        let _: fn(&nsh_render_core::Frame) -> Result<CapturedPng, RenderError> = capture_frame;
+        let _: unsafe fn(
+            &nsh_render_core::SharedSurface,
+            AlphaMode,
+        ) -> Result<CapturedPng, RenderError> = png_from_surface;
+        let _: unsafe fn(&nsh_render_core::Frame, AlphaMode) -> Result<CapturedPng, RenderError> =
+            capture_frame;
+        let _: fn(&mut [u8], AlphaMode) = apply_alpha_mode;
         let _: unsafe fn(&UITraitCollection) -> CGFloat = UITraitCollection::displayScale;
     }
 }

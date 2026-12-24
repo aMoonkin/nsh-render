@@ -38,7 +38,7 @@ pub(crate) fn capture_window(view: &NativeRenderView, path: &std::path::Path) {
 }
 
 /// Encodes an AppKit view's displayed contents as PNG.
-pub(crate) fn capture_nsview(target: &NSView) -> Option<CapturedPng> {
+fn capture_nsview(target: &NSView) -> Option<CapturedPng> {
     let bounds = target.bounds();
     let rep = target.bitmapImageRepForCachingDisplayInRect(bounds)?;
     target.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);

@@ -100,8 +100,8 @@ impl GenerationPool {
     ///
     /// A slot is free when no lease holds it, the layer did not take it,
     /// and the window server is not reading it. A CPU lock failure returns
-    /// the slot and yields `None`, so the source retries rather than writing
-    /// into memory another process maps.
+    /// that slot and tries the remaining free slots, so one busy or unmappable
+    /// surface does not fail the whole acquire.
     fn acquire(&self, cpu: bool) -> Option<usize> {
         for (index, slot) in self.slots.iter().enumerate() {
             // Claim the slot *before* consulting `on_screen`/`is_in_use`:
@@ -120,9 +120,16 @@ impl GenerationPool {
                 slot.borrowed.store(false, Ordering::Release);
                 continue;
             }
-            if cpu && !slot.surface.lock() {
-                slot.borrowed.store(false, Ordering::Release);
-                return None;
+            if cpu {
+                if !slot.surface.lock() {
+                    slot.borrowed.store(false, Ordering::Release);
+                    continue;
+                }
+                if slot.surface.base_address().is_null() {
+                    slot.surface.unlock();
+                    slot.borrowed.store(false, Ordering::Release);
+                    continue;
+                }
             }
             return Some(index);
         }
@@ -277,7 +284,15 @@ impl AppleTargetPool {
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if size == state.size {
+        // Teardown sets `alive` before taking the state lock; re-check after
+        // locking so a resize racing shutdown never rebuilds slots.
+        if !self.inner.alive.load(Ordering::Acquire) {
+            return;
+        }
+        // A same-size resize is a no-op unless the extent is empty or the
+        // previous allocation failed: a transient failure must not wedge the
+        // pool at that extent permanently.
+        if size == state.size && (size.is_empty() || state.current.is_some()) {
             return;
         }
         state.pool_generation += 1;
@@ -430,10 +445,19 @@ impl TargetLease for SlotLease {
         let release = Arc::clone(&this.pool);
         let presented = Arc::clone(&this.pool);
         let slot = this.slot;
-        // SAFETY: the generation pool owns the surface and both hooks keep
-        // it alive until the delivery drops; the presenter reads the pixels
-        // only while the delivery is borrowed.
-        let frame = Frame::Surface(unsafe { SharedSurface::from_raw(ptr, size) });
+        // A CPU source wrote into a host-owned IOSurface, matching the
+        // stage 2 CPU paths on Linux and Windows: the presenter reports it as
+        // an upload, not as a GPU zero-copy handoff. A GPU source keeps the
+        // zero-copy IOSurface marker.
+        // SAFETY: the generation pool owns the surface and both hooks keep it
+        // alive until the delivery drops; the presenter reads the pixels only
+        // while the delivery is borrowed.
+        let surface = if this.cpu {
+            unsafe { SharedSurface::uploaded(ptr, size) }
+        } else {
+            unsafe { SharedSurface::from_raw(ptr, size) }
+        };
+        let frame = Frame::Surface(surface);
         this.outlet.present_with_hooks(
             frame,
             move || release.release(slot),

@@ -8,7 +8,9 @@
 //! are not imported from `objc2-ui-kit` because this module also compiles
 //! for `cargo test` on targets where the UIKit bindings do not exist.
 
-use nsh_render_core::{GesturePhase, Key, Modifiers, PointerDevice, PointerId};
+use nsh_render_core::{
+    ButtonMask, GesturePhase, Key, Modifiers, PointerButton, PointerDevice, PointerId,
+};
 
 /// `UIGestureRecognizerState` raw values (UIKit `UIGestureRecognizer.h`).
 const GESTURE_BEGAN: isize = 1;
@@ -223,33 +225,57 @@ pub(crate) fn normalize_pressure(force: f64, max_force: f64) -> Option<f32> {
     Some((force / max_force).clamp(0.0, 1.0) as f32)
 }
 
-/// An Apple Pencil's W3C `tiltX` / `tiltY` in degrees from UIKit's
-/// `altitudeAngle` (radians above the surface, `0.0..=π/2`) and
-/// `azimuthAngleInView` (radians clockwise from the right in a y-down
-/// view).
+/// An Apple Pencil's normalized W3C `tiltX` / `tiltY` in `-1.0..=1.0` from
+/// UIKit's `altitudeAngle` (radians above the surface, `0.0..=π/2`) and
+/// `azimuthAngleInView` (radians clockwise from the right in a y-down view).
 ///
-/// The DOM's tilt is the angle from the surface normal toward the axis:
-/// upright gives `[0, 0]`, a 45° lean toward +X gives `[45, 0]`, toward +Y
-/// (down) `[0, 45]`, and the values clamp to `-90..=90`. A flat or
-/// non-finite reading has no tilt direction and maps to `[0, 0]`, matching
-/// `nsh`.
-pub(crate) fn pencil_tilt_degrees(altitude_rad: f64, azimuth_rad: f64) -> [f32; 2] {
-    if !altitude_rad.is_finite() || !azimuth_rad.is_finite() {
+/// The DOM's tilt is the lean from the surface normal toward an axis:
+/// upright gives `[0, 0]`, a 45° lean toward +X gives `[0.5, 0]`, toward +Y
+/// (down) `[0, 0.5]`, and a flat stylus gives full tilt `1.0` along its
+/// azimuth. `atan2` avoids dividing by `tan(altitude)`, so the flat reading
+/// is continuous instead of collapsing to zero. Non-finite inputs and a
+/// negative altitude map to `[0, 0]`.
+pub(crate) fn pencil_tilt(altitude_rad: f64, azimuth_rad: f64) -> [f32; 2] {
+    if !altitude_rad.is_finite() || !azimuth_rad.is_finite() || altitude_rad < 0.0 {
         return [0.0, 0.0];
     }
-    let tangent = altitude_rad.tan();
-    if !tangent.is_finite() || tangent <= 0.0 {
-        return [0.0, 0.0];
+    let altitude = altitude_rad.clamp(0.0, std::f64::consts::FRAC_PI_2);
+    let cos_alt = altitude.cos();
+    let sin_alt = altitude.sin();
+    let tilt_x = (cos_alt * azimuth_rad.cos()).atan2(sin_alt) / std::f64::consts::FRAC_PI_2;
+    let tilt_y = (cos_alt * azimuth_rad.sin()).atan2(sin_alt) / std::f64::consts::FRAC_PI_2;
+    [
+        (tilt_x as f32).clamp(-1.0, 1.0),
+        (tilt_y as f32).clamp(-1.0, 1.0),
+    ]
+}
+
+/// A UIKit mouse button index (bit `n` of `UIEventButtonMask`) to the
+/// portable button.
+pub(crate) fn pointer_button(button: u32) -> PointerButton {
+    match button {
+        0 => PointerButton::Left,
+        1 => PointerButton::Right,
+        2 => PointerButton::Middle,
+        other => PointerButton::Other(u16::try_from(other).unwrap_or(u16::MAX)),
     }
-    let tilt_x = (azimuth_rad.cos() / tangent)
-        .atan()
-        .to_degrees()
-        .clamp(-90.0, 90.0);
-    let tilt_y = (azimuth_rad.sin() / tangent)
-        .atan()
-        .to_degrees()
-        .clamp(-90.0, 90.0);
-    [tilt_x as f32, tilt_y as f32]
+}
+
+/// A raw `UIEventButtonMask` bit set to the portable held-button set.
+pub(crate) fn button_mask_from_bits(bits: usize) -> ButtonMask {
+    let mut mask = ButtonMask::NONE;
+    let mut remaining = bits;
+    while remaining != 0 {
+        let index = remaining.trailing_zeros();
+        mask.insert(pointer_button(index));
+        remaining &= remaining - 1;
+    }
+    mask
+}
+
+/// The lowest button set in a raw `UIEventButtonMask`, if any.
+pub(crate) fn first_button_from_bits(bits: usize) -> Option<PointerButton> {
+    (bits != 0).then(|| pointer_button(bits.trailing_zeros()))
 }
 
 /// One tracked contact's stable identity and last position.
@@ -504,28 +530,46 @@ mod tests {
     }
 
     #[test]
-    fn pencil_tilt_matches_the_w3c_axes() {
+    fn pencil_tilt_is_normalized_to_the_unit_range() {
         // Upright: no lean on either axis.
-        let upright = pencil_tilt_degrees(FRAC_PI_2, 0.0);
+        let upright = pencil_tilt(FRAC_PI_2, 0.0);
         assert!(upright[0].abs() < 1e-4 && upright[1].abs() < 1e-4);
-        // 45° above the surface toward +X.
-        let plus_x = pencil_tilt_degrees(FRAC_PI_4, 0.0);
-        assert!((plus_x[0] - 45.0).abs() < 1e-3);
-        assert!(plus_x[1].abs() < 1e-3);
+        // 45° above the surface toward +X: half tilt.
+        let plus_x = pencil_tilt(FRAC_PI_4, 0.0);
+        assert!((plus_x[0] - 0.5).abs() < 1e-4);
+        assert!(plus_x[1].abs() < 1e-4);
         // 45° above the surface toward +Y (azimuth π/2 in a y-down view).
-        let plus_y = pencil_tilt_degrees(FRAC_PI_4, FRAC_PI_2);
-        assert!(plus_y[0].abs() < 1e-3);
-        assert!((plus_y[1] - 45.0).abs() < 1e-3);
+        let plus_y = pencil_tilt(FRAC_PI_4, FRAC_PI_2);
+        assert!(plus_y[0].abs() < 1e-4);
+        assert!((plus_y[1] - 0.5).abs() < 1e-4);
         // Opposite directions are negative.
-        let minus_x = pencil_tilt_degrees(FRAC_PI_4, std::f64::consts::PI);
-        assert!((minus_x[0] + 45.0).abs() < 1e-3);
-        // Flat, non-finite and out-of-range readings stay finite and clamped.
-        assert_eq!(pencil_tilt_degrees(0.0, 0.0), [0.0, 0.0]);
-        assert_eq!(pencil_tilt_degrees(f64::NAN, 0.0), [0.0, 0.0]);
-        assert_eq!(pencil_tilt_degrees(FRAC_PI_4, f64::NAN), [0.0, 0.0]);
-        let clamped = pencil_tilt_degrees(0.01, 0.0);
-        assert!(clamped[0] <= 90.0 && clamped[0] >= -90.0);
-        assert!(clamped[1] <= 90.0 && clamped[1] >= -90.0);
+        let minus_x = pencil_tilt(FRAC_PI_4, std::f64::consts::PI);
+        assert!((minus_x[0] + 0.5).abs() < 1e-4);
+        // A flat stylus along +X reaches full tilt instead of collapsing.
+        assert_eq!(pencil_tilt(0.0, 0.0), [1.0, 0.0]);
+        // Non-finite and negative readings map to no tilt, and the result
+        // always stays inside the unit range.
+        assert_eq!(pencil_tilt(f64::NAN, 0.0), [0.0, 0.0]);
+        assert_eq!(pencil_tilt(FRAC_PI_4, f64::NAN), [0.0, 0.0]);
+        assert_eq!(pencil_tilt(-0.1, 0.0), [0.0, 0.0]);
+        assert_eq!(pencil_tilt(f64::NEG_INFINITY, 0.0), [0.0, 0.0]);
+        let clamped = pencil_tilt(0.01, 0.0);
+        assert!(clamped[0] <= 1.0 && clamped[0] >= -1.0);
+        assert!(clamped[1] <= 1.0 && clamped[1] >= -1.0);
+    }
+
+    #[test]
+    fn button_bits_map_to_the_portable_buttons() {
+        assert_eq!(pointer_button(0), PointerButton::Left);
+        assert_eq!(pointer_button(1), PointerButton::Right);
+        assert_eq!(pointer_button(2), PointerButton::Middle);
+        assert_eq!(pointer_button(3), PointerButton::Other(3));
+        let mask = button_mask_from_bits(0b101);
+        assert!(mask.contains(PointerButton::Left));
+        assert!(mask.contains(PointerButton::Middle));
+        assert!(!mask.contains(PointerButton::Right));
+        assert_eq!(first_button_from_bits(0b10), Some(PointerButton::Right));
+        assert_eq!(first_button_from_bits(0), None);
     }
 
     #[test]

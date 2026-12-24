@@ -19,6 +19,15 @@
 //! link is re-armed when the view reappears and invalidated when the view
 //! goes away.
 //!
+//! On an iPad with several scenes (or Mac Catalyst) a view follows its own
+//! window scene's lifecycle rather than the application's: only notifications
+//! whose object is that scene count while the view is in a scene-backed
+//! window; application notifications count only while it is in no scene.
+//!
+//! The display link is created from the view's window screen when it has one
+//! (so an external display ticks at its own rate), falling back to the main
+//! screen's link before the view is in a window.
+//!
 //! `NSH_RENDER_FORCE_HIDDEN=<ticks>[,destroy]` makes a viewport report
 //! itself hidden after every `<ticks>` fired link ticks and visible again
 //! after as many, so a run can show rendering stop and resume. With
@@ -53,7 +62,7 @@ use objc2_ui_kit::{
     UIApplication, UIApplicationDidBecomeActiveNotification,
     UIApplicationDidEnterBackgroundNotification, UIApplicationState,
     UIApplicationWillEnterForegroundNotification, UIApplicationWillResignActiveNotification,
-    UISceneDidActivateNotification, UISceneDidEnterBackgroundNotification,
+    UISceneActivationState, UISceneDidActivateNotification, UISceneDidEnterBackgroundNotification,
     UISceneWillDeactivateNotification, UISceneWillEnterForegroundNotification, UIScreen,
 };
 
@@ -76,24 +85,24 @@ trait ClockWake {
     fn ticked(&self, link: &CADisplayLink);
     fn apply_rate(&self);
     fn apply_demand(&self);
-    fn set_app_active(&self, active: bool);
+    fn set_lifecycle(&self, of_scene: bool, active: bool, note: NonNull<NSNotification>);
 }
 
 impl<S: Renderer> ClockWake for RefCell<ClockState<S>> {
     fn ticked(&self, link: &CADisplayLink) {
-        self.borrow_mut().ticked(link);
+        clock_ticked(self, link);
     }
 
     fn apply_rate(&self) {
-        self.borrow_mut().apply_rate();
+        clock_apply_rate(self);
     }
 
     fn apply_demand(&self) {
-        self.borrow_mut().apply_demand();
+        clock_apply_demand(self);
     }
 
-    fn set_app_active(&self, active: bool) {
-        self.borrow_mut().set_app_active(active);
+    fn set_lifecycle(&self, of_scene: bool, active: bool, note: NonNull<NSNotification>) {
+        clock_set_lifecycle(self, of_scene, active, note);
     }
 }
 
@@ -187,9 +196,9 @@ struct ClockState<S: Renderer> {
 pub(crate) struct Clock<S: Renderer>(Rc<RefCell<ClockState<S>>>);
 
 impl<S: Renderer> Clock<S> {
-    /// Arms the frame clock of `view`'s source: observes the application
-    /// lifecycle and, for a driven source, runs a display link while the
-    /// viewport shows and the app is active.
+    /// Arms the frame clock of `view`'s source: observes the scene and
+    /// application lifecycle and, for a driven source, runs a display link
+    /// while the viewport shows and the app is active.
     pub(crate) fn new(
         view: &Retained<NativeRenderView>,
         source: Arc<S>,
@@ -197,8 +206,7 @@ impl<S: Renderer> Clock<S> {
     ) -> Self {
         let mtm = MainThreadMarker::new().expect("native components mount on the main thread");
         let id = NEXT_CLOCK_ID.fetch_add(1, Ordering::Relaxed);
-        let app_active =
-            UIApplication::sharedApplication(mtm).applicationState() == UIApplicationState::Active;
+        let app_active = application_active(view.window().as_deref(), mtm);
         let state = Rc::new(RefCell::new(ClockState {
             id,
             driven: source.clock() == FrameClock::Driven,
@@ -225,8 +233,11 @@ impl<S: Renderer> Clock<S> {
         // viewport applying its prop): re-arm this link on the main queue,
         // where the link lives. A pushing source is never ticked, so it has
         // no rate to listen to.
-        let source = state.borrow().source.clone();
-        if state.borrow().driven {
+        let (driven, source) = {
+            let state = state.borrow();
+            (state.driven, Arc::clone(&state.source))
+        };
+        if driven {
             let listener = Arc::new(move || {
                 DispatchQueue::main().exec_async(move || {
                     if let Some(clock) = find(id) {
@@ -234,7 +245,8 @@ impl<S: Renderer> Clock<S> {
                     }
                 });
             });
-            state.borrow_mut().rate_listener = source.add_frame_rate_listener(listener);
+            let rate_listener = source.add_frame_rate_listener(listener);
+            state.borrow_mut().rate_listener = rate_listener;
             // The source went from clean to needing a tick (an update, a
             // resize, a scale change, a reset, a readback result or a
             // recovery): resume the link on the main queue, where it lives.
@@ -246,7 +258,8 @@ impl<S: Renderer> Clock<S> {
                     }
                 });
             });
-            state.borrow_mut().wake_listener = source.add_wake_listener(wake);
+            let wake_listener = source.add_wake_listener(wake);
+            state.borrow_mut().wake_listener = wake_listener;
         }
         // The app and its scene entering or leaving the active state change
         // every view's visibility; a resign/background pauses at once.
@@ -258,21 +271,21 @@ impl<S: Renderer> Clock<S> {
             // deactivating, entering the background and the "will" return
             // notifications all keep the viewport paused until it is active
             // again.
-            for (name, active) in unsafe {
+            for (name, of_scene, active) in unsafe {
                 [
-                    (UISceneDidActivateNotification, true),
-                    (UISceneWillDeactivateNotification, false),
-                    (UISceneDidEnterBackgroundNotification, false),
-                    (UISceneWillEnterForegroundNotification, false),
-                    (UIApplicationDidBecomeActiveNotification, true),
-                    (UIApplicationWillResignActiveNotification, false),
-                    (UIApplicationDidEnterBackgroundNotification, false),
-                    (UIApplicationWillEnterForegroundNotification, false),
+                    (UISceneDidActivateNotification, true, true),
+                    (UISceneWillDeactivateNotification, true, false),
+                    (UISceneDidEnterBackgroundNotification, true, false),
+                    (UISceneWillEnterForegroundNotification, true, false),
+                    (UIApplicationDidBecomeActiveNotification, false, true),
+                    (UIApplicationWillResignActiveNotification, false, false),
+                    (UIApplicationDidEnterBackgroundNotification, false, false),
+                    (UIApplicationWillEnterForegroundNotification, false, false),
                 ]
             } {
-                let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+                let block = RcBlock::new(move |note: NonNull<NSNotification>| {
                     if let Some(clock) = find(id) {
-                        clock.set_app_active(active);
+                        clock.set_lifecycle(of_scene, active, note);
                     }
                 });
                 // SAFETY: UIKit posts these on the main thread, where the
@@ -288,239 +301,408 @@ impl<S: Renderer> Clock<S> {
                 });
             }
         }
-        state.borrow_mut().retarget();
+        clock_retarget(&state);
         Clock(state)
     }
 }
 
 impl<S: Renderer> ClockControl for Clock<S> {
     fn retarget(&self) {
-        self.0.borrow_mut().retarget();
+        clock_retarget(&self.0);
     }
 
     fn update_visibility(&self) {
-        self.0.borrow_mut().update_visibility();
+        clock_update_visibility(&self.0);
     }
 }
 
 impl<S: Renderer> Drop for Clock<S> {
     fn drop(&mut self) {
-        let mut state = self.0.borrow_mut();
-        state.invalidate_link();
-        state.unobserve();
-        if state.driven {
-            state.source.remove_frame_rate_listener(state.rate_listener);
-            state.source.remove_wake_listener(state.wake_listener);
+        let (driven, source, rate_listener, wake_listener, id) = {
+            let mut state = self.0.borrow_mut();
+            state.invalidate_link();
+            state.unobserve();
+            (
+                state.driven,
+                Arc::clone(&state.source),
+                state.rate_listener,
+                state.wake_listener,
+                state.id,
+            )
+        };
+        if driven {
+            source.remove_frame_rate_listener(rate_listener);
+            source.remove_wake_listener(wake_listener);
         }
-        let _ = CLOCKS.try_with(|clocks| clocks.borrow_mut().remove(&state.id));
+        let _ = CLOCKS.try_with(|clocks| clocks.borrow_mut().remove(&id));
     }
 }
 
-impl<S: Renderer> ClockState<S> {
-    /// The display link fired: drive the source's logical clock with the
-    /// vsync's timestamp and period, and run the diagnostic's schedule.
-    fn ticked(&mut self, link: &CADisplayLink) {
-        // A replaced link (the view changed screen or rate) can still fire
-        // once: one clock per viewport.
-        let ours = self
-            .link
-            .as_ref()
-            .is_some_and(|armed| std::ptr::eq(&**armed, link));
-        if !ours {
-            link.invalidate();
-            return;
+/// Whether the clock's link is exactly `link`.
+fn is_our_link<S: Renderer>(cell: &RefCell<ClockState<S>>, link: &CADisplayLink) -> bool {
+    cell.borrow()
+        .link
+        .as_ref()
+        .is_some_and(|armed| std::ptr::eq(&**armed, link))
+}
+
+/// The app-active state a view should start from: its scene's when it is in
+/// one, the application's otherwise.
+fn application_active(window: Option<&objc2_ui_kit::UIWindow>, mtm: MainThreadMarker) -> bool {
+    match window.and_then(|window| window.windowScene()) {
+        Some(scene) => scene.activationState() == UISceneActivationState::ForegroundActive,
+        None => {
+            UIApplication::sharedApplication(mtm).applicationState() == UIApplicationState::Active
         }
-        // A clean source has nothing to draw: pause until a wake listener
-        // says otherwise. This also covers a callback already in flight
-        // when the source went clean.
-        self.apply_demand();
-        if self.paused {
+    }
+}
+
+/// The display link fired: drive the source's logical clock with the vsync's
+/// timestamp and period, and run the diagnostic's schedule.
+fn clock_ticked<S: Renderer>(cell: &RefCell<ClockState<S>>, link: &CADisplayLink) {
+    // A replaced link (the view changed screen or rate) can still fire
+    // once: one clock per viewport.
+    if !is_our_link(cell, link) {
+        link.invalidate();
+        return;
+    }
+    // A clean source has nothing to draw: pause until a wake listener says
+    // otherwise. This also covers a callback already in flight when the
+    // source went clean.
+    clock_apply_demand(cell);
+    if !is_our_link(cell, link) {
+        link.invalidate();
+        return;
+    }
+    let (source, now, interval) = {
+        let state = cell.borrow();
+        if state.paused {
             return;
         }
         let now = link.timestamp();
         let interval = (link.targetTimestamp() - now).max(0.0);
-        self.source.tick(now, interval);
-        self.tick_count += 1;
-        self.forced_hidden_step();
-    }
+        (Arc::clone(&state.source), now, interval)
+    };
+    // No `ClockState` borrow is held across the source callback: a source
+    // that re-enters the clock (resize, visibility change) must not panic.
+    source.tick(now, interval);
+    cell.borrow_mut().tick_count += 1;
+    clock_forced_hidden_step(cell);
+}
 
-    /// The `NSH_RENDER_FORCE_HIDDEN` diagnostic: every `period` fired ticks
-    /// the reported visibility flips, so a run shows rendering stop (and the
-    /// CPU drop) and resume. The link keeps firing — its lifecycle follows
-    /// the platform's visibility, not the reported one.
-    fn forced_hidden_step(&mut self) {
-        let Some(force) = &mut self.force_hidden else {
+/// The `NSH_RENDER_FORCE_HIDDEN` diagnostic: every `period` fired ticks
+/// the reported visibility flips, so a run shows rendering stop (and the
+/// CPU drop) and resume. The link keeps firing — its lifecycle follows
+/// the platform's visibility, not the reported one.
+fn clock_forced_hidden_step<S: Renderer>(cell: &RefCell<ClockState<S>>) {
+    enum Flip {
+        Hidden { tick: u64, destroy: bool },
+        Visible { tick: u64 },
+    }
+    let flip = {
+        let mut state = cell.borrow_mut();
+        let tick = state.tick_count;
+        let Some(force) = &mut state.force_hidden else {
             return;
         };
-        if !self.tick_count.is_multiple_of(force.period) {
+        if !tick.is_multiple_of(force.period) {
             return;
         }
         force.hidden = !force.hidden;
-        let hidden = force.hidden;
-        let destroy = force.destroy && hidden;
-        if hidden {
-            log::warn!(
-                "NSH_RENDER_FORCE_HIDDEN: the viewport reports itself hidden (tick {})",
-                self.tick_count
-            );
-            self.report();
-            if destroy && self.driven && !DESTROYED.swap(true, Ordering::Relaxed) {
-                log::warn!(
-                    "NSH_RENDER_FORCE_HIDDEN: destroying the device while the viewport is hidden"
-                );
-                self.source.force_device_lost();
+        if force.hidden {
+            Flip::Hidden {
+                tick,
+                destroy: force.destroy,
             }
         } else {
+            Flip::Visible { tick }
+        }
+    };
+    match flip {
+        Flip::Hidden { tick, destroy } => {
+            log::warn!("NSH_RENDER_FORCE_HIDDEN: the viewport reports itself hidden (tick {tick})");
+            clock_publish_report(cell);
+            if destroy {
+                let (driven, source) = {
+                    let state = cell.borrow();
+                    (state.driven, Arc::clone(&state.source))
+                };
+                if driven && !DESTROYED.swap(true, Ordering::Relaxed) {
+                    log::warn!(
+                        "NSH_RENDER_FORCE_HIDDEN: destroying the device while the viewport is hidden"
+                    );
+                    source.force_device_lost();
+                }
+            }
+        }
+        Flip::Visible { tick } => {
             log::warn!(
-                "NSH_RENDER_FORCE_HIDDEN: the viewport reports itself visible again (tick {})",
-                self.tick_count
+                "NSH_RENDER_FORCE_HIDDEN: the viewport reports itself visible again (tick {tick})"
             );
-            self.report();
+            clock_publish_report(cell);
         }
     }
+}
 
-    /// Tells the source the visibility it should act on, when it changed:
-    /// the platform's anded with the diagnostic's.
-    fn report(&mut self) {
+/// Tells the source the visibility it should act on, when it changed: the
+/// platform's anded with the diagnostic's. The callback runs without any
+/// `ClockState` borrow held.
+fn clock_publish_report<S: Renderer>(cell: &RefCell<ClockState<S>>) {
+    let visible = {
+        let mut state = cell.borrow_mut();
         let visible =
-            self.platform_visible && !self.force_hidden.as_ref().is_some_and(|f| f.hidden);
-        if self.reported == visible {
+            state.platform_visible && !state.force_hidden.as_ref().is_some_and(|f| f.hidden);
+        if state.reported == visible {
             return;
         }
-        self.reported = visible;
-        self.target.set_visible(visible);
-        // Showing a viewport marks it dirty (the source owes its first
-        // frame) and hides pause the link; re-read the demand now that the
-        // visibility change is published.
-        self.apply_demand();
-    }
+        state.reported = visible;
+        visible
+    };
+    let target = {
+        let state = cell.borrow();
+        Arc::clone(&state.target)
+    };
+    target.set_visible(visible);
+    // Showing a viewport marks it dirty (the source owes its first frame)
+    // and hides pause the link; re-read the demand now that the visibility
+    // change is published.
+    clock_apply_demand(cell);
+}
 
-    /// Re-reads the platform's visibility of the view and applies it: arms
-    /// or invalidates the link and reports a change to the source.
-    fn update_visibility(&mut self) {
-        let Some(view) = self.view.load() else {
-            return;
-        };
-        let visible = platform_visible(&view, self.app_active);
-        if self.platform_visible == visible {
+/// Re-reads the platform's visibility of the view and applies it: arms or
+/// invalidates the link and reports a change to the source.
+fn clock_update_visibility<S: Renderer>(cell: &RefCell<ClockState<S>>) {
+    let (view, app_active) = {
+        let state = cell.borrow();
+        (state.view.load(), state.app_active)
+    };
+    let Some(view) = view else {
+        return;
+    };
+    let visible = platform_visible(&view, app_active);
+    {
+        let mut state = cell.borrow_mut();
+        if state.platform_visible == visible {
             return;
         }
-        self.platform_visible = visible;
-        if visible {
-            self.ensure_link(&view);
+        state.platform_visible = visible;
+        if !visible {
+            state.invalidate_link();
+        }
+    }
+    if visible {
+        clock_ensure_link(cell, &view);
+    }
+    clock_publish_report(cell);
+}
+
+/// The application or the view's scene became active or inactive.
+fn clock_set_app_active<S: Renderer>(cell: &RefCell<ClockState<S>>, active: bool) {
+    let changed = {
+        let mut state = cell.borrow_mut();
+        if state.app_active == active {
+            false
         } else {
-            self.invalidate_link();
+            state.app_active = active;
+            true
         }
-        self.report();
+    };
+    if changed {
+        clock_update_visibility(cell);
     }
+}
 
-    /// The application became active or inactive. Backgrounding and
-    /// resign-active take effect at once: the link is invalidated before the
-    /// next notification can arrive and the source is told the viewport is
-    /// hidden, so no Metal work is submitted while backgrounded.
-    fn set_app_active(&mut self, active: bool) {
-        if self.app_active == active {
+/// A lifecycle notification arrived: apply it only when it belongs to the
+/// view's own scene (when it has one) or to the application (when it has no
+/// scene).
+fn clock_set_lifecycle<S: Renderer>(
+    cell: &RefCell<ClockState<S>>,
+    of_scene: bool,
+    active: bool,
+    note: NonNull<NSNotification>,
+) {
+    let view = cell.borrow().view.load();
+    let Some(view) = view else {
+        return;
+    };
+    let own_scene = view.window().and_then(|window| window.windowScene());
+    // SAFETY: UIKit delivers a live notification for the duration of the
+    // block call.
+    let note = unsafe { note.as_ref() };
+    let ours = match &own_scene {
+        Some(scene) => {
+            of_scene
+                && note.object().is_some_and(|object| {
+                    std::ptr::addr_eq(Retained::as_ptr(scene), Retained::as_ptr(&object))
+                })
+        }
+        // The application's notifications are the fallback only while the
+        // view is in no scene; another scene's are always ignored.
+        None => !of_scene,
+    };
+    if ours {
+        clock_set_app_active(cell, active);
+    }
+}
+
+/// The view's window or superview changed: refresh the app-active state from
+/// its scene (or the application), re-arm the link for the new screen and
+/// re-read the visibility.
+fn clock_retarget<S: Renderer>(cell: &RefCell<ClockState<S>>) {
+    let (view, mtm) = {
+        let state = cell.borrow();
+        (state.view.load(), state.mtm)
+    };
+    let Some(view) = view else {
+        return;
+    };
+    let app_active = application_active(view.window().as_deref(), mtm);
+    let visible = platform_visible(&view, app_active);
+    {
+        let mut state = cell.borrow_mut();
+        state.app_active = app_active;
+        state.platform_visible = visible;
+        state.invalidate_link();
+    }
+    if visible {
+        clock_ensure_link(cell, &view);
+    }
+    clock_publish_report(cell);
+}
+
+/// The source's aggregate frame-rate cap changed: re-arm the running link
+/// for it. An invisible viewport's link is armed afresh when it shows, so
+/// there is nothing to do for one.
+fn clock_apply_rate<S: Renderer>(cell: &RefCell<ClockState<S>>) {
+    let view = {
+        let state = cell.borrow();
+        if state.link.is_none() {
             return;
         }
-        self.app_active = active;
-        self.update_visibility();
-    }
+        state.view.load()
+    };
+    let Some(view) = view else {
+        return;
+    };
+    clock_ensure_link(cell, &view);
+}
 
-    /// The view's window or superview changed: re-arm the link for the new
-    /// screen and re-read the visibility.
-    fn retarget(&mut self) {
-        let Some(view) = self.view.load() else {
+/// Applies the source's demand to the running link: pause it while the
+/// source is clean, resume it as soon as a wake listener says work is owed
+/// again.
+///
+/// Pausing re-reads the demand once more after `setPaused(true)`: a wake
+/// that raced the pause has already been dispatched to the main queue, but
+/// the double check keeps the window between the check and the pause from
+/// losing it. Source callbacks run without a `ClockState` borrow held.
+fn clock_apply_demand<S: Renderer>(cell: &RefCell<ClockState<S>>) {
+    let (source, force_hidden, linked) = {
+        let state = cell.borrow();
+        (
+            Arc::clone(&state.source),
+            state.force_hidden.is_some(),
+            state.link.is_some(),
+        )
+    };
+    if !linked {
+        return;
+    }
+    let demand = force_hidden || source.needs_tick();
+    {
+        let mut state = cell.borrow_mut();
+        let Some(link) = state.link.as_ref() else {
             return;
         };
-        self.platform_visible = platform_visible(&view, self.app_active);
-        // The screen (and its refresh rate) may have changed: arm afresh.
-        self.invalidate_link();
-        if self.platform_visible {
-            self.ensure_link(&view);
-        }
-        self.report();
-    }
-
-    /// The source's aggregate frame-rate cap changed: re-arm the running
-    /// link for it. An invisible viewport's link is armed afresh when it
-    /// shows, so there is nothing to do for one.
-    fn apply_rate(&mut self) {
-        if self.link.is_none() {
-            return;
-        }
-        let Some(view) = self.view.load() else {
-            return;
-        };
-        self.ensure_link(&view);
-    }
-
-    /// Applies the source's demand to the running link: pause it while the
-    /// source is clean, resume it as soon as a wake listener says work is
-    /// owed again.
-    ///
-    /// Pausing re-reads the demand once more after `setPaused(true)`: a
-    /// wake that raced the pause has already been dispatched to the main
-    /// queue, but the double check keeps the window between the check and
-    /// the pause from losing it.
-    fn apply_demand(&mut self) {
-        let Some(link) = self.link.as_ref() else {
-            return;
-        };
-        // The forced-hidden diagnostic keeps its link firing: it flips the
-        // reported visibility on a tick schedule, so pausing would freeze
-        // the diagnostic itself.
-        let demand = self.force_hidden.is_some() || self.source.needs_tick();
         if demand {
-            if self.paused {
+            if state.paused {
                 link.setPaused(false);
-                self.paused = false;
+                state.paused = false;
             }
             return;
         }
-        if !self.paused {
+        if !state.paused {
             link.setPaused(true);
-            self.paused = true;
-        }
-        if self.force_hidden.is_none() && self.source.needs_tick() {
-            link.setPaused(false);
-            self.paused = false;
+            state.paused = true;
         }
     }
+    let still_forced = cell.borrow().force_hidden.is_some();
+    if !still_forced && source.needs_tick() {
+        let mut state = cell.borrow_mut();
+        if state.force_hidden.is_none()
+            && state.paused
+            && let Some(link) = state.link.as_ref()
+        {
+            link.setPaused(false);
+            state.paused = false;
+        }
+    }
+}
 
-    /// Arms a display link at the aggregate rate the source asks for on the
-    /// view's screen, unless one already runs with exactly that. A pushing
-    /// source owns its loop: no link is armed.
-    fn ensure_link(&mut self, view: &NativeRenderView) {
-        if !self.driven {
+/// Arms a display link at the aggregate rate the source asks for on the
+/// view's screen, unless one already runs with exactly that. A pushing
+/// source owns its loop: no link is armed.
+fn clock_ensure_link<S: Renderer>(cell: &RefCell<ClockState<S>>, view: &NativeRenderView) {
+    let (source, mtm, id) = {
+        let state = cell.borrow();
+        if !state.driven {
             return;
         }
-        let rate = self.source.max_frame_rate();
-        let screen = screen_max(view, self.mtm);
-        if self.link.is_some() && self.armed == Some((rate, screen)) {
+        (Arc::clone(&state.source), state.mtm, state.id)
+    };
+    let rate = source.max_frame_rate();
+    let screen = screen_max(view, mtm);
+    {
+        let mut state = cell.borrow_mut();
+        if state.link.is_some() && state.armed == Some((rate, screen)) {
             return;
         }
-        self.invalidate_link();
-        let ticker = RenderTicker::alloc(self.mtm).set_ivars(self.id);
-        // SAFETY: NSObject's initializer.
-        let ticker: Retained<RenderTicker> = unsafe { msg_send![super(ticker), init] };
+        state.invalidate_link();
+    }
+    let ticker = RenderTicker::alloc(mtm).set_ivars(id);
+    // SAFETY: NSObject's initializer.
+    let ticker: Retained<RenderTicker> = unsafe { msg_send![super(ticker), init] };
+    // Prefer the view's own screen's display link so an external display
+    // ticks at its own rate; before the view is in a window, use the main
+    // screen's link.
+    let link = match view.window() {
+        Some(window) => {
+            // SAFETY: `tick:` takes the display link, as the selector
+            // requires; the link retains its target.
+            match unsafe {
+                window
+                    .screen()
+                    .displayLinkWithTarget_selector(&ticker, sel!(tick:))
+            } {
+                Some(link) => link,
+                // SAFETY: as above; the main screen's fallback.
+                None => unsafe {
+                    CADisplayLink::displayLinkWithTarget_selector(&ticker, sel!(tick:))
+                },
+            }
+        }
         // SAFETY: `tick:` takes the display link, as the selector requires;
         // the link retains its target.
-        let link = unsafe { CADisplayLink::displayLinkWithTarget_selector(&ticker, sel!(tick:)) };
-        link.setPreferredFrameRateRange(frame_rate_range(rate, screen));
-        // SAFETY: the main run loop exists while the app runs.
-        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
-        log::info!(
-            "frame clock armed for source {}: rate={rate:?} screen={screen} Hz",
-            self.source.id()
-        );
-        self.armed = Some((rate, screen));
-        self.paused = false;
-        self.link = Some(link);
-        // A freshly armed link follows the source's demand at once: a
-        // viewport that shows while still clean stays quiet until woken.
-        self.apply_demand();
+        None => unsafe { CADisplayLink::displayLinkWithTarget_selector(&ticker, sel!(tick:)) },
+    };
+    link.setPreferredFrameRateRange(frame_rate_range(rate, screen));
+    // SAFETY: the main run loop exists while the app runs.
+    unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+    log::info!(
+        "frame clock armed for source {}: rate={rate:?} screen={screen} Hz",
+        source.id()
+    );
+    {
+        let mut state = cell.borrow_mut();
+        state.armed = Some((rate, screen));
+        state.paused = false;
+        state.link = Some(link);
     }
+    // A freshly armed link follows the source's demand at once: a viewport
+    // that shows while still clean stays quiet until woken.
+    clock_apply_demand(cell);
+}
 
+impl<S: Renderer> ClockState<S> {
     /// Stops the link: an invisible viewport's link never fires again.
     fn invalidate_link(&mut self) {
         if let Some(link) = self.link.take() {

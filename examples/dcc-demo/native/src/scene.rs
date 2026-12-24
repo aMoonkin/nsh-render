@@ -294,8 +294,8 @@ pub(crate) enum Picking {
     /// Record a pick on the next frame and map the runtime's answer to the
     /// cube: the backend renders an id pass and reads one texel back.
     ///
-    /// macOS, Windows and iOS register a component and use the runtime
-    /// id pass; the other targets never construct this variant.
+    /// macOS, Windows, Linux and iOS register a component and use the
+    /// runtime id pass; the web host uses the local fallback.
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "ios", target_os = "windows")),
         allow(dead_code)

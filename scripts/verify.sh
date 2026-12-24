@@ -299,6 +299,17 @@ check_dependency_direction() {
     if ! check_platform_contract_only; then
         violations=1
     fi
+    # The shared Apple core is independent of AppKit/UIKit, the platform
+    # registries, the component host rules and the two presenters that sit
+    # above it.
+    for dep in $(deps_of nsh-render-apple); do
+        case "$dep" in
+            objc2-app-kit|objc2-ui-kit|nsh-platform-*|nsh-core|nsh-base|nsh-render-component|nsh-render-macos|nsh-render-ios)
+                echo "nsh-render-apple depends on $dep"
+                violations=1
+                ;;
+        esac
+    done
     # The component host rules must not reach into the engine or a platform.
     if has_package nsh-render-component; then
         for dep in $(deps_of nsh-render-component); do
@@ -328,9 +339,6 @@ check_dependency_direction() {
     echo "dependency direction holds"
 }
 
-# Format the workspace members only. `--all` also walks local path
-# dependencies, which includes the read-only `vendor/nsh` submodule; its
-# committed files are not ours to reformat.
 # Whether the iOS cross-target checks can run here: macOS with an Xcode iOS
 # SDK and both Rust targets installed. Prints why and returns non-zero (which
 # each check turns into a skip) otherwise.
@@ -339,10 +347,13 @@ ios_ready() {
         echo "skipped: iOS checks need macOS"
         return 1
     fi
-    if [ -z "${DEVELOPER_DIR:-}" ] && [ -d /Applications/Xcode.app/Contents/Developer ]; then
+    if ! xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1 \
+        && [ -z "${DEVELOPER_DIR:-}" ] \
+        && [ -d /Applications/Xcode.app/Contents/Developer ]; then
         export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
     fi
-    if ! xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
+    if ! xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1 \
+        || ! xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
         echo "skipped: no Xcode iOS SDK"
         return 1
     fi
@@ -364,17 +375,11 @@ check_ios_sim_clippy() {
         --target aarch64-apple-ios-sim -- -D warnings
 }
 
-check_ios_sim_tests() {
-    ios_ready || return 0
-    env CARGO_TARGET_DIR=target/iostgt cargo check \
-        -p nsh-render-apple -p nsh-render-ios --tests \
-        --target aarch64-apple-ios-sim
-}
-
 check_ios_sim_tests_clippy() {
     ios_ready || return 0
     env CARGO_TARGET_DIR=target/iostgt cargo clippy \
-        -p nsh-render-apple -p nsh-render-ios --tests \
+        -p nsh-render-apple -p nsh-render-ios \
+        -p nsh-vello-source-native -p nsh-dcc-demo-native --tests \
         --target aarch64-apple-ios-sim -- -D warnings
 }
 
@@ -392,13 +397,6 @@ check_ios_sim_docs() {
         --target aarch64-apple-ios-sim
 }
 
-check_ios_device_check() {
-    ios_ready || return 0
-    env CARGO_TARGET_DIR=target/iostgt cargo check \
-        -p nsh-render -p nsh-render-ios -p nsh-dcc-demo-native \
-        --target aarch64-apple-ios
-}
-
 check_ios_device_clippy() {
     ios_ready || return 0
     env CARGO_TARGET_DIR=target/iostgt cargo clippy \
@@ -406,6 +404,9 @@ check_ios_device_clippy() {
         --target aarch64-apple-ios -- -D warnings
 }
 
+# Format the workspace members only. `--all` also walks local path
+# dependencies, which includes the read-only `vendor/nsh` submodule; its
+# committed files are not ours to reformat.
 step "format" cargo fmt -p nsh-render -p nsh-render-core -p nsh-render-cpu \
     -p nsh-render-runtime -p nsh-render-scene -p nsh-render-scene-wgpu \
     -p nsh-render-wgpu -p nsh-render-component -p nsh-render-linux \
@@ -441,9 +442,10 @@ check_empty_target_docs() {
         echo "skipped: the wasm32-unknown-unknown target is not installed"
         return 0
     fi
-    RUSTDOCFLAGS="-D warnings" cargo doc -p nsh-dcc-demo-native \
-        -p nsh-minimal-source-native -p nsh-vello-source-native \
-        -p nsh-vulkan-source-native --no-deps --target wasm32-unknown-unknown
+    RUSTDOCFLAGS="-D warnings" cargo doc -p nsh-render-apple -p nsh-render-ios \
+        -p nsh-dcc-demo-native -p nsh-minimal-source-native \
+        -p nsh-vello-source-native -p nsh-vulkan-source-native \
+        --no-deps --target wasm32-unknown-unknown
 }
 
 step "docs (empty targets)" check_empty_target_docs
@@ -482,14 +484,12 @@ if [ "$QUICK" = 0 ]; then
         cargo check -p nsh-render-web --no-default-features --target wasm32-unknown-unknown
     # The iOS cross-checks run when Xcode's iOS SDK and both Rust targets are
     # available; elsewhere they skip cleanly. They cover the presenter on the
-    # simulator (clippy, tests and the test-only readback feature), the docs,
-    # and the physical-device target.
+    # simulator (clippy, tests clippy and the test-only readback feature), the
+    # docs, and the physical-device target clippy.
     step "ios sim clippy" check_ios_sim_clippy
-    step "ios sim tests check" check_ios_sim_tests
     step "ios sim tests clippy" check_ios_sim_tests_clippy
     step "ios sim readback check" check_ios_sim_readback
     step "ios sim docs" check_ios_sim_docs
-    step "ios device check" check_ios_device_check
     step "ios device clippy" check_ios_device_clippy
 fi
 

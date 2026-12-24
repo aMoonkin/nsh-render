@@ -259,8 +259,8 @@ impl Scene for MyScene {
 }
 ```
 
-Implement `Scene`, then register it across macOS, Windows and the web with one
-`components!` body at the crate's root:
+Implement `Scene`, then register it across macOS, Windows, Linux, iOS and the
+web with one `components!` body at the crate's root:
 
 ```rust
 nsh_render::components!(fn register(components: &nsh_render::Components) {
@@ -271,8 +271,9 @@ nsh_render::components!(fn register(components: &nsh_render::Components) {
 });
 ```
 
-The macro stamps the three per-platform `#[native_components(...)]` entries
-the generated hosts call and a web entry the crate's `#[native_module]` calls;
+The macro stamps the four per-platform `#[native_components(...)]` entries
+(Linux, macOS, iOS and Windows) the generated hosts call and a web entry the
+crate's `#[native_module]` calls;
 the
 application names no `nsh-platform-*` crate and imports nothing extra
 (`nsh-core` is already its dependency for `#[native_module]`). On the web,
@@ -497,14 +498,14 @@ PNG capture work across macOS, iOS, Windows, Linux and the web.
 - **Zero-copy presentation on Apple platforms and Windows is strict:**
   macOS and iOS accept `Frame::Surface` (IOSurface), Windows accepts `Frame::Shared` (shared
   D3D12 texture with `TexturePool`); `examples/vulkan-source` demonstrates both
-  and, on macOS, iOS and Windows, also the stage 2 host-owned import. CPU sources
-  use `nsh_render::cpu::surface` / `cpu::shared` on those platforms (Linux uses
-  `cpu::frame`; all report the single upload as `upload`), or — with a stage 2
-  host pool — write the host's mapped `CpuPixels` slot directly (the host's one
-  `UpdateSubresource`). `Frame::Readback` is the portable Linux GTK path and
-  the web path, and exists under the test-only `readback-frames` feature on
-  Apple/Windows; a native Apple/Windows target that cannot export fails
-  explicitly instead of silently reading back.
+  and, on macOS, Windows and Linux, also the stage 2 host-owned import. CPU sources
+  use `nsh_render::cpu::surface` on macOS and iOS, `cpu::shared` on Windows and
+  `cpu::frame` on Linux (all report the single upload as `upload`), or — with a
+  stage 2 host pool — write the host's mapped `CpuPixels` slot directly (on
+  Windows the host adopts it with one `UpdateSubresource`). `Frame::Readback` is
+  the portable Linux GTK path and the web path, and exists under the test-only
+  `readback-frames` feature on Apple/Windows; a native Apple/Windows target that
+  cannot export fails explicitly instead of silently reading back.
 - **Starter scene vocabulary scope:** supports flat/Lambert meshes, instanced
   draws, lines, 4× MSAA, HDR, premultiplied alpha and picking/aux queries —
   deliberately no textures, blending, multiple custom passes or custom shaders.
@@ -573,7 +574,7 @@ the vendored CLI (`0.2.129` today).
 ## Verification
 
 ```sh
-scripts/verify.sh          # the full local matrix, 29 steps
+scripts/verify.sh          # the full local matrix, 27 steps
 scripts/verify.sh --quick  # fmt, clippy, tests and docs only
 scripts/check-apps.sh      # nsh check and nsh build for all four examples
 ```
@@ -583,7 +584,7 @@ docs build (including empty-target doc checks), the demo host check, the app
 check, the facade feature matrix, the Windows, wasm and iOS cross-checks (iOS
 checks skip cleanly without Xcode's SDK or the targets), the standalone web
 host check, the dependency-direction / vocabulary-free / renderer-removable
-guards and the no-`readback-frames`-in-apps guard. A full run is 29 steps, and
+guards and the no-`readback-frames`-in-apps guard. A full run is 27 steps, and
 `cargo test --workspace` runs the multi-viewport,
 resize-storm, loss-storm, Rust↔TS protocol parity and throughput regression
 suites. Each step logs under `target/verify/`.
@@ -678,10 +679,13 @@ entirely on GitHub-hosted runners:
   `nsh-render-windows` shared-texture & CPU target pools and `nsh-render-wgpu
   --features readback-frames`) plus `--all-targets` compilation checks.
 - **macOS (`macos-15`)**: `scripts/verify.sh --quick --portable` (full macOS
-  clippy, docs, and guards) plus `cargo test -p nsh-render-macos` (`IOSurface`
-  target pool and presenter unit tests). Real Metal GPU tests and the ignored
-  multi-viewport `soak` suite run locally on physical macOS hardware via
-  `scripts/verify.sh` and `cargo test -p nsh-render-wgpu --test soak -- --ignored`.
+  clippy, docs, and guards), the iOS simulator/device cross-checks (clippy,
+  tests clippy, the readback feature check and docs; platform tests stay on the
+  host job), and `cargo test -p nsh-render-apple -p nsh-render-macos`
+  (`IOSurface` target pool, CPU/capture core and presenter unit tests). Real
+  Metal GPU tests and the ignored multi-viewport `soak` suite run locally on
+  physical macOS hardware via `scripts/verify.sh` and
+  `cargo test -p nsh-render-wgpu --test soak -- --ignored`.
 
 ## Repository layout
 

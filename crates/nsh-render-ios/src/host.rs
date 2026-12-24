@@ -1,69 +1,77 @@
 //! The NSH native-component host: source, presenter and UIKit view wiring.
 
+use std::rc::Rc;
 use std::sync::{Arc, atomic::Ordering};
 
 use dispatch2::DispatchQueue;
 use nsh_platform_ios::{ComponentContext, NativeComponent};
+use nsh_render_apple::RetainedSurface;
 use nsh_render_apple::mailbox::CoalescingMailbox;
 use nsh_render_apple::targets::AppleTargetPool;
 use nsh_render_component::{CaptureRequest, HostProp, forward_event, gated_frame_sink};
 use nsh_render_core::{
-    AlphaMode, AttachedView, ColorSpace, Frame, FrameDelivery, FrameOutlet, RenderEvent,
-    RenderUpdate, Renderer, Targets, ViewBinding,
+    AlphaMode, AttachedView, ColorSpace, FrameDelivery, FrameOutlet, RenderEvent, RenderUpdate,
+    Renderer, Targets, ViewBinding,
     protocol::{CaptureCommand, commands},
 };
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, msg_send, rc::Retained, sel};
-use objc2_core_foundation::{CFRetained, CGRect};
-use objc2_io_surface::IOSurfaceRef;
-use objc2_quartz_core::{CADynamicRangeHigh, CADynamicRangeStandard, kCAGravityResize};
+use objc2::{
+    DefinedClass, MainThreadMarker, MainThreadOnly, msg_send, rc::Retained, runtime::AnyObject, sel,
+};
+use objc2_core_foundation::CGRect;
+use objc2_quartz_core::{CALayer, kCAGravityResize};
 use objc2_ui_kit::UIView;
 use serde_json::Value as JsonValue;
 
 use crate::clock;
 use crate::presenter::{MainThreadPresenter, quiet};
-use crate::view::{NativeRenderView, NativeRenderViewIvars, extent, resize};
+use crate::view::{NativeRenderView, extent, resize};
 
 /// One delivery queued for the main queue, with the surface it shows kept
 /// alive for as long as the delivery exists.
 struct QueuedDelivery {
     delivery: FrameDelivery,
     /// Dropped after the delivery, so the surface outlives the presentation.
-    _retained: Option<RetainedSurface>,
+    retained: Option<RetainedSurface>,
 }
 
-/// An IOSurface retained by the host before a delivery is queued.
+/// Configures the layer's HDR range without strongly linking the iOS 26-only
+/// dynamic-range constants.
 ///
-/// The producer keeps its surface alive across `frame_sink`, but a resize
-/// or a device recovery may drop the target pool while this delivery is
-/// still on the main queue. Retaining the surface here — before
-/// `frame_sink` returns — makes that drop harmless: the queued frame's
-/// surface stays valid until the delivery is presented or discarded.
-struct RetainedSurface {
-    /// Held only for its release on drop: the surface must outlive the
-    /// queued delivery, nothing reads it in between.
-    _surface: CFRetained<IOSurfaceRef>,
-}
-
-// SAFETY: an IOSurface is reference counted and `CFRetain`/`CFRelease` are
-// thread-safe. The raw pointer is only handed to the layer on the main
-// queue; moving the retained reference between threads changes nothing
-// about the surface's lifetime.
-unsafe impl Send for RetainedSurface {}
-// SAFETY: the same reasoning: shared access only reads the retained pointer.
-unsafe impl Sync for RetainedSurface {}
-
-impl RetainedSurface {
-    /// Retains the frame's surface, when it carries one.
-    fn of(frame: &Frame) -> Option<Self> {
-        let Frame::Surface(surface) = frame else {
-            return None;
+/// On iOS 26+ the layer supports `preferredDynamicRange`; the constants are
+/// resolved dynamically so older systems can still load the binary. On
+/// iOS 17-18 (and Mac Catalyst) the layer instead supports `wantsExtendedDynamicRangeContent`.
+fn set_dynamic_range(layer: &CALayer, wants_hdr: bool) {
+    // SAFETY: `respondsToSelector:` on a live CALayer on the main thread.
+    let has_dynamic_range: bool =
+        unsafe { msg_send![layer, respondsToSelector: sel!(setPreferredDynamicRange:)] };
+    if has_dynamic_range {
+        let symbol = if wants_hdr {
+            c"CADynamicRangeHigh"
+        } else {
+            c"CADynamicRangeStandard"
         };
-        // SAFETY: the producer kept the surface alive for the present call
-        // that is in progress; retaining it now keeps it alive past the
-        // producer's own release, however long the delivery is queued.
-        Some(Self {
-            _surface: unsafe { CFRetained::retain(surface.as_ptr().cast::<IOSurfaceRef>()) },
-        })
+        // SAFETY: looking up a framework constant in the loaded images.
+        let slot = unsafe { libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr()) };
+        if slot.is_null() {
+            return;
+        }
+        // SAFETY: the symbol is an `NSString * const` global; reading it
+        // yields the object pointer.
+        let value = unsafe { *slot.cast::<*const AnyObject>() };
+        if value.is_null() {
+            return;
+        }
+        // SAFETY: the selector above confirmed support and `value` is the
+        // framework's immutable CADynamicRange constant.
+        let _: () = unsafe { msg_send![layer, setPreferredDynamicRange: value] };
+        return;
+    }
+    // SAFETY: `respondsToSelector:` on a live CALayer on the main thread.
+    let has_extended: bool =
+        unsafe { msg_send![layer, respondsToSelector: sel!(setWantsExtendedDynamicRangeContent:)] };
+    if has_extended {
+        // SAFETY: the selector above confirmed the BOOL setter on this layer.
+        let _: () = unsafe { msg_send![layer, setWantsExtendedDynamicRangeContent: wants_hdr] };
     }
 }
 
@@ -83,17 +91,11 @@ pub struct IosHost {
 impl IosHost {
     pub(crate) fn new<S: Renderer>(context: ComponentContext, source: Arc<S>) -> Self {
         let mtm = MainThreadMarker::new().expect("native components mount on the main thread");
-        // SAFETY: UIView's designated initializer through the overridden
-        // `initWithFrame:`, which sets the ivars and configures the view.
-        let view: Retained<NativeRenderView> = unsafe {
-            msg_send![
-                super(
-                    NativeRenderView::alloc(mtm)
-                        .set_ivars(NativeRenderViewIvars::default())
-                ),
-                initWithFrame: CGRect::ZERO
-            ]
-        };
+        // SAFETY: UIView's designated initializer; the dynamic dispatch runs
+        // the overridden `initWithFrame:`, which sets the ivars and configures
+        // the view (multi-touch and its gesture recognizers).
+        let view: Retained<NativeRenderView> =
+            unsafe { msg_send![NativeRenderView::alloc(mtm), initWithFrame: CGRect::ZERO] };
         // The source's granted presentation decides how the layer
         // composites: an opaque viewport lets the window server skip what
         // is behind it, a premultiplied one composites over it, and an HDR
@@ -101,26 +103,12 @@ impl IosHost {
         // reach the display unmapped.
         let capabilities = source.capabilities();
         let layer = view.layer();
-        // SAFETY: an immutable Core Animation constant.
-        layer.setContentsGravity(unsafe { kCAGravityResize });
-        layer.setOpaque(capabilities.alpha == AlphaMode::Opaque);
-        // `CALayer.preferredDynamicRange` is iOS 17/macOS 14 only: older
-        // systems would raise on the selector. Check before calling it.
-        // SAFETY: `respondsToSelector:` on a live CALayer on the main thread.
-        let has_dynamic_range: bool =
-            unsafe { msg_send![&*layer, respondsToSelector: sel!(setPreferredDynamicRange:)] };
-        if has_dynamic_range {
-            // SAFETY: the dynamic-range constants are immutable Core
-            // Animation values, and the selector above confirmed support.
-            let dynamic_range = unsafe {
-                if capabilities.color_space == ColorSpace::Hdr {
-                    CADynamicRangeHigh
-                } else {
-                    CADynamicRangeStandard
-                }
-            };
-            layer.setPreferredDynamicRange(dynamic_range);
-        }
+        quiet(|| {
+            // SAFETY: an immutable Core Animation constant.
+            layer.setContentsGravity(unsafe { kCAGravityResize });
+            layer.setOpaque(capabilities.alpha == AlphaMode::Opaque);
+            set_dynamic_range(&layer, capabilities.color_space == ColorSpace::Hdr);
+        });
 
         let event_sink = forward_event({
             let context = context.clone();
@@ -136,6 +124,7 @@ impl IosHost {
             event_sink.clone(),
             reports_stats,
             capabilities.format.bytes_per_texel(),
+            capabilities.alpha,
         );
         // The worker posts the newest frame and returns at once; the main
         // queue drains it. A synchronous hop would block the worker (and
@@ -143,7 +132,9 @@ impl IosHost {
         let mailbox = CoalescingMailbox::new(
             {
                 let presenter = presenter.clone();
-                move |queued: QueuedDelivery| presenter.clone().present(queued.delivery)
+                move |queued: QueuedDelivery| {
+                    presenter.clone().present(queued.delivery, queued.retained)
+                }
             },
             |mailbox| {
                 let mailbox = mailbox.clone();
@@ -157,10 +148,7 @@ impl IosHost {
                 // on resize or device loss can never free a surface whose
                 // delivery is still queued.
                 let retained = RetainedSurface::of(&delivery.frame);
-                mailbox.post(QueuedDelivery {
-                    delivery,
-                    _retained: retained,
-                });
+                mailbox.post(QueuedDelivery { delivery, retained });
             }
         });
         let (size, scale) = extent(&view);
@@ -189,7 +177,7 @@ impl IosHost {
         view.ivars().updates.replace(attached.updates.clone());
         // The view's display link drives a driven source's clock while the
         // viewport shows; dropped before the source's view is shut down.
-        view.ivars().clock.replace(Some(Box::new(clock::Clock::new(
+        view.ivars().clock.replace(Some(Rc::new(clock::Clock::new(
             &view,
             source,
             attached.view.clone(),
@@ -215,24 +203,20 @@ impl IosHost {
 impl Drop for IosHost {
     fn drop(&mut self) {
         self.presenter.alive.store(false, Ordering::Release);
-        // The clock goes first: no link fires and no lifecycle notification
-        // reaches the view after this, and its observers are removed.
-        self.view.ivars().clock.replace(None);
-        // Detach the source: no later production for this view.
-        self.attached.view.shutdown();
-        // A frame still queued for the main queue is dropped, not
-        // presented: its surface retention and its target slot are
-        // released with it.
-        self.mailbox.shutdown();
         // No later acquire hands out a slot, and a target submitted while
         // the host tears down is released instead of presented.
         self.targets.shutdown();
-        // The view's pool reference goes with the host, so a view that
-        // outlives its component retains no slots.
-        self.view.ivars().targets.replace(None);
-        // The view's callbacks and gesture recognizers go last: nothing
-        // they own can reach the source after this.
+        // A frame still queued for the main queue is dropped, not
+        // presented: its surface retention and its target slot are
+        // released with it, and a worker waiting on a delivery cannot
+        // deadlock.
+        self.mailbox.shutdown();
+        // The view's clock, callbacks and gesture recognizers go next:
+        // nothing they own can reach the source after this.
         self.view.detach();
+        // Detach the source last, so a worker waiting for a mailbox
+        // delivery or target slot is released before shutdown.
+        self.attached.view.shutdown();
     }
 }
 

@@ -17,6 +17,8 @@
 
 pub mod capture;
 pub mod cpu;
-pub mod iosurface;
+mod iosurface;
 pub mod mailbox;
 pub mod targets;
+
+pub use iosurface::RetainedSurface;

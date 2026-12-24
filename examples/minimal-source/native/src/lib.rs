@@ -87,7 +87,7 @@ impl Renderer for Gradient {
 }
 
 /// One frame of the gradient in the platform's presentation form: a
-/// framework upload into an IOSurface or shared texture on macOS and
+/// framework upload into an IOSurface or shared texture on macOS, iOS and
 /// Windows, a validated readback frame on Linux and the web. `None` after a
 /// failed upload, which the source reports and skips.
 fn frame(view: &GradientView, size: PhysicalSize) -> Option<Frame> {
@@ -193,7 +193,7 @@ impl SourceView for GradientView {
 /// Writes the gradient directly into a host slot's mapped rows.
 ///
 /// The rows start at `padded_bytes_per_row`; the host's granted `format`
-/// decides the channel order (`Bgra8` on macOS Core Animation). Returns
+/// decides the channel order (`Bgra8` on macOS and iOS Core Animation). Returns
 /// `false` for an HDR grant or a mapping too small for the extent, so the
 /// caller can fall back without panicking.
 fn write_gradient(
@@ -265,7 +265,7 @@ fn native(registry: &mut Registry) {
     __nsh_render_components_web(registry);
 }
 
-// One registration body for macOS, Windows, Linux and the web.
+// One registration body for macOS, iOS, Windows, Linux and the web.
 nsh_render::components!(
     fn register(components: &nsh_render::Components) {
         nsh_render::register_renderer(components, "app.viewport", Gradient::default());

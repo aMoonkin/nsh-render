@@ -35,7 +35,7 @@
 
 ## 接入方式一：自带渲染器（`Renderer`）
 
-`Renderer` 负责为指定视图产出 `Frame`：Apple 平台为 `IOSurface`（`Frame::Surface`），Windows 平台为共享 D3D12 纹理（`Frame::Shared`）；Linux 的 GTK presenter 优先接受 Vulkan 导出的 DMA-BUF（`Frame::DmaBuf`），不可导出时回退 CPU 像素缓冲（`Frame::Readback`）；web 平台使用 CPU 像素缓冲（web 配置 `web.host` 时通过宿主 `<canvas>` 的 `TargetHandle::WebCanvas` 零拷贝呈现）。CPU 渲染器可通过框架提供的单次上传接口（macOS 使用 `nsh_render::cpu::surface`，Windows 使用 `cpu::shared`，Linux 使用 `cpu::frame`）接入，与 GPU 引擎共享同一条呈现通路。
+`Renderer` 负责为指定视图产出 `Frame`：Apple 平台为 `IOSurface`（`Frame::Surface`），Windows 平台为共享 D3D12 纹理（`Frame::Shared`）；Linux 的 GTK presenter 优先接受 Vulkan 导出的 DMA-BUF（`Frame::DmaBuf`），不可导出时回退 CPU 像素缓冲（`Frame::Readback`）；web 平台使用 CPU 像素缓冲（web 配置 `web.host` 时通过宿主 `<canvas>` 的 `TargetHandle::WebCanvas` 零拷贝呈现）。CPU 渲染器可通过框架提供的单次上传接口（macOS 与 iOS 使用 `nsh_render::cpu::surface`，Windows 使用 `cpu::shared`，Linux 使用 `cpu::frame`）接入，与 GPU 引擎共享同一条呈现通路。
 
 宿主也可以反向持有渲染目标（Stage 2）：当 presenter 提供目标池时，`ViewBinding::targets` 会向渲染源交付一个 `AcquiredTarget`，源可直接渲染至 `IOSurface`、共享 D3D12 纹理、Linux DMA-BUF 平面、映射后的 CPU 像素或 web `TargetHandle::WebCanvas` 表面，并以 `TargetCompletion` 提交，而不再交付 `Frame`。Windows 目标池会按渲染源首选的呈现模式选择后备：GPU 源使用共享 D3D12 纹理，CPU 源使用预分配的 RGBA8 槽位（宿主以一次 `UpdateSubresource` 采纳）。Linux 的 `LinuxTargetPool` 为 CPU 源提供 RGBA8 `CpuPixels` 槽位，为支持 DMA-BUF 的 GPU 源提供 `TargetHandle::DmaBuf` 槽位：通过动态加载的 `libgbm.so.1` 在 DRM render node 上分配（使用显示通告的 modifier，线性回退），或在无 render node 时以线性 `/dev/udmabuf` 作为无头回退；提交接受 `TargetSync::Ready` 或 `TargetSync::SyncFd`。web 端通过 `nsh.json` 的 `web.host` 注册 `nsh-render.surface` 组件（NSH 0.9 `player.registerComponent`）：`WebTargetPool` 让 GPU 源经宿主 `<canvas>` 在共享 `GPUDevice` 上呈现（`PresentMode::WebGpuCanvas`、4× MSAA resolve、`readbackBytes` 为 0），CPU 源则以一次 `putImageData` 呈现（`PresentMode::Upload`）；未配置 `web.host` 时自动回退到 Stage 1 的 `<Image>` + PNG `Blob` URL 通路。`examples/minimal-source` 与 `examples/vello-source` 使用 CPU 槽位，`examples/vulkan-source` 则把宿主目标导入自有 Vulkan 设备（macOS 为 `IOSurface`，Windows 为共享 D3D12 纹理加时间线信号量，Linux 为 DMA-BUF 平面）；当宿主未提供目标池时，三者都会自动回退到 `Frame` 通路。`examples/dcc-demo` 在 macOS、Windows 与 web 上复用同一个统一的 `<Viewport>`。
 
@@ -152,7 +152,7 @@ impl Scene for MyScene {
 }
 ```
 
-实现 `Scene` 后，在 crate 根部通过 `components!` 宏在 macOS、Windows 与 web 三端统一注册：
+实现 `Scene` 后，在 crate 根部通过 `components!` 宏在 macOS、Windows、Linux、iOS 与 web 上统一注册：
 
 ```rust
 nsh_render::components!(fn register(components: &nsh_render::Components) {
@@ -163,7 +163,7 @@ nsh_render::components!(fn register(components: &nsh_render::Components) {
 });
 ```
 
-该宏会自动展开为供原生宿主调用的三个平台入口（`#[native_components(...)]`），以及供 crate 的 `#[native_module]` 调用的 web 入口。应用层无需显式引用任何 `nsh-platform-*` crate，也无需额外导入（`nsh-core` 已作为 `#[native_module]` 的依赖引入）。在 web 端，`register_scene` 会将场景封装进延迟初始化的 WebGPU 运行时，一份不带 `#[cfg]` 的注册代码即可在全平台编译。
+该宏会自动展开为供原生宿主调用的四个平台入口（`#[native_components(...)]`，分别对应 Linux、macOS、iOS 与 Windows），以及供 crate 的 `#[native_module]` 调用的 web 入口。应用层无需显式引用任何 `nsh-platform-*` crate，也无需额外导入（`nsh-core` 已作为 `#[native_module]` 的依赖引入）。在 web 端，`register_scene` 会将场景封装进延迟初始化的 WebGPU 运行时，一份不带 `#[cfg]` 的注册代码即可在全平台编译。
 
 ### 前端 TSX 挂载
 
@@ -224,13 +224,13 @@ const Viewport = renderComponent("app.viewport", {
 - **web**：配置 `nsh.json` 的 `web.host` 后，页面通过 `nsh-render.surface`（NSH 0.9 `player.registerComponent`）创建宿主 `<canvas>`，并由浏览器 `IntersectionObserver` 驱动可见性。场景词汇随后通过 WebGPU 直接渲染至该 canvas（共享设备、4× MSAA resolve 至交换链、`PresentMode::WebGpuCanvas`、`readbackBytes` 为 0），并支持 `register_scene` 延迟初始化、`device.lost` 自动恢复与真实 WebGPU 拾取/辅助缓冲查询。CPU 源写入宿主复用的 RGBA8 缓冲，由目标池以一次 `putImageData` 呈现（`upload`）。未配置 `web.host` 时保留 Stage 1 的 `<Image>` + PNG `Blob` URL 通路。内置场景与裸 `Renderer` 均接入由 `requestAnimationFrame` 驱动的核心 presenter，`renderComponent` 通过 `RenderHost` 挂载各个视图。
 - **测试后端**：`nsh-render-cpu` 软件光栅化器在无头环境下确定性地完成绘制与拾取回归测试。
 
-输入系统覆盖指针（Hover、Enter/Leave、多键和弦、Capture、压感笔压力/倾角与多点触控）、修饰键、便携键位映射、滚轮、缩放/旋转手势、焦点、文本/IME（macOS 通过 `NSTextInputClient`，Windows 与 web 通过命令协议）以及相机 generation 标记；Linux GTK 宿主通过 GTK 事件控制器与 `IMMulticontext` 转发指针、滚轮、按键、焦点与文本/IME 输入，压感笔携带压力/倾角、触控为每个触点分配独立 pointer id。运行时拾取（点选、Hover、框选、按需深度/法线/UV）、`frameStats`（含 GPU timestamp 耗时与 p95 分位）、带显存预算的版本化共享资源缓存、设备丢失恢复以及零拷贝安全的 PNG 帧捕获已在 macOS、Windows、Linux 与 web 支持。
+输入系统覆盖指针（Hover、Enter/Leave、多键和弦、Capture、压感笔压力/倾角与多点触控）、修饰键、便携键位映射、滚轮、缩放/旋转手势、焦点、文本/IME（macOS 通过 `NSTextInputClient`，Windows 与 web 通过命令协议）以及相机 generation 标记；Linux GTK 宿主通过 GTK 事件控制器与 `IMMulticontext` 转发指针、滚轮、按键、焦点与文本/IME 输入，压感笔携带压力/倾角、触控为每个触点分配独立 pointer id。iOS 的 UIKit 宿主将直接触控与 Apple Pencil 压力/倾角（归一化到 `[-1, 1]`）映射为指针输入，并发送捏合、指针悬停、间接滚轮手势以及硬件 `UIKey` 按键事件。运行时拾取（点选、Hover、框选、按需深度/法线/UV）、`frameStats`（含 GPU timestamp 耗时与 p95 分位）、带显存预算的版本化共享资源缓存、设备丢失恢复以及零拷贝安全的 PNG 帧捕获已在 macOS、iOS、Windows、Linux 与 web 支持。
 
 ## 当前限制
 
 - **Linux**：`Frame::DmaBuf` 契约、GTK `GdkDmabufTexture` 导入路径、wgpu 后端 Vulkan DMA-BUF 生产者（显示通告 modifier，线性回退）与显式 sync-fd 交接均已落地。`crates/nsh-render-linux` 通过 GTK 4 呈现 `Frame::Readback`（GPU 源报告 `readback`，CPU 源经 `nsh_render::cpu::frame` 报告 `upload`），在 GSK/显示能力允许时导入 `Frame::DmaBuf`（报告 `dmaBuf`、`readbackBytes` 为 0），并通过 `DMA_BUF_IOCTL_IMPORT_SYNC_FILE`（轮询回退）导入 sync-fd；Stage 2 `LinuxTargetPool` 为 CPU 源提供宿主托管的 `CpuPixels` 槽位，并为 GPU 源通过动态加载的 `libgbm.so.1` 或 `/dev/udmabuf` 提供 `TargetHandle::DmaBuf` 槽位。wgpu 后端与 `examples/vulkan-source` 在设备支持时导出 DMA-BUF 目标，前者在不支持时回退 CPU 回读；`HostTargets` 与 `examples/vulkan-source` 支持 Linux DMA-BUF 宿主目标导入。无头 Xvfb + lavapipe CI 覆盖这些路径与 Linux 压测/长稳套件；DMA-BUF 导入与显式 sync-fd 在真实 AMD/Intel/NVIDIA Linux GPU/合成器硬件上仍需验证，这是最终仅硬件可完成的检查。
 - **移动端**：iOS presenter 已落地（共享 Apple IOSurface 核心、Stage 2 `AppleTargetPool`、UIKit 视图、带后台暂停的 `CADisplayLink` 时钟、触控/Pencil/手势/键盘输入），并在 iOS 模拟器与设备目标上完成交叉编译检查；真实模拟器或设备上的示例运行仍需验证。Android（`AHardwareBuffer` / `SurfaceControl`）尚未实现（规划在 Phase 4）。
-- **Apple 平台与 Windows 保持严格零拷贝呈现**：macOS 与 iOS 仅接受 `Frame::Surface`（`IOSurface`），Windows 仅接受 `Frame::Shared`（共享 D3D12 纹理与 `TexturePool`）；`examples/vulkan-source` 展示两者，并在 macOS、iOS 与 Windows 上支持 Stage 2 宿主目标导入。CPU 源在 macOS / Windows 使用 `nsh_render::cpu::surface` / `cpu::shared`，Linux 使用 `cpu::frame`（均报告为 `upload`），或在 Stage 2 宿主目标池下直接写入宿主映射的 `CpuPixels` 槽位（由宿主以一次 `UpdateSubresource` 采纳）。`Frame::Readback` 是 Linux GTK 与 web 的可移植路径，在 Apple/Windows 上仅限 `readback-frames` 测试 feature 使用；不支持导出的目标会直接报错，绝不静默回读。
+- **Apple 平台与 Windows 保持严格零拷贝呈现**：macOS 与 iOS 仅接受 `Frame::Surface`（`IOSurface`），Windows 仅接受 `Frame::Shared`（共享 D3D12 纹理与 `TexturePool`）；`examples/vulkan-source` 展示两者，并在 macOS、Windows 与 Linux 上支持 Stage 2 宿主目标导入。CPU 源在 macOS / iOS 使用 `nsh_render::cpu::surface`，Windows 使用 `cpu::shared`，Linux 使用 `cpu::frame`（均报告为 `upload`），或在 Stage 2 宿主目标池下直接写入宿主映射的 `CpuPixels` 槽位（Windows 上由宿主以一次 `UpdateSubresource` 采纳）。`Frame::Readback` 是 Linux GTK 与 web 的可移植路径，在 Apple/Windows 上仅限 `readback-frames` 测试 feature 使用；不支持导出的目标会直接报错，绝不静默回读。
 - **起步场景词汇边界**：内置 `Scene` 已支持 flat/Lambert 网格、实例化绘制、线段、4× MSAA、HDR、预乘透明及拾取/辅助缓冲查询，但刻意不包含纹理贴图、alpha 混合、自定义多 pass 及自定义着色器。需要完整 GPU 能力时，请使用 `register_wgpu_scene` 搭配 `WgpuScene` 逃生舱。
 - **web 零拷贝已落地**：`nsh.json` 的 `web.host` 通过 NSH 0.9 `player.registerComponent` 注册 `nsh-render.surface` 组件，`WebTargetPool` 让 GPU 源经 `TargetHandle::WebCanvas` 在共享 `GPUDevice` 上零拷贝呈现（`readbackBytes` 为 0、4× MSAA），CPU 源则以一次 `putImageData` 呈现。未配置 `web.host` 时自动回退到 Stage 1 的 `<Image>` + PNG `Blob` URL 通路；每个 `WebSceneRuntime` 仍持有独立的 WebGPU 设备域。
 - **延后至上游 `vendor/nsh` 演进的能力**（Phase 3，仓库 public 后视反馈推进）：
@@ -274,12 +274,12 @@ CC_wasm32_unknown_unknown=clang \
 ## 验证与测试
 
 ```sh
-scripts/verify.sh          # 运行完整的本地 29 步验证矩阵
+scripts/verify.sh          # 运行完整的本地 27 步验证矩阵
 scripts/verify.sh --quick  # 仅运行格式检查、clippy、单元测试与文档构建
 scripts/check-apps.sh      # 使用 nsh 检查并打包全部四个示例应用
 ```
 
-完整的 `verify.sh` 包含 29 个步骤：代码格式化与 clippy（`-D warnings`）、workspace 单元测试与文档生成（含空目标文档检查）、demo 宿主检查、应用打包检查、facade feature 矩阵编译、Windows、wasm 与 iOS 交叉编译检查（缺少 Xcode SDK 或目标时会自动跳过）、独立 web host 检查，以及 crate 依赖方向 / 零词汇泄漏 / 可移除渲染器 / 应用禁带 `readback-frames` 守卫。`cargo test --workspace` 覆盖多视口、resize 风暴、device-loss 风暴、Rust↔TS 协议一致性与吞吐回归套件，各步骤详细日志输出在 `target/verify/` 目录下。
+完整的 `verify.sh` 包含 27 个步骤：代码格式化与 clippy（`-D warnings`）、workspace 单元测试与文档生成（含空目标文档检查）、demo 宿主检查、应用打包检查、facade feature 矩阵编译、Windows、wasm 与 iOS 交叉编译检查（缺少 Xcode SDK 或目标时会自动跳过）、独立 web host 检查，以及 crate 依赖方向 / 零词汇泄漏 / 可移除渲染器 / 应用禁带 `readback-frames` 守卫。`cargo test --workspace` 覆盖多视口、resize 风暴、device-loss 风暴、Rust↔TS 协议一致性与吞吐回归套件，各步骤详细日志输出在 `target/verify/` 目录下。
 
 `check-apps.sh` 会依次在 `$NSH`、`PATH` 和 `vendor/nsh/target/debug/` 中查找 NSH CLI 并对全部四个示例（`dcc-demo`、`minimal-source`、`vello-source`、`vulkan-source`）执行类型检查与打包；若均未找到则自动跳过（避免触发完整 CLI 重编）。
 
@@ -342,11 +342,11 @@ NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo           # 输出指�
 
 ### 持续集成（CI）
 
-每次提交 pull request 或推送至 `main` 分支时，GitHub Actions 均在 GitHub 官方托管 runner 上自动执行三端验证矩阵：
+每次提交 pull request 或推送至 `main` 分支时，GitHub Actions 均在 GitHub 官方托管 runner 上自动执行各平台验证矩阵：
 
 - **Linux（`ubuntu-latest`）**：安装 GTK 4 与图形开发包，并运行 `xvfb-run -a scripts/verify.sh --quick --portable`（格式化、clippy、含 `nsh-render-linux` 的可移植单元测试、文档、facade feature 矩阵与架构边界守卫），随后在 Xvfb + lavapipe 下以 `--test-threads=1` 运行 `nsh-render-wgpu`、`dcc-demo` 与 `vulkan-source` 套件（包含快速 Linux DMA-BUF 压测回归测试）。
 - **Windows（`windows-latest`）**：运行全量 Windows 原生 crate 测试（含 `nsh-render-windows` 共享纹理与 CPU 目标池、`nsh-render-wgpu --features readback-frames`）及 `--all-targets` 编译检查。
-- **macOS（`macos-15`）**：运行 `scripts/verify.sh --quick --portable`（含全量 macOS clippy、文档与守卫）以及 `cargo test -p nsh-render-macos`（`IOSurface` 目标池与 presenter 单元测试）；涉及真实 Metal 硬件设备的完整 GPU 测试与 `soak` 长稳套件在本地物理机上通过 `scripts/verify.sh` 与 `cargo test -p nsh-render-wgpu --test soak -- --ignored` 执行。
+- **macOS（`macos-15`）**：运行 `scripts/verify.sh --quick --portable`（含全量 macOS clippy、文档与守卫）、iOS 模拟器/设备交叉检查（clippy、测试 clippy、`readback-frames` feature 检查与文档；平台测试在宿主机任务中运行），以及 `cargo test -p nsh-render-apple -p nsh-render-macos`（`IOSurface` 目标池、CPU/捕获核心与 presenter 单元测试）；涉及真实 Metal 硬件设备的完整 GPU 测试与 `soak` 长稳套件在本地物理机上通过 `scripts/verify.sh` 与 `cargo test -p nsh-render-wgpu --test soak -- --ignored` 执行。
 
 ## 仓库结构
 

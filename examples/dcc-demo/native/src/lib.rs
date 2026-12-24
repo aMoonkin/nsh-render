@@ -8,6 +8,7 @@
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
+    target_os = "ios",
     target_os = "windows",
     target_arch = "wasm32",
     test
@@ -16,6 +17,7 @@ mod protocol;
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
+    target_os = "ios",
     target_os = "windows",
     target_arch = "wasm32",
     test
@@ -26,6 +28,7 @@ use nsh_core::prelude::*;
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
+    target_os = "ios",
     target_os = "windows",
     target_arch = "wasm32"
 ))]
@@ -40,7 +43,7 @@ fn native(registry: &mut Registry) {
     __nsh_render_components_web(registry);
 }
 
-// One registration body for macOS, Windows, Linux and the web: the macro
+// One registration body for macOS, Windows, Linux, iOS and the web: the macro
 // stamps the per-platform entries the generated hosts call, so this crate
 // names no `nsh-platform-*` crate. Both viewport elements share this
 // domain's Device/Queue, and the facade wraps the neutral scene in the wgpu

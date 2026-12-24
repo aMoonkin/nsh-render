@@ -108,9 +108,10 @@ verified against the code: **done**, **partial**, **not started** or
     and Windows per-window DPI.
 - **Phase 4 — Long term (v1.0): Mobile hosts, BYOR ecosystem & contract
   freeze.**
-  - Mobile presenters (item 17): iOS first (reusing the Apple IOSurface /
-    Metal / `CALayer` architecture via `nsh-platform-ios`), then Android
-    (`AHardwareBuffer` / `SurfaceControl`).
+  - Mobile presenters (item 17): the iOS presenter **landed** (shared Apple
+    IOSurface core via `nsh-render-apple`, UIKit view, `CADisplayLink` clock
+    with background pause, touch/Pencil/gesture/keyboard input); Android
+    (`AHardwareBuffer` / `SurfaceControl`) remains.
   - BYOR multi-engine integration ecosystem (C/C++ Vulkan/Metal/DX12 via FFI,
     Vello GPU, Bevy/custom engines; item 16).
   - Remove legacy source-owned pool compatibility paths once Stage 2 migration
@@ -137,8 +138,8 @@ verified against the code: **done**, **partial**, **not started** or
 | 13 | Statistics, GPU timestamps, percentiles & diagnostics | P2 | **done** | Phase 1 |
 | 14 | Automated verification (stress, soak, throughput regression) | P2 | **partial** (Linux DMA-BUF stress/soak landed; multi-config perf baselines open) | Phase 1+ |
 | 15 | Built-in scene throughput and driven pacing | P2 | **done** | Phase 1 |
-| 16 | Host-owned render targets (Stage 2) & BYOR ecosystem | P3 | **partial** (macOS + Windows shared/CPU + Linux CPU/DMA-BUF + web Route C landed, CPU/DMA-BUF on headless Linux CI and Windows on real hardware; `vulkan-source` Stage 2 on all hosts; Windows per-view visibility / per-window DPI ([upstream spec](design/upstream-nsh-windows.md)), real Linux GPU/compositor validation, mobile & Stage 1 removal/1.0 freeze remain) | Phase 2 / Phase 3 / Phase 4 |
-| 17 | Mobile presenters (iOS and Android) | P3 | **not started** | Phase 4 |
+| 16 | Host-owned render targets (Stage 2) & BYOR ecosystem | P3 | **partial** (macOS + iOS Apple targets + Windows shared/CPU + Linux CPU/DMA-BUF + web Route C landed, CPU/DMA-BUF on headless Linux CI and Windows on real hardware; `vulkan-source` Stage 2 on the desktop hosts; Windows per-view visibility / per-window DPI ([upstream spec](design/upstream-nsh-windows.md)), real Linux GPU/compositor validation, Android & Stage 1 removal/1.0 freeze remain) | Phase 2 / Phase 3 / Phase 4 |
+| 17 | Mobile presenters (iOS and Android) | P3 | **partial** (iOS presenter landed: shared `nsh-render-apple` core, Stage 2 `IOSurface` targets, `CADisplayLink` clock with background pause, UIKit touch/Pencil/gesture/keyboard input; Android remains) | Phase 4 |
 
 ## Target structure
 
@@ -1046,19 +1047,26 @@ and the web:
   engines), retire the stage 1 source-owned compatibility paths after
   migration, and freeze the `1.0` bridge contract.
 
-### 17. Mobile presenters (iOS and Android) — not started (Phase 4)
+### 17. Mobile presenters (iOS and Android) — partial (Phase 4)
 
 **Goal.** Extend the zero-copy `Renderer` bridge to mobile Native Shell
 hosts once the desktop Stage 2 contract is settled.
 
-**Today.** Upstream `vendor/nsh` already contains `nsh-platform-apple`,
-`nsh-platform-ios` and `nsh-platform-android`, and macOS already proves the
-Apple `IOSurface` + Metal + `CALayer` presentation model. No mobile presenter
-crate exists in `nsh-render` yet.
+**Today.** The **iOS presenter landed** (`crates/nsh-render-ios`): it shares
+the Apple IOSurface core (`crates/nsh-render-apple`: `AppleTargetPool`,
+coalescing mailbox, CPU upload and capture) with macOS, presents host-owned
+`IOSurface`s through `CALayer.contents`, runs a `CADisplayLink` clock that
+pauses and reports the viewport hidden on resign-active/background, maps
+UIKit direct touches, Apple Pencil pressure/tilt, pinch/hover/scroll gestures
+and hardware `UIKey` presses to the portable input model, and is registered
+through the facade's `components!` macro on `target_os = "ios"`. The crate is
+cross-checked with clippy/docs/tests on the `aarch64-apple-ios-sim` target and
+checked for `aarch64-apple-ios`; host tests cover the pure UIKit input mapping
+and `nsh-render-apple`'s IOSurface pool/capture. Upstream `vendor/nsh`
+supplies `nsh-platform-ios` for the component registry. A real simulator or
+device run of the demo remains the hardware-only validation.
 
 **Remaining.**
-- **iOS (`crates/nsh-render-ios`):** Reuse the Apple IOSurface / Metal /
-  `CALayer` path and `CADisplayLink` clock, plus touch/gesture input mapping.
 - **Android (`crates/nsh-render-android`):** Native presenter over
   `AHardwareBuffer` / `SurfaceControl` (with explicit fence handoff),
   Choreographer pacing and touch input mapping.
@@ -1096,9 +1104,9 @@ diagnostics.
    Stage 2 targets; the remaining upstream work is Windows per-view visibility
    and per-window DPI (`nsh-platform-windows`), specified in
    [upstream-nsh-windows.md](design/upstream-nsh-windows.md).
-4. **Phase 4 (Long term — Mobile, BYOR ecosystem & 1.0):** iOS then Android
-   presenters (item 17); reference external-engine BYOR adapters (item 16);
-   Stage 2 cleanup and `1.0` contract freeze.
+4. **Phase 4 (Long term — Mobile, BYOR ecosystem & 1.0):** Android presenter
+   (item 17; the iOS presenter has landed); reference external-engine BYOR
+   adapters (item 16); Stage 2 cleanup and `1.0` contract freeze.
 
 ## Where this leads
 
@@ -1122,4 +1130,5 @@ hardware-only check. The path forward is that hardware validation, the
 remaining Windows upstream visibility/DPI gaps
 ([specification](design/upstream-nsh-windows.md)), and the **long-term**
 double-down on `nsh-render`'s real moat — a host-owned, zero-copy BYOR
-presentation bridge spanning macOS, Windows, Linux, web and mobile.
+presentation bridge spanning macOS, Windows, Linux, iOS and web, with Android
+as the remaining mobile host.

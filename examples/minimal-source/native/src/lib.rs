@@ -3,7 +3,7 @@
 //! features, so the graph holds the bridge contract alone; registration
 //! is one `components!` body.
 //!
-//! The same crate compiles for macOS, Windows, Linux and the web. On the
+//! The same crate compiles for macOS, Windows, Linux, iOS and the web. On the
 //! native platforms the registration body reaches the platform's component
 //! registry; on the web it fills `nsh_render::Components`, and the crate's
 //! `#[native_module]` exports the host class TSX mounts.
@@ -14,6 +14,7 @@
 #![cfg(any(
     target_os = "linux",
     target_os = "macos",
+    target_os = "ios",
     target_os = "windows",
     target_arch = "wasm32"
 ))]

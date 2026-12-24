@@ -4,7 +4,7 @@
 //! flow for a source attached with
 //! [`ViewBinding::targets`](nsh_render_core::ViewBinding::targets): the host
 //! makes the IOSurfaces, hands one out on
-//! [`Targets::acquire`](nsh_render_core::Targets::acquire), and the source
+//! [`Targets::acquire`], and the source
 //! submits it back once its pixels are ready. The pool then routes the
 //! surface through the host's [`FrameOutlet`] exactly like a stage 1 frame,
 //! so the coalescing mailbox, the main-thread presenter, statistics and
@@ -17,10 +17,10 @@
 //!
 //! # Slot lifecycle
 //!
-//! A slot is *borrowed* from the moment [`MacTargetPool::acquire`] hands it
+//! A slot is *borrowed* from the moment [`AppleTargetPool::acquire`] hands it
 //! out until the delivery that carries it is dropped: a submitted target is
 //! still borrowed while it waits in the mailbox, and an unsubmitted one is
-//! released the moment its [`AcquiredTarget`](nsh_render_core::AcquiredTarget)
+//! released the moment its [`AcquiredTarget`]
 //! drops. Independently, the slot the layer actually took is *on screen*
 //! until a later frame confirms presentation — a delivery the mailbox
 //! superseded never reaches the presenter, so it never changes that slot.
@@ -188,17 +188,17 @@ struct PoolState {
     current: Option<Arc<GenerationPool>>,
 }
 
-/// The macOS host-owned target pool.
+/// The Apple host-owned target pool.
 ///
 /// One pool backs one attached view. It is cheap to clone (the clone shares
 /// the same slots) so the host can keep one reference and put another in the
 /// view binding and the view's resize path.
 #[derive(Clone)]
-pub(crate) struct MacTargetPool {
+pub struct AppleTargetPool {
     inner: Arc<Inner>,
 }
 
-impl MacTargetPool {
+impl AppleTargetPool {
     /// Builds the pool a source's hint asks for, granting the host's
     /// presentation format.
     ///
@@ -207,7 +207,7 @@ impl MacTargetPool {
     /// SDR (even when the source hinted `Rgba8`) and `'RGhA'` half-float for
     /// an HDR hint. A zero-sized view starts with no slots and hands out none
     /// until the first non-empty [`Self::resize`].
-    pub(crate) fn new(
+    pub fn new(
         hint: TargetHint,
         capabilities: SourceCapabilities,
         size: PhysicalSize,
@@ -236,7 +236,7 @@ impl MacTargetPool {
             match GenerationPool::new(1, size, layout, slot_count) {
                 Some(pool) => Some(Arc::new(pool)),
                 None => {
-                    log::warn!("the macOS target pool could not allocate its IOSurfaces");
+                    log::warn!("the Apple target pool could not allocate its IOSurfaces");
                     None
                 }
             }
@@ -268,7 +268,7 @@ impl MacTargetPool {
     /// generation and bumps the generation number; a non-empty one builds a
     /// fresh generation at the new size. The old generation's surfaces stay
     /// alive through the leases, deliveries and layer that still hold them.
-    pub(crate) fn resize(&self, size: PhysicalSize) {
+    pub fn resize(&self, size: PhysicalSize) {
         if !self.inner.alive.load(Ordering::Acquire) {
             return;
         }
@@ -289,7 +289,7 @@ impl MacTargetPool {
             match GenerationPool::new(generation, size, self.inner.layout, self.inner.slot_count) {
                 Some(pool) => Some(Arc::new(pool)),
                 None => {
-                    log::warn!("the macOS target pool could not rebuild its IOSurfaces");
+                    log::warn!("the Apple target pool could not rebuild its IOSurfaces");
                     None
                 }
             }
@@ -298,7 +298,7 @@ impl MacTargetPool {
 
     /// Tears the pool down: no later acquire hands out a slot and a
     /// submitted target is released instead of presented.
-    pub(crate) fn shutdown(&self) {
+    pub fn shutdown(&self) {
         self.inner.alive.store(false, Ordering::Release);
         let mut state = self
             .inner
@@ -311,7 +311,7 @@ impl MacTargetPool {
     }
 }
 
-impl Targets for MacTargetPool {
+impl Targets for AppleTargetPool {
     fn description(&self) -> TargetDescription {
         let state = self
             .inner
@@ -409,7 +409,7 @@ impl TargetLease for SlotLease {
         if !matches!(completion.sync, TargetSync::Ready) {
             this.return_to_pool();
             return Err(RenderError::invalid(
-                "the macOS presenter composites only a synchronously ready target",
+                "the Apple presenter composites only a synchronously ready target",
             ));
         }
         // The presenter reads the pixels, so a CPU mapping must be released

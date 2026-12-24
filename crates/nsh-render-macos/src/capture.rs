@@ -13,18 +13,10 @@ use nsh_platform_macos::{
     objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRepPropertyKey, NSView},
     objc2_foundation::NSDictionary,
 };
-use nsh_render_core::{FrameFormat, RenderError, SharedSurface};
-use objc2_io_surface::{IOSurfaceLockOptions, IOSurfaceRef};
 
-use crate::iosurface::frame_format_for_pixel_format;
+pub(crate) use nsh_render_apple::capture::{CapturedPng, capture_frame};
+
 use crate::view::NativeRenderView;
-
-/// One captured frame: its extent and PNG bytes.
-pub(crate) struct CapturedPng {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) png: Vec<u8>,
-}
 
 /// The `NSH_RENDER_CAPTURE` dump: the window's content, written to `path`.
 pub(crate) fn capture_window(view: &NativeRenderView, path: &std::path::Path) {
@@ -45,24 +37,6 @@ pub(crate) fn capture_window(view: &NativeRenderView, path: &std::path::Path) {
     }
 }
 
-/// Encodes one presented frame: the IOSurface's pixels when it carries one,
-/// else the view's own AppKit tree.
-pub(crate) fn capture_frame(frame: &nsh_render_core::Frame) -> Result<CapturedPng, RenderError> {
-    match frame {
-        nsh_render_core::Frame::Surface(surface) => png_from_surface(surface),
-        #[cfg(any(target_arch = "wasm32", feature = "readback-frames"))]
-        nsh_render_core::Frame::Readback(readback) => {
-            let width = readback.size.width;
-            let height = readback.size.height;
-            let png = encode_png(width, height, &readback.pixels)?;
-            Ok(CapturedPng { width, height, png })
-        }
-        _ => Err(RenderError::unavailable(
-            "capture: this frame has no pixels to capture",
-        )),
-    }
-}
-
 /// Encodes an AppKit view's displayed contents as PNG.
 pub(crate) fn capture_nsview(target: &NSView) -> Option<CapturedPng> {
     let bounds = target.bounds();
@@ -77,93 +51,4 @@ pub(crate) fn capture_nsview(target: &NSView) -> Option<CapturedPng> {
         height: rep.pixelsHigh() as u32,
         png: data.to_vec(),
     })
-}
-
-/// Encodes the IOSurface behind one zero-copy frame as PNG.
-///
-/// The surface is locked read-only for the copy and unlocked before the
-/// present call returns; the caller keeps it alive for the whole call.
-fn png_from_surface(surface: &SharedSurface) -> Result<CapturedPng, RenderError> {
-    let format = surface_format(surface);
-    if format == FrameFormat::Rgba16Float {
-        return Err(RenderError::unavailable(
-            "capture of an HDR (rgba16f) surface is not implemented",
-        ));
-    }
-    // SAFETY: the producer keeps the IOSurface alive for the present call
-    // this capture runs inside; the reference is only read here.
-    let surface = unsafe { &*surface.as_ptr().as_ptr().cast::<IOSurfaceRef>() };
-    let width = surface.width();
-    let height = surface.height();
-    let stride = surface.bytes_per_row();
-    let bytes_per_element = surface.bytes_per_element();
-    if width == 0 || height == 0 || bytes_per_element != 4 {
-        return Err(RenderError::invalid(format!(
-            "capture: unsupported IOSurface layout ({width}x{height}, \
-             {bytes_per_element} bytes per element)"
-        )));
-    }
-    // SAFETY: the seed may be null and the surface is alive for this call.
-    let locked = unsafe { surface.lock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut()) };
-    if locked != 0 {
-        return Err(RenderError::invalid(format!(
-            "capture: cannot lock the IOSurface ({locked})"
-        )));
-    }
-    let row_bytes = width * 4;
-    let mut rgba = Vec::with_capacity(row_bytes * height);
-    // SAFETY: the read-only lock guarantees `base_address` covers
-    // `bytes_per_row × height` bytes until the matching unlock.
-    unsafe {
-        let base = surface.base_address().as_ptr().cast::<u8>();
-        for row in 0..height {
-            let source = std::slice::from_raw_parts(base.add(row * stride), row_bytes);
-            if format == FrameFormat::Bgra8 {
-                for pixel in source.as_chunks::<4>().0 {
-                    rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
-                }
-            } else {
-                rgba.extend_from_slice(source);
-            }
-        }
-        let _ = surface.unlock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut());
-    }
-    let png = encode_png(width as u32, height as u32, &rgba)?;
-    Ok(CapturedPng {
-        width: width as u32,
-        height: height as u32,
-        png,
-    })
-}
-
-/// The texel format the surface actually carries, from its pixel format;
-/// the frame's declared format is the fallback.
-fn surface_format(surface: &SharedSurface) -> FrameFormat {
-    // SAFETY: the surface is alive for the present call.
-    let surface = unsafe { &*surface.as_ptr().as_ptr().cast::<IOSurfaceRef>() };
-    frame_format_for_pixel_format(surface.pixel_format())
-}
-
-/// Encodes tightly packed RGBA8 pixels as PNG.
-pub(crate) fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, RenderError> {
-    let expected = (width as usize) * (height as usize) * 4;
-    if rgba.len() != expected {
-        return Err(RenderError::invalid(format!(
-            "capture: expected {expected} RGBA8 bytes for {width}x{height}, got {}",
-            rgba.len()
-        )));
-    }
-    let mut encoded = Vec::new();
-    let mut encoder = png::Encoder::new(&mut encoded, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_compression(png::Compression::Fast);
-    let write = (|| -> Result<(), png::EncodingError> {
-        let mut writer = encoder.write_header()?;
-        writer.write_image_data(rgba)
-    })();
-    write.map_err(|error| {
-        RenderError::invalid(format!("cannot encode the capture as PNG: {error}"))
-    })?;
-    Ok(encoded)
 }

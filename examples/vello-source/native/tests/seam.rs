@@ -1,7 +1,12 @@
 //! The vello source through the host's presenter path: a real renderer, a
 //! real frame, accepted by the same gated sink the platform hosts build.
 
-#![cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#![cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux"
+))]
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

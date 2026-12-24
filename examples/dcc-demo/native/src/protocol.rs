@@ -3,10 +3,11 @@
 //! web host's pointer method takes. Renaming a protocol name is one edit.
 
 /// The component `App.tsx` declares with `nativeComponent` on desktop and
-/// the source name the web registry carries on wasm.
+/// iOS, and the source name the web registry carries on wasm.
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
+    target_os = "ios",
     target_os = "windows",
     target_arch = "wasm32"
 ))]

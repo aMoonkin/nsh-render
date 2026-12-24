@@ -6,8 +6,8 @@
 
 这一分工直接带来三个可验证的核心特性：
 
-- **零拷贝上屏**：完成的帧在 Apple 平台通过 `IOSurface`、在 Windows 平台通过共享 D3D12 纹理直接交由 presenter 合成，像素全程不经过 CPU。`frameStats` 会如实反映每一帧的实际通路（`presentMode`），在两条硬件快路上 `readbackBytes` 恒为 `0`。对于 CPU 渲染器，框架也不会掩盖开销——它会将像素单次写入同类表面，并将该帧如实标记为 `upload`。
-- **跨平台统一接口**：同一份 `Renderer` 实现、同一个 `components!` 宏声明以及同一段 TSX 代码，即可在 macOS、Windows 和 web 上挂载视口。所有平台相关实现均封装在宿主 crate 中，应用层无需显式引入任何 `nsh-platform-*` 依赖，也无需为这三个目标编写 `#[cfg]` 条件编译。
+- **零拷贝上屏**：完成的帧在 Apple 平台（macOS 与 iOS）通过 `IOSurface`、在 Windows 平台通过共享 D3D12 纹理直接交由 presenter 合成，像素全程不经过 CPU。`frameStats` 会如实反映每一帧的实际通路（`presentMode`），在两条硬件快路上 `readbackBytes` 恒为 `0`。对于 CPU 渲染器，框架也不会掩盖开销——它会将像素单次写入同类表面，并将该帧如实标记为 `upload`。
+- **跨平台统一接口**：同一份 `Renderer` 实现、同一个 `components!` 宏声明以及同一段 TSX 代码，即可在 macOS、Windows、Linux、iOS 和 web 上挂载视口。所有平台相关实现均封装在宿主 crate 中，应用层无需显式引入任何 `nsh-platform-*` 依赖，也无需为各目标编写 `#[cfg]` 条件编译。
 - **开箱即用**：运行 `nsh run examples/dcc-demo` 即可启动完整可用的 3D 视口，相机、灯光、网格、拾取与帧循环均由场景词汇开箱提供，无需手动创建图形设备、交换链或呈现管线。`examples/minimal-source` 则展示了一个完整的跨平台最小应用（仅包含一个 Rust 文件和一个 TSX 文件）。
 
 ![多后端实时渲染效果展示：外部 Vulkan 引擎（0 拷贝 IOSurface）、vello_cpu 2D 矢量源（单次上传）、内置 4x MSAA 实例化 3D 场景，以及按需生成的 R32Uint Object ID 与 Rgba8Unorm 表面法线 GPU 拾取缓冲。](docs/images/showcase.png)
@@ -218,6 +218,7 @@ const Viewport = renderComponent("app.viewport", {
 ## 平台支持详情
 
 - **macOS**：wgpu 后端使用 Metal 渲染至复用的 `IOSurface`（支持 SDR BGRA8 或 HDR `Rgba16Float`、4× MSAA resolve 与预乘透明），经非阻塞合并邮箱交由图层 `contents` 显示。每个视图拥有独立的 `CADisplayLink`，支持可见性调度、空闲自动暂停（pause-when-clean）与帧率上限控制。无法导出为 `IOSurface` 的渲染目标会直接报错；CPU 源像素由框架单次上传（`upload`）。
+- **iOS**：presenter（`crates/nsh-render-ios`）与 macOS 共享 Apple IOSurface 核心（`crates/nsh-render-apple`：Stage 2 `AppleTargetPool`、合并邮箱、CPU 上传与捕获），通过 UIKit `UIView` 的 `CALayer.contents` 呈现 `IOSurface`。`CADisplayLink` 时钟按屏幕 ProMotion 刷新率调度、空闲时暂停，并在 resign-active/后台通知到来时立即暂停并向源报告视口隐藏。直接触控、Apple Pencil 压力/倾角、捏合与指针悬停手势、间接滚轮以及硬件 `UIKey` 按键均映射到便携输入模型；crate 已在 iOS 模拟器与设备目标上交叉检查，纯输入映射逻辑可在宿主机运行单元测试。无法分配 `IOSurface` 的目标会直接报错；CPU 源经 `cpu::surface` 单次上传。
 - **Windows**：wgpu 后端使用 D3D12 渲染至共享纹理（支持 SDR 或 HDR `R16G16B16A16_FLOAT` scRGB、4× MSAA resolve 与预乘透明），经 DirectComposition visual 合成并支持合成模式设备丢失有界恢复。渲染 worker 由 paint gate 时钟驱动。无法导出为共享纹理的 GPU 目标会直接报错；Stage 1 的 CPU 源像素由框架单次上传（`upload`），而 Stage 2 的 CPU 源直接写入宿主映射的 `CpuPixels` 槽位，由宿主以一次 `UpdateSubresource` 采纳（仍报告为 `upload`）。
 - **Linux**：presenter（`crates/nsh-render-linux`）通过上游 `nsh-platform-linux` 使用 GTK 4。`Frame::DmaBuf` 帧在 GTK GSK renderer 与显示 `GdkDmabufFormats` 支持对应格式/modifier 时导入为 `GdkDmabufTexture`（报告 `PresentMode::DmaBuf`、`readbackBytes` 为 0，捕获按需下载纹理）；帧携带的 sync-fd 通过 `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` 附加到每个平面（不可用时回退为带超时的 fd 轮询）。可移植的 RGBA8 `Frame::Readback` 帧包装为 `GdkMemoryTexture` 由视图 widget 绘制；wgpu 后端在 Linux 优先通过 Vulkan external memory 导出 DMA-BUF 目标（报告 `PresentMode::DmaBuf`、`readbackBytes` 为 0；设备支持 `VK_EXT_image_drm_format_modifier` 且显示通告 modifier 时使用分块 modifier，否则线性；设备支持外部信号量时导出显式 `SYNC_FD`），设备不支持 `VK_EXT_external_memory_dma_buf`/`VK_KHR_external_memory_fd` 时回退到 CPU 回读目标池并如实报告 `PresentMode::Readback`（CPU 源经 `nsh_render::cpu::frame` 报告 `Upload`）。格式或导入被拒绝时先协商 RGBA8/BGRA8 回退格式，再回退 CPU 回读。Stage 2 `LinuxTargetPool` 为 CPU 源提供宿主托管的 `CpuPixels` 槽位，为支持 DMA-BUF 的 GPU 源提供 `TargetHandle::DmaBuf` 槽位（通过动态加载的 `libgbm.so.1` 在 DRM render node 上分配并支持显示通告的 modifier，或无头线性 `/dev/udmabuf` 回退；接受 `TargetSync::Ready`/`TargetSync::SyncFd`）；`HostTargets` 与 `examples/vulkan-source` 将 Linux DMA-BUF 宿主目标导入自有 Vulkan 设备。GTK 帧时钟 tick 回调驱动 driven 源；可见但空闲的源会暂停该回调，并在源的 wake listener 触发时恢复。GTK 事件控制器转发指针、滚轮、按键、焦点与文本/IME 输入（`IMMulticontext` 的 commit/preedit/cancel），并支持压感笔压力/倾角与侧键以及多点触控（每个活动触点分配独立 pointer id），示例、捕获与能力矩阵沿用共享宿主规则。`examples/vulkan-source` 现已支持 Linux，既交付 `Frame::DmaBuf` 也支持 Stage 2 DMA-BUF 宿主目标导入。无头 Xvfb + lavapipe CI 覆盖 Linux 生产者、目标池、Stage 2 导入与压测/长稳套件；在真实 AMD/Intel/NVIDIA GPU 的 Wayland/X11 合成器上验证 DMA-BUF 导入与显式 sync-fd 仍是最终仅硬件可完成的检查。
 - **web**：配置 `nsh.json` 的 `web.host` 后，页面通过 `nsh-render.surface`（NSH 0.9 `player.registerComponent`）创建宿主 `<canvas>`，并由浏览器 `IntersectionObserver` 驱动可见性。场景词汇随后通过 WebGPU 直接渲染至该 canvas（共享设备、4× MSAA resolve 至交换链、`PresentMode::WebGpuCanvas`、`readbackBytes` 为 0），并支持 `register_scene` 延迟初始化、`device.lost` 自动恢复与真实 WebGPU 拾取/辅助缓冲查询。CPU 源写入宿主复用的 RGBA8 缓冲，由目标池以一次 `putImageData` 呈现（`upload`）。未配置 `web.host` 时保留 Stage 1 的 `<Image>` + PNG `Blob` URL 通路。内置场景与裸 `Renderer` 均接入由 `requestAnimationFrame` 驱动的核心 presenter，`renderComponent` 通过 `RenderHost` 挂载各个视图。
@@ -228,8 +229,8 @@ const Viewport = renderComponent("app.viewport", {
 ## 当前限制
 
 - **Linux**：`Frame::DmaBuf` 契约、GTK `GdkDmabufTexture` 导入路径、wgpu 后端 Vulkan DMA-BUF 生产者（显示通告 modifier，线性回退）与显式 sync-fd 交接均已落地。`crates/nsh-render-linux` 通过 GTK 4 呈现 `Frame::Readback`（GPU 源报告 `readback`，CPU 源经 `nsh_render::cpu::frame` 报告 `upload`），在 GSK/显示能力允许时导入 `Frame::DmaBuf`（报告 `dmaBuf`、`readbackBytes` 为 0），并通过 `DMA_BUF_IOCTL_IMPORT_SYNC_FILE`（轮询回退）导入 sync-fd；Stage 2 `LinuxTargetPool` 为 CPU 源提供宿主托管的 `CpuPixels` 槽位，并为 GPU 源通过动态加载的 `libgbm.so.1` 或 `/dev/udmabuf` 提供 `TargetHandle::DmaBuf` 槽位。wgpu 后端与 `examples/vulkan-source` 在设备支持时导出 DMA-BUF 目标，前者在不支持时回退 CPU 回读；`HostTargets` 与 `examples/vulkan-source` 支持 Linux DMA-BUF 宿主目标导入。无头 Xvfb + lavapipe CI 覆盖这些路径与 Linux 压测/长稳套件；DMA-BUF 导入与显式 sync-fd 在真实 AMD/Intel/NVIDIA Linux GPU/合成器硬件上仍需验证，这是最终仅硬件可完成的检查。
-- **暂不支持移动端**（规划在 Phase 4：先复用 IOSurface/Metal 落地 iOS，再基于 `AHardwareBuffer` 推进 Android）。
-- **macOS 与 Windows 保持严格零拷贝呈现**：Apple 平台仅接受 `Frame::Surface`（`IOSurface`），Windows 仅接受 `Frame::Shared`（共享 D3D12 纹理与 `TexturePool`）；`examples/vulkan-source` 展示两者，并在 macOS 与 Windows 上支持 Stage 2 宿主目标导入。CPU 源在 macOS / Windows 使用 `nsh_render::cpu::surface` / `cpu::shared`，Linux 使用 `cpu::frame`（均报告为 `upload`），或在 Stage 2 宿主目标池下直接写入宿主映射的 `CpuPixels` 槽位（由宿主以一次 `UpdateSubresource` 采纳）。`Frame::Readback` 是 Linux GTK 与 web 的可移植路径，在 Apple/Windows 上仅限 `readback-frames` 测试 feature 使用；不支持导出的目标会直接报错，绝不静默回读。
+- **移动端**：iOS presenter 已落地（共享 Apple IOSurface 核心、Stage 2 `AppleTargetPool`、UIKit 视图、带后台暂停的 `CADisplayLink` 时钟、触控/Pencil/手势/键盘输入），并在 iOS 模拟器与设备目标上完成交叉编译检查；真实模拟器或设备上的示例运行仍需验证。Android（`AHardwareBuffer` / `SurfaceControl`）尚未实现（规划在 Phase 4）。
+- **Apple 平台与 Windows 保持严格零拷贝呈现**：macOS 与 iOS 仅接受 `Frame::Surface`（`IOSurface`），Windows 仅接受 `Frame::Shared`（共享 D3D12 纹理与 `TexturePool`）；`examples/vulkan-source` 展示两者，并在 macOS、iOS 与 Windows 上支持 Stage 2 宿主目标导入。CPU 源在 macOS / Windows 使用 `nsh_render::cpu::surface` / `cpu::shared`，Linux 使用 `cpu::frame`（均报告为 `upload`），或在 Stage 2 宿主目标池下直接写入宿主映射的 `CpuPixels` 槽位（由宿主以一次 `UpdateSubresource` 采纳）。`Frame::Readback` 是 Linux GTK 与 web 的可移植路径，在 Apple/Windows 上仅限 `readback-frames` 测试 feature 使用；不支持导出的目标会直接报错，绝不静默回读。
 - **起步场景词汇边界**：内置 `Scene` 已支持 flat/Lambert 网格、实例化绘制、线段、4× MSAA、HDR、预乘透明及拾取/辅助缓冲查询，但刻意不包含纹理贴图、alpha 混合、自定义多 pass 及自定义着色器。需要完整 GPU 能力时，请使用 `register_wgpu_scene` 搭配 `WgpuScene` 逃生舱。
 - **web 零拷贝已落地**：`nsh.json` 的 `web.host` 通过 NSH 0.9 `player.registerComponent` 注册 `nsh-render.surface` 组件，`WebTargetPool` 让 GPU 源经 `TargetHandle::WebCanvas` 在共享 `GPUDevice` 上零拷贝呈现（`readbackBytes` 为 0、4× MSAA），CPU 源则以一次 `putImageData` 呈现。未配置 `web.host` 时自动回退到 Stage 1 的 `<Image>` + PNG `Blob` URL 通路；每个 `WebSceneRuntime` 仍持有独立的 WebGPU 设备域。
 - **延后至上游 `vendor/nsh` 演进的能力**（Phase 3，仓库 public 后视反馈推进）：
@@ -273,12 +274,12 @@ CC_wasm32_unknown_unknown=clang \
 ## 验证与测试
 
 ```sh
-scripts/verify.sh          # 运行完整的本地 22 步验证矩阵
+scripts/verify.sh          # 运行完整的本地 29 步验证矩阵
 scripts/verify.sh --quick  # 仅运行格式检查、clippy、单元测试与文档构建
 scripts/check-apps.sh      # 使用 nsh 检查并打包全部四个示例应用
 ```
 
-完整的 `verify.sh` 包含 22 个步骤：代码格式化与 clippy（`-D warnings`）、workspace 单元测试与文档生成（含空目标文档检查）、demo 宿主检查、应用打包检查、facade feature 矩阵编译、Windows 与 wasm 交叉编译检查、独立 web host 检查，以及 crate 依赖方向 / 零词汇泄漏 / 可移除渲染器 / 应用禁带 `readback-frames` 守卫。`cargo test --workspace` 覆盖多视口、resize 风暴、device-loss 风暴、Rust↔TS 协议一致性与吞吐回归套件，各步骤详细日志输出在 `target/verify/` 目录下。
+完整的 `verify.sh` 包含 29 个步骤：代码格式化与 clippy（`-D warnings`）、workspace 单元测试与文档生成（含空目标文档检查）、demo 宿主检查、应用打包检查、facade feature 矩阵编译、Windows、wasm 与 iOS 交叉编译检查（缺少 Xcode SDK 或目标时会自动跳过）、独立 web host 检查，以及 crate 依赖方向 / 零词汇泄漏 / 可移除渲染器 / 应用禁带 `readback-frames` 守卫。`cargo test --workspace` 覆盖多视口、resize 风暴、device-loss 风暴、Rust↔TS 协议一致性与吞吐回归套件，各步骤详细日志输出在 `target/verify/` 目录下。
 
 `check-apps.sh` 会依次在 `$NSH`、`PATH` 和 `vendor/nsh/target/debug/` 中查找 NSH CLI 并对全部四个示例（`dcc-demo`、`minimal-source`、`vello-source`、`vulkan-source`）执行类型检查与打包；若均未找到则自动跳过（避免触发完整 CLI 重编）。
 
@@ -360,11 +361,13 @@ NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo           # 输出指�
 | `crates/nsh-render-cpu` | CPU 软件光栅化后端（颜色、ID、深度/法线/UV 拾取）及其基准图回归测试 |
 | `crates/nsh-render-component` | 平台无关的宿主规则：处理属性同步、捕获、事件转发、多键和弦/多点触控指针适配与便携键位映射（原生与 web 共用） |
 | `crates/nsh-render-linux` | Linux 平台实现：GTK 4 原生组件、`GdkMemoryTexture` 回读与 `GdkDmabufTexture` DMA-BUF presenter（显式 sync-fd 导入）、帧时钟 tick 回调、GTK 输入控制器、捕获、`cpu::frame` 辅助与 Stage 2 `LinuxTargetPool`（`CpuPixels` 及经 `libgbm.so.1`/`/dev/udmabuf` 分配的 DMA-BUF 槽位） |
-| `crates/nsh-render-macos` | macOS 平台实现：原生视图、非阻塞合并邮箱 presenter、空闲暂停 `CADisplayLink` 时钟、原生输入/IME/触控与捕获 |
+| `crates/nsh-render-apple` | Apple 平台共享核心（macOS + iOS）：IOSurface 布局、Stage 2 `AppleTargetPool`、非阻塞合并邮箱、`cpu::surface` 上传与 IOSurface PNG 捕获 |
+| `crates/nsh-render-macos` | macOS 平台实现：原生视图、AppKit 输入/IME/触控、空闲暂停 `CADisplayLink` 时钟与捕获（基于 `nsh-render-apple`） |
+| `crates/nsh-render-ios` | iOS 平台实现：UIKit 视图、触控/Pencil/手势/键盘输入、带后台暂停的 `CADisplayLink` 时钟与图层树捕获（基于 `nsh-render-apple`） |
 | `crates/nsh-render-windows` | Windows 平台实现：DirectComposition 与绘制 presenter、Stage 2 目标池（共享 D3D12 与 CPU 像素）、合成模式设备恢复、D3D11 staging 捕获与时钟线程 |
 | `crates/nsh-render-web` | web 宿主实现：presenter、`Components` 源注册表、`RenderHost` 类与 `WebTargetPool`（零拷贝 WebGPU canvas + CPU `putImageData`）；开启 `renderer` feature 后包含延迟 WebGPU `WebSceneRuntime`、`device.lost` 恢复与 WebGPU 拾取 |
 | `examples/dcc-demo` | 完整交互示例：包含 TSX 工作区与 `native/` 下的 Rust 渲染 crate |
-| `examples/minimal-source` | 最小跨平台桥接示例：单个视口搭配 `Driven` 模式的 CPU 渐变源，支持 macOS、Windows、Linux 与 web |
+| `examples/minimal-source` | 最小跨平台桥接示例：单个视口搭配 `Driven` 模式的 CPU 渐变源，支持 macOS、iOS、Windows、Linux 与 web |
 | `examples/vello-source` | 自带 CPU 矢量渲染器示例（基于 `vello_cpu`） |
 | `examples/vulkan-source` | 自带 Vulkan 引擎示例，零拷贝交付 IOSurface（macOS）、共享 D3D12 纹理（Windows）与 DMA-BUF（Linux，优先使用显示通告的 DRM modifier 并线性回退，设备支持时附带显式 sync-fd）帧，并支持 Stage 2 宿主目标导入 |
 | `ts/render-component.ts` | 跨应用共享的视口协议声明（与 `protocol.rs` 自动校验一致）与 web 挂载辅助模块 |

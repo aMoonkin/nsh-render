@@ -10,7 +10,7 @@ use super::*;
 /// A sink that holds deliveries so a test decides when the mailbox
 /// presents them, supersedes them or tears them down.
 struct Harness {
-    pool: MacTargetPool,
+    pool: AppleTargetPool,
     alive: Arc<AtomicBool>,
     deliveries: Arc<Mutex<Vec<FrameDelivery>>>,
 }
@@ -38,7 +38,7 @@ impl Harness {
             })
         };
         let alive = Arc::new(AtomicBool::new(true));
-        let pool = MacTargetPool::new(
+        let pool = AppleTargetPool::new(
             hint,
             capabilities,
             size,

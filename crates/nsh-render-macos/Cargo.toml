@@ -12,6 +12,7 @@ block2 = "0.6.2"
 dispatch2 = "0.3.1"
 log.workspace = true
 nsh-platform-macos.workspace = true
+nsh-render-apple = { path = "../nsh-render-apple" }
 nsh-render-core.workspace = true
 nsh-render-component.workspace = true
 objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
@@ -26,8 +27,4 @@ serde_json.workspace = true
 
 [features]
 # Test-only: the presenter can report a CPU-readback frame's statistics.
-readback-frames = ["nsh-render-core/readback-frames"]
-
-[target.'cfg(target_vendor = "apple")'.dev-dependencies]
-# The CPU-helper test reads its surface back to check the BGRA8 layout.
-objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-core-foundation", "IOSurfaceRef", "IOSurfaceTypes", "libc"] }
+readback-frames = ["nsh-render-core/readback-frames", "nsh-render-apple/readback-frames"]

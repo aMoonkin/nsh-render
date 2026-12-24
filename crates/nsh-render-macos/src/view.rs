@@ -30,9 +30,9 @@ use nsh_render_core::{
     PointerPhase, RenderInput, RenderUpdate, SourceView, TextPhase, UpdateSink,
 };
 
+use crate::MacTargetPool;
 use crate::clock::ClockControl;
 use crate::input;
-use crate::targets::MacTargetPool;
 
 /// One trackpad contact the view is reporting.
 #[derive(Debug)]

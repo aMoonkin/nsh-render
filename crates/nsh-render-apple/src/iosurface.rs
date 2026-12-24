@@ -1,6 +1,6 @@
 //! Shared IOSurface helpers: allocation, layout and the owned wrapper.
 //!
-//! The macOS host creates IOSurfaces on three paths — the target pool's
+//! The Apple hosts create IOSurfaces on three paths — the target pool's
 //! slots, the framework's CPU upload and PNG capture — so the property
 //! dictionary FFI, the FourCC tags and the wrapper that supplies the
 //! generated `IOSurfaceRef` type's missing `Send`/`Sync` markers live here
@@ -16,26 +16,26 @@ use objc2_io_surface::{
 };
 
 /// The `BGRA` IOSurface pixel format, memory order B, G, R, A.
-pub(crate) const BGRA: i32 = 0x4247_5241;
+pub const BGRA: i32 = 0x4247_5241;
 /// The `RGBA` IOSurface pixel format, memory order R, G, B, A.
-pub(crate) const RGBA: i32 = 0x5247_4241;
+pub const RGBA: i32 = 0x5247_4241;
 /// `kCVPixelFormatType_64RGBAHalf`: half-float RGBA for the HDR path.
-pub(crate) const RGHA: i32 = 0x5247_6841;
+pub const RGHA: i32 = 0x5247_6841;
 
 /// The IOSurface and Core Animation layout of one granted target format.
 #[derive(Clone, Copy)]
-pub(crate) struct SurfaceLayout {
+pub struct SurfaceLayout {
     /// The four-character IOSurface pixel format.
-    pub(crate) fourcc: i32,
+    pub fourcc: i32,
     /// The bytes one texel occupies.
-    pub(crate) bytes_per_element: u32,
+    pub bytes_per_element: u32,
     /// The Core Graphics color space the surface is tagged with.
-    pub(crate) color_space: &'static str,
+    pub color_space: &'static str,
 }
 
 impl SurfaceLayout {
     /// The layout `format` and `color_space` describe.
-    pub(crate) fn new(format: FrameFormat, color_space: ColorSpace) -> Self {
+    pub fn new(format: FrameFormat, color_space: ColorSpace) -> Self {
         // The four-character tag must match the texel order the source
         // writes: the CPU lease maps the surface directly and a mismatch
         // would swap red and blue on screen.
@@ -66,7 +66,7 @@ impl SurfaceLayout {
 /// generated `IOSurfaceRef` type carries no `Send`/`Sync` marker; the
 /// wrapper supplies them so a surface can live in an `Arc` reachable from
 /// a source's thread, the mailbox and the main queue.
-pub(crate) struct OwnedSurface(CFRetained<IOSurfaceRef>);
+pub struct OwnedSurface(CFRetained<IOSurfaceRef>);
 
 // SAFETY: an IOSurface is reference counted and `CFRetain`/`CFRelease` are
 // thread-safe. The pool checks surfaces out through atomics, so no two
@@ -79,7 +79,7 @@ unsafe impl Sync for OwnedSurface {}
 impl OwnedSurface {
     /// Allocates one surface at `size` in `layout`, or `None` if IOSurface
     /// creation fails.
-    pub(crate) fn create(size: PhysicalSize, layout: SurfaceLayout) -> Option<Self> {
+    pub fn create(size: PhysicalSize, layout: SurfaceLayout) -> Option<Self> {
         let width = size.width as usize;
         let height = size.height as usize;
         let bytes = layout.bytes_per_element as usize;
@@ -118,41 +118,41 @@ impl OwnedSurface {
     }
 
     /// The raw `IOSurfaceRef` pointer a source imports.
-    pub(crate) fn ptr(&self) -> NonNull<c_void> {
+    pub fn ptr(&self) -> NonNull<c_void> {
         NonNull::new(self.0.as_ref() as *const IOSurfaceRef as *mut c_void)
             .expect("a retained IOSurface is never null")
     }
 
     /// Whether the window server is still reading the surface.
-    pub(crate) fn is_in_use(&self) -> bool {
+    pub fn is_in_use(&self) -> bool {
         self.0.is_in_use()
     }
 
     /// Takes the CPU mapping lock, returning whether it succeeded.
-    pub(crate) fn lock(&self) -> bool {
+    pub fn lock(&self) -> bool {
         // SAFETY: a null seed pointer is allowed; options 0 take the ordinary
         // read/write lock.
         (unsafe { self.0.lock(IOSurfaceLockOptions(0), std::ptr::null_mut()) }) == 0
     }
 
     /// Releases the CPU mapping lock.
-    pub(crate) fn unlock(&self) {
+    pub fn unlock(&self) {
         // SAFETY: matches the lock taken by `lock`.
         unsafe { self.0.unlock(IOSurfaceLockOptions(0), std::ptr::null_mut()) };
     }
 
     /// The base address of the mapped pixels.
-    pub(crate) fn base_address(&self) -> *mut u8 {
+    pub fn base_address(&self) -> *mut u8 {
         self.0.base_address().as_ptr().cast::<u8>()
     }
 
     /// The stride between row starts, in bytes.
-    pub(crate) fn bytes_per_row(&self) -> u32 {
+    pub fn bytes_per_row(&self) -> u32 {
         self.0.bytes_per_row() as u32
     }
 
     /// The allocation's size, in bytes.
-    pub(crate) fn alloc_size(&self) -> usize {
+    pub fn alloc_size(&self) -> usize {
         self.0.alloc_size()
     }
 }
@@ -161,7 +161,7 @@ impl OwnedSurface {
 ///
 /// `'RGhA'` is the half-float RGBA HDR layout: recognizing it makes the
 /// capture answer "unavailable" instead of reading it as 8-bit BGRA.
-pub(crate) fn frame_format_for_pixel_format(pixel_format: u32) -> FrameFormat {
+pub fn frame_format_for_pixel_format(pixel_format: u32) -> FrameFormat {
     if pixel_format == RGBA as u32 {
         // 'RGBA'
         FrameFormat::Rgba8
@@ -207,5 +207,28 @@ mod tests {
         assert_eq!(hdr.fourcc, RGHA);
         assert_eq!(hdr.bytes_per_element, 8);
         assert_eq!(hdr.color_space, "kCGColorSpaceExtendedLinearSRGB");
+
+        let linear = SurfaceLayout::new(FrameFormat::Rgba8, ColorSpace::Linear);
+        assert_eq!(linear.fourcc, RGBA);
+        assert_eq!(linear.bytes_per_element, 4);
+        assert_eq!(linear.color_space, "kCGColorSpaceExtendedLinearSRGB");
+    }
+
+    #[test]
+    fn an_owned_surface_allocates_locks_and_reports_its_extent() {
+        let size = PhysicalSize::new(8, 4);
+        let layout = SurfaceLayout::new(FrameFormat::Bgra8, ColorSpace::Srgb);
+        let surface = OwnedSurface::create(size, layout).expect("an IOSurface");
+        assert!(surface.bytes_per_row() >= 8 * 4);
+        assert!(surface.alloc_size() >= (surface.bytes_per_row() as usize) * 4);
+        assert!(surface.lock());
+        let base = surface.base_address();
+        assert!(!base.is_null());
+        // SAFETY: the CPU lock is held and the allocation covers the first
+        // row of eight BGRA8 texels.
+        let first_row = unsafe { std::slice::from_raw_parts_mut(base, 8 * 4) };
+        first_row.fill(0xAB);
+        assert_eq!(first_row[0], 0xAB);
+        surface.unlock();
     }
 }

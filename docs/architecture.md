@@ -19,8 +19,8 @@ reference consumer of the bridge contract. It reaches the hosts through
 `RuntimeSource` like any other source, and nothing it can do is closed to an
 external engine.
 
-Two consumers, one contract. The presenters on macOS, Windows, Linux and the web
-are written against the bridge contract alone and do not know the scene
+Two consumers, one contract. The presenters on macOS, iOS, Windows, Linux and
+the web are written against the bridge contract alone and do not know the scene
 vocabulary exists; replacing or removing the built-in renderer does not
 touch them. A renderer with its own loop presents through the outlet's
 credits; a renderer that asks to be driven is ticked by the platform's
@@ -39,12 +39,13 @@ applications
                             ├─> nsh-render-component
                             ├─> nsh-render-linux
                             ├─> nsh-render-macos
+                            ├─> nsh-render-ios  ──> nsh-render-apple (Apple only)
                             ├─> nsh-render-windows
                             └─> nsh-render-web
 
 vendor/nsh  (read-only upstream)
-  └─ nsh-platform-linux / nsh-platform-macos / nsh-platform-windows
-        └─ nsh-render-linux / nsh-render-macos / nsh-render-windows
+  └─ nsh-platform-linux / nsh-platform-macos / nsh-platform-ios / nsh-platform-windows
+        └─ nsh-render-linux / nsh-render-macos / nsh-render-ios / nsh-render-windows
 
 nsh-render-runtime ──> nsh-render-core
 nsh-render-scene   ──> nsh-render-core
@@ -52,8 +53,9 @@ nsh-render-scene-wgpu ──> nsh-render-core, nsh-render-scene
 nsh-render-wgpu  ──> nsh-render-core, nsh-render-runtime,
                      nsh-render-scene, nsh-render-scene-wgpu
 nsh-render-cpu   ──> nsh-render-core, nsh-render-runtime, nsh-render-scene
-nsh-render-component / nsh-render-linux / nsh-render-macos / nsh-render-windows
-                 ──> nsh-render-core (and nsh-platform-linux for Linux)
+nsh-render-component / nsh-render-linux / nsh-render-macos / nsh-render-ios /
+nsh-render-windows ──> nsh-render-core (and their platform crate)
+nsh-render-apple ──> nsh-render-core (and Apple system frameworks only)
 nsh-render-web   ──> nsh-render-core and nsh-render-component (the
                      presenter and the component registry, always);
                      its renderer feature adds nsh-render-runtime,
@@ -76,10 +78,10 @@ nsh-render-web   ──> nsh-render-core and nsh-render-component (the
   `WgpuRuntime<NeutralScene<S>>`; `register_wgpu_scene` is the backend-typed
   escape hatch for a custom `WgpuScene`; `register_renderer` registers a
   bring-your-own-renderer `Renderer` below the scene layer, in the
-  platform's `Components` on Linux, macOS and Windows and in the web table
-  on wasm. `components!` is the registration macro: one body at the
+  platform's `Components` on Linux, macOS, iOS and Windows and in the web
+  table on wasm. `components!` is the registration macro: one body at the
   application crate's root, taking `&nsh_render::Components` (the
-  platform's registry), expanded into the three per-platform
+  platform's registry), expanded into the four per-platform
   `#[native_components]` entries the generated native hosts call and one
   `__nsh_render_components_web` entry the crate's `#[native_module]`
   calls with its `Registry`, so the crate names no `nsh-platform-*`
@@ -153,16 +155,25 @@ nsh-render-web   ──> nsh-render-core and nsh-render-component (the
   contract, has no vendor, backend or platform dependency, so its logic is
   testable on any machine, and it compiles on WebAssembly — only the
   capture environment variables are native-only.
-- **`nsh-render-linux` / `nsh-render-macos` / `nsh-render-windows`** own the
-  NSH component, the native view/window, the display side of the presenter,
-  the platform clock and input mapping. All are generic over `S: Renderer`
-  and register any renderer; they depend on the contract and (through their
-  platform crate) the host toolkit, never on a backend or scene vocabulary.
-  The Linux presenter is the portable GTK 4 path: a leaf `RenderWidget`
-  snapshots a `GdkMemoryTexture`, a coalescing mailbox hops worker frames to
-  the GTK main context, a frame-clock tick callback drives driven sources,
-  and GTK event controllers plus `IMMulticontext` map pointer, scroll, key,
-  focus, text/IME, pen pressure/tilt and multi-touch input.
+- **`nsh-render-linux` / `nsh-render-macos` / `nsh-render-ios` /
+  `nsh-render-windows`** own the NSH component, the native view/window, the
+  display side of the presenter, the platform clock and input mapping. All
+  are generic over `S: Renderer` and register any renderer; they depend on
+  the contract and (through their platform crate) the host toolkit, never on
+  a backend or scene vocabulary. The Linux presenter is the portable GTK 4
+  path: a leaf `RenderWidget` snapshots a `GdkMemoryTexture`, a coalescing
+  mailbox hops worker frames to the GTK main context, a frame-clock tick
+  callback drives driven sources, and GTK event controllers plus
+  `IMMulticontext` map pointer, scroll, key, focus, text/IME, pen
+  pressure/tilt and multi-touch input. The macOS and iOS presenters share
+  **`nsh-render-apple`** for everything independent of AppKit/UIKit: IOSurface
+  allocation and layout, the host-owned `AppleTargetPool`, the coalescing
+  mailbox, the CPU upload (`cpu::surface`) and IOSurface PNG capture. The iOS
+  presenter adds a UIKit `UIView` (touch/Pencil pressure and tilt, pinch,
+  hover and indirect-scroll gestures, hardware key presses), a `CADisplayLink`
+  clock that pauses and reports the viewport hidden immediately on
+  resign-active/background notifications, and a layer-tree capture through a
+  Core Graphics bitmap context.
 - **`nsh-render-web`** is the web host, gated to `target_arch = "wasm32"`.
   Its presenter is the host side of the renderer interface written
   against the contract alone: it attaches one `Renderer` per view, arms a
@@ -310,8 +321,14 @@ crates/nsh-render-linux/src/    lib.rs, host.rs, widget.rs, presenter.rs,
                                 input.rs, mailbox.rs, capture.rs, cpu.rs,
                                 capabilities.rs (GSK/GDK DMA-BUF checks),
                                 targets.rs (stage 2 CpuPixels + DMA-BUF pool)
-crates/nsh-render-macos/src/    lib.rs, host.rs, view.rs, presenter.rs, targets.rs,
-                                mailbox.rs, capture.rs, input.rs, clock.rs
+crates/nsh-render-apple/src/    lib.rs, iosurface.rs, targets.rs, mailbox.rs,
+                                cpu.rs, capture.rs (shared by macOS and iOS;
+                                empty off Apple targets)
+crates/nsh-render-macos/src/    lib.rs, host.rs, view.rs, presenter.rs,
+                                capture.rs, input.rs, clock.rs
+crates/nsh-render-ios/src/      lib.rs (empty off iOS; pure input.rs unit-tested
+                                on every host), host.rs, view.rs, presenter.rs,
+                                clock.rs, capture.rs, input.rs
 crates/nsh-render-windows/src/  lib.rs, host.rs, targets.rs, presenter/{mod,stages,shared,readback}.rs,
                                 composed.rs, clock.rs, capture.rs
 crates/nsh-render-web/src/      lib.rs (crate documentation, re-exports;
@@ -468,10 +485,11 @@ finds one acquires an `AcquiredTarget`, renders into the platform object from
 `FrameOutlet`, `Frame::Surface`/`Frame::Shared`, the credits and the mailbox —
 stays as the stage 1 compatibility path.
 
-- **Platform pools.** `nsh-render-macos`'s `MacTargetPool` owns a generation
-  of `IOSurface`s, maps one with `IOSurfaceLock` for a CPU source, and routes
-  a submitted target through the same outlet the stage 1 presenter drains, so
-  the coalescing mailbox and capture need no second path. A submitted target
+- **Platform pools.** `nsh-render-apple`'s `AppleTargetPool` (shared by macOS
+  and iOS) owns a generation of `IOSurface`s, maps one with `IOSurfaceLock`
+  for a CPU source, and routes a submitted target through the same outlet the
+  stage 1 presenter drains, so the coalescing mailbox and capture need no
+  second path. A submitted target
   stays borrowed while it waits in the mailbox; the layer never blocks.
   `nsh-render-windows`'s `WindowsTargetPool` picks the generation's backing
   from the source's preferred presentation mode: D3D11 shared textures and two

@@ -23,6 +23,7 @@ wgpu = { workspace = true, optional = true }
 # dependencies here and platforms need no features.
 nsh-render-linux = { path = "../nsh-render-linux" }
 nsh-render-macos = { path = "../nsh-render-macos" }
+nsh-render-ios = { path = "../nsh-render-ios" }
 nsh-render-windows = { path = "../nsh-render-windows" }
 nsh-render-web = { path = "../nsh-render-web", default-features = false }
 
@@ -50,5 +51,6 @@ readback-frames = [
     "nsh-render-wgpu?/readback-frames",
     "nsh-render-linux/readback-frames",
     "nsh-render-macos/readback-frames",
+    "nsh-render-ios/readback-frames",
     "nsh-render-windows/readback-frames",
 ]

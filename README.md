@@ -12,20 +12,21 @@ Three properties follow from that split, and each one is a reading rather than a
 promise:
 
 - **Zero-copy.** A finished frame reaches the screen as an IOSurface on Apple
-  platforms and as a shared D3D12 texture on Windows; the presenter composites
+  platforms (macOS and iOS) and as a shared D3D12 texture on Windows; the presenter composites
   it without a pixel reaching the CPU. `frameStats` reports the path a frame
   actually took — `presentMode`, and `readbackBytes`, which stays 0 on both. A
   CPU renderer is not hidden by that number: the framework writes its pixels
   once into the same kind of surface and the frame reports `upload`.
 - **One interface across platforms.** The same `Renderer` implementation, the
-  same `components!` body and the same TSX mount a viewport on macOS, Windows
-  and the web. Platform code lives in the host crates: an application names no
-  `nsh-platform-*` crate and carries no `cfg` for the three targets.
+  same `components!` body and the same TSX mount a viewport on macOS, Windows,
+  Linux, iOS and the web. Platform code lives in the host crates: an
+  application names no `nsh-platform-*` crate and carries no `cfg` for the
+  targets.
 - **Working out of the box.** `nsh run examples/dcc-demo` opens a working
   viewport: the scene vocabulary supplies the camera, the lights, the meshes,
   picking and the frame loop, so there is no device, swap chain or present path
   to write. `examples/minimal-source` is the smallest complete application, one
-  Rust file and one TSX file, and it is the same code on all three platforms.
+  Rust file and one TSX file, and it is the same code on every platform.
 
 ![Live multi-backend render showcase: external Vulkan engine (0 B copy IOSurface), vello_cpu 2D vector source (1x upload), built-in 4x MSAA instanced 3D scene, and on-demand R32Uint Object ID + Rgba8Unorm Surface Normal GPU picking buffers.](docs/images/showcase.png)
 
@@ -381,6 +382,17 @@ every run are in [nsh-bench](https://github.com/aMoonkin/nsh-bench).
   pause-when-clean clocking and frame-rate caps. A target that cannot be an
   IOSurface is an error; a CPU source's pixels are uploaded by the framework
   (`upload`).
+- **iOS.** The presenter (`crates/nsh-render-ios`) shares the Apple IOSurface
+  core (`crates/nsh-render-apple`: Stage 2 `AppleTargetPool`, coalescing
+  mailbox, CPU upload and capture) with macOS, presenting IOSurfaces through a
+  UIKit `UIView`'s `CALayer.contents`. A `CADisplayLink` clock follows the
+  display's ProMotion rate, pauses when clean and immediately pauses and
+  reports the viewport hidden on resign-active/background notifications. Direct
+  touches, Apple Pencil pressure/tilt, pinch and pointer hover gestures,
+  indirect scroll and hardware `UIKey` presses map to the portable input
+  model; the crate is cross-checked for the iOS simulator and device targets
+  and its pure mapping is unit-tested on the host. A target that cannot be an
+  IOSurface is an error; CPU sources upload through `cpu::surface`.
 - **Windows.** The wgpu backend renders with D3D12 into shared textures (SDR or
   HDR `R16G16B16A16_FLOAT` scRGB, with 4× MSAA resolve and premultiplied alpha)
   composited through a DirectComposition visual with bounded device-loss
@@ -449,11 +461,13 @@ pinch/rotation, focus, text/IME (`NSTextInputClient` on macOS, command payloads
 on Windows and web) and camera-generation tags. The Linux GTK host forwards
 pointer, scroll, key, focus and text/IME input through GTK event controllers
 and `IMMulticontext`, with pen pressure/tilt on pointer id 1 and each touch
-contact on its own id from 2. Runtime
+contact on its own id from 2. The iOS UIKit host forwards direct touches and
+Apple Pencil pressure/tilt as pointer input, pinch/hover/indirect-scroll
+gestures and hardware `UIKey` presses. Runtime
 picking (point, hover, box select, on-demand depth/normal/UV), `frameStats`
 (including opportunistic GPU timestamps and p95 percentiles), revisioned shared
 resource caching with memory budgets, device-loss recovery and zero-copy-safe
-PNG capture work across macOS, Windows, Linux and the web.
+PNG capture work across macOS, iOS, Windows, Linux and the web.
 
 ## Limitations
 
@@ -474,12 +488,16 @@ PNG capture work across macOS, Windows, Linux and the web.
   and the Linux stress/soak suites; DMA-BUF compositor import and explicit
   sync-fd still need validation on real AMD/Intel/NVIDIA Linux GPU/compositor
   hardware, the final hardware-only check.
-- **No mobile targets yet** (planned for Phase 4: iOS via IOSurface/Metal, then
-  Android via `AHardwareBuffer`).
-- **Zero-copy presentation on macOS and Windows is strict:** Apple platforms
-  accept `Frame::Surface` (IOSurface), Windows accepts `Frame::Shared` (shared
+- **Mobile:** the iOS presenter has landed (shared Apple IOSurface core, Stage 2
+  `AppleTargetPool`, UIKit view and `CADisplayLink` clock with background
+  pause, touch/Pencil/gesture/keyboard input) and is cross-checked on the iOS
+  simulator/device targets; a real simulator or device demo run remains to be
+  validated. Android (`AHardwareBuffer` / `SurfaceControl`) is not implemented
+  yet (Phase 4).
+- **Zero-copy presentation on Apple platforms and Windows is strict:**
+  macOS and iOS accept `Frame::Surface` (IOSurface), Windows accepts `Frame::Shared` (shared
   D3D12 texture with `TexturePool`); `examples/vulkan-source` demonstrates both
-  and, on macOS and Windows, also the stage 2 host-owned import. CPU sources
+  and, on macOS, iOS and Windows, also the stage 2 host-owned import. CPU sources
   use `nsh_render::cpu::surface` / `cpu::shared` on those platforms (Linux uses
   `cpu::frame`; all report the single upload as `upload`), or — with a stage 2
   host pool — write the host's mapped `CpuPixels` slot directly (the host's one
@@ -555,17 +573,18 @@ the vendored CLI (`0.2.129` today).
 ## Verification
 
 ```sh
-scripts/verify.sh          # the full local matrix, 22 steps
+scripts/verify.sh          # the full local matrix, 29 steps
 scripts/verify.sh --quick  # fmt, clippy, tests and docs only
 scripts/check-apps.sh      # nsh check and nsh build for all four examples
 ```
 
 `verify.sh` runs formatting, clippy with `-D warnings`, the workspace tests, the
 docs build (including empty-target doc checks), the demo host check, the app
-check, the facade feature matrix, the Windows and wasm cross-checks, the
-standalone web host check, the dependency-direction / vocabulary-free /
-renderer-removable guards and the no-`readback-frames`-in-apps guard. A full run
-is 22 steps, and `cargo test --workspace` runs the multi-viewport,
+check, the facade feature matrix, the Windows, wasm and iOS cross-checks (iOS
+checks skip cleanly without Xcode's SDK or the targets), the standalone web
+host check, the dependency-direction / vocabulary-free / renderer-removable
+guards and the no-`readback-frames`-in-apps guard. A full run is 29 steps, and
+`cargo test --workspace` runs the multi-viewport,
 resize-storm, loss-storm, Rust↔TS protocol parity and throughput regression
 suites. Each step logs under `target/verify/`.
 
@@ -677,11 +696,13 @@ entirely on GitHub-hosted runners:
 | `crates/nsh-render-cpu` | Software backend (color, ID, depth/normal/UV picking) and its golden-image test |
 | `crates/nsh-render-component` | Platform-independent host rules: props, capture, event forwarding, chord/multi-touch pointer adapter, portable keymap; native and web |
 | `crates/nsh-render-linux` | Linux component: GTK 4 native component, `GdkMemoryTexture` readback and `GdkDmabufTexture` DMA-BUF presenter (explicit sync-fd import), frame-clock tick callback, GTK input controllers, capture, `cpu::frame` helper and stage 2 `LinuxTargetPool` (`CpuPixels` + DMA-BUF via `libgbm.so.1`/`/dev/udmabuf`) |
-| `crates/nsh-render-macos` | macOS component: view, coalescing mailbox presenter, pause-when-clean `CADisplayLink` clock, native input/IME/touch, capture |
+| `crates/nsh-render-apple` | Shared Apple core (macOS + iOS): IOSurface layout, Stage 2 `AppleTargetPool`, coalescing mailbox, `cpu::surface` upload, IOSurface PNG capture |
+| `crates/nsh-render-macos` | macOS component: view, AppKit input/IME/touch, pause-when-clean `CADisplayLink` clock, capture (over `nsh-render-apple`) |
+| `crates/nsh-render-ios` | iOS component: UIKit view, touch/Pencil/gesture/keyboard input, `CADisplayLink` clock with background pause, layer-tree capture (over `nsh-render-apple`) |
 | `crates/nsh-render-windows` | Windows component: DirectComposition & drawn presenters, stage 2 target pools (shared D3D12 and CPU pixels), composed device-loss recovery, D3D11 staging capture, clock thread |
 | `crates/nsh-render-web` | Web host: presenter, `Components` source table, `RenderHost` class, `WebTargetPool` (zero-copy WebGPU canvas + CPU `putImageData`); the `renderer` feature adds lazy WebGPU `WebSceneRuntime`, `device.lost` recovery and WebGPU picking |
 | `examples/dcc-demo` | Full DCC demo: two viewports sharing a scene, TSX controls and live diagnostics |
-| `examples/minimal-source` | Bridge-only app: one viewport, a driven CPU source on macOS, Windows, Linux and the web |
+| `examples/minimal-source` | Bridge-only app: one viewport, a driven CPU source on macOS, iOS, Windows, Linux and the web |
 | `examples/vello-source` | Bring-your-own CPU vector renderer using `vello_cpu` |
 | `examples/vulkan-source` | Bring-your-own Vulkan engine delivering zero-copy IOSurface (macOS), shared D3D12 (Windows) and DMA-BUF (Linux) frames, including stage 2 host-target imports on all three hosts |
 | `ts/render-component.ts` | Shared viewport protocol (verified against `protocol.rs`) and web mount helper, as one module |

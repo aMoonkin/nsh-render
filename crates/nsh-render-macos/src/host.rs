@@ -22,10 +22,10 @@ use objc2_io_surface::IOSurfaceRef;
 use objc2_quartz_core::{CADynamicRangeHigh, CADynamicRangeStandard, kCAGravityResize};
 use serde_json::Value as JsonValue;
 
+use crate::MacTargetPool;
 use crate::clock;
 use crate::mailbox::CoalescingMailbox;
 use crate::presenter::MainThreadPresenter;
-use crate::targets::MacTargetPool;
 use crate::view::{NativeRenderView, NativeRenderViewIvars, extent, resize};
 
 /// One delivery queued for the main queue, with the surface it shows kept

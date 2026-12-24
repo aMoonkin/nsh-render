@@ -25,7 +25,7 @@ type Present<T> = Box<dyn Fn(T) + Send + Sync>;
 type Scheduler<T> = Box<dyn Fn(&Arc<CoalescingMailbox<T>>) + Send + Sync>;
 
 /// The newest item posted, drained once on the dispatch target.
-pub(crate) struct CoalescingMailbox<T: Send + 'static> {
+pub struct CoalescingMailbox<T: Send + 'static> {
     /// The newest item not yet presented; a post replaces it, dropping the
     /// superseded one at once.
     pending: Mutex<Option<T>>,
@@ -46,7 +46,7 @@ impl<T: Send + 'static> CoalescingMailbox<T> {
     ///
     /// Production passes a scheduler that runs `flush` on the main queue;
     /// a test passes one it can drive itself.
-    pub(crate) fn new(
+    pub fn new(
         present: impl Fn(T) + Send + Sync + 'static,
         schedule: impl Fn(&Arc<Self>) + Send + Sync + 'static,
     ) -> Arc<Self> {
@@ -64,7 +64,7 @@ impl<T: Send + 'static> CoalescingMailbox<T> {
     /// The superseded delivery is dropped before this returns — its slot
     /// hold and its lease credit are released immediately, so the renderer
     /// can produce again without waiting for the main thread.
-    pub(crate) fn post(self: &Arc<Self>, item: T) {
+    pub fn post(self: &Arc<Self>, item: T) {
         let superseded = {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             if !self.alive.load(Ordering::Acquire) {
@@ -84,7 +84,7 @@ impl<T: Send + 'static> CoalescingMailbox<T> {
 
     /// Presents the newest pending item, if one is queued. Runs on the
     /// dispatch target.
-    pub(crate) fn flush(&self) {
+    pub fn flush(&self) {
         self.scheduled.store(false, Ordering::Release);
         let item = {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -99,7 +99,7 @@ impl<T: Send + 'static> CoalescingMailbox<T> {
 
     /// Stops presenting and drains the queued item, releasing its lease and
     /// slot immediately.
-    pub(crate) fn shutdown(&self) {
+    pub fn shutdown(&self) {
         self.alive.store(false, Ordering::Release);
         self.scheduled.store(false, Ordering::Release);
         let queued = {

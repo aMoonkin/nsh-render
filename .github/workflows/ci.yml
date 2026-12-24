@@ -101,7 +101,7 @@ jobs:
         run: >-
           cargo test --profile ci -p nsh-render-core -p nsh-render-runtime
           -p nsh-render-scene -p nsh-render-cpu -p nsh-render-component
-          -p nsh-render-windows
+          -p nsh-render-windows -p nsh-render-ios
 
       - name: Test the wgpu worker against a readback pool
         run: cargo test --profile ci -p nsh-render-wgpu --features readback-frames
@@ -145,5 +145,24 @@ jobs:
       - name: Verify (portable + macOS clippy/docs/guards)
         run: scripts/verify.sh --quick --portable
 
-      - name: Test macOS presenter and IOSurface target pool
-        run: cargo test -p nsh-render-macos
+      - name: Add iOS cross-compilation targets
+        run: rustup target add aarch64-apple-ios-sim aarch64-apple-ios
+
+      - name: Clippy the iOS simulator targets
+        run: >-
+          cargo clippy -p nsh-render -p nsh-render-apple -p nsh-render-ios
+          -p nsh-render-wgpu -p nsh-dcc-demo-native -p nsh-minimal-source-native
+          -p nsh-vello-source-native --target aarch64-apple-ios-sim -- -D warnings
+
+      - name: Check the iOS simulator tests
+        run: >-
+          cargo clippy -p nsh-render-apple -p nsh-render-ios --tests
+          --target aarch64-apple-ios-sim -- -D warnings
+
+      - name: Check the iOS device targets
+        run: >-
+          cargo clippy -p nsh-render -p nsh-render-ios -p nsh-dcc-demo-native
+          --target aarch64-apple-ios -- -D warnings
+
+      - name: Test the Apple shared core, iOS input mapping and macOS presenter
+        run: cargo test -p nsh-render-apple -p nsh-render-ios -p nsh-render-macos

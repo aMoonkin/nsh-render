@@ -152,6 +152,9 @@ fn present(
             view.ivars().render_scale.get(),
         );
     }
+    if !presenter.alive.load(Ordering::Acquire) {
+        return;
+    }
     answer_captures(
         &delivery.frame,
         retained.as_ref(),

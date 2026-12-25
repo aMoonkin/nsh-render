@@ -52,19 +52,17 @@ fn set_dynamic_range(layer: &CALayer, wants_hdr: bool) {
         };
         // SAFETY: looking up a framework constant in the loaded images.
         let slot = unsafe { libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr()) };
-        if slot.is_null() {
-            return;
+        if !slot.is_null() {
+            // SAFETY: the symbol is an `NSString * const` global; reading it
+            // yields the object pointer.
+            let value = unsafe { *slot.cast::<*const AnyObject>() };
+            if !value.is_null() {
+                // SAFETY: the selector above confirmed support and `value` is
+                // the framework's immutable CADynamicRange constant.
+                let _: () = unsafe { msg_send![layer, setPreferredDynamicRange: value] };
+                return;
+            }
         }
-        // SAFETY: the symbol is an `NSString * const` global; reading it
-        // yields the object pointer.
-        let value = unsafe { *slot.cast::<*const AnyObject>() };
-        if value.is_null() {
-            return;
-        }
-        // SAFETY: the selector above confirmed support and `value` is the
-        // framework's immutable CADynamicRange constant.
-        let _: () = unsafe { msg_send![layer, setPreferredDynamicRange: value] };
-        return;
     }
     // SAFETY: `respondsToSelector:` on a live CALayer on the main thread.
     let has_extended: bool =
@@ -147,7 +145,9 @@ impl IosHost {
                 // Retain the surface before returning, so a pool rebuild
                 // on resize or device loss can never free a surface whose
                 // delivery is still queued.
-                let retained = RetainedSurface::of(&delivery.frame);
+                // SAFETY: `SharedSurface` guarantees its pointer is a live
+                // `IOSurfaceRef` for the duration of this `frame_sink` call.
+                let retained = unsafe { RetainedSurface::of(&delivery.frame) };
                 mailbox.post(QueuedDelivery { delivery, retained });
             }
         });

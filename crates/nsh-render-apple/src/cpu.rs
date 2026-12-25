@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 
 use nsh_render_core::{ColorSpace, FrameFormat, PhysicalSize, RenderError, SharedSurface};
 
-use crate::iosurface::{OwnedSurface, SurfaceLayout, SurfaceLockGuard};
+use crate::iosurface::{OwnedSurface, SurfaceLayout, SurfaceWriteLock};
 
 /// How many recently written surfaces stay retained. The host retains each
 /// surface synchronously in its frame sink when the frame is queued, before
@@ -51,9 +51,9 @@ pub fn surface(size: PhysicalSize, rgba: &[u8]) -> Result<SharedSurface, RenderE
         )));
     }
 
-    let surface = create_surface(size)?;
+    let mut surface = create_surface(size)?;
     {
-        let mut guard = SurfaceLockGuard::write(surface.as_ref())?;
+        let mut guard = SurfaceWriteLock::lock(&mut surface)?;
         let width = size.width as usize;
         let height = size.height as usize;
         let row_bytes = width

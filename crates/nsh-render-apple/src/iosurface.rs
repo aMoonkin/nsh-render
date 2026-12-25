@@ -216,11 +216,6 @@ impl<'a> SurfaceLockGuard<'a> {
         Self::lock(surface, IOSurfaceLockOptions::ReadOnly)
     }
 
-    /// Locks `surface` for CPU writes.
-    pub(crate) fn write(surface: &'a IOSurfaceRef) -> Result<Self, RenderError> {
-        Self::lock(surface, IOSurfaceLockOptions(0))
-    }
-
     /// Validates the layout, takes the lock and checks the mapped base.
     fn lock(surface: &'a IOSurfaceRef, options: IOSurfaceLockOptions) -> Result<Self, RenderError> {
         let width = surface.width();
@@ -312,13 +307,57 @@ impl<'a> SurfaceLockGuard<'a> {
         // row's `row_bytes` bytes inside `alloc_size`.
         unsafe { std::slice::from_raw_parts(self.base.add(offset), self.row_bytes) }
     }
+}
+
+/// An exclusive CPU write mapping of an [`OwnedSurface`], unlocked on drop.
+///
+/// Borrowing `&mut OwnedSurface` enforces exclusive access to the pixel buffer
+/// while the IOSurface write lock is held.
+pub(crate) struct SurfaceWriteLock<'a> {
+    guard: SurfaceLockGuard<'a>,
+}
+
+impl<'a> SurfaceWriteLock<'a> {
+    /// Locks `surface` exclusively for CPU writes.
+    pub(crate) fn lock(surface: &'a mut OwnedSurface) -> Result<Self, RenderError> {
+        Ok(Self {
+            guard: SurfaceLockGuard::lock(&surface.0, IOSurfaceLockOptions(0))?,
+        })
+    }
+
+    /// The surface width in texels.
+    pub(crate) fn width(&self) -> usize {
+        self.guard.width()
+    }
+
+    /// The surface height in texels.
+    pub(crate) fn height(&self) -> usize {
+        self.guard.height()
+    }
+
+    /// The bytes one texel occupies.
+    pub(crate) fn bytes_per_element(&self) -> usize {
+        self.guard.bytes_per_element()
+    }
+
+    /// The stride between row starts.
+    pub(crate) fn bytes_per_row(&self) -> usize {
+        self.guard.bytes_per_row()
+    }
+
+    /// The allocation's size in bytes.
+    pub(crate) fn alloc_size(&self) -> usize {
+        self.guard.alloc_size()
+    }
 
     /// One row's tightly packed pixels, writable.
     pub(crate) fn row_mut(&mut self, row: usize) -> &mut [u8] {
-        assert!(row < self.height, "IOSurface row out of range");
-        let offset = row * self.stride;
-        // SAFETY: as `row`; `&mut self` keeps the mapping exclusive.
-        unsafe { std::slice::from_raw_parts_mut(self.base.add(offset), self.row_bytes) }
+        assert!(row < self.guard.height, "IOSurface row out of range");
+        let offset = row * self.guard.stride;
+        // SAFETY: `row < height`, the validated last row end covers this row's
+        // `row_bytes` inside `alloc_size`, and `&mut OwnedSurface` plus
+        // `&mut self` guarantees exclusive access to the writable lock.
+        unsafe { std::slice::from_raw_parts_mut(self.guard.base.add(offset), self.guard.row_bytes) }
     }
 }
 
@@ -360,16 +399,19 @@ impl AsRef<IOSurfaceRef> for RetainedSurface {
 impl RetainedSurface {
     /// Retains the frame's surface, when it carries one.
     ///
-    /// The [`nsh_render_core::SharedSurface`] contract guarantees its pointer is a live
-    /// `IOSurfaceRef` for the present call this runs inside; retaining it now
-    /// keeps it alive past the producer's own release, however long the
-    /// delivery is queued.
-    pub fn of(frame: &Frame) -> Option<Self> {
+    /// Retaining the surface inside `frame_sink` keeps it alive past the
+    /// producer's own release, however long the delivery is queued.
+    ///
+    /// # Safety
+    ///
+    /// If `frame` is [`Frame::Surface`], its raw pointer must name a live
+    /// `IOSurfaceRef` for the duration of this call.
+    pub unsafe fn of(frame: &Frame) -> Option<Self> {
         let Frame::Surface(surface) = frame else {
             return None;
         };
-        // SAFETY: the producer kept the surface alive for the present call
-        // that is in progress, as `SharedSurface` requires.
+        // SAFETY: the caller guarantees the surface pointer is a live
+        // `IOSurfaceRef` for this call.
         Some(Self {
             surface: unsafe { CFRetained::retain(surface.as_ptr().cast::<IOSurfaceRef>()) },
         })
@@ -444,11 +486,11 @@ mod tests {
     fn an_owned_surface_locks_writes_and_reports_its_extent() {
         let size = PhysicalSize::new(8, 4);
         let layout = SurfaceLayout::new(FrameFormat::Bgra8, ColorSpace::Srgb);
-        let surface = OwnedSurface::create(size, layout).expect("an IOSurface");
+        let mut surface = OwnedSurface::create(size, layout).expect("an IOSurface");
         assert!(surface.bytes_per_row() as usize >= 8 * 4);
         assert!(surface.alloc_size() >= (surface.bytes_per_row() as usize) * 4);
         {
-            let mut guard = SurfaceLockGuard::write(surface.as_ref()).expect("a write lock");
+            let mut guard = SurfaceWriteLock::lock(&mut surface).expect("a write lock");
             let first_row = guard.row_mut(0);
             first_row.fill(0xAB);
             assert_eq!(first_row[0], 0xAB);

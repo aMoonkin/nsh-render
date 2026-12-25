@@ -118,7 +118,9 @@ impl MacHost {
                 // Retain the surface before returning, so a pool rebuild
                 // on resize or device loss can never free a surface whose
                 // delivery is still queued.
-                let retained = RetainedSurface::of(&delivery.frame);
+                // SAFETY: `SharedSurface` guarantees its pointer is a live
+                // `IOSurfaceRef` for the duration of this `frame_sink` call.
+                let retained = unsafe { RetainedSurface::of(&delivery.frame) };
                 mailbox.post(QueuedDelivery { delivery, retained });
             }
         });

@@ -343,9 +343,10 @@ mod tests {
     fn capturing_a_hand_built_surface_maps_the_rgba_format_directly() {
         let size = PhysicalSize::new(1, 1);
         let layout = SurfaceLayout::new(FrameFormat::Rgba8, nsh_render_core::ColorSpace::Srgb);
-        let owned = OwnedSurface::create(size, layout).expect("an RGBA surface");
+        let mut owned = OwnedSurface::create(size, layout).expect("an RGBA surface");
         {
-            let mut guard = SurfaceLockGuard::write(owned.as_ref()).expect("a write lock");
+            let mut guard =
+                crate::iosurface::SurfaceWriteLock::lock(&mut owned).expect("a write lock");
             guard.row_mut(0).copy_from_slice(&[7, 8, 9, 255]);
         }
         let captured = capture_owned(&owned, AlphaMode::Opaque).expect("a captured PNG");
@@ -357,9 +358,10 @@ mod tests {
     fn capturing_a_premultiplied_surface_un_premultiplies_and_opaque_forces_alpha() {
         let size = PhysicalSize::new(1, 1);
         let layout = SurfaceLayout::new(FrameFormat::Bgra8, nsh_render_core::ColorSpace::Srgb);
-        let owned = OwnedSurface::create(size, layout).expect("a BGRA surface");
+        let mut owned = OwnedSurface::create(size, layout).expect("a BGRA surface");
         {
-            let mut guard = SurfaceLockGuard::write(owned.as_ref()).expect("a write lock");
+            let mut guard =
+                crate::iosurface::SurfaceWriteLock::lock(&mut owned).expect("a write lock");
             // Premultiplied BGRA: blue=0, green=0, red=128, alpha=128.
             guard.row_mut(0).copy_from_slice(&[0, 0, 128, 128]);
         }
@@ -382,12 +384,13 @@ mod tests {
     fn capturing_a_padded_odd_width_surface_reads_every_row_at_its_stride() {
         let size = PhysicalSize::new(3, 3);
         let layout = SurfaceLayout::new(FrameFormat::Bgra8, nsh_render_core::ColorSpace::Srgb);
-        let owned = OwnedSurface::create(size, layout).expect("a BGRA surface");
+        let mut owned = OwnedSurface::create(size, layout).expect("a BGRA surface");
         let stride = owned.as_ref().bytes_per_row();
         assert!(stride >= 12, "an odd 3-texel row is padded");
         let mut expected = Vec::new();
         {
-            let mut guard = SurfaceLockGuard::write(owned.as_ref()).expect("a write lock");
+            let mut guard =
+                crate::iosurface::SurfaceWriteLock::lock(&mut owned).expect("a write lock");
             for row in 0..3_u8 {
                 for column in 0..3_u8 {
                     let index = row * 3 + column;
@@ -443,7 +446,9 @@ mod tests {
         let size = PhysicalSize::new(2, 1);
         let rgba = [10, 20, 30, 255, 40, 50, 60, 255];
         let frame = Frame::Surface(crate::cpu::surface(size, &rgba).expect("a CPU surface"));
-        let retained = RetainedSurface::of(&frame).expect("a retained surface");
+        // SAFETY: `cpu::surface` keeps the surface alive in its thread-local
+        // ring until evicted by subsequent allocations.
+        let retained = unsafe { RetainedSurface::of(&frame) }.expect("a retained surface");
         assert_eq!(
             retained.as_ptr(),
             frame_surface_ptr(&frame),

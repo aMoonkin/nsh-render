@@ -403,7 +403,16 @@ impl NativeRenderView {
             let position = [point.x as f32, point.y as f32];
             let device = touch_device(&touch);
             let (id, previous, previous_bits) = if device == PointerDevice::Mouse {
-                let previous = self.ivars().mouse_position.replace(Some(position));
+                let previous = match phase {
+                    PointerPhase::Down => {
+                        self.ivars().mouse_position.set(Some(position));
+                        None
+                    }
+                    PointerPhase::Up | PointerPhase::Cancel => {
+                        self.ivars().mouse_position.replace(None)
+                    }
+                    _ => self.ivars().mouse_position.replace(Some(position)),
+                };
                 let previous_bits = self.ivars().mouse_button_bits.replace(raw_button_bits);
                 (PointerId(0), previous, previous_bits)
             } else {
@@ -697,8 +706,9 @@ impl NativeRenderView {
             self.send(RenderUpdate::Input(RenderInput::Pointer(input)));
         }
         let mouse_bits = self.ivars().mouse_button_bits.replace(0);
+        let mouse_pos = self.ivars().mouse_position.replace(None);
         if mouse_bits != 0 {
-            let position = self.ivars().mouse_position.get().unwrap_or([0.0, 0.0]);
+            let position = mouse_pos.unwrap_or([0.0, 0.0]);
             let mut input = PointerInput::new(PointerPhase::Cancel, position);
             input.pointer = PointerId(0);
             input.device = PointerDevice::Mouse;

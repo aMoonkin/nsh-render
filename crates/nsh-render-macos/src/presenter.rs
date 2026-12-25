@@ -84,11 +84,15 @@ impl MainThreadPresenter {
         if !self.alive.load(Ordering::Acquire) {
             return;
         }
-        // SAFETY: this method only runs on the main queue. The component owns
-        // the view until its Drop sets `alive` false on that same thread, so a
-        // queued presentation can never dereference the view after teardown.
-        let view = unsafe { &*(self.address as *const NativeRenderView) };
-        present(&self, view, delivery, retained);
+        // SAFETY: the liveness check above runs on the main queue, where the
+        // component drops and sets `alive` false; the address names the view
+        // that host owns. Retaining it here keeps the view alive across every
+        // event callback below, even if one re-entrantly unmounts the host.
+        let Some(view) = (unsafe { Retained::retain(self.address as *mut NativeRenderView) })
+        else {
+            return;
+        };
+        present(&self, &view, delivery, retained);
     }
 }
 
@@ -138,6 +142,11 @@ fn present(
             view.ivars().render_scale.get(),
         );
     }
+    // Event callbacks above may re-entrantly unmount the host; skip pending
+    // captures once the host is no longer alive.
+    if !presenter.alive.load(Ordering::Acquire) {
+        return;
+    }
     answer_captures(
         &delivery.frame,
         retained.as_ref(),
@@ -145,6 +154,9 @@ fn present(
         &presenter.captures,
         &presenter.events,
     );
+    if !presenter.alive.load(Ordering::Acquire) {
+        return;
+    }
     let capture = view
         .ivars()
         .capture

@@ -43,6 +43,18 @@ use nsh_platform_windows::windows::Win32::Graphics::DirectComposition::{
     IDCompositionDesktopDevice, IDCompositionVisual2,
 };
 
+/// The internal Windows native-component prop carrying the window's
+/// points-to-pixels scale factor.
+///
+/// Upstream `nsh-platform-windows::Placement` intentionally carries physical
+/// pixel bounds without a `scale` field (`longbridge/nsh#7852`). TSX apps using
+/// `ts/render-component.ts` supply this prop automatically from
+/// `currentWindow().state()?.scaleFactor ?? pixelRatio()`; pure Rust apps on
+/// Windows may pass the same prop from `current_window().state()` falling back
+/// to `pixel_ratio()`. When absent, the composed presenter falls back to its
+/// `EnumWindows` DPI lookup.
+pub const DISPLAY_SCALE_PROP: &str = "displayScale";
+
 /// The closure that attaches the source's view, carrying the host's target
 /// pool when the window's device could offer one.
 type AttachFn = Box<dyn FnOnce(Option<Arc<dyn Targets>>) -> AttachedView>;
@@ -88,6 +100,11 @@ pub(crate) struct WindowsHost<S: Renderer> {
     /// `logical × display_scale × render_scale` and the scene sees the
     /// effective product.
     render_scale: Cell<f32>,
+    /// The window's points-to-pixels display scale supplied by the
+    /// [`DISPLAY_SCALE_PROP`] prop (`currentWindow().state()?.scaleFactor ??
+    /// pixelRatio()`), or `None` when not supplied (in which case the composed
+    /// presenter falls back to [`crate::composed::window_scale`]).
+    display_scale: Cell<Option<f32>>,
     /// The viewport's visibility as last reported to its attached source.
     /// A view starts visible (the source's default), and the composed
     /// presenter is visible while placed: a `placed(None)` — the window
@@ -233,6 +250,7 @@ impl<S: Renderer> WindowsHost<S> {
             }),
             source,
             render_scale: Cell::new(nsh_render_component::control::DEFAULT_RENDER_SCALE),
+            display_scale: Cell::new(None),
             reported_visible: Cell::new(true),
             alpha: capabilities.alpha,
             hdr: capabilities.color_space == ColorSpace::Hdr,
@@ -276,6 +294,11 @@ impl<S: Renderer> WindowsHost<S> {
     /// applies to its placement size.
     pub(crate) fn render_scale(&self) -> f32 {
         self.render_scale.get()
+    }
+
+    /// The window's display scale from [`DISPLAY_SCALE_PROP`], when supplied.
+    pub(crate) fn display_scale(&self) -> Option<f32> {
+        self.display_scale.get()
     }
 
     /// Whether the granted target is HDR.
@@ -1124,6 +1147,22 @@ impl<S: Renderer> WindowsHost<S> {
     }
 }
 
+/// Parses a [`DISPLAY_SCALE_PROP`] value: a finite positive scale factor, or
+/// `None` when absent, null, or invalid.
+fn parse_display_scale(value: Option<&JsonValue>) -> Option<f32> {
+    value
+        .and_then(JsonValue::as_f64)
+        .filter(|scale| scale.is_finite() && *scale > 0.0)
+        .map(|scale| scale as f32)
+}
+
+/// Updates `slot` from a [`DISPLAY_SCALE_PROP`] prop value and returns whether
+/// the stored display scale changed.
+fn update_display_scale(slot: &Cell<Option<f32>>, value: Option<&JsonValue>) -> bool {
+    let next = parse_display_scale(value);
+    slot.replace(next) != next
+}
+
 /// Records `visible` for the viewport and forwards only a transition to the
 /// attached view. A fresh source view starts visible, so the first
 /// `placed(Some(..))` is not a redundant show, and a hidden window that
@@ -1275,6 +1314,15 @@ impl<S: Renderer> NativeComponent for WindowsHost<S> {
     }
 
     fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
+        if name == DISPLAY_SCALE_PROP {
+            if update_display_scale(&self.display_scale, value) {
+                // Per `nsh-platform-windows::NativeComponent::placed`, the
+                // scale prop does not arrive atomically with `placed`, so ask
+                // the window for a redraw whenever it changes.
+                self.context.redraw();
+            }
+            return;
+        }
         match HostProp::parse(name, value) {
             HostProp::Paused(paused) => self.deliver(PreSpawnMessage::Continuous(!paused)),
             HostProp::FrameRate(rate) => self.deliver(PreSpawnMessage::FrameRate(rate)),
@@ -1547,6 +1595,36 @@ mod tests {
         let attached = AttachedView::new(view.clone());
         sync_visibility(&reported, &attached);
         assert!(view.calls().is_empty());
+    }
+
+    #[test]
+    fn display_scale_prop_validates_and_deduplicates_transitions() {
+        let slot = Cell::new(None);
+        // Invalid, zero, negative, and null values keep the fallback (`None`).
+        for value in [
+            None,
+            Some(serde_json::json!(null)),
+            Some(serde_json::json!(0.0)),
+            Some(serde_json::json!(-1.5)),
+            Some(serde_json::json!("1.5")),
+        ] {
+            assert!(!update_display_scale(&slot, value.as_ref()));
+            assert_eq!(slot.get(), None);
+        }
+
+        // First valid scale updates the slot and requests a redraw.
+        assert!(update_display_scale(&slot, Some(&serde_json::json!(1.5))));
+        assert_eq!(slot.get(), Some(1.5));
+        // Repeating the same scale is a no-op.
+        assert!(!update_display_scale(&slot, Some(&serde_json::json!(1.5))));
+        assert_eq!(slot.get(), Some(1.5));
+        // Moving to a monitor with a different DPI updates and requests redraw.
+        assert!(update_display_scale(&slot, Some(&serde_json::json!(2.0))));
+        assert_eq!(slot.get(), Some(2.0));
+        // Clearing the prop falls back to `None` once.
+        assert!(update_display_scale(&slot, None));
+        assert_eq!(slot.get(), None);
+        assert!(!update_display_scale(&slot, None));
     }
 
     struct Pool;

@@ -132,7 +132,8 @@ pub struct PresentStageStats {
     pub draw: StageTiming,
     /// `IDXGISwapChain1::Present`: the composition commit.
     pub commit: StageTiming,
-    /// `window_scale`'s `EnumWindows` walk.
+    /// Resolving the window's display scale (the `displayScale` prop when
+    /// supplied, else `window_scale`'s `EnumWindows` fallback).
     pub scale: StageTiming,
     /// Making or resizing the composition swap chain and its target.
     pub resize: StageTiming,

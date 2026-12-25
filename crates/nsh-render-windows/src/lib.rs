@@ -31,6 +31,7 @@ mod host;
 mod presenter;
 mod targets;
 
+pub use host::DISPLAY_SCALE_PROP;
 pub use presenter::stages::{
     PresentStageStats, StageTiming, present_stage_note, present_stage_stats,
 };

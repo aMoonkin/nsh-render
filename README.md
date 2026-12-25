@@ -498,12 +498,16 @@ PNG capture work across macOS, Windows, Linux and the web.
   one `putImageData`. Without a `web.host` the presenter automatically falls
   back to the stage 1 `<Image>` + PNG `Blob` URL path. Each `WebSceneRuntime`
   still owns its own WebGPU device domain.
-- **Deferred upstream (`vendor/nsh`) capabilities** (Phase 3, post-public):
-  - **Windows visibility & multi-monitor DPI:** Windows visibility is a
-    domain-wide paint gate (covered viewports keep rendering while their domain
-    paints), and window DPI is read from the process's first visible window
-    until `nsh-platform-windows` provides per-view visibility callbacks and
-    per-window scale in `Placement`.
+- **Windows composed visibility & multi-monitor DPI (landed via upstream `longbridge/nsh#7852`/`#7853`/`#7854`):**
+  composed Windows viewports now receive `placed(None)` on window hide/minimize
+  (pausing the view via `set_visible(false)` and resetting cached placement
+  state for restore), and `ts/render-component.ts` automatically forwards each
+  window's reactive `currentWindow().state()?.scaleFactor ?? pixelRatio()` as
+  `displayScale` (`nsh_render_windows::DISPLAY_SCALE_PROP`) so multi-monitor
+  and embedded `AppView` hosts get exact per-window DPI without an `EnumWindows`
+  walk (bare Rust hosts that omit `displayScale` retain the `window_scale()`
+  fallback; non-composed `NSH_RENDER_NO_COMPOSE` viewports still rely on
+  Direct2D's `GetDpi` and domain paint gating).
 - **Cross-stack benchmark scope:** the published six-stack comparison covers
   one machine per platform and predates the Phase 1 scene/pacing speedups
   ([the report](docs/design/render-integration-benchmark-results.md));
@@ -693,6 +697,6 @@ entirely on GitHub-hosted runners:
 - [docs/design/phase-1-plan.md](docs/design/phase-1-plan.md) — completed Phase 1 (v0.2) work-package specification.
 - [docs/design/target-handoff.md](docs/design/target-handoff.md) — Stage 2 host-owned render targets design (Phase 2).
 - [docs/design/web-canvas.md](docs/design/web-canvas.md) — web zero-copy presentation (Route C, landed via NSH 0.9 `web.host` + Stage 2 targets).
-- [docs/design/upstream-nsh-windows.md](docs/design/upstream-nsh-windows.md) — copy-ready upstream `longbridge/nsh` RFC/patch spec for per-window DPI in `Placement` and per-view visibility on Windows.
+- [docs/design/upstream-nsh-windows.md](docs/design/upstream-nsh-windows.md) — upstream `longbridge/nsh` Windows resolution record (`#7852`, `#7853`, `#7854`) and historical RFC/patch spec.
 - [docs/design/render-integration-benchmark-results.md](docs/design/render-integration-benchmark-results.md) — six-stack integration benchmark results and methodology ([plan](docs/design/render-integration-benchmark.md)).
 - [examples/dcc-demo](examples/dcc-demo) — runnable demo application.

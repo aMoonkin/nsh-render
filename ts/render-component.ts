@@ -35,6 +35,7 @@ import {
   signal,
   windowSize,
 } from "nsh";
+import { currentWindow } from "nsh/desktop";
 
 // The protocol below is generated from `nsh-render-core/src/protocol.rs`;
 // `cargo test -p nsh-render-core` fails when this block and the Rust
@@ -207,11 +208,23 @@ const handlerName = (event: string): string =>
   `on${event.charAt(0).toUpperCase()}${event.slice(1)}`;
 
 /**
+ * Internal Windows prop carrying the window's points-to-pixels scale factor
+ * (`currentWindow().state()?.scaleFactor ?? pixelRatio()`, per upstream
+ * `longbridge/nsh#7852`). Kept out of `HOST_PROPS` so other platforms do not
+ * marshal it and scenes never see it as a user prop.
+ */
+const WINDOWS_DISPLAY_SCALE_PROP = "displayScale";
+
+/**
  * The component `name` the app registers, with the host's props and events
  * merged into `P` and `E`.
  *
  * The lists name the props and events to marshal, so they stay explicit: a
- * prop the application does not list is never sent.
+ * prop the application does not list is never sent. On Windows, the helper
+ * also forwards the current window's reactive scale factor (falling back to
+ * `pixelRatio()` for embedded `AppView`s or before first show) as
+ * `displayScale` so the composed presenter knows the exact DPI of the window
+ * hosting this viewport.
  */
 export function renderComponent<P extends object = {}, E extends object = {}>(
   name: string,
@@ -228,6 +241,39 @@ export function renderComponent<P extends object = {}, E extends object = {}>(
   }
   const props = [...HOST_PROPS, ...(spec.props ?? [])] as unknown as (keyof Props & string)[];
   const events = [...HOST_EVENTS, ...(spec.events ?? [])] as unknown as (keyof Events & string)[];
+  if (platform.os === "windows") {
+    type WindowsProps = Props & { displayScale?: number };
+    const winProps = [
+      ...props,
+      WINDOWS_DISPLAY_SCALE_PROP,
+    ] as unknown as (keyof WindowsProps & string)[];
+    const Native = nativeComponent<WindowsProps, Events>(name, {
+      props: winProps,
+      events,
+    });
+    return function WindowsViewport(componentProps: NativeComponentProps<Props, Events>) {
+      let win: ReturnType<typeof currentWindow> | undefined;
+      try {
+        win = currentWindow();
+      } catch {
+        // Off a desktop window render scope: fall back to `pixelRatio()`.
+      }
+      const source = (componentProps ?? {}) as Record<string, unknown>;
+      const wrapped: Record<string, unknown> = {};
+      for (const key of Object.keys(source)) {
+        const desc = Object.getOwnPropertyDescriptor(source, key);
+        if (desc) Object.defineProperty(wrapped, key, desc);
+      }
+      if (!Object.prototype.hasOwnProperty.call(wrapped, WINDOWS_DISPLAY_SCALE_PROP)) {
+        Object.defineProperty(wrapped, WINDOWS_DISPLAY_SCALE_PROP, {
+          enumerable: true,
+          configurable: true,
+          get: () => win?.state()?.scaleFactor ?? pixelRatio(),
+        });
+      }
+      return Native(wrapped as unknown as NativeComponentProps<WindowsProps, Events>);
+    };
+  }
   return nativeComponent<Props, Events>(name, { props, events });
 }
 

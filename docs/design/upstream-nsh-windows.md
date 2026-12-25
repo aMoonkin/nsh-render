@@ -1,5 +1,32 @@
 # Upstream `longbridge/nsh` Windows patch specification
 
+> **Status: resolved upstream (`vendor/nsh` synced to `4c813521c`).**
+>
+> All three upstream PRs have merged into `longbridge/nsh` `main` and the
+> `nsh-render` follow-ups have landed:
+>
+> - **`longbridge/nsh#7853`** (`d22e63f58`): Skips `cxx_guard` C++ compilation
+>   off Windows when no MSVC-like compiler is present, unblocking macOS/Linux
+>   `--target x86_64-pc-windows-msvc` cross-checks.
+> - **`longbridge/nsh#7854`** (`da42659d5`): `Surface::release_surface` and
+>   `app_window::release_surface` now call `composed_placed(..., Vec::new(), &[])`
+>   when a window is hidden or minimized (delivering `NativeComponent::placed(None)`
+>   once), and `Surface::stop` clears stale composed visuals on reload without
+>   calling `placed(None)`. On this side, `WindowsHost::placed` forwards visibility
+>   transitions to `SourceView::set_visible`, pauses the clock gate, and
+>   `ComposedPresenter::hide` clears cached placement state for clean restore.
+> - **`longbridge/nsh#7852`** (`e97887929`): Upstream decided to keep
+>   `Placement` free of a `scale` field and documented the official prop route
+>   instead (`currentWindow().state()?.scaleFactor ?? pixelRatio()`, or
+>   `current_window().state()` / `pixel_ratio()` in Rust, redrawing on prop
+>   change). On this side, `ts/render-component.ts` automatically forwards that
+>   reactive scale on Windows as `displayScale` (`nsh_render_windows::DISPLAY_SCALE_PROP`),
+>   `WindowsHost::set_prop` stores it and requests a redraw on change, and
+>   `ComposedPresenter::present_frame` prefers it over the `EnumWindows` fallback.
+>
+> The original specification drafted against `vendor/nsh` `922551c6a` is
+> preserved below for historical reference.
+
 This document specifies two additive changes to `crates/nsh-platform-windows`
 in `longbridge/nsh`, written as a copy-ready RFC / issue / PR against the
 vendored checkout (`vendor/nsh` at commit `922551c6a`). Neither change modifies

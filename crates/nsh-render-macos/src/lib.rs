@@ -16,16 +16,21 @@ use std::sync::Arc;
 pub use nsh_platform_macos::Components;
 use nsh_render_core::Renderer;
 
+// The IOSurface presentation core is shared with the iOS presenter
+// (`nsh-render-apple`); these aliases keep the platform modules addressing
+// it through `crate::…` as before.
+pub use nsh_render_apple::cpu;
+pub(crate) use nsh_render_apple::{mailbox, targets};
+
 mod capture;
 mod clock;
-pub mod cpu;
 mod host;
 mod input;
-mod iosurface;
-mod mailbox;
 mod presenter;
-mod targets;
 mod view;
+
+/// The macOS name for the shared Apple target pool.
+pub(crate) use crate::targets::AppleTargetPool as MacTargetPool;
 
 /// Registers a renderer as an NSH native component: every mounted view
 /// attaches to the source through the [`Renderer`] contract and shows

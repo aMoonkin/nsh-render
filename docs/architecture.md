@@ -19,8 +19,8 @@ reference consumer of the bridge contract. It reaches the hosts through
 `RuntimeSource` like any other source, and nothing it can do is closed to an
 external engine.
 
-Two consumers, one contract. The presenters on macOS, Windows, Linux and the web
-are written against the bridge contract alone and do not know the scene
+Two consumers, one contract. The presenters on macOS, iOS, Windows, Linux and
+the web are written against the bridge contract alone and do not know the scene
 vocabulary exists; replacing or removing the built-in renderer does not
 touch them. A renderer with its own loop presents through the outlet's
 credits; a renderer that asks to be driven is ticked by the platform's
@@ -38,13 +38,14 @@ applications
                             ├─> nsh-render-wgpu      (wgpu feature)
                             ├─> nsh-render-component
                             ├─> nsh-render-linux
-                            ├─> nsh-render-macos
+                            ├─> nsh-render-macos ──> nsh-render-apple (Apple only)
+                            ├─> nsh-render-ios   ──> nsh-render-apple (Apple only)
                             ├─> nsh-render-windows
                             └─> nsh-render-web
 
 vendor/nsh  (read-only upstream)
-  └─ nsh-platform-linux / nsh-platform-macos / nsh-platform-windows
-        └─ nsh-render-linux / nsh-render-macos / nsh-render-windows
+  └─ nsh-platform-linux / nsh-platform-macos / nsh-platform-ios / nsh-platform-windows
+        └─ nsh-render-linux / nsh-render-macos / nsh-render-ios / nsh-render-windows
 
 nsh-render-runtime ──> nsh-render-core
 nsh-render-scene   ──> nsh-render-core
@@ -52,8 +53,11 @@ nsh-render-scene-wgpu ──> nsh-render-core, nsh-render-scene
 nsh-render-wgpu  ──> nsh-render-core, nsh-render-runtime,
                      nsh-render-scene, nsh-render-scene-wgpu
 nsh-render-cpu   ──> nsh-render-core, nsh-render-runtime, nsh-render-scene
-nsh-render-component / nsh-render-linux / nsh-render-macos / nsh-render-windows
-                 ──> nsh-render-core (and nsh-platform-linux for Linux)
+nsh-render-component / nsh-render-linux / nsh-render-macos / nsh-render-ios /
+nsh-render-windows ──> nsh-render-core (and their platform crate)
+nsh-render-macos / nsh-render-ios ──> nsh-render-apple (and Apple system
+                                          frameworks only)
+nsh-render-apple ──> nsh-render-core (and Apple system frameworks only)
 nsh-render-web   ──> nsh-render-core and nsh-render-component (the
                      presenter and the component registry, always);
                      its renderer feature adds nsh-render-runtime,
@@ -76,10 +80,10 @@ nsh-render-web   ──> nsh-render-core and nsh-render-component (the
   `WgpuRuntime<NeutralScene<S>>`; `register_wgpu_scene` is the backend-typed
   escape hatch for a custom `WgpuScene`; `register_renderer` registers a
   bring-your-own-renderer `Renderer` below the scene layer, in the
-  platform's `Components` on Linux, macOS and Windows and in the web table
-  on wasm. `components!` is the registration macro: one body at the
+  platform's `Components` on Linux, macOS, iOS and Windows and in the web
+  table on wasm. `components!` is the registration macro: one body at the
   application crate's root, taking `&nsh_render::Components` (the
-  platform's registry), expanded into the three per-platform
+  platform's registry), expanded into the four per-platform
   `#[native_components]` entries the generated native hosts call and one
   `__nsh_render_components_web` entry the crate's `#[native_module]`
   calls with its `Registry`, so the crate names no `nsh-platform-*`
@@ -153,16 +157,25 @@ nsh-render-web   ──> nsh-render-core and nsh-render-component (the
   contract, has no vendor, backend or platform dependency, so its logic is
   testable on any machine, and it compiles on WebAssembly — only the
   capture environment variables are native-only.
-- **`nsh-render-linux` / `nsh-render-macos` / `nsh-render-windows`** own the
-  NSH component, the native view/window, the display side of the presenter,
-  the platform clock and input mapping. All are generic over `S: Renderer`
-  and register any renderer; they depend on the contract and (through their
-  platform crate) the host toolkit, never on a backend or scene vocabulary.
-  The Linux presenter is the portable GTK 4 path: a leaf `RenderWidget`
-  snapshots a `GdkMemoryTexture`, a coalescing mailbox hops worker frames to
-  the GTK main context, a frame-clock tick callback drives driven sources,
-  and GTK event controllers plus `IMMulticontext` map pointer, scroll, key,
-  focus, text/IME, pen pressure/tilt and multi-touch input.
+- **`nsh-render-linux` / `nsh-render-macos` / `nsh-render-ios` /
+  `nsh-render-windows`** own the NSH component, the native view/window, the
+  display side of the presenter, the platform clock and input mapping. All
+  are generic over `S: Renderer` and register any renderer; they depend on
+  the contract and (through their platform crate) the host toolkit, never on
+  a backend or scene vocabulary. The Linux presenter is the portable GTK 4
+  path: a leaf `RenderWidget` snapshots a `GdkMemoryTexture`, a coalescing
+  mailbox hops worker frames to the GTK main context, a frame-clock tick
+  callback drives driven sources, and GTK event controllers plus
+  `IMMulticontext` map pointer, scroll, key, focus, text/IME, pen
+  pressure/tilt and multi-touch input. The macOS and iOS presenters share
+  **`nsh-render-apple`** for everything independent of AppKit/UIKit: IOSurface
+  allocation and layout, the host-owned `AppleTargetPool`, the coalescing
+  mailbox, the CPU upload (`cpu::surface`) and IOSurface PNG capture. The iOS
+  presenter adds a UIKit `UIView` (touch/Pencil pressure and tilt, pinch,
+  hover and indirect-scroll gestures, hardware key presses), a `CADisplayLink`
+  clock that pauses and reports the viewport hidden immediately on
+  resign-active/background notifications, and a layer-tree capture through a
+  Core Graphics bitmap context.
 - **`nsh-render-web`** is the web host, gated to `target_arch = "wasm32"`.
   Its presenter is the host side of the renderer interface written
   against the contract alone: it attaches one `Renderer` per view, arms a
@@ -310,8 +323,14 @@ crates/nsh-render-linux/src/    lib.rs, host.rs, widget.rs, presenter.rs,
                                 input.rs, mailbox.rs, capture.rs, cpu.rs,
                                 capabilities.rs (GSK/GDK DMA-BUF checks),
                                 targets.rs (stage 2 CpuPixels + DMA-BUF pool)
-crates/nsh-render-macos/src/    lib.rs, host.rs, view.rs, presenter.rs, targets.rs,
-                                mailbox.rs, capture.rs, input.rs, clock.rs
+crates/nsh-render-apple/src/    lib.rs, iosurface.rs, targets.rs, mailbox.rs,
+                                cpu.rs, capture.rs (shared by macOS and iOS;
+                                empty off Apple targets)
+crates/nsh-render-macos/src/    lib.rs, host.rs, view.rs, presenter.rs,
+                                capture.rs, input.rs, clock.rs
+crates/nsh-render-ios/src/      lib.rs (empty off iOS; pure input.rs unit-tested
+                                on every host), host.rs, view.rs, presenter.rs,
+                                clock.rs, capture.rs, input.rs
 crates/nsh-render-windows/src/  lib.rs, host.rs, targets.rs, presenter/{mod,stages,shared,readback}.rs,
                                 composed.rs, clock.rs, capture.rs
 crates/nsh-render-web/src/      lib.rs (crate documentation, re-exports;
@@ -468,10 +487,11 @@ finds one acquires an `AcquiredTarget`, renders into the platform object from
 `FrameOutlet`, `Frame::Surface`/`Frame::Shared`, the credits and the mailbox —
 stays as the stage 1 compatibility path.
 
-- **Platform pools.** `nsh-render-macos`'s `MacTargetPool` owns a generation
-  of `IOSurface`s, maps one with `IOSurfaceLock` for a CPU source, and routes
-  a submitted target through the same outlet the stage 1 presenter drains, so
-  the coalescing mailbox and capture need no second path. A submitted target
+- **Platform pools.** `nsh-render-apple`'s `AppleTargetPool` (shared by macOS
+  and iOS) owns a generation of `IOSurface`s, maps one with `IOSurfaceLock`
+  for a CPU source, and routes a submitted target through the same outlet the
+  stage 1 presenter drains, so the coalescing mailbox and capture need no
+  second path. A submitted target
   stays borrowed while it waits in the mailbox; the layer never blocks.
   `nsh-render-windows`'s `WindowsTargetPool` picks the generation's backing
   from the source's preferred presentation mode: D3D11 shared textures and two
@@ -1104,6 +1124,24 @@ BGRA8/RGBA8 for SDR and `Rgba16Float` (8 bytes per texel) for HDR.
   input method's committed and marked text all become contract input.
   AppKit's indirect trackpad touches arrive as touch pointers with one
   `PointerId` per contact.
+- **iOS**: the presenter (`crates/nsh-render-ios`) shares `nsh-render-apple`
+  with macOS and shows host-owned `IOSurface`s through a UIKit `UIView`'s
+  `CALayer.contents`. Each view has its own `CADisplayLink`, created from the
+  view's window screen when it has one (so an external display ticks at its own
+  rate) with the ProMotion range and an 80 Hz floor. Scene and application
+  lifecycle notifications pause the link and report the viewport hidden at once
+  on resign-active or background; while the view is in a scene only its own
+  scene's notifications count, and without a scene the application's do. The
+  layer is opaque for an opaque target and asks for extended dynamic range for
+  an HDR one (the iOS 26 `preferredDynamicRange` constants are resolved
+  dynamically; iOS 17–18 uses `wantsExtendedDynamicRangeContent`). Links also
+  pause when the source is clean. Input is native: direct touches, Apple Pencil
+  pressure and normalized tilt (`-1..1`), pinch, hover, indirect scroll and
+  hardware `UIKey` presses, with unhandled presses forwarded to the responder
+  chain; indirect pointers map to the mouse on `PointerId(0)` with button masks
+  and pointer capture for mouse and pencil drags. Capture uses the shared
+  IOSurface path plus a UIKit layer-tree capture with the target's alpha mode
+  applied.
 - **Linux**: GTK 4 (through `nsh-platform-linux`) is the host toolkit; the
   presenter shows `Frame::Readback` through `GdkMemoryTexture` (`Readback` for
   a GPU source, `Upload` for a CPU source) and imports `Frame::DmaBuf` through
@@ -1155,13 +1193,17 @@ BGRA8/RGBA8 for SDR and `Rgba16Float` (8 bytes per texel) for HDR.
 
 Run `scripts/verify.sh` for the full local matrix (format, clippy with
 `-D warnings`, workspace tests, docs, the demo host, the facade feature
-matrix, Windows and wasm cross-checks, the demo wasm check, the
+matrix, Windows, wasm and iOS cross-checks — the iOS checks skip cleanly
+without Xcode's iOS SDK and both Rust targets — the demo wasm check, the
 dependency-direction check — which also enforces that no platform or
 component crate depends on the hosting contract, the scene vocabulary or a
 backend — the comment-stripped vocabulary grep over the bridge contract,
 and the no-features facade graph check). Every step logs under
 `target/verify/` and any failure exits non-zero.
-`scripts/verify.sh --quick` runs the host-only subset.
+`scripts/verify.sh --quick` runs the host-only subset. The macOS CI job runs
+the iOS simulator/device cross-checks (simulator and device clippy, simulator
+tests clippy, the `readback-frames` feature check and simulator docs) plus the
+Apple shared core and macOS host tests.
 
 The worker's stress and regression suites run with the workspace tests on a
 machine with a GPU adapter (macOS locally, Windows in CI, and Linux in CI
@@ -1253,14 +1295,15 @@ examples (`dcc-demo`, `minimal-source`, `vello-source`, `vulkan-source`),
 and `scripts/verify.sh` calls it, so an app that would not start fails
 before a push rather than at run time.
 
-`components!` emits its registration entries for macOS, Windows, Linux and the web.
+`components!` emits its registration entries for Linux, macOS, iOS, Windows and the web.
 On any other target nothing uses the application's own items, and `clippy -D
 warnings` reports them as dead code. An example whose contents are only
 reachable through those entries gates the whole crate,
-`#![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows",
-target_arch = "wasm32"))]`, the way the platform crates do. The hosted Linux
-runner enforces the Linux entries; a Mac-only local run can miss that class
-of break.
+`#![cfg(any(target_os = "linux", target_os = "macos", target_os = "ios",
+target_os = "windows", target_arch = "wasm32"))]`, the way the platform crates
+do. The hosted Linux runner enforces the Linux entries and the macOS job
+cross-checks the iOS entries; a Mac-only local run can miss that class of
+break.
 
 ## Review checklist
 

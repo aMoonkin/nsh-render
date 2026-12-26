@@ -1,15 +1,21 @@
 # Host-owned render targets (stage 2)
 
 Status: **implemented** for Linux (host-owned CPU `CpuPixels` and DMA-BUF
-slots), macOS, Windows, the CPU backend and the web (Phase 2,
-[roadmap](../roadmap.md) item 16). The host owns the target pool and a source
-renders into a target the host can show:
+slots), macOS, iOS, Windows, the CPU backend and the web (Phase 2,
+[roadmap](../roadmap.md) items 16 and 17). The host owns the target pool and a
+source renders into a target the host can show:
 
-- **macOS** — `MacTargetPool` hands out `IOSurface` slots from a generation
-  pool; a CPU source maps one with `IOSurfaceLock` and writes the granted
-  BGRA8 rows directly. Submission is non-blocking: the worker registers a
-  `queue.on_submitted_work_done` callback, and the presenter composites from
-  the coalescing mailbox without ever waiting on the main thread.
+- **macOS / iOS** — the shared `nsh-render-apple` `AppleTargetPool` hands out
+  `IOSurface` slots from a generation pool; a CPU source maps one with
+  `IOSurfaceLock` and writes the granted BGRA8 rows directly. Submission is
+  non-blocking: the worker registers a `queue.on_submitted_work_done`
+  callback, and the presenter composites from the coalescing mailbox without
+  ever waiting on the main thread. On iOS the same pool backs UIKit's view
+  layer: `CALayer.contents` takes the surface inside a `CATransaction` with
+  actions disabled, a `CADisplayLink` drives a driven source's clock
+  (ProMotion range with an 80 Hz floor), and scene/application lifecycle
+  notifications pause the link and report the viewport hidden at once on
+  resign-active or background so no Metal work is submitted while backgrounded.
 - **Windows** — `WindowsTargetPool` backs a generation with either D3D11
   shared textures and two shared fences (a GPU source: the D3D12 worker opens
   the NT handles, renders into the shared texture and signals `produced`, and
@@ -50,9 +56,11 @@ renders into a target the host can show:
   that the pool puts on a 2D canvas with one `putImageData`
   (`PresentMode::Upload`). Without a canvas the presenter keeps the stage 1
   `<Image>` + PNG `Blob` URL path.
-- **BYOR examples** — `minimal-source`, `vello-source` and `vulkan-source`
-  render into `ViewBinding::targets` when the host attaches one, and keep the
-  stage 1 `FrameOutlet` path otherwise. `vulkan-source` imports the host's
+- **BYOR examples** — `minimal-source` and `vello-source` render into
+  `ViewBinding::targets` when the host attaches one (including the shared
+  `AppleTargetPool` on iOS), and keep the stage 1 `FrameOutlet` path
+  otherwise. `vulkan-source` does the same on the desktop hosts — macOS,
+  Windows and Linux — and keeps the stage 1 path otherwise. It imports the host's
   `IOSurface` through `VK_EXT_metal_objects` on macOS (submitting
   `TargetSync::Ready`), the shared D3D12 texture plus a timeline semaphore
   imported from the host's produced fence on Windows (submitting
@@ -74,9 +82,9 @@ Xvfb + lavapipe CI exercises the Linux CPU/DMA-BUF pools, `HostTargets` import
 and `vulkan-source` Linux import; real GPU Wayland/X11 compositor validation
 remains the final hardware-only check. Still remaining for later phases:
 Windows per-view visibility / per-window DPI (upstream, spec in
-[upstream-nsh-windows.md](upstream-nsh-windows.md)), mobile presenters
-(Phase 4), and removal of the stage 1 source-owned compatibility path once
-migration completes (Phase 4).
+[upstream-nsh-windows.md](upstream-nsh-windows.md)), the Android presenter
+(Phase 4; the iOS presenter has landed), and removal of the stage 1
+source-owned compatibility path once migration completes (Phase 4).
 
 ## 1. Why
 
@@ -209,7 +217,7 @@ pub trait Renderer {
 with `targets` renders into the host's slots and calls
 `AcquiredTarget::submit`. The existing `Frame::Surface`/`Frame::Shared`/
 `Frame::DmaBuf` variants remain as the compatibility path until every
-presenter owns a pool. The platform hosts build a `MacTargetPool` /
+presenter owns a pool. The platform hosts build an `AppleTargetPool` /
 `WindowsTargetPool` / `LinuxTargetPool` from the source's `target_hint`
 (falling back to the platform default) and attach it; a host with no pool
 leaves `targets` `None` and the source keeps the stage 1 path.
@@ -232,7 +240,7 @@ The implementation is **non-blocking on the main thread**:
   registers `wgpu::Queue::on_submitted_work_done`. The callback runs off the
   main thread on the worker's completion path.
 - When it fires, the worker submits `TargetCompletion::ready(source_generation)`
-  to the pool. `MacTargetPool` routes the surface through the host's
+  to the pool. `AppleTargetPool` routes the surface through the host's
   `FrameOutlet` and `CoalescingMailbox` exactly like a stage 1 frame, so the
   main-thread presenter, statistics and capture need no second code path.
 - The main thread **never blocks**: it drains the newest delivery from the
@@ -327,7 +335,7 @@ reverses their direction:
   shared resource and its fences with `OpenSharedHandle`; stage 1's
   `present/shared_texture.rs` exports the same objects in the other
   direction.
-- `crates/nsh-render-macos/src/targets.rs` (`MacTargetPool`) and
+- `crates/nsh-render-apple/src/targets.rs` (`AppleTargetPool`) and
   `crates/nsh-render-windows/src/targets.rs` (`WindowsTargetPool`) own the
   host side. They reuse the stage 1 slot rules — `IOSurfaceIsInUse`, the
   on-screen slot, the consumed fence — and route a submitted target through
@@ -344,9 +352,10 @@ only the `nsh-render-wgpu` adapter and the platform presenters changed.
    `TargetLease`, `ViewBinding::targets` and `Renderer::target_hint` live in
    `nsh-render-core`. `Frame::Surface`/`Shared` and `FrameOutlet` are
    untouched; the change is additive.
-2. **Host presenters — landed.** macOS (`MacTargetPool`), Windows
-   (`WindowsTargetPool`) and Linux (`LinuxTargetPool`) build a pool from the
-   source's hint (platform default otherwise), attach it, and accept
+2. **Host presenters — landed.** macOS and iOS (the shared
+   `AppleTargetPool`), Windows (`WindowsTargetPool`) and Linux
+   (`LinuxTargetPool`) build a pool from the source's hint (platform default
+   otherwise), attach it, and accept
    `AcquiredTarget::submit` as an alternative to a delivered `Frame`. They
    reuse the stage 1 slot rules. On Windows the source's preferred mode picks
    the shared-texture backing (GPU) or the `CpuPixels` backing (CPU); on Linux
@@ -368,7 +377,8 @@ only the `nsh-render-wgpu` adapter and the platform presenters changed.
    frame whose length is not exactly the granted extent, so a shrink resize
    cannot copy sheared rows from a stale, larger buffer.
 5. **BYOR examples — landed.** `examples/minimal-source` and
-   `examples/vello-source` consume `ViewBinding::targets`; the latter also
+   `examples/vello-source` consume `ViewBinding::targets` on every host
+   with a pool, including iOS; the latter also
    checks the acquired extent against the frame it rendered before copying.
    `examples/vulkan-source` imports the host target into Vulkan: an
    `IOSurface` through `VK_EXT_metal_objects` on macOS (`TargetSync::Ready`),

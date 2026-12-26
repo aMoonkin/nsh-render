@@ -11,7 +11,12 @@
 //! delivered frame (size and a pixel checksum): the demo's own probe for
 //! `nsh run`, where the host's stdout is not the terminal.
 
-#![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#![cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows"
+))]
 
 use std::sync::Arc;
 use std::sync::Mutex;

@@ -1,0 +1,61 @@
+[package]
+name = "nsh-render-ios"
+description = "UIKit native-component presenter for nsh-render."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# The contract edge is unconditional so the dependency-direction guard sees
+# it on every target; the presenters' dependencies are iOS-only and the
+# crate compiles empty elsewhere (with its pure input mapping testable on the
+# host).
+[dependencies]
+nsh-render-core.workspace = true
+
+[target.'cfg(target_os = "ios")'.dependencies]
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+libc = "0.2"
+log.workspace = true
+nsh-platform-ios.workspace = true
+nsh-render-apple.workspace = true
+nsh-render-component.workspace = true
+objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSArray", "NSNotification", "NSObject", "NSRunLoop", "NSSet", "NSString"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-core-graphics", "CADisplayLink", "CAFrameRateRange", "CALayer", "CATransaction", "CABase"] }
+objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-quartz-core",
+    "UIApplication",
+    "UICommand",
+    "UIEvent",
+    "UIGestureRecognizer",
+    "UIHoverGestureRecognizer",
+    "UIKey",
+    "UIKeyConstants",
+    "UIPanGestureRecognizer",
+    "UIPinchGestureRecognizer",
+    "UIPress",
+    "UIPressesEvent",
+    "UIResponder",
+    "UIScreen",
+    "UIScene",
+    "UISceneDefinitions",
+    "UITouch",
+    "UITraitCollection",
+    "UIView",
+    "UIWindow",
+    "UIWindowScene",
+] }
+serde_json.workspace = true
+
+[features]
+# Test-only: the presenter can report and capture a CPU-readback frame.
+readback-frames = ["nsh-render-core/readback-frames", "nsh-render-apple/readback-frames"]

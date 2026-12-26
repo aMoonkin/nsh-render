@@ -78,7 +78,7 @@ preferred presentation mode and stored as a single `PoolBacking` value:
 
 The pool leases exactly one target slot: `acquire` flips an `AtomicBool` with
 `compare_exchange(false, true, …)` and returns `None` while the slot is out,
-and `submit`/`release` clear it, matching `MacTargetPool` and
+and `submit`/`release` clear it, matching `AppleTargetPool` and
 `WindowsTargetPool`. A resize bumps the pool generation before the source hears
 about it; the canvas's intrinsic size follows the new extent first.
 

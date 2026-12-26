@@ -1,6 +1,16 @@
-[English](README.md) | [简体中文](README.zh-CN.md)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/nsh-render-mark-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="docs/brand/nsh-render-mark-light.webp">
+    <img width="96" height="96" alt="nsh-render" src="docs/brand/nsh-render-mark-light.webp">
+  </picture>
+</p>
 
-# nsh-render
+<h1 align="center">nsh-render</h1>
+
+<p align="center">
+  <a href="README.md">English</a> | <a href="README.zh-CN.md">简体中文</a>
+</p>
 
 A render viewport for [Native Shell](https://github.com/longbridge/nsh)
 applications. Register a renderer you already own as a `Renderer` and hand NSH

@@ -1,6 +1,16 @@
-[English](README.md) | [简体中文](README.zh-CN.md)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/nsh-render-mark-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="docs/brand/nsh-render-mark-light.webp">
+    <img width="96" height="96" alt="nsh-render" src="docs/brand/nsh-render-mark-light.webp">
+  </picture>
+</p>
 
-# nsh-render
+<h1 align="center">nsh-render</h1>
+
+<p align="center">
+  <a href="README.md">English</a> | <a href="README.zh-CN.md">简体中文</a>
+</p>
 
 面向 [Native Shell](https://github.com/longbridge/nsh) 应用的渲染视口框架。它提供两种接入方式：将自有的渲染引擎注册为 `Renderer` 并把帧交给 NSH 呈现，或者使用内置的 `Scene` 场景词汇描述画面，由框架负责绘制。无论哪种方式，视图管理、渲染 worker、帧目标、输入分发与上屏呈现均由同一个 NSH 宿主统一接管。
 

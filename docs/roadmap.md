@@ -31,21 +31,25 @@ verified against the code: **done**, **partial**, **not started** or
    capability implementations, picking, input, reliability holes on Windows
    composed mode and web, DX and automated stress tests). Phase 1 closed
    these gaps so the built-in path is fast, reliable and immediately usable.
-3. **Upstream `vendor/nsh` boundary.** No changes to upstream `vendor/nsh` are
-   planned until this repository is public and external feedback validates
-   upstream priorities. Items that require new upstream NSH APIs are explicitly
-   marked **deferred (upstream)** and kept off the short-term critical path:
-   - Windows per-view visibility callbacks (today a domain-wide paint gate).
-   - Windows per-window DPI in `Placement` (today read from the process's first
-     visible window via `EnumWindows`).
+3. **Upstream `vendor/nsh` boundary.** Upstream coordination with
+   `longbridge/nsh` is now complete for the Windows and web gaps (synced via
+   `vendor/nsh` `4c813521c`):
+   - **Web zero-copy (Route C):** landed via NSH 0.9+ `player.registerComponent`
+     plus Stage 2 `ViewBinding::targets` (`docs/design/web-canvas.md`).
+   - **Windows cross-check & composed visibility (`longbridge/nsh#7853`, `#7854`):**
+     landed upstream; `Surface::release_surface` and `app_window::release_surface`
+     deliver `placed(None)` on window hide/minimize, and `WindowsHost::placed`
+     forwards per-view `set_visible(false)` / `set_visible(true)` and clears
+     cached placement state in `ComposedPresenter::hide`.
+   - **Windows per-window DPI (`longbridge/nsh#7852`):** upstream documented
+     the reactive window-scale prop route (`currentWindow().state()?.scaleFactor
+     ?? pixelRatio()`); `ts/render-component.ts` injects it automatically on
+     Windows as `displayScale` (`nsh_render_windows::DISPLAY_SCALE_PROP`),
+     which `WindowsHost` stores and redraws on change (keeping `window_scale()`
+     only as a fallback for bare Rust hosts that omit the prop).
 
-   The copy-ready upstream RFC and patch specification for both Windows items
-   is in
-   [docs/design/upstream-nsh-windows.md](design/upstream-nsh-windows.md).
-   Web zero-copy presentation is no longer in this list: NSH 0.9's
-   `player.registerComponent` plus Stage 2 `ViewBinding::targets` supplies the
-   wasm-addressable `<canvas>` and shared `GPUDevice`, so Route C is landed
-   (`docs/design/web-canvas.md`).
+   See [docs/design/upstream-nsh-windows.md](design/upstream-nsh-windows.md)
+   for the historical specification and final resolution record.
 
 ## Phased plan
 
@@ -99,13 +103,14 @@ verified against the code: **done**, **partial**, **not started** or
     per-window DPI wait on upstream `longbridge/nsh`; the copy-ready patch
     specification is
     [docs/design/upstream-nsh-windows.md](design/upstream-nsh-windows.md).
-- **Phase 3 — Post-public: Upstream-coupled improvements.**
-  - Web zero-copy Route C has **landed** via NSH 0.9 (`nsh.json` `web.host` →
+- **Phase 3 — Post-public: Upstream-coupled improvements — landed.**
+  - Web zero-copy Route C **landed** via NSH 0.9+ (`nsh.json` `web.host` →
     `player.registerComponent("nsh-render.surface")` + Stage 2
     `TargetHandle::WebCanvas`; see `docs/design/web-canvas.md`).
-  - Once the repository is public and feedback confirms demand, coordinate
-    the remaining upstream `vendor/nsh` changes: Windows per-view visibility
-    and Windows per-window DPI.
+  - Windows upstream fixes **landed** (`longbridge/nsh#7853` cross-check guard,
+    `#7854` composed `placed(None)` on window hide/minimize, `#7852` documented
+    `currentWindow().state()?.scaleFactor ?? pixelRatio()` prop contract wired
+    through `ts/render-component.ts` and `nsh-render-windows`).
 - **Phase 4 — Long term (v1.0): Mobile hosts, BYOR ecosystem & contract
   freeze.**
   - Mobile presenters (item 17): iOS first (reusing the Apple IOSurface /
@@ -124,9 +129,9 @@ verified against the code: **done**, **partial**, **not started** or
 | 1 | Shared device domain per surface | P0 | **done** | P0 |
 | 2 | Zero-copy macOS presenter (IOSurface + coalescing mailbox) | P0 | **done** | P0 / Phase 1 |
 | 3 | Lifecycle recovery (native, Windows composed, web `device.lost`) | P0 | **done** | P0 / Phase 1 |
-| 4 | Native frame clock & pause-when-clean visibility scheduling | P0 | **done** (Win per-view **deferred (upstream)**: [upstream-nsh-windows.md](design/upstream-nsh-windows.md)) | P0 / Phase 1 / Phase 3 |
+| 4 | Native frame clock & pause-when-clean visibility scheduling | P0 | **done** (Windows composed `placed(None)` landed via `longbridge/nsh#7854`) | P0 / Phase 1 / Phase 3 |
 | 5 | Backpressure and overload recovery | P0 | **done** | P0 |
-| 6 | Windows presenter (D3D12 shared texture + DirectComposition) | P1 | **done** (per-window DPI **deferred (upstream)**: [upstream-nsh-windows.md](design/upstream-nsh-windows.md)) | P1 / Phase 1 / Phase 3 |
+| 6 | Windows presenter (D3D12 shared texture + DirectComposition) | P1 | **done** (per-window `displayScale` prop landed via `longbridge/nsh#7852`) | P1 / Phase 1 / Phase 3 |
 | 6b | Zero-copy frame contract (`Frame::Surface` / `Frame::Shared`) | P1 | **done** (web Route C **landed** via Stage 2 `TargetHandle::WebCanvas`) | P1 / Phase 2 / Phase 3 |
 | 7 | Linux presenter and capability negotiation (`Frame::DmaBuf`) | P1 | **partial** (GTK presenter, DMA-BUF import, wgpu producer/modifiers, explicit sync-fd, Stage 2 DMA-BUF, `vulkan-source` Linux export/import, pen/touch and stress tests landed; real Linux GPU/Wayland/X11 compositor validation remains the final hardware-only check) | Phase 2 |
 | 8 | Render target capability protocol (MSAA, HDR, alpha, `renderScale`) | P1 | **done** (Stage 2 convergence in Phase 2) | Phase 1 / Phase 2 |

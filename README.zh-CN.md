@@ -232,8 +232,7 @@ const Viewport = renderComponent("app.viewport", {
 - **macOS 与 Windows 保持严格零拷贝呈现**：Apple 平台仅接受 `Frame::Surface`（`IOSurface`），Windows 仅接受 `Frame::Shared`（共享 D3D12 纹理与 `TexturePool`）；`examples/vulkan-source` 展示两者，并在 macOS 与 Windows 上支持 Stage 2 宿主目标导入。CPU 源在 macOS / Windows 使用 `nsh_render::cpu::surface` / `cpu::shared`，Linux 使用 `cpu::frame`（均报告为 `upload`），或在 Stage 2 宿主目标池下直接写入宿主映射的 `CpuPixels` 槽位（由宿主以一次 `UpdateSubresource` 采纳）。`Frame::Readback` 是 Linux GTK 与 web 的可移植路径，在 Apple/Windows 上仅限 `readback-frames` 测试 feature 使用；不支持导出的目标会直接报错，绝不静默回读。
 - **起步场景词汇边界**：内置 `Scene` 已支持 flat/Lambert 网格、实例化绘制、线段、4× MSAA、HDR、预乘透明及拾取/辅助缓冲查询，但刻意不包含纹理贴图、alpha 混合、自定义多 pass 及自定义着色器。需要完整 GPU 能力时，请使用 `register_wgpu_scene` 搭配 `WgpuScene` 逃生舱。
 - **web 零拷贝已落地**：`nsh.json` 的 `web.host` 通过 NSH 0.9 `player.registerComponent` 注册 `nsh-render.surface` 组件，`WebTargetPool` 让 GPU 源经 `TargetHandle::WebCanvas` 在共享 `GPUDevice` 上零拷贝呈现（`readbackBytes` 为 0、4× MSAA），CPU 源则以一次 `putImageData` 呈现。未配置 `web.host` 时自动回退到 Stage 1 的 `<Image>` + PNG `Blob` URL 通路；每个 `WebSceneRuntime` 仍持有独立的 WebGPU 设备域。
-- **延后至上游 `vendor/nsh` 演进的能力**（Phase 3，仓库 public 后视反馈推进）：
-  - **Windows 逐视口可见性与多屏独立 DPI**：Windows 可见性目前为 domain 级 paint gate（只要所在 domain 仍在绘制，被遮挡的视口仍会继续渲染），窗口 DPI 也取自进程首个可见窗口，需等待上游 `nsh-platform-windows` 提供逐视口可见性回调与 `Placement` 缩放因子；可直接提交的上游 RFC/补丁规格见 [docs/design/upstream-nsh-windows.md](docs/design/upstream-nsh-windows.md)。
+- **Windows 合成视口可见性与多屏独立 DPI（已通过上游 `longbridge/nsh#7852`/`#7853`/`#7854` 闭环）**：窗口隐藏或最小化时，上游 `release_surface` 会向合成视口派发一次 `placed(None)`，由 `WindowsHost` 通知源视图暂停并在 `ComposedPresenter::hide` 重置缓存以便恢复；`ts/render-component.ts` 会在 Windows 侧自动透传响应式的 `currentWindow().state()?.scaleFactor ?? pixelRatio()`（`displayScale` / `nsh_render_windows::DISPLAY_SCALE_PROP`），多屏次窗口与嵌入式 `AppView` 均可获得精确的逐窗口 DPI（未传递该 prop 的纯 Rust 宿主仍保留 `window_scale()` 回退；`NSH_RENDER_NO_COMPOSE` 非合成路径则继续使用 Direct2D `GetDpi` 与 domain 级绘制门控）。详见 [docs/design/upstream-nsh-windows.md](docs/design/upstream-nsh-windows.md)。
 - **跨栈基准测试范围**：公开的六栈对比采集自每平台一台测试机且测于 Phase 1 提速之前（详见[报告](docs/design/render-integration-benchmark-results.md)）；Phase 1 的绘制提交预算由 `crates/nsh-render-wgpu/tests/bench_regression.rs` 在 CI 中守护。
 
 ## 运行示例
@@ -376,6 +375,6 @@ NSH_RENDER_PICK_AT=0.5,0.45 nsh run -v examples/dcc-demo           # 输出指�
 - [Phase 1 实施计划（docs/design/phase-1-plan.md）](docs/design/phase-1-plan.md)：已完成的 Phase 1（v0.2）工作包实施规格。
 - [Stage 2 目标移交设计（docs/design/target-handoff.md）](docs/design/target-handoff.md)：Phase 2 宿主托管渲染目标架构设计。
 - [Web 零拷贝设计（docs/design/web-canvas.md）](docs/design/web-canvas.md)：Web 零拷贝呈现架构（Route C，已通过 NSH 0.9 `web.host` + Stage 2 目标落地）。
-- [上游 nsh Windows 补丁规格（docs/design/upstream-nsh-windows.md）](docs/design/upstream-nsh-windows.md)：面向 `longbridge/nsh` 的即用 RFC/补丁规格，涵盖 `Placement` 逐窗口 DPI 与逐视口可见性。
+- [上游 nsh Windows 适配记录与补丁规格（docs/design/upstream-nsh-windows.md）](docs/design/upstream-nsh-windows.md)：记录已合入 `longbridge/nsh` 的 `#7852`/`#7853`/`#7854` 闭环方案及历史 RFC/补丁规格。
 - [基准测试报告（docs/design/render-integration-benchmark-results.md）](docs/design/render-integration-benchmark-results.md)：六栈集成基准测试结果与方法（[计划](docs/design/render-integration-benchmark.md)）。
 - [交互示例（examples/dcc-demo）](examples/dcc-demo)：查看完整的双视口 3D 场景与 UI 联动实现。

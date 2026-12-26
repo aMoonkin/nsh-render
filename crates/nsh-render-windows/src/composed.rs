@@ -439,7 +439,12 @@ impl ComposedPresenter {
             return;
         }
         let scale_at = Instant::now();
-        let display_scale = window_scale();
+        // Upstream `nsh-platform-windows::Placement` carries physical pixels
+        // without a scale field (`longbridge/nsh#7852`). Prefer the per-window
+        // `displayScale` prop (`currentWindow().state()?.scaleFactor ??
+        // pixelRatio()`) when supplied, falling back to `window_scale()` only
+        // before the first prop or in bare Rust hosts that omit it.
+        let display_scale = owner.display_scale().unwrap_or_else(window_scale);
         let render_scale = owner.render_scale();
         // The placement is already in window pixels, so the render scale
         // multiplies it directly; the effective scale the scene sees also
@@ -900,8 +905,12 @@ impl ComposedPresenter {
     }
 
     /// The viewport is not drawn: the window leaves its visual out of the tree,
-    /// so nothing more is presented until it is placed again.
-    pub(crate) fn hide(&self) {}
+    /// so nothing more is presented until it is placed again. Forgets the last
+    /// applied placement so the first placement after restoring the window
+    /// always re-applies transform, clip, corners and opacity.
+    pub(crate) fn hide(&mut self) {
+        self.applied = None;
+    }
 }
 
 #[cfg(test)]
